@@ -1,0 +1,9 @@
+[package]
+name = "feather-regexp"
+description = "Feather engine: JavaScript regular expressions (ECMA-262 clause 22.2), a compiler and a backtracking matcher written from the specification"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "feather_regexp"
