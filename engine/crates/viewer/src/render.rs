@@ -2,10 +2,10 @@
 
 use std::time::{Duration, Instant};
 
-use feather_gfx::{FaceOverride, FontLibrary, FontStyle, Surface};
+use feather_gfx::{FaceOverride, Font, FontDesc, FontLibrary, FontStyle, Surface};
 use feather_layout::Input;
 use feather_net::Client;
-use feather_style::{SheetRef, Styles, Viewport};
+use feather_style::{FontFamily, Options, SheetRef, Styles, Viewport};
 
 use crate::{Page, PageImages, Slant};
 
@@ -60,6 +60,38 @@ pub struct Rendered {
     _fonts: FontLibrary,
 }
 
+/// The page's fonts, measured for the style system: the `ex` and `ch`
+/// units are the height of an x and the width of a 0 in the element's font.
+struct Measured<'a> {
+    fonts: &'a FontLibrary,
+}
+
+impl feather_style::FontMetrics for Measured<'_> {
+    fn metrics(
+        &self,
+        families: &[FontFamily],
+        size: f32,
+        weight: u16,
+        style: feather_style::FontStyle,
+    ) -> Option<(f32, f32)> {
+        if !size.is_finite() {
+            return None;
+        }
+        let names: Vec<&str> = families
+            .iter()
+            .map(|family| match family {
+                FontFamily::Named(name) => &**name,
+                FontFamily::Generic(generic) => generic.as_css(),
+            })
+            .collect();
+        let desc = FontDesc::new(&names, size.clamp(0.0, 10_000.0))
+            .weight(weight.clamp(1, 999))
+            .italic(style != feather_style::FontStyle::Normal);
+        let font = Font::with_library(&desc, self.fonts).ok()?;
+        Some((font.metrics().x_height, font.width("0").ok()?))
+    }
+}
+
 /// Styles, lays out and paints `page`, fetching its pictures with `client`
 /// on the way (which pictures a page shows is known only once its styles
 /// are). Fails only if the drawing layer does (no memory for the picture,
@@ -72,15 +104,7 @@ pub fn render(
     let mut timing = RenderTiming::default();
     let viewport = (options.width as f32, options.height as f32);
 
-    let started = Instant::now();
-    let sheets: Vec<SheetRef<'_>> = page.sheets.iter().map(crate::Sheet::style_ref).collect();
-    let styles = feather_style::compute(
-        &page.document,
-        &sheets,
-        &Viewport::new(viewport.0, viewport.1),
-    );
-    timing.style = started.elapsed();
-
+    // The fonts first: lengths in `ex` and `ch` are measured in them.
     let started = Instant::now();
     let mut fonts = FontLibrary::new()?;
     let mut rejected_fonts = Vec::new();
@@ -97,6 +121,20 @@ pub fn render(
         }
     }
     timing.fonts = started.elapsed();
+
+    let started = Instant::now();
+    let window = Viewport::new(viewport.0, viewport.1);
+    let sheets: Vec<SheetRef<'_>> = page
+        .sheets
+        .iter()
+        .filter_map(|sheet| sheet.style_ref(&window))
+        .collect();
+    let measured = Measured { fonts: &fonts };
+    let style_options = Options::new()
+        .with_font_metrics(&measured)
+        .with_document_base(page.base.href());
+    let styles = feather_style::compute_with(&page.document, &sheets, &window, &style_options);
+    timing.style = started.elapsed();
 
     let started = Instant::now();
     let images = PageImages::load(client, &page.document, &styles, &page.base);

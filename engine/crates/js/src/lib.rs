@@ -385,13 +385,11 @@ pub fn number_to_string(value: f64) -> String {
         return format!("-{}", number_to_string(-value));
     }
     // Shortest digits that round-trip, as `d.ddd` and a decimal exponent.
-    let scientific = format!("{value:e}");
-    let (mantissa, exponent) = scientific
-        .split_once('e')
-        .unwrap_or((scientific.as_str(), "0"));
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    // (Of two digit strings equally near, the even one: `shortest_digits`.)
+    let (digits, exponent) = numconv::shortest_digits(value);
+    let digits: String = digits.iter().map(|&d| char::from(b'0' + d)).collect();
     let k = digits.len() as i32;
-    let n = exponent.parse::<i32>().unwrap_or(0) + 1;
+    let n = exponent + 1;
     let mut out = String::new();
     if k <= n && n <= 21 {
         out.push_str(&digits);

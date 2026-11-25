@@ -23,7 +23,6 @@
 
 mod breaks;
 mod build;
-mod compat;
 mod floats;
 mod fonts;
 mod inline;
@@ -31,6 +30,7 @@ mod intrinsic;
 mod layout;
 mod lists;
 mod paint;
+mod punct;
 mod replaced;
 mod table;
 mod tree;
@@ -171,17 +171,18 @@ const STACK_PER_LEVEL: usize = if cfg!(debug_assertions) {
 };
 
 fn lay_out(tree: &mut Tree) -> Laid {
-    let (mut lines, mut frags) = {
+    let (mut lines, mut frags, edges) = {
         let mut layout = layout::Layout::new(tree);
         layout.run();
         (
             std::mem::take(&mut layout.lines),
             std::mem::take(&mut layout.frags),
+            std::mem::take(&mut layout.tables.edges),
         )
     };
     paint::absolutize(tree, &mut lines, &mut frags);
     let (list, canvas, viewport_overflow_box) = {
-        let mut painter = paint::Painter::new(tree, &lines, &frags);
+        let mut painter = paint::Painter::new(tree, &lines, &frags, &edges);
         let canvas = painter.find_canvas();
         painter.run();
         let overflow_box = painter.viewport_overflow_box;
@@ -581,6 +582,7 @@ impl Page {
             + self.pieces.capacity() * 16
             + self.list.cmds.capacity() * std::mem::size_of::<Cmd>()
             + self.list.borders.capacity() * std::mem::size_of::<paint::BorderCmd>()
+            + self.list.tiles.capacity() * std::mem::size_of::<paint::TileCmd>()
             + self.text.capacity()
             + self.fonts.capacity() * std::mem::size_of::<Option<Font>>()
             + self.font_sizes.capacity() * 4
@@ -695,6 +697,62 @@ impl Page {
                             Sides::new(ct, cr, cb, cl),
                         )?;
                     }
+                }
+                Cmd::Tile(index) => {
+                    let Some(tile) = self.list.tiles.get(index as usize) else {
+                        continue;
+                    };
+                    let Some(image) = self.images.get(tile.image as usize) else {
+                        continue;
+                    };
+                    // The part of the area that shows.
+                    let (x0, y0, x1, y1) = if tile.canvas {
+                        (0.0, 0.0, view.0, view.1)
+                    } else {
+                        let [x, y, w, h] = tile.area;
+                        let (x0, y0, x1, y1) = edges(x, y, w, h);
+                        (x0.max(0.0), y0.max(0.0), x1.min(view.0), y1.min(view.1))
+                    };
+                    let [tw, th] = tile.size;
+                    if x1 <= x0 || y1 <= y0 || tw < 1.0 || th < 1.0 {
+                        continue;
+                    }
+                    let (ox, oy) = if tile.fixed {
+                        (snap(tile.origin[0]), snap(tile.origin[1]))
+                    } else {
+                        (snap(tile.origin[0] - sx), snap(tile.origin[1] - sy))
+                    };
+                    // The first copy that reaches into the part that
+                    // shows, and how many follow.
+                    let (first_x, count_x) = if tile.repeat_x {
+                        let first = ox + ((x0 - ox) / tw).floor() * tw;
+                        (first, ((x1 - first) / tw).ceil().clamp(0.0, 4096.0) as u32)
+                    } else {
+                        (ox, 1)
+                    };
+                    let (first_y, count_y) = if tile.repeat_y {
+                        let first = oy + ((y0 - oy) / th).floor() * th;
+                        (first, ((y1 - first) / th).ceil().clamp(0.0, 4096.0) as u32)
+                    } else {
+                        (oy, 1)
+                    };
+                    surface.push_clip(Rect::new(x0, y0, x1 - x0, y1 - y0))?;
+                    *clips += 1;
+                    for row in 0..count_y {
+                        let y = first_y + row as f32 * th;
+                        if y >= y1 || y + th <= y0 {
+                            continue;
+                        }
+                        for column in 0..count_x {
+                            let x = first_x + column as f32 * tw;
+                            if x >= x1 || x + tw <= x0 {
+                                continue;
+                            }
+                            surface.draw_image(image, Rect::new(x, y, tw, th))?;
+                        }
+                    }
+                    surface.pop_clip()?;
+                    *clips -= 1;
                 }
                 Cmd::Image { image, x, y, w, h } => {
                     let (x0, y0, x1, y1) = edges(x, y, w, h);

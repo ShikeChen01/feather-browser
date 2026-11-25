@@ -451,6 +451,11 @@ pub(crate) struct Heap {
     pub(crate) threshold: usize,
     /// A collection is wanted at the next safepoint.
     pub(crate) gc_pending: bool,
+    /// Changes whenever a property is removed, a property's attributes
+    /// change or a binding is added to an environment: the events that
+    /// can make a remembered global lookup wrong (`vm::GlobalCache`).
+    /// 0: used up, nothing is remembered any more.
+    pub(crate) epoch: u32,
     /// Collect at every safepoint.
     pub(crate) stress: bool,
     /// Soft limit on the heap's size in bytes: checked at safepoints, after
@@ -482,6 +487,7 @@ impl Heap {
             since_gc: 0,
             threshold: 1 << 20,
             gc_pending: false,
+            epoch: 1,
             stress: false,
             limit,
             poison: Cell::new(None),

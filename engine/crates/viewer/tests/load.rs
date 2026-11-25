@@ -359,13 +359,26 @@ fn pictures_the_page_shows() {
     let images = &drawn.images;
 
     // Two files, however often and however they are named: by elements
-    // (img, input type=image, object) and by styles (background, list
-    // marker), relative to the page's base address.
+    // (img, input type=image, object), under the address as the attribute
+    // has it, and by styles (background, list marker), under the whole
+    // address the style system made of `url(bg.png)` and
+    // `url("/assets/bg.png")` with the page's base address.
     assert_eq!(images.len(), 2, "{:?}", images.failed);
-    for address in ["img.png", " img.png ", "bg.png", "/assets/bg.png"] {
+    let from_styles = format!("{origin}/assets/bg.png");
+    for address in ["img.png", " img.png ", from_styles.as_str()] {
         let image = images.image(address).unwrap_or_else(|| panic!("{address}"));
         assert_eq!((image.width(), image.height()), (3, 2), "{address}");
     }
+    let body = elements(&page.document)
+        .find(|&node| page.document.is_html_element(node, atom::BODY))
+        .unwrap();
+    assert!(
+        matches!(
+            &drawn.styles.get(body).paint.background_image,
+            feather_style::BackgroundImage::Url(address) if **address == *from_styles
+        ),
+        "the style names the picture by its whole address"
+    );
     assert!(images.image("never.png").is_none());
     assert!(images.image("").is_none());
     assert_eq!(images.file_bytes, 2 * png().len());
@@ -379,7 +392,8 @@ fn pictures_the_page_shows() {
     assert_eq!(failed.len(), 2, "{failed:?}");
     assert_eq!(failed[0].0, "broken.png");
     assert!(failed[0].1.contains("not a picture"), "{failed:?}");
-    assert_eq!(failed[1].0, "missing.png");
+    // This one is named by a style, so by its whole address.
+    assert_eq!(failed[1].0, format!("{origin}/assets/missing.png"));
     assert!(failed[1].1.contains("404"), "{failed:?}");
 }
 

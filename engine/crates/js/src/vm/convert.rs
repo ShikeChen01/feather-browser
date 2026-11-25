@@ -574,6 +574,7 @@ impl Cx<'_> {
         }
         if self.agent.heap.kind(c) == Kind::Bound {
             let target = self.agent.heap.slot(c, 0);
+            self.check_stack()?;
             return self.instance_of(value, target);
         }
         let Some(object) = value.as_object() else {

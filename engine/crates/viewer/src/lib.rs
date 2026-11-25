@@ -161,20 +161,30 @@ pub struct Sheet {
 }
 
 impl Sheet {
-    /// The sheet as the style system takes it.
-    pub fn style_ref(&self) -> feather_style::SheetRef<'_> {
-        // The style system takes one media query list for a sheet. When
-        // the sheet has conditions of its own and inherited ones, only its
-        // own are passed on: an approximation until the two can be joined.
-        let media = self
-            .media
-            .as_deref()
-            .or(self.inherited_media.last().map(String::as_str));
-        let sheet = feather_style::SheetRef::with_media(&self.sheet, media);
-        match &self.layer {
-            Some(layer) => sheet.in_layer(layer),
-            None => sheet,
+    /// The sheet as the style system takes it for a window of this size,
+    /// or `None` if the sheet does not apply there at all: a sheet reached
+    /// through `<link media>` or `@import ... media` applies only where
+    /// every one of those conditions holds. The sheet's own condition is
+    /// left to the style system, with the address its `url()`s start from.
+    pub fn style_ref(
+        &self,
+        viewport: &feather_style::Viewport,
+    ) -> Option<feather_style::SheetRef<'_>> {
+        if !self
+            .inherited_media
+            .iter()
+            .all(|media| feather_style::media_matches(media, viewport))
+        {
+            return None;
         }
+        let mut sheet = feather_style::SheetRef::with_media(&self.sheet, self.media.as_deref());
+        if let SheetSource::Linked(address) | SheetSource::Imported(address) = &self.source {
+            sheet = sheet.with_base(address);
+        }
+        if let Some(layer) = &self.layer {
+            sheet = sheet.in_layer(layer);
+        }
+        Some(sheet)
     }
 }
 

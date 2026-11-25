@@ -8,12 +8,13 @@
 
 use feather_gfx::Color;
 use feather_style::{
-    BackgroundImage, BorderStyle, ComputedStyle, ListStyleType, OutlineStyle, Overflow, Rgba,
+    BackgroundAttachment, BackgroundImage, BorderStyle, EmptyCells, ComputedStyle, ListStyleType, OutlineStyle, Overflow, Rgba,
     TextDecorationLine, Visibility, ZIndex,
 };
 
 use crate::fonts::NO_IMAGE;
 use crate::layout::{Frag, FragKind, Line, frag_flag};
+use crate::table::CollapsedEdge;
 use crate::tree::{BOTTOM, BoxId, Kind, LEFT, NIL, RIGHT, TOP, Tree, flag};
 
 /// One drawing command.
@@ -28,6 +29,8 @@ pub(crate) enum Cmd {
     },
     /// Index into the list's borders.
     Border(u32),
+    /// Index into the list's tiled pictures.
+    Tile(u32),
     Text {
         font: u32,
         start: u32,
@@ -73,10 +76,31 @@ pub(crate) struct BorderCmd {
     pub colors: [Color; 4],
 }
 
+/// A background picture: copies of a picture laid side by side from an
+/// origin, as far as they repeat, shown inside an area.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TileCmd {
+    pub image: u32,
+    /// What the picture is clipped to: x, y, width, height.
+    pub area: [f32; 4],
+    /// The top left corner of the copy the position names.
+    pub origin: [f32; 2],
+    /// The size of one copy.
+    pub size: [f32; 2],
+    pub repeat_x: bool,
+    pub repeat_y: bool,
+    /// The area is the whole canvas.
+    pub canvas: bool,
+    /// `background-attachment: fixed`: the origin stays where it is in
+    /// the window when the page scrolls.
+    pub fixed: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct DisplayList {
     pub cmds: Vec<Cmd>,
     pub borders: Vec<BorderCmd>,
+    pub tiles: Vec<TileCmd>,
 }
 
 pub(crate) fn to_color(rgba: Rgba) -> Color {
@@ -229,6 +253,7 @@ pub(crate) struct Painter<'a> {
     t: &'a Tree,
     lines: &'a [Line],
     frags: &'a [Frag],
+    edges: &'a [CollapsedEdge],
     pub list: DisplayList,
     /// The box whose background was given to the canvas (14.2).
     pub canvas_box: BoxId,
@@ -237,11 +262,17 @@ pub(crate) struct Painter<'a> {
 }
 
 impl<'a> Painter<'a> {
-    pub(crate) fn new(tree: &'a Tree, lines: &'a [Line], frags: &'a [Frag]) -> Painter<'a> {
+    pub(crate) fn new(
+        tree: &'a Tree,
+        lines: &'a [Line],
+        frags: &'a [Frag],
+        edges: &'a [CollapsedEdge],
+    ) -> Painter<'a> {
         Painter {
             t: tree,
             lines,
             frags,
+            edges,
             list: DisplayList::default(),
             canvas_box: NIL,
             viewport_overflow_box: NIL,
@@ -316,6 +347,12 @@ impl<'a> Painter<'a> {
         let root = self.root();
         if root == NIL || !self.t.boxes[root as usize].has(flag::PLACED) {
             return;
+        }
+        if self.canvas_box != NIL {
+            // 14.2: the canvas shows the picture over its whole area,
+            // positioned as for the root element.
+            let r = &self.t.boxes[root as usize];
+            self.background_image(self.canvas_box, [r.x, r.y, r.w, r.h], r.bor, true);
         }
         self.stacking_context(root);
     }
@@ -505,12 +542,14 @@ impl<'a> Painter<'a> {
         if !b.has(flag::ABS | flag::FIXED) {
             return None;
         }
-        let [top, right, bottom, left] = crate::compat::clip_rect(self.t.style(id))?;
+        let rect = self.t.style(id).clip().rect()?;
+        let left = b.x + rect.left.unwrap_or(0.0);
+        let top = b.y + rect.top.unwrap_or(0.0);
         Some([
-            b.x + left.unwrap_or(0.0),
-            b.y + top.unwrap_or(0.0),
-            b.x + right.unwrap_or(b.w),
-            b.y + bottom.unwrap_or(b.h),
+            left,
+            top,
+            (b.x + rect.right.unwrap_or(b.w)).max(left),
+            (b.y + rect.bottom.unwrap_or(b.h)).max(top),
         ])
     }
 
@@ -555,15 +594,26 @@ impl<'a> Painter<'a> {
         }
         // A table wrapper has no background or border of its own: they
         // are the grid box's.
-        if b.kind == Kind::TableWrapper || matches!(b.kind, Kind::Col | Kind::ColGroup) {
+        if b.kind == Kind::TableWrapper {
+            return;
+        }
+        // 17.6.1.1: an empty cell with `empty-cells: hide` shows nothing.
+        if b.kind == Kind::Cell
+            && b.has(flag::EMPTY_CELL)
+            && !b.has(flag::COLLAPSED)
+            && self.t.style(id).text.empty_cells == EmptyCells::Hide
+        {
             return;
         }
         let mark = self.push_clip(self.css_clip(id));
         let rect = [b.x, b.y, b.w, b.h];
         if id != self.canvas_box {
             self.background(id, rect);
+            self.background_image(id, rect, b.bor, false);
         }
-        self.box_border(id, rect, true, true);
+        if !b.has(flag::COLLAPSED) {
+            self.box_border(id, rect, true, true);
+        }
         self.pop_clip(mark);
     }
 
@@ -579,6 +629,51 @@ impl<'a> Painter<'a> {
                 color: to_color(color),
             });
         }
+    }
+
+    /// The background picture of box `id` over the border box `rect`
+    /// (14.2.1): positioned in the padding box, shown in the border box
+    /// (or over the whole canvas).
+    fn background_image(&mut self, id: BoxId, rect: [f32; 4], bor: [f32; 4], canvas: bool) {
+        let Some(bg) = self.t.background(id) else {
+            return;
+        };
+        if !canvas && (rect[2] <= 0.0 || rect[3] <= 0.0) {
+            return;
+        }
+        let style = self.t.style(id);
+        if style.text.visibility != Visibility::Visible {
+            return;
+        }
+        let fixed = style.paint.background_attachment == BackgroundAttachment::Fixed;
+        // The positioning area.
+        let (ax, ay, aw, ah) = if fixed {
+            (0.0, 0.0, self.t.viewport.0, self.t.viewport.1)
+        } else {
+            (
+                rect[0] + bor[LEFT],
+                rect[1] + bor[TOP],
+                rect[2] - bor[LEFT] - bor[RIGHT],
+                rect[3] - bor[TOP] - bor[BOTTOM],
+            )
+        };
+        let position = style.background_position();
+        let clean = |value: f32| if value.is_finite() { value } else { 0.0 };
+        let x = ax + clean(position.x.resolve(aw - bg.w));
+        let y = ay + clean(position.y.resolve(ah - bg.h));
+        let repeat = style.paint.background_repeat;
+        let index = self.list.tiles.len() as u32;
+        self.list.tiles.push(TileCmd {
+            image: bg.image,
+            area: rect,
+            origin: [x, y],
+            size: [bg.tile_w, bg.tile_h],
+            repeat_x: repeat.repeats_x(),
+            repeat_y: repeat.repeats_y(),
+            canvas,
+            fixed,
+        });
+        self.list.cmds.push(Cmd::Tile(index));
     }
 
     /// The border of a box over `rect`; `start` and `end` say whether
@@ -892,8 +987,30 @@ impl<'a> Painter<'a> {
                 let mark = self.push_clip(self.overflow_clip(child));
                 self.block_backgrounds(child);
                 self.pop_clip(mark);
+                if c.kind == Kind::Table && c.has(flag::COLLAPSED) {
+                    self.collapsed_borders(child);
+                }
             }
             child = next;
+        }
+    }
+
+    /// The collapsed borders of a table (17.6.2), over its cells.
+    fn collapsed_borders(&mut self, grid: BoxId) {
+        let b = &self.t.boxes[grid as usize];
+        if !self.visible(grid) {
+            return;
+        }
+        let (start, count) = b.items;
+        let Some(edges) = self.edges.get(start as usize..(start + count) as usize) else {
+            return;
+        };
+        for edge in edges {
+            let rect = [b.x + edge.rect[0], b.y + edge.rect[1], edge.rect[2], edge.rect[3]];
+            let side = usize::from(edge.side);
+            let mut widths = [0.0f32; 4];
+            widths[side] = if side == TOP { rect[3] } else { rect[2] };
+            self.border(rect, widths, [edge.style; 4], [edge.color; 4]);
         }
     }
 
@@ -1022,6 +1139,14 @@ impl<'a> Painter<'a> {
         }
         let rect = [frag.x, frag.y, frag.w, frag.h];
         self.background(frag.box_id, rect);
+        let mut bor = self.t.boxes[frag.box_id as usize].bor;
+        if frag.flags & frag_flag::START == 0 {
+            bor[LEFT] = 0.0;
+        }
+        if frag.flags & frag_flag::END == 0 {
+            bor[RIGHT] = 0.0;
+        }
+        self.background_image(frag.box_id, rect, bor, false);
         self.box_border(
             frag.box_id,
             rect,

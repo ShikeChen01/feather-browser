@@ -6,8 +6,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-pub mod server;
-
 use feather_viewer::{RenderOptions, Rendered};
 
 /// A page that was loaded and laid out.

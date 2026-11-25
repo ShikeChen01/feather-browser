@@ -918,6 +918,7 @@ fn serialize_property(
     key: PropKey,
 ) -> JsResult<bool> {
     cx.tick()?;
+    cx.check_stack()?;
     let mark = cx.roots_mark();
     let mut value = cx.get_of(holder, key)?;
     cx.root(value);

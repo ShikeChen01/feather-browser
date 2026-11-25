@@ -31,7 +31,7 @@ use native::NativeSpec;
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 pub use crate::heap::gc::GcStats;
@@ -296,10 +296,26 @@ pub(crate) struct LinkedScript {
     pub code: Arc<ScriptCode>,
     pub realm: u32,
     pub keys: Arc<[Key]>,
+    /// One remembered lookup per name, for the global names of the script.
+    pub globals: GlobalCache,
     /// Shape of the environment record of each scope of each function
     /// (0: not built yet).
     pub env_shapes: Vec<Vec<u32>>,
 }
+
+/// Where a global name was last found: one word per name of a script.
+///
+/// A word is `epoch << 32 | flags | slot`: the name is a data property of
+/// the global object, or a binding of the global lexical environment
+/// (`GLOBAL_IN_ENV`), in that slot, and may be assigned to
+/// (`GLOBAL_WRITABLE`). It holds while the heap's epoch is the one in the
+/// word; the slot of a property never changes while the property exists.
+/// The words are atomics only so that the table can sit behind an `Arc`
+/// next to the code; nothing shares it between threads.
+pub(crate) type GlobalCache = Arc<[AtomicU64]>;
+pub(crate) const GLOBAL_IN_ENV: u64 = 1 << 31;
+pub(crate) const GLOBAL_WRITABLE: u64 = 1 << 30;
+pub(crate) const GLOBAL_SLOT: u64 = (1 << 30) - 1;
 
 pub(crate) const FRAME_ENTRY: u32 = 1;
 pub(crate) const FRAME_CONSTRUCT: u32 = 2;
@@ -524,10 +540,12 @@ impl Agent {
             .iter()
             .map(|f| vec![0u32; f.scopes.len()])
             .collect();
+        let globals = (0..count).map(|_| AtomicU64::new(0)).collect();
         let linked = LinkedScript {
             code,
             realm,
             keys: keys.into(),
+            globals,
             env_shapes,
         };
         match self.script_free.pop() {
@@ -895,7 +913,7 @@ impl Cx<'_> {
         }
     }
 
-    fn poisoned(&mut self, why: &'static str) -> Thrown {
+    pub(crate) fn poisoned(&mut self, why: &'static str) -> Thrown {
         if why.starts_with("internal") {
             self.terminate(Termination::Internal(why.to_string()))
         } else {
@@ -939,6 +957,19 @@ impl Cx<'_> {
     #[inline]
     pub(crate) fn leave(&mut self) {
         self.agent.depth -= 1;
+    }
+
+    /// For built-in functions that recurse in Rust over a structure the
+    /// script built (nested arrays, chains of bound functions): throws
+    /// the RangeError of a stack overflow when the native stack is nearly
+    /// used up. Call it once per level.
+    pub fn check_stack(&mut self) -> JsResult<()> {
+        if self.agent.depth > 0
+            && self.agent.stack_base.abs_diff(stack_pointer()) > self.agent.limits.max_stack_bytes
+        {
+            return Err(self.stack_overflow());
+        }
+        Ok(())
     }
 
     #[cold]
@@ -1080,14 +1111,16 @@ impl Cx<'_> {
         if self.agent.depth == 0 {
             self.agent.heap.clear_poison();
         }
+        if let Some(why) = poison
+            && !matches!(result, Err(Thrown::Terminate))
+        {
+            // Whatever came out was computed on a heap that had given up.
+            self.agent.pending = Value::UNDEFINED;
+            self.poisoned(why);
+            return Err(Failure::Terminated(self.take_termination()));
+        }
         match result {
-            Ok(value) => match poison {
-                Some(why) => {
-                    self.poisoned(why);
-                    Err(Failure::Terminated(self.take_termination()))
-                }
-                None => Ok(value),
-            },
+            Ok(value) => Ok(value),
             Err(Thrown::Exception) => Err(Failure::Thrown(self.take_exception())),
             Err(Thrown::Terminate) => Err(Failure::Terminated(self.take_termination())),
         }

@@ -881,9 +881,14 @@ impl Compiler<'_> {
         };
 
         // The base: the innermost expression.
-        let base = current;
+        let mut base = current;
         let mut has_this = false;
         let base_called = calls_next(&spine, self.p, spine.len());
+        if base_called && matches!(self.p.kind(self.strip_parens(base)), NodeKind::Ident(_)) {
+            // `(f)()` calls what the name refers to, `this` of a `with`
+            // object and all; `(eval)(s)` is a direct eval.
+            base = self.strip_parens(base);
+        }
         let mut direct_eval = false;
         match self.p.kind(base) {
             NodeKind::Super => {

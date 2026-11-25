@@ -146,6 +146,11 @@ pub(crate) mod flag {
     /// A block that was wrapped around the pieces of a broken inline box
     /// or around inline content next to blocks.
     pub const WRAPS_INLINE: u32 = 1 << 28;
+    /// A table grid box or a cell in the collapsing borders model: its
+    /// borders are drawn with the table's.
+    pub const COLLAPSED: u32 = 1 << 29;
+    /// A cell with nothing in it (`empty-cells`).
+    pub const EMPTY_CELL: u32 = 1 << 30;
 
     pub const FLOAT: u32 = FLOAT_LEFT | FLOAT_RIGHT;
     pub const OUT_OF_FLOW: u32 = FLOAT | ABS | FIXED;
@@ -321,6 +326,20 @@ pub(crate) struct ImageInfo {
     pub height: f32,
 }
 
+/// The background picture of a style.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BgInfo {
+    /// The picture to draw: the page's, or for a small picture that
+    /// repeats one made of several copies of it (fewer to draw).
+    pub image: u32,
+    /// The size of the page's picture.
+    pub w: f32,
+    pub h: f32,
+    /// The size of the picture to draw.
+    pub tile_w: f32,
+    pub tile_h: f32,
+}
+
 /// Everything layout works on. Holds no font or image handle.
 pub(crate) struct Tree {
     pub boxes: Vec<LBox>,
@@ -328,6 +347,8 @@ pub(crate) struct Tree {
     /// For each style, the font it selects (index into `fonts`).
     pub style_font: Vec<u32>,
     pub fonts: Vec<FontInfo>,
+    /// For each style, its background picture if it has one.
+    pub style_bg: Vec<Option<BgInfo>>,
     pub images: Vec<ImageInfo>,
     /// The text of every text item after white-space processing and
     /// `text-transform`.
@@ -362,6 +383,12 @@ impl Tree {
     pub(crate) fn font_id(&self, id: BoxId) -> u32 {
         let style = self.boxes[id as usize].style as usize;
         self.style_font.get(style).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn background(&self, id: BoxId) -> Option<BgInfo> {
+        let style = self.boxes[id as usize].style as usize;
+        self.style_bg.get(style).copied().flatten()
     }
 
     /// The line height of a box's style: `normal` is the font's spacing.

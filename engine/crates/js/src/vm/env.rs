@@ -13,11 +13,15 @@
 //! names, below.
 
 use super::object::{Descriptor, Prop};
-use super::{Cx, JsResult, Thrown};
+use super::{Cx, GLOBAL_IN_ENV, GLOBAL_SLOT, GLOBAL_WRITABLE, JsResult, Thrown};
 use crate::bytecode::{BIND_LEXICAL, BIND_MUTABLE, BIND_STRICT, BIND_VAR, ScopeDesc, TopDeclarations};
-use crate::heap::shape::{ATTR_CONFIGURABLE, ATTR_DEFAULT, ATTR_ENUMERABLE, ATTR_WRITABLE};
+use crate::heap::shape::{
+    ATTR_ACCESSOR, ATTR_CONFIGURABLE, ATTR_DEFAULT, ATTR_ENUMERABLE, ATTR_WRITABLE,
+};
 use crate::heap::{F_K1, F_K2, Key, Kind, PropKey, WellKnown};
 use crate::value::{ObjRef, Value};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// The binding can be assigned to.
 pub(crate) const ENV_MUTABLE: u8 = 1;
@@ -196,6 +200,7 @@ impl Cx<'_> {
 
     /// The value of the name `key` seen from `env`, and the `this` a call
     /// of it gets.
+    #[inline(never)]
     pub(crate) fn get_name(
         &mut self,
         env: Value,
@@ -253,6 +258,7 @@ impl Cx<'_> {
     }
 
     /// Assigns to the name `key` seen from `env`.
+    #[inline(never)]
     pub(crate) fn set_name(&mut self, env: Value, key: Key, value: Value, strict: bool) -> JsResult<()> {
         let binding = self.resolve_binding(env, key)?;
         self.binding_assign(binding, key, value, strict)
@@ -367,35 +373,68 @@ impl Cx<'_> {
     // ----- globals, fast -----
 
     /// The value of the global name `key`.
-    #[inline]
-    pub(crate) fn get_global(&mut self, key: Key, typeof_: bool) -> JsResult<Value> {
+    #[inline(never)]
+    pub(crate) fn get_global(
+        &mut self,
+        key: Key,
+        typeof_: bool,
+        cache: Option<&AtomicU64>,
+    ) -> JsResult<Value> {
         let realm = &self.agent.realms[self.agent.realm as usize];
         let heap = &self.agent.heap;
-        let gi = heap.idx(realm.global);
-        if let Some((slot, attrs)) = heap.lookup(gi, key)
-            && attrs & crate::heap::shape::ATTR_ACCESSOR == 0
-        {
-            let value = heap.slots.get(heap.objects[gi].slots, slot as usize);
-            if !value.is_internal() && heap.lookup(heap.idx(realm.global_env), key).is_none() {
+        let ei = heap.idx(realm.global_env);
+        if let Some((slot, attrs)) = heap.lookup(ei, key) {
+            let value = heap.slots.get(heap.objects[ei].slots, slot as usize);
+            if !value.is_internal() {
+                let writable = attrs & ENV_MUTABLE != 0;
+                remember(heap.epoch, cache, slot, GLOBAL_IN_ENV, writable);
                 return Ok(value);
+            }
+        } else {
+            let gi = heap.idx(realm.global);
+            if let Some((slot, attrs)) = heap.lookup(gi, key)
+                && attrs & ATTR_ACCESSOR == 0
+            {
+                let value = heap.slots.get(heap.objects[gi].slots, slot as usize);
+                if !value.is_internal() {
+                    remember(heap.epoch, cache, slot, 0, attrs & ATTR_WRITABLE != 0);
+                    return Ok(value);
+                }
             }
         }
         Ok(self.get_name(Value::UNDEFINED, key, typeof_, false)?.0)
     }
 
     /// Assigns to the global name `key`.
-    pub(crate) fn set_global(&mut self, key: Key, value: Value, strict: bool) -> JsResult<()> {
+    #[inline(never)]
+    pub(crate) fn set_global(
+        &mut self,
+        key: Key,
+        value: Value,
+        strict: bool,
+        cache: Option<&AtomicU64>,
+    ) -> JsResult<()> {
         let realm = &self.agent.realms[self.agent.realm as usize];
         let heap = &mut self.agent.heap;
-        let gi = heap.idx(realm.global);
-        if let Some((slot, attrs)) = heap.lookup(gi, key)
-            && attrs & (crate::heap::shape::ATTR_ACCESSOR | ATTR_WRITABLE) == ATTR_WRITABLE
-            && heap.lookup(heap.idx(realm.global_env), key).is_none()
-        {
-            let old = heap.slots.get(heap.objects[gi].slots, slot as usize);
-            if !old.is_internal() {
-                heap.set_slot_at(gi, slot as usize, value);
+        let ei = heap.idx(realm.global_env);
+        if let Some((slot, attrs)) = heap.lookup(ei, key) {
+            let old = heap.slots.get(heap.objects[ei].slots, slot as usize);
+            if attrs & ENV_MUTABLE != 0 && !old.is_internal() {
+                remember(heap.epoch, cache, slot, GLOBAL_IN_ENV, true);
+                heap.set_slot_at(ei, slot as usize, value);
                 return Ok(());
+            }
+        } else {
+            let gi = heap.idx(realm.global);
+            if let Some((slot, attrs)) = heap.lookup(gi, key)
+                && attrs & (ATTR_ACCESSOR | ATTR_WRITABLE) == ATTR_WRITABLE
+            {
+                let old = heap.slots.get(heap.objects[gi].slots, slot as usize);
+                if !old.is_internal() {
+                    remember(heap.epoch, cache, slot, 0, true);
+                    heap.set_slot_at(gi, slot as usize, value);
+                    return Ok(());
+                }
             }
         }
         self.set_name(Value::UNDEFINED, key, value, strict)
@@ -757,5 +796,21 @@ impl Cx<'_> {
             Some(prop) => prop.attrs() & ATTR_CONFIGURABLE != 0,
             None => true,
         }
+    }
+}
+
+
+/// Records where a global name was found (`vm::GlobalCache`).
+#[inline]
+fn remember(epoch: u32, cache: Option<&AtomicU64>, slot: u32, place: u64, writable: bool) {
+    if let Some(cache) = cache
+        && epoch != 0
+        && u64::from(slot) <= GLOBAL_SLOT
+    {
+        let flags = place | if writable { GLOBAL_WRITABLE } else { 0 };
+        cache.store(
+            u64::from(epoch) << 32 | flags | u64::from(slot),
+            Relaxed,
+        );
     }
 }

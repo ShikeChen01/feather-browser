@@ -59,6 +59,7 @@ dependencies = [
  "feather-dom",
  "feather-gfx",
  "feather-net",
+ "feather-reftest",
  "feather-style",
  "feather-viewer",
 ]
@@ -79,6 +80,10 @@ dependencies = [
  "feather-net",
  "feather-viewer",
 ]
+
+[[package]]
+name = "feather-regexp"
+version = "0.1.0"
 
 [[package]]
 name = "feather-style"

@@ -66,11 +66,13 @@ fn chrome() {
         .into_iter()
         .filter(|page| page.path.contains(&filter))
         .collect();
-    let origin = common::server::start(&root.join("conformance").join("wpt-css2"));
+    let server = feather_reftest::Server::start(&root.join("conformance").join("wpt-css2"))
+        .expect("the suite server");
+    let origin = server.origin();
     let next = AtomicUsize::new(0);
     // Path to: boxed, agreeing, report.
     let results: Mutex<BTreeMap<String, (usize, usize, String)>> = Mutex::new(BTreeMap::new());
-    let threads = std::thread::available_parallelism().map_or(4, |count| count.get());
+    let threads = std::thread::available_parallelism().map_or(4, |count| count.get().min(4));
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {

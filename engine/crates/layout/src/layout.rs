@@ -737,7 +737,9 @@ impl<'t> Layout<'t> {
         bfc.margin.merge(start);
         let top = bfc.y + bfc.margin.sum();
         if !top_open {
-            bfc.y = top;
+            // Padding or a border ends the run of adjoining margins: the
+            // contents start below it.
+            bfc.y = top + top_inset;
             bfc.margin = Strut::default();
         }
 

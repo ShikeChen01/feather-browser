@@ -1091,7 +1091,11 @@ impl Walker<'_> {
                         self.expr(argument);
                         self.inherit(parent, argument);
                     }
-                    if let NodeKind::Ident(name) = p.kind(callee)
+                    let mut called = callee;
+                    while let NodeKind::Paren { expr } = p.kind(called) {
+                        called = expr;
+                    }
+                    if let NodeKind::Ident(name) = p.kind(called)
                         && name == atoms::EVAL
                     {
                         self.direct_eval();

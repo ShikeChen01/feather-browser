@@ -2,12 +2,14 @@
 
 Selector matching, the cascade and computed values for the Feather engine.
 Own code throughout; the only dependencies are `feather-css` (tokens, rules,
-selector grammar) and `feather-dom` (the tree).
+selector grammar), `feather-dom` (the tree) and `feather-url` (resolving
+`url()` addresses against a base).
 
 ```text
-cargo test  -p feather-style --target-dir target/style -- --nocapture   # scores
+cargo test  -p feather-style --target-dir target/style -- --nocapture   # scores, CSS 2.1 property table
 cargo run --release -p feather-style --target-dir target/style --example real -- <address>...
 cargo run --release -p feather-style --target-dir target/style --example bench
+cargo run --release -p feather-style --target-dir target/style --example css2_census   # CSS 2 test suite
 ```
 
 ## The interface for layout
@@ -26,12 +28,42 @@ if style.display() == Display::None { /* no box */ }
 
 | | |
 |---|---|
-| `compute(&Document, &[SheetRef], &Viewport) -> Styles` | Styles every element, `::before`/`::after` and text node. The user-agent sheet and the presentational attributes are added by the engine; pass the page's sheets in document order. |
-| `SheetRef::new(&Stylesheet)`, `SheetRef::with_media(&Stylesheet, Option<&str>)`, `.in_layer(name)` | One author sheet: its rules, the `media` attribute of its `<link>`/`<style>`, and the layer of the `@import` that brought it in (`""` for an anonymous layer). `feather_viewer::Sheet` maps straight onto `with_media(&s.sheet, s.media.as_deref())`. |
+| `compute(&Document, &[SheetRef], &Viewport) -> Styles` | Styles every element, its pseudo-elements and every text node. The user-agent sheet and the presentational attributes are added by the engine; pass the page's sheets in document order. Quirks mode is taken from `Document::quirks_mode()`. |
+| `compute_with(&Document, &[SheetRef], &Viewport, &Options) -> Styles` | The same with what a browser knows besides the document (next table). `compute` is `compute_with` with no font metrics, no document base and `monospace_font_size: 16.0`. |
+| `SheetRef::new(&Stylesheet)`, `SheetRef::with_media(&Stylesheet, Option<&str>)`, `.in_layer(name)`, `.with_base(address)` | One author sheet: its rules, the `media` attribute of its `<link>`/`<style>`, the layer of the `@import` that brought it in (`""` for an anonymous layer), and the sheet's own address (field `base: Option<&str>`), against which its `url()` values are resolved. `feather_viewer::Sheet` maps straight onto `with_media(&s.sheet, s.media.as_deref())`. |
+| `media_matches(query: &str, &Viewport) -> bool` | The test made for `SheetRef::media`, for a caller with more media conditions on a sheet than a `SheetRef` takes. Empty or white space: true. A list in which no query parses: false. |
 | `Viewport { width, height }` | CSS pixels. `Viewport::new`, `Default` is 1280 by 720. |
 | `imports(&Stylesheet) -> Vec<Import>` | The `@import` rules for the loader: `url`, `media`, `layer`, `supports`. Nothing is fetched here. `supports(condition) -> bool` evaluates the `supports` part. |
 | `query_selector_all(&Document, root, selector) -> Result<Vec<NodeId>, SelectorError>`, `query_selector`, `matches` | Selectors against the tree; `Selector::parse` + `matches`/`query_all`/`query_first` to reuse a parsed one. The `Result` is the one deviation from the brief: an invalid selector is an error, not an empty list. |
 | `census(Option<&Document>, &[SheetRef]) -> DeclarationCounts` | How many declarations of every block (whatever its conditions) are understood; `property_names()` lists the properties; `user_agent_css()` is the built-in sheet. |
+
+### `Options` (for `compute_with`)
+
+```rust
+pub struct Options<'a> {
+    pub font_metrics: Option<&'a dyn FontMetrics>,   // default None
+    pub document_base: Option<&'a str>,              // default None
+    pub monospace_font_size: f32,                    // default 13.0 (DEFAULT_MONOSPACE_FONT_SIZE)
+}
+// Options::new() == Options::default();
+// .with_font_metrics(&dyn FontMetrics) .with_document_base(&str) .with_monospace_font_size(f32)
+
+pub trait FontMetrics {
+    /// (x-height, advance of "0"), both in CSS pixels; None: half an em each.
+    fn metrics(&self, families: &[FontFamily], size: f32, weight: u16, style: FontStyle)
+        -> Option<(f32, f32)>;
+}
+```
+
+| | |
+|---|---|
+| `font_metrics` | Makes `ex` the x-height and `ch` the advance of "0" of the element's own font, and of the parent's font in `font-size` (as `em` there). Asked once per distinct (families, size, weight, style), and only for elements whose declarations use `ex` or `ch`. An answer that is `None`, not finite or negative becomes half an em. With Ahem (x-height 0.8em), `font: 20px Ahem; width: 5ex` is 80px. Not used in `@media` conditions, where both stay half the initial font size. |
+| `document_base` | The document's address (or what `<base href>` says), an absolute URL. `url()` in `style` attributes, in the `background` attribute and in sheets without a base of their own (`<style>` elements) is resolved against it; sheets with `SheetRef::with_base` use theirs. `BackgroundImage::Url`, `ListStyleImage::Url` and `ContentItem::Image` then hold absolute addresses. Without a usable base (none, or not an absolute URL) the address stays as written, and so does an address that cannot be joined. |
+| `monospace_font_size` | What `font-size: medium` is when `font-family` is `monospace` alone: 13px in browsers. A size that still is a multiple of `medium` (a keyword, or `em`, `%`, `larger`, `smaller` of such a size, however far inherited) follows when the family changes to or from `monospace`: `<pre>`, `<code>`, `<kbd>`, `<samp>`, `<tt>` are 13px in a 16px page, `code { font-size: 2em }` 26px, `<code><span style="font-family: serif">` 16px again. `font-family: monospace, monospace` and `Courier, monospace` are not "monospace alone". `16.0` turns the rule off. |
+
+Quirks mode has no option: unitless lengths, hashless colours and the quirks
+user-agent rules apply exactly when `document.quirks_mode()` is
+`QuirksMode::Quirks`, in `compute` and `compute_with` alike.
 
 ### `Styles`
 
@@ -40,6 +72,10 @@ if style.display() == Display::None { /* no box */ }
 | `get(NodeId) -> &ComputedStyle` | Never fails. Element: its style. Text node: its parent's inherited properties with everything else initial (`display: inline`, no margins, borders or background), which is also what an anonymous box around it has. Anything else (comment, doctype, the document): the initial style. |
 | `try_get(NodeId) -> Option<&ComputedStyle>` | `None` for nodes that have no style of their own. |
 | `before(element)`, `after(element) -> Option<&ComputedStyle>` | `Some` exactly when the pseudo-element generates a box: a rule sets `content` to something other than `none`/`normal` and `display` is not `none`. The text is in `style.paint.content` (`Content::Items`: `Text`, `Image`, quotes, `Counter`, `Counters`; `attr()` already replaced). |
+| `first_line(element) -> Option<&ComputedStyle>` | `Some` exactly when a rule with `::first-line` (or `:first-line`) matches the element. Inherits from the element; of the rules' declarations only the properties that apply to a first line count (font properties, `line-height`, `color`, the background properties, `word-spacing`, `letter-spacing`, `text-decoration` and longhands, `vertical-align`, `text-transform`); everything else is initial. |
+| `first_letter(element) -> Option<&ComputedStyle>` | `Some` exactly when a rule with `::first-letter` (or `:first-letter`) matches. Inherits from the element's `first_line` style if there is one, else from the element. Applicable: what applies to a first line, and `float`, margins, padding, borders. With a `float` the style's `display` is `block`, otherwise `inline`. |
+| `marker(element) -> Option<&ComputedStyle>` | `Some` when the element computes to `display: list-item` and a rule with `::marker` matches. Inherits from the list item, starts from `unicode-bidi: isolate; white-space: pre; text-transform: none`; applicable: font properties, `line-height`, `color`, `text-transform`, `letter-spacing`, `word-spacing`, `white-space`, `direction`, `unicode-bidi`, `content`. `paint.content`: `Normal` = what the item's `list-style-image`/`list-style-type` say, `None` = no marker, `Items` = this instead. |
+| `marker_or_default(element) -> ComputedStyle` | `marker(element)` or, when no rule matches, what the list item's own style implies: `ComputedStyle::marker_from(&item_style)`. Built on each call. |
 | `id(NodeId) -> Option<u32>` | The number of the node's style: equal numbers mean the same style. `unique()` is the table of distinct styles. |
 | `custom_property(node, "--name") -> Option<String>`, `custom_property_of(style, name)`, `custom_properties(node)` | Custom properties after `var()` substitution, as CSS text. |
 | `stats() -> &Stats`, `memory() -> Memory`, `bytes_per_element()`, `viewport()`, `root_font_size()` | Counts, measured bytes, and what `rem` is. |
@@ -60,12 +96,15 @@ pub struct ComputedStyle {
 }
 pub struct Font   { family: Arc<[FontFamily]>, size: f32, weight: u16, style: FontStyle,
                     variant_caps: FontVariantCaps, stretch: f32, line_height: LineHeight }
+                    // + size_keyword() -> Option<f32>, is_monospace()
 pub struct Text   { color: Rgba, text_align, text_indent: LengthPercentage, text_transform,
                     white_space, letter_spacing: f32, word_spacing: f32, word_break,
                     overflow_wrap, tab_size: f32, direction, visibility, cursor,
                     pointer_events, user_select, list_style_type, list_style_position,
                     list_style_image, border_collapse, border_spacing: (f32, f32),
-                    caption_side, empty_cells }
+                    caption_side, empty_cells,
+                    extra: Extra<TextExtra> }                       // new
+pub struct TextExtra { quotes: Quotes, orphans: i32, widows: i32 }  // new, inherited
 pub struct Layout { display: Display, position: Position, float: Float, clear: Clear,
                     top, right, bottom, left: LengthPercentageAuto, z_index: ZIndex,
                     overflow_x, overflow_y: Overflow, vertical_align: VerticalAlign,
@@ -80,7 +119,14 @@ pub struct Border { top, right, bottom, left: BorderSide { width: f32, style, co
 pub struct Paint  { background_color: Color, background_image: BackgroundImage, opacity: f32,
                     text_decoration_line, text_decoration_style, text_decoration_color: Color,
                     text_overflow, outline_width: f32, outline_style, outline_color: Color,
-                    outline_offset: f32, object_fit, content: Content }
+                    outline_offset: f32, object_fit, content: Content,
+                    background_repeat: BackgroundRepeat,            // new
+                    background_attachment: BackgroundAttachment,    // new
+                    extra: Extra<PaintExtra> }                      // new
+pub struct PaintExtra { background_position: BackgroundPosition, clip: Clip,   // new, not inherited
+                    counter_reset, counter_increment, counter_set: CounterList,
+                    page_break_before, page_break_after: PageBreak,
+                    page_break_inside: PageBreakInside }
 pub struct Flex   { direction, wrap, grow: f32, shrink: f32, basis: FlexBasis,
                     justify_content, align_items, align_self, align_content,
                     justify_items, justify_self, row_gap, column_gap: Gap, order: i32 }
@@ -94,7 +140,63 @@ pub enum Display { Inline, Block, InlineBlock, ListItem, None, Contents, FlowRoo
                    InlineFlex, Grid, InlineGrid, Table, InlineTable, TableRowGroup,
                    TableHeaderGroup, TableFooterGroup, TableRow, TableColumnGroup,
                    TableColumn, TableCell, TableCaption }
+
+// New with the CSS 2.1 work:
+pub enum BackgroundRepeat     { Repeat, RepeatX, RepeatY, NoRepeat }           // repeats_x(), repeats_y()
+pub enum BackgroundAttachment { Scroll, Fixed, Local }
+pub struct BackgroundPosition { x, y: LengthPercentage }                       // INITIAL is 0% 0%
+pub enum Clip                 { Auto, Rect(Box<ClipRect>) }                    // rect() -> Option<&ClipRect>
+pub struct ClipRect           { top, right, bottom, left: Option<f32> }        // None is `auto`; px from the
+                                                                               // top and left border edges
+pub struct CounterValue       { name: Arc<str>, value: i32 }
+pub struct CounterList        // derefs to [CounterValue]; NONE, new(Vec), as_slice()
+pub enum Quotes               { None, Pairs(Arc<[(Arc<str>, Arc<str>)]>) }     // english(), open(depth), close(depth)
+pub enum PageBreak            { Auto, Always, Avoid, Left, Right }
+pub enum PageBreakInside      { Auto, Avoid }
 ```
+
+`Extra<T>` holds the values that hardly any element sets behind one pointer,
+which is empty while all of them are initial; it dereferences to `T`, so
+reading is `style.paint.extra.clip`, `style.text.extra.quotes` (and writing,
+for an anonymous box, `Arc::make_mut(&mut style.paint).extra.clip = ...`).
+`ComputedStyle` has shortcuts that hide the path: `clip()`,
+`background_position()`, `counter_reset()`, `counter_increment()`,
+`counter_set()` (each `&[CounterValue]`) and `quotes()`.
+
+What the new values mean:
+
+- **Backgrounds.** `background-repeat`, `background-attachment` and
+  `background-position` are longhands and parts of `background`, in any
+  order; the shorthand resets the ones it omits (`background: red` after
+  `background-repeat: no-repeat` repeats again). A position is computed to an
+  offset pair: keywords become percentages, `right 10px` becomes
+  `calc(100% - 10px)`; the percentage refers to the positioning area minus
+  the image, as CSS says, which is layout's subtraction. The one- to
+  four-value forms are read. **Several layers:** every layer has to be valid
+  or the declaration is dropped; the first (topmost) layer's image, repeat,
+  attachment and position are kept and the others are discarded; in the
+  shorthand the colour comes from the last layer, the only place it is
+  allowed. `background-size`, `background-origin` and `background-clip` are
+  accepted inside the shorthand and not kept; as longhands they are unknown
+  properties.
+- **`clip`.** `rect()` with commas or spaces, `auto` components, negative
+  lengths; `auto`. `em`/`ex` are resolved against the element's font.
+- **Counters.** The three lists are what was written, in order, with the
+  default integer filled in (0 for `counter-reset` and `counter-set`, 1 for
+  `counter-increment`); `none` is the empty list. A name used twice appears
+  twice. The implicit `list-item` counter is partly in the style: the
+  user-agent sheet gives `ol, ul, menu { counter-reset: list-item }`,
+  `<ol start=5>` gives `counter-reset: list-item 4`, `<li value=7>` gives
+  `counter-set: list-item 7`; the `list-item 1` every list item adds is
+  layout's (it is not in `counter_increment`). `counter()`/`counters()` in
+  `content` take every CSS 2.1 `list-style-type` (`lower-latin` and
+  `upper-latin` are stored as `LowerAlpha` and `UpperAlpha`).
+- **Quotes.** Pairs of strings, outermost first; `Quotes::open(depth)` and
+  `close(depth)` pick the pair for a nesting depth (the last pair repeats).
+  The initial value and `auto` are the English marks, `Quotes::english()`:
+  `“ ”` then `‘ ’`.
+- **Paged media.** `page-break-*`, `orphans`, `widows` are computed and
+  nothing uses them.
 
 Helpers on `ComputedStyle`: `display()`, `color()`, `font_size()`,
 `line_height_px()` (`None` for `normal`: the font decides), `background_color()`,
@@ -102,7 +204,8 @@ Helpers on `ComputedStyle`: `display()`, `color()`, `font_size()`,
 `text_decoration_color()` (`currentcolor` resolved), `is_positioned()`,
 `is_out_of_flow_positioned()`, `is_floating()`, `ptr_eq()`, and
 `ComputedStyle::initial()` / `ComputedStyle::inherit_from(parent)` for
-anonymous boxes (change a field with `Arc::make_mut(&mut style.layout).display = ...`).
+anonymous boxes (change a field with `Arc::make_mut(&mut style.layout).display = ...`),
+and `ComputedStyle::marker_from(list_item)` for a marker no rule styles.
 
 What is already done for layout, so it need not be done again:
 
@@ -117,15 +220,23 @@ What is already done for layout, so it need not be done again:
   ...) are mapped to the physical side using the element's `direction`; the
   block axis is always vertical.
 - `font-weight: bolder|lighter`, `font-size` keywords, `larger`/`smaller`,
-  `em`/`rem`/viewport units and `line-height` percentages are resolved.
+  `em`/`rem`/viewport units and `line-height` percentages are resolved;
+  `em` and `ex` in `font-size` refer to the parent's font.
 - `text-align: match-parent` and the `th` centring rule are resolved.
+- Pseudo-element styles hold only what applies to them and already inherit
+  from the right style (the first letter from the first line).
 
 What layout still has to do: resolve percentages and `auto`; propagate
 `text-decoration` to descendants' text (the property is not inherited: use
 `TextDecorationLine::union`); look through `display: contents`; apply
 `-webkit-center`-style block centring if wanted (it computes to
-`TextAlign::Center` only); counters and quotes for `content` and list markers
-(the style gives `list_style_type`, there is no `::marker` style).
+`TextAlign::Center` only); run the counters and the quote depth (the style
+gives the lists and the pairs, nothing counts); decide which boxes have a
+first formatted line and a first letter, including the first line of a block
+that lies inside a descendant block (then both elements' `first_line` styles
+apply) and the punctuation that belongs to the letter; position the
+background image from the percentage offsets; apply `clip` to absolutely
+positioned boxes only.
 
 ### How styles are shared
 
@@ -141,9 +252,18 @@ that element's style without running the cascade. Custom properties are kept
 as text: per element a map handle, maps linked to their parent's and equal
 sets of entries stored once.
 
+The values that few elements set (`TextExtra`, `PaintExtra`) are out of
+line: the group has one pointer, empty until an element sets one of them,
+so a property like `clip` costs the other elements nothing but that
+pointer. Two `Extra`s compare and hash by value, allocated or not; the
+allocation itself is not interned (two different `Paint` groups with the
+same `counter-reset` each have their own `PaintExtra`, sharing the list).
+The `::first-line`, `::first-letter` and `::marker` styles are in the same
+table of styles and the same side table as `::before` and `::after`.
+
 `Styles::memory()` measures it (node table, style table, the groups with
 their heap data, pseudo-element table, custom properties). Per element on
-real pages: 19 to 45 bytes, and 280 on github.com, where 61% of it is
+real pages: 20 to 46 bytes, and 283 on github.com, where 60% of it is
 custom properties (some 2,500 names, set on many elements; table below).
 
 ## What is implemented
@@ -163,8 +283,9 @@ values are case-insensitive); the four combinators; `:root`, `:empty`,
 never matches. HTML case
 rules: element and attribute names are ASCII case-insensitive for HTML
 elements in HTML documents; ids and classes are case-insensitive in quirks
-mode. `::before`, `::after` (also with one colon); other pseudo-elements
-parse and style nothing.
+mode. `::before`, `::after`, `::first-line`, `::first-letter` (all four also
+with one colon) and `::marker`; other pseudo-elements parse and style
+nothing.
 
 **Rule lookup.** Each selector is filed under the id, else a class, else the
 tag of its rightmost compound, else in a universal bucket; ids, classes and
@@ -189,23 +310,69 @@ done by rewriting `&` to `:is(parent)`. `@font-face`, `@keyframes`,
 `@page`, `@namespace`, `@container`, `@property` and unknown at-rules are
 skipped and counted.
 
-**User-agent sheet.** `src/ua.css` (584 lines) and `src/ua-quirks.css`,
+**User-agent sheet.** `src/ua.css` (585 lines) and `src/ua-quirks.css`,
 transcribed from the Rendering section of the HTML standard as read on
 2026-11-24, parsed at first use; plus the one rule CSS cannot say (`th`
 centred when its parent's `text-align` is initial). Presentational
 attributes (`src/hints.rs`): `width`/`height` on images, tables, cells,
 columns, `iframe`/`embed`/`object`/`video`/`canvas` (with `aspect-ratio`);
-`align`, `valign`, `bgcolor`, `background`, `text`, `border`, `bordercolor`,
-`cellspacing`, `cellpadding`, `hspace`/`vspace`, body margins, `nowrap`,
-`font` `color`/`size`/`face` (legacy colour and size parsing), `hr`
-`size`/`width`/`color`/`noshade`, `hidden`, `dir`, list `type`.
+`align`, `valign`, `bgcolor`, `background` (resolved against the document
+base), `text`, `border`, `bordercolor`, `cellspacing`, `cellpadding`,
+`hspace`/`vspace`, body margins, `nowrap`, `font` `color`/`size`/`face`
+(legacy colour and size parsing), `hr` `size`/`width`/`color`/`noshade`,
+`hidden`, `dir`, list `type`, `ol start`, `li value`. `<body link vlink
+alink>` set what the system colours `LinkText`, `VisitedText` and
+`ActiveText` mean in the document, through which the user-agent sheet
+colours links (`:visited` and `:active` never match, so only `link` shows).
 
-**Properties** (207 names with shorthands and aliases; `property_names()`):
-everything in the task list. `display`, `position`, offsets and `inset`,
-`float`, `clear`, `box-sizing`, sizes and `aspect-ratio`, `margin`,
+For the CSS 2.1 work the Rendering section was read again on 2026-11-25 from
+15.3 through 15.4.4 (non-replaced and replaced elements), with 15.5.5
+(`details`/`summary`), 15.8 and 15.9, against `ua.css` and `hints.rs`. What
+that changed: the `body` `link`/`vlink`/`alink` attributes (15.3.2); the
+`list-item` counter rules, `ol start` and `li value` (15.3.7, 15.5.5); the
+quirks-mode rule that a `td`/`th` with `nowrap` and a `width` attribute
+that is a length wraps normally (15.3.8); and the 3px margins of `img[align]`,
+which the standard has in quirks mode only and the sheet had always (15.4.2).
+The monospace elements (15.3.4) get `font-family: monospace` from the
+standard; that they come out at 13px is the browsers' rule in
+`Options::monospace_font_size`. What it found and left: 15.3.9, the
+margin-collapsing quirks (they depend on boxes, so they are layout's), and
+`ol reversed`. Not read again: 15.5 apart from 15.5.5 (widgets), 15.6
+(frames) and 15.7; the sheet's rules for those are from the first
+transcription.
+
+**Quirks mode** (documents whose `quirks_mode()` is `Quirks`; not
+limited-quirks). The unitless length quirk (Quirks Mode 3.2, CSS Values 4
+appendix C): a plain number is pixels in declarations of `width`, `height`,
+`min-width`, `min-height`, `max-width`, `max-height`, `top`, `right`,
+`bottom`, `left`, `margin`, `padding` and their four longhands each,
+`border-width` and its four longhands, `border-spacing`, `font-size`,
+`letter-spacing`, `word-spacing`, `text-indent`, `vertical-align`,
+`background-position` and `clip` (inside its `rect()`): 33 names,
+`QUIRKY_LENGTH_PROPERTIES` in `src/parse.rs`. The hashless colour quirk
+(Quirks Mode 3.1, CSS Color 4 appendix B): hexadecimal digits without `#`
+in `color`, `background-color`, `border-color` and its four longhands, 7
+names; the value is read as the specification says (an identifier of three
+or six digits as it stands, a number or dimension padded on the left to six
+digits), so `0000ff` is blue and `00f` is `#00000f`. Both go by the name
+the declaration was written with: they do not apply in `border`, `background`, `font`, `outline` and
+the other shorthands, in the logical properties, or inside `calc()` and
+other functions, and an `@supports` condition sees them only for those
+names. The other quirks of the Quirks Mode standard are about layout
+(3.3 to 3.10, 3.13) or are not done (3.11 text decoration into tables,
+3.12 tables inherit `color` from `body`, 4.1 `:active`/`:hover`).
+
+**Properties** (220 names with shorthands and aliases; `property_names()`):
+all 95 non-aural properties of the CSS 2.1 property table (appendix F) with
+all their values, and what the task list had beyond them. `display`,
+`position`, offsets and `inset`, `float`, `clear`, `clip`, `box-sizing`, sizes and `aspect-ratio`, `margin`,
 `padding`, every `border` longhand and shorthand and `border-radius`,
-`outline`, `color`, `background-color`, `background` (colour and first
-image), `background-image`, `opacity`, `visibility`, `overflow`, `z-index`,
+`outline`, `color`, `background-color`, `background-image`,
+`background-repeat`, `background-attachment`, `background-position` and
+`background` (first layer), `counter-reset`, `counter-increment`,
+`counter-set`, `quotes`, `page-break-before`, `page-break-after`,
+`page-break-inside`, `orphans`, `widows`, `opacity`, `visibility`,
+`overflow`, `z-index`,
 `font` and its longhands, `line-height`, `text-align`, `text-indent`,
 `text-decoration` and longhands, `text-transform`, `white-space`,
 `word-spacing`, `letter-spacing`, `word-break`, `overflow-wrap`,
@@ -224,7 +391,7 @@ earlier one stays.
 
 ## Scores
 
-Measured on 2026-11-24, Windows 11, `cargo 1.92`.
+Measured on 2026-11-25, Windows 11, `cargo 1.92`.
 
 | | |
 |---|---|
@@ -232,9 +399,87 @@ Measured on 2026-11-24, Windows 11, `cargo 1.92`.
 | Cascade (`tests/cascade.rs`) | 40/40 tests: CSS 2.1 chapter 6 examples, Cascade 4 and 5, `@media`, `@supports`, `@layer`, Nesting |
 | Computed values (`tests/values.rs`) | 36/36 tests: units, shorthands, fonts, `calc()`, `var()` |
 | HTML (`tests/html.rs`) | 16/16 tests: user-agent sheet, hints, pseudo-elements, text nodes, sharing |
-| Robustness (`tests/robustness.rs`) | 7/7 tests, no panic: 8,366 css-parsing-tests inputs through the cascade in seven positions, 3,184 truncated sheets, 49,164 random declarations over all 207 properties, `var()` cycles (a ring of 2,000), a document 10,004 deep, sheets nested 10,000 deep |
-| Unit tests | 40/40; doctest 1/1 |
-| Synthetic page (`--example bench`) | 2,126 elements, 7,500 rules, 26,251 declarations: **59.6 ms** median, 57.1 ms best (release); target was well under 300 ms |
+| CSS 2.1 additions (`tests/css2.rs`) | 28/28 tests: backgrounds, `clip`, counters, quotes, paged media, `::first-line`, `::first-letter`, `::marker`, font metrics, monospace 13px, body attributes, quirks lengths and colours, `url()` bases |
+| CSS 2.1 property table (`tests/css21.rs`) | **95 of 95** properties, 783 of 783 values; 89 of 89 invalid values dropped (below) |
+| Robustness (`tests/robustness.rs`) | 7/7 tests, no panic: 8,366 css-parsing-tests inputs through the cascade in seven positions, 3,187 truncated sheets, 49,840 random declarations over all 220 properties, `var()` cycles (a ring of 2,000), a document 10,004 deep, sheets nested 10,000 deep |
+| Robustness of the additions (`tests/robustness_css2.rs`) | 7/7 tests, no panic: 4,816 random values in the 28 CSS 2 properties in standards and quirks mode, on elements and on every pseudo-element; every one of the 220 properties on every pseudo-element (9,860 declarations); 198 runs with hostile options (a metrics provider answering NaN, infinities and negatives, junk base addresses, sizes and viewports); 1,593 truncations of a CSS 2 sheet; 305 css-parsing-tests inputs as values; a document 10,004 deep with a first line and a first letter at every level and 5,000 markers; `media_matches` on junk queries |
+| Unit tests | 40/40; doctests 4/4 |
+| Synthetic page (`--example bench`) | 2,126 elements, 7,500 rules, 26,251 declarations: **61 to 62 ms** median, 59 to 60 ms best (release, machine otherwise idle; it was 60.4 and 56.6 before the CSS 2.1 additions); 164.1 bytes per element (163.6 before); target was well under 300 ms |
+
+### CSS 2.1 coverage, measured two ways
+
+**The property table.** `tests/css21.rs` has every property of CSS 2.1
+appendix F except the 20 aural ones (which no screen browser implements and
+this crate does not parse): 95 properties. For each, every keyword value
+and representative lengths, percentages, colours and other values, 783 in
+all, each with the computed value it must give, read back from
+`ComputedStyle`; then `inherit` on a child of an element with that value;
+and 89 values that must be dropped. As printed by
+`cargo test -p feather-style --target-dir target/style --test css21 -- --nocapture`:
+
+```text
+CSS 2.1 invalid values: 89 of 89 dropped
+CSS 2.1 Appendix F: 95 properties in the table (20 aural ones left out, 0 of them supported)
+  properties with every value right: 95 of 95
+  values understood:                 783 of 783
+  values computing as expected:      783 of 783
+  inherit taking the parent's value: 783 of 783
+  system colours understood:         28 of 28
+```
+
+The expectations are this crate's author's reading of the specification,
+not a browser's answers.
+
+**The test suite's own declarations.** `--example css2_census` reads every
+`.xht`, `.html` and `.htm` under `conformance/wpt-css2/css/CSS2` (XHTML
+through `feather-xml`, HTML through `feather-html`), with its `<style>`
+elements, linked sheets, `<?xml-stylesheet?>` and `@import`s from disk,
+counts what becomes of every declaration, and styles the page with
+`compute_with` at 800 by 600. `--top <n>` lengthens the lists, `--property
+<name>` shows every dropped value of one property with its pages. As
+printed on 2026-11-25:
+
+```text
+  11376 pages (10501 .xht, 869 .html, 6 .htm); 12 in quirks mode; 0 not well-formed XML (styled up to the error)
+  10766 <style> elements; 1825 linked or imported sheets read (131 distinct files); 1 not found; 28 with a remote address
+  349 pages have at least one dropped declaration
+  styled at 800x600: 185814 elements; 30188 style rules read, 76 more dropped for an invalid selector; 2030 at-rules skipped
+  pseudo-element styles: 1447 ::before/::after boxes, 167 ::first-line, 423 ::first-letter, 13 ::marker
+
+                            pages  declarations  understood           dropped           unknown   invalid
+                                                                                       property     value
+all pages                   11376         78144       77542   99.23%      602   0.77%       120       482
+without flag "invalid"      11044         76466       76263   99.73%      203   0.27%       109        94
+with flag "invalid"           332          1678        1279   76.22%      399  23.78%        11       388
+folder syntax/ (any flag)     319           878         790   89.98%       88  10.02%         2        86
+```
+
+"Flag invalid" is the suite's own mark (`<meta name="flags" content="...
+invalid ...">`) on tests that contain invalid CSS on purpose. The 203
+declarations dropped in pages without it were all looked at:
+
+- 109 are properties that are not CSS 2.1: `column-width` 16, `stroke-width`
+  11, `font-feature-settings` 10, `font-kerning` 10, `column-count` 9,
+  `column-fill` 6, `columns` 6, `zoom` 6, `column-span` 4, `will-change` 4,
+  and smaller ones (`backface-visibility`, `hyphens`, `filter`,
+  `writing-mode`, `contain`, `break-before`, ...).
+- 94 are values, every one of them invalid on purpose in a test that lacks
+  the flag, or not CSS 2.1: `font` 15 (`10px 32px, Ahem`), `list-style` 9
+  (`none none square`), `widows` 9 and `orphans` 5 (`0`, `-2`, `2em`),
+  `font-family` 8 (`5testfoo, serif`, `default`), `background` 7 (`"red"`,
+  `red url()`), `border-spacing` 7 (negative), `border` 5 (`6px sold
+  green`), `display` 4 (`caption`), `margin-left` 4 (`+ 30px`), `width` 4
+  (`stretch`, `-moz-available`), `list-style-type` 3 (a string, CSS Lists
+  3), and ones and twos.
+
+The 76 rules dropped for their selector are all selectors written to be
+invalid. Of the 2,030 at-rules skipped, 1,701 are `@font-face` (the suite
+loads Ahem and other fonts with it) and 146 `@page`. So the census found
+no CSS 2.1 declaration that should parse and does not; what it cannot find
+is a value that should be dropped and is accepted, other than through the
+388 drops in the flagged pages, and it says nothing about whether the
+computed values are right (that is the table above and, in the end, the
+reference comparisons of the layout tests).
 
 The selector cases are in `tests/data/wpt-selectors.json`: 632 cases in 194
 groups, transcribed by hand from 156 files of WPT `css/selectors/` and from
@@ -247,21 +492,29 @@ rest on the transcription alone.
 ## Real pages
 
 `cargo run --release -p feather-style --target-dir target/style --example real -- <five addresses>`,
-viewport 1280 by 720, 2026-11-24. "Understood" counts every declaration of
-every style rule and `style` attribute, whatever `@media` it is in: parsed
-into a supported property, kept for `var()`, or a custom property. The pages
-change between runs (one of BBC's sheets failed to load in this one).
+viewport 1280 by 720, 2026-11-25, through `compute`. "Understood" counts
+every declaration of every style rule and `style` attribute, whatever
+`@media` it is in: parsed into a supported property, kept for `var()`, or a
+custom property. The pages change between runs (BBC's did between the two
+runs compared here), and the timings are of a machine that was busy with
+other work.
 
 | page | elements | sheets | style rules | cascade, first (ms) | cascade, best of 5 (ms) | declarations | understood | distinct styles | bytes per element |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| https://en.wikipedia.org/wiki/Web_browser | 4060 | 13 | 1009 | 12.9 | 11.3 | 3390 | 84.19% | 456 | 32.5 |
-| https://github.com/ | 2104 | 24 | 27273 | 79.3 | 76.9 | 75372 | 90.40% | 1667 | 280.2 |
-| https://news.ycombinator.com/ | 807 | 1 | 53 | 3.1 | 2.0 | 220 | 92.73% | 48 | 19.2 |
-| https://www.bbc.com/news | 1643 | 3 | 371 | 5.6 | 3.1 | 1530 | 89.48% | 213 | 34.2 |
-| https://developer.mozilla.org/en-US/docs/Web/HTML | 1587 | 17 | 355 | 12.3 | 7.1 | 1207 | 88.65% | 339 | 45.0 |
+| https://en.wikipedia.org/wiki/Web_browser | 4060 | 13 | 1009 | 13.4 | 12.5 | 3390 | 85.72% | 459 | 33.7 |
+| https://github.com/ | 2104 | 24 | 27273 | 89.7 | 87.1 | 75372 | 90.59% | 1667 | 282.9 |
+| https://news.ycombinator.com/ | 807 | 1 | 53 | 1.9 | 1.5 | 220 | 93.18% | 48 | 19.5 |
+| https://www.bbc.com/news | 1645 | 3 | 364 | 6.5 | 5.9 | 1491 | 89.47% | 208 | 34.6 |
+| https://developer.mozilla.org/en-US/docs/Web/HTML | 1587 | 17 | 355 | 9.0 | 4.8 | 1207 | 89.06% | 339 | 45.8 |
+
+Before the CSS 2.1 additions (2026-11-24) the same pages gave 84.19%,
+90.40%, 92.73%, 89.48% and 88.65% understood and 32.5, 280.2, 19.2, 34.2
+and 45.0 bytes per element. The new properties cost 0.3 to 1.2 bytes per
+element (1 to 4%): the new fields of the groups, and on Wikipedia three
+more distinct styles now that its background declarations are understood.
 
 Almost everything dropped is a property that is not implemented, not a
-value that failed to parse (10 of 536 on Wikipedia, 46 of 7,238 on GitHub, 0
+value that failed to parse (10 of 484 on Wikipedia, 46 of 7,089 on GitHub, 0
 elsewhere; those are vendor values, counter styles such as `persian`,
 container units, `anchor()` and plain mistakes like `visibility: none`).
 The most dropped names: on GitHub `grid-column` 774, `grid-column-start`
@@ -269,44 +522,110 @@ The most dropped names: on GitHub `grid-column` 774, `grid-column-start`
 `grid-row-start` 340, `grid-template-columns` 272, `grid-area` 232,
 `animation` 205, `fill` 157; on Wikipedia `mask-image` 122,
 `-webkit-mask-image` 121, `background-size` 22, `mask-size` 21, `filter` 20,
-`box-shadow` 17, `background-position` 13, `background-repeat` 13,
-`transform` 11; on BBC `grid-column` 56, `grid-template-columns` 33,
-`grid-template-rows` 20, `grid-row` 19; on MDN `mask-image` 36, `grid-area`
-14, `grid-template-columns` 14. The example prints the twenty most dropped
-names per page and samples of the values it rejected.
+`box-shadow` 17, `transform` 11; on BBC `grid-column` 56,
+`grid-template-columns` 32, `grid-template-rows` 20, `grid-row` 19; on MDN
+`mask-image` 36, `grid-area` 14, `grid-template-columns` 14. The example
+prints the twenty most dropped names per page and samples of the values it
+rejected.
 
 ## What is missing
+
+### For CSS 2.1
+
+Every non-aural property of CSS 2.1 parses and computes. What is still
+missing or simplified, for a CSS 2.1 page:
+
+- **`@font-face`** is skipped (nothing in this crate loads fonts). The CSS 2
+  suite uses it 1,701 times; the fonts have to reach the renderer and the
+  `FontMetrics` provider another way. **`@page`** is skipped (146 in the
+  suite), and with it margin boxes and `:first`/`:left`/`:right`; `@media
+  print` and the other media types never match, only `screen` and `all`.
+- **Aural properties** (`azimuth`, `cue`, `pause`, `speak`, `volume`, ...:
+  20) are unknown properties.
+- **Background layers**: one. The first layer of a list is kept, the rest is
+  dropped after being checked (above).
+- **Values kept in a simpler form**: `outline-color: invert` is
+  `currentcolor`; `cursor` keeps the keyword and drops the `url()` images
+  before it; the system fonts (`font: caption`, `menu`, ...) are all 13px
+  `system-ui`; `lower-latin` and `upper-latin` are `LowerAlpha` and
+  `UpperAlpha`; the system colours are fixed light-theme colours; keyword
+  font sizes use the CSS Fonts 4 factors of `medium` (so `small` is 14.22px,
+  and 11.56px in monospace), not the browsers' tables of whole pixels (13px
+  and 10px).
+- **`content` on elements** keeps its computed value (CSS Content 3) where
+  CSS 2.1 says it computes to `normal`; layout should ignore it except on
+  `::before`, `::after` and `::marker`.
+- **Counters and quotes are data, not numbers**: the style has the lists and
+  the pairs; creating scopes, incrementing in document order, the implicit
+  `list-item` increment and the quote depth are for whoever walks the box
+  tree. `<ol reversed>` gets no `reversed(list-item)`.
+- **First line and first letter**: this crate answers "does this element
+  have such a style, and what is it"; which boxes have a first formatted
+  line, the line inside a descendant block, the letter and its punctuation,
+  and that a first-line style does not apply to an inline-block's contents
+  are layout's. A `::first-letter` style is computed for every element a
+  rule matches, whatever its `display`. Text nodes inherit from their
+  element, not from a first line (`Styles::get(text)` knows no lines).
+- **Markers**: a `::marker` style is stored only for elements whose
+  computed `display` is `list-item`; `::before::marker` and
+  `::after::marker` are not supported.
+- **Font-relative units**: `ex` and `ch` come from the provider for
+  properties; in `@media` conditions they stay half of 16px. A provider is
+  asked about the family list, not about which font a given character falls
+  back to. `line-height: normal` stays `Normal` (the font decides).
+- **Monospace**: the 13px rule is on only in `compute_with`. It follows
+  Chromium's rule (the family list is exactly `monospace`); other browsers
+  decide differently in the cases beyond `<pre>` and `<code>`.
+- **Quirks mode**: unitless lengths, hashless colours, the quirks
+  user-agent rules and case-insensitive ids and classes are done. Not done:
+  the margin-collapsing quirks (HTML 15.3.9) and the layout quirks of the
+  Quirks Mode standard (they need boxes), "text decoration does not
+  propagate into tables", "tables inherit `color` from `body`" (the quirks
+  sheet resets the font properties on tables, not `color`), and
+  `:active`/`:hover`.
+- **Presentational attributes**: `<body link vlink alink>` change the link
+  colours through `LinkText`/`VisitedText`/`ActiveText`; an author rule
+  that uses those system colours in such a document sees the changed colour
+  too. Not done: SVG `width`/`height`, `<marquee>` beyond its display,
+  `<ol reversed>`.
+- **`url()`**: resolved in `background-image`, `list-style-image` and
+  `content`, when a base is known. An address inside `var()` is resolved
+  against the base of the declaration that uses it, not of the one that
+  defined the custom property. Addresses in `@import` (see `imports()`) and
+  in skipped rules are returned as written.
+- **Unverified**: the property table's expectations are a reading of the
+  specification and were not run in a browser; the census counts
+  declarations understood, not values computed correctly, and cannot see a
+  wrongly accepted value outside the 332 pages flagged invalid.
+
+`PropertyId` has 127 longhands and its tables are built for fewer than 128
+(a unit test says so): the next longhand needs that limit raised.
+
+### Beyond CSS 2.1
 
 - **Grid**: `display: grid` is a value, but no `grid-*` property is parsed.
   This is the largest part of what real pages lose.
 - **Paint and motion**: `box-shadow`, `transform`, `transition`,
   `animation`, `filter`, `mask-*`, `clip-path`, `background-size`,
-  `background-position`, `background-repeat` and further background layers
-  (only the colour and the first image are kept), gradients (recorded as
-  `BackgroundImage::Other`), `color-mix()`, `lab()`/`oklch()` and relative
-  colours, `color-scheme`, SVG properties (`fill`, `stroke`).
-- **Generated content**: no `::marker`, `::first-line`, `::first-letter`,
-  `::placeholder`, `::selection` styles; no `counter-reset` /
-  `counter-increment` / `quotes` (the `content` items name counters and
-  quotes, nothing computes them); counter styles beyond the CSS 2.1 ones.
+  `background-origin`, `background-clip` and further background layers,
+  gradients (recorded as `BackgroundImage::Other`), `color-mix()`,
+  `lab()`/`oklch()` and relative colours, `color-scheme`, SVG properties
+  (`fill`, `stroke`).
+- **Generated content**: no `::placeholder`, `::selection` styles; counter
+  styles beyond the CSS 2.1 ones; `@counter-style`.
 - **At-rules**: `@container` (and `cq*` units), `@scope`, `@property`,
-  `@font-face` (skipped: nothing loads fonts), `@namespace` (rules using a
-  declared prefix are dropped; `*|` and `|` work).
-- **Quirks**: the unitless-length quirk, the hashless colour quirk and the
-  body/table quirks beyond what `ua-quirks.css` says.
-- **Fonts**: `ex` and `ch` are half an em, no font metrics; `font-variant`
-  is only `small-caps`; `font-feature-settings`, `font-kerning` and the like
-  are not parsed. The monospace 13px default is not applied.
+  `@namespace` (rules using a declared prefix are dropped; `*|` and `|`
+  work).
+- **Fonts**: `font-variant` is only `small-caps`; `font-feature-settings`,
+  `font-kerning` and the like are not parsed.
 - **Selectors**: `:valid`, `:invalid`, `:default`, `:indeterminate`,
   `:in-range` and other validity states never match; no `:nth-col()`; no
   namespaces by prefix. There is no ancestor filter, so a page of 20,000
   elements with 30,000 rules takes about 2 s (`bench -- 20000 30000`).
-- **Presentational attributes**: body `link`/`vlink`/`alink`, SVG
-  `width`/`height`, `<marquee>` beyond its display.
 - **Custom properties**: `revert` and `revert-layer` on a custom property
   act as `unset`. `:is()` takes its specificity from the selector as parsed
   by `feather-css`, including alternatives that can never match.
 - **Dynamic changes**: styles are computed once for a whole document; there
   is no invalidation or restyle of a subtree.
-- Print media, `writing-mode` (the block axis is always vertical),
-  `text-wrap`, `hyphens`, multi-column, `zoom`, `appearance`.
+- `writing-mode` (the block axis is always vertical), `text-wrap`,
+  `hyphens`, multi-column, `zoom`, `appearance`.

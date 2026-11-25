@@ -24,7 +24,7 @@ the page again, Escape closes. Resizing lays the page out again.
 | Decode and parse | `parse_page` | HTML or XML by the media type the server sent, never by content. Encoding from the byte-order mark, the header, the `<meta>` or XML declaration. A malformed XML page keeps what came before the error (`Page::xml_error`). |
 | Stylesheets | `SheetLoader` | `<style>`, `<link rel=stylesheet>`, `<?xml-stylesheet?>`, and `@import` (imported sheets come before the sheet that imports them, with their media and layer; a sheet met again on the way down is not taken twice). At most 64 sheets, imports 8 deep. |
 | Fonts | `fonts.rs` | `@font-face` rules at the top level of a sheet. A file is fetched if the rule's `unicode-range` covers a block of characters the page's text has; the first source in a format the engine reads is taken. At most 32 files. |
-| Styles | `render.rs` | `feather_style::compute` |
+| Styles | `render.rs` | `feather_style::compute_with`: the page's fonts are measured for `ex` and `ch`, a `url()` starts from the sheet it is written in (from the page's base address in a `<style>` or a `style` attribute), and a sheet reached through `<link media>` or `@import ... media` applies only where every one of those conditions holds. |
 | Pictures | `images.rs` | Known only once styles are: `img`, `embed`, `input type=image`, `object`, and `url()` in `background-image`, `list-style-image` and `content`. Fetched once each, decoded by Windows (PNG, JPEG, GIF, BMP, ICO and what else is installed; not SVG). At most 256. |
 | Layout and paint | `render.rs` | `feather_layout::layout`, then `Page::paint` into a `feather_gfx::Surface` |
 
@@ -65,11 +65,7 @@ the loader over all 7,768 pages of the CSS2 reference tests.
 
 ## Not done
 
-- When a sheet has media of its own and inherited media (an import with
-  media inside a `<link media>`), only its own are checked.
 - `@font-face` inside `@media`, `@supports` or `@layer` blocks; `local()` sources.
-- A `url()` in a linked stylesheet is resolved against the page, not the
-  sheet, until the style system passes absolute addresses.
 - Resizing the window fetches the page's pictures again.
 - Cookies, caching, `<meta http-equiv=refresh>`, frames.
 - A late `<meta charset>` (beyond the part of the page that is scanned) does

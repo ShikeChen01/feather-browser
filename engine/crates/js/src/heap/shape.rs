@@ -433,6 +433,14 @@ impl ShapeTable {
 }
 
 impl Heap {
+    /// Forgets every remembered global lookup.
+    #[inline]
+    pub(crate) fn bump_epoch(&mut self) {
+        if self.epoch != 0 {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+    }
+
     /// Slot and attributes of the own property `key` of the record at `i`.
     #[inline]
     pub(crate) fn lookup(&self, i: usize, key: Key) -> Option<(u32, u8)> {
@@ -449,6 +457,9 @@ impl Heap {
     pub(crate) fn add_property(&mut self, i: usize, key: Key, attrs: u8, value: Value) {
         if i == 0 {
             return;
+        }
+        if self.objects[i].kind() == super::Kind::Env {
+            self.bump_epoch();
         }
         let shape = self.objects[i].shape;
         let slot = if self.shapes.is_dict(shape) {
@@ -491,6 +502,7 @@ impl Heap {
         let Some((slot, _)) = self.shapes.lookup(shape, key) else {
             return;
         };
+        self.bump_epoch();
         if !self.shapes.is_dict(shape) {
             let last = self.shapes.get(shape);
             if last.key == key {
@@ -520,6 +532,7 @@ impl Heap {
         if old == attrs {
             return;
         }
+        self.bump_epoch();
         if !self.shapes.is_dict(shape) {
             let last = self.shapes.get(shape);
             if last.key == key {

@@ -12,4 +12,5 @@ feather-style = { path = "../style" }
 
 [dev-dependencies]
 feather-net = { path = "../net" }
+feather-reftest = { path = "../reftest" }
 feather-viewer = { path = "../viewer" }

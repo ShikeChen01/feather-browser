@@ -9,7 +9,7 @@ use feather_gfx::{Font, FontDesc, FontLibrary, Image};
 use feather_style::{ComputedStyle, FontFamily, FontStyle};
 
 use crate::Images;
-use crate::tree::{FontInfo, ImageInfo};
+use crate::tree::{BgInfo, FontInfo, ImageInfo};
 
 /// No picture.
 pub(crate) const NO_IMAGE: u32 = u32::MAX;
@@ -31,6 +31,9 @@ pub(crate) struct Resources<'a> {
     pub images: Vec<Image>,
     pub image_infos: Vec<ImageInfo>,
     image_ids: HashMap<String, u32>,
+    /// Pictures made of copies of a small one, by picture and by which
+    /// way it repeats.
+    tiles: HashMap<(u32, bool, bool), u32>,
     /// Measured words: hash of (font, word) to where the word and its
     /// advances are kept.
     words: HashMap<u64, CachedWord>,
@@ -72,6 +75,7 @@ impl<'a> Resources<'a> {
             images: Vec::new(),
             image_infos: Vec::new(),
             image_ids: HashMap::new(),
+            tiles: HashMap::new(),
             words: HashMap::new(),
             word_text: String::new(),
             word_advances: Vec::new(),
@@ -171,6 +175,84 @@ impl<'a> Resources<'a> {
         };
         self.image_ids.insert(address.to_string(), id);
         id
+    }
+
+    /// The background picture at an address, ready to be tiled the way
+    /// it repeats.
+    pub(crate) fn background(
+        &mut self,
+        address: &str,
+        repeat_x: bool,
+        repeat_y: bool,
+    ) -> Option<BgInfo> {
+        /// A picture narrower than this is drawn as one of several copies
+        /// at least this wide.
+        const SMALL: f32 = 64.0;
+        const TILE: f32 = 256.0;
+        let image = self.image(address);
+        let info = *self.image_infos.get(image as usize)?;
+        let mut bg = BgInfo {
+            image,
+            w: info.width,
+            h: info.height,
+            tile_w: info.width,
+            tile_h: info.height,
+        };
+        let copies_x = if repeat_x && info.width < SMALL {
+            (TILE / info.width).ceil() as u32
+        } else {
+            1
+        };
+        let copies_y = if repeat_y && info.height < SMALL {
+            (TILE / info.height).ceil() as u32
+        } else {
+            1
+        };
+        if copies_x == 1 && copies_y == 1 {
+            return Some(bg);
+        }
+        let key = (image, repeat_x, repeat_y);
+        let tile = match self.tiles.get(&key) {
+            Some(&tile) => tile,
+            None => {
+                let tile = self.make_tile(image, copies_x, copies_y).unwrap_or(image);
+                self.tiles.insert(key, tile);
+                tile
+            }
+        };
+        if tile != image
+            && let Some(tile_info) = self.image_infos.get(tile as usize)
+        {
+            bg.image = tile;
+            bg.tile_w = tile_info.width;
+            bg.tile_h = tile_info.height;
+        }
+        Some(bg)
+    }
+
+    fn make_tile(&mut self, image: u32, copies_x: u32, copies_y: u32) -> Option<u32> {
+        let source = self.images.get(image as usize)?;
+        let (w, h) = (source.width() as usize, source.height() as usize);
+        let pixels = source.to_rgba().ok()?;
+        if pixels.len() != w * h * 4 {
+            return None;
+        }
+        let (tile_w, tile_h) = (w * copies_x as usize, h * copies_y as usize);
+        let mut tile = Vec::with_capacity(tile_w * tile_h * 4);
+        for y in 0..tile_h {
+            let row = &pixels[(y % h) * w * 4..(y % h + 1) * w * 4];
+            for _ in 0..copies_x {
+                tile.extend_from_slice(row);
+            }
+        }
+        let made = Image::from_rgba(tile_w as u32, tile_h as u32, &tile).ok()?;
+        let id = self.images.len() as u32;
+        self.image_infos.push(ImageInfo {
+            width: tile_w as f32,
+            height: tile_h as f32,
+        });
+        self.images.push(made);
+        Some(id)
     }
 
     /// Appends to `out` the advance of every `char` of `text` in the font.

@@ -12,7 +12,10 @@
 use super::env::Binding;
 use super::native::{Args, NativeKind};
 use super::object::Descriptor;
-use super::{Cx, FRAME_CONSTRUCT, FRAME_ENTRY, Frame, Intrinsic, JsResult, Termination, Thrown};
+use super::{
+    Cx, FRAME_CONSTRUCT, FRAME_ENTRY, Frame, GLOBAL_IN_ENV, GLOBAL_SLOT, GLOBAL_WRITABLE, GlobalCache,
+    Intrinsic, JsResult, Termination, Thrown,
+};
 use crate::bytecode::{
     CodeFlags, FunctionCode, Script, ScriptCode, ins_a, ins_b, ins_bx, ins_c, ins_op, ins_sax,
     ins_sbx, op,
@@ -22,9 +25,21 @@ use crate::heap::{F_K1, F_LAZY, F_SPARSE, Key, Kind, PropKey, WellKnown};
 use crate::value::{ObjRef, StrRef, Value, to_int32};
 use std::cmp::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// Registers kept available past the base of a frame, beyond its own.
 const HEADROOM: usize = 264;
+
+/// The parts of the running frame the loop keeps at hand.
+struct HotFrame {
+    script: u32,
+    func: u32,
+    pc: u32,
+    base: u32,
+    env: Value,
+    flags: u32,
+    realm: u32,
+}
 
 /// What a direct `eval` inherits from its caller.
 pub(crate) struct EvalCaller {
@@ -177,6 +192,7 @@ impl Cx<'_> {
     /// and `argc` arguments after it; `new_target` makes it a construct.
     /// True: a frame was pushed and the result will arrive in `regs[abs]`
     /// when it returns. False: the call is done and the result is there.
+    #[inline(never)]
     pub(crate) fn invoke_at(
         &mut self,
         abs: usize,
@@ -227,14 +243,13 @@ impl Cx<'_> {
                     } else if !flags.has(CodeFlags::STRICT) && !flags.has(CodeFlags::ARROW) {
                         // 10.2.1.2 OrdinaryCallBindThis for sloppy code.
                         let this = self.agent.regs[abs + 1];
-                        if !this.is_object() {
+                        if this.is_nullish() {
+                            let global = self.agent.realms[realm as usize].global;
+                            self.agent.regs[abs + 1] = Value::object(global);
+                        } else if !this.is_object() {
                             let saved = self.agent.realm;
                             self.agent.realm = realm;
-                            let object = if this.is_nullish() {
-                                Ok(self.global_object())
-                            } else {
-                                self.to_object(this)
-                            };
+                            let object = self.to_object(this);
                             self.agent.realm = saved;
                             self.agent.regs[abs + 1] = Value::object(object?);
                         }
@@ -407,6 +422,7 @@ impl Cx<'_> {
     /// Looks for a handler of the pending exception. True: the frame on
     /// top is ready to go on at the handler. False: every frame of this
     /// run was popped.
+    #[inline(never)]
     fn unwind(&mut self) -> bool {
         loop {
             let Some(frame) = self.agent.frames.last().copied() else {
@@ -457,12 +473,26 @@ impl Cx<'_> {
     }
 
     fn run_loop<const STRESS: bool>(&mut self) -> JsResult<Value> {
-        let mut cached: Option<(u32, Arc<ScriptCode>, Arc<[Key]>)> = None;
+        let mut cached: Option<(u32, Arc<ScriptCode>, Arc<[Key]>, GlobalCache)> = None;
         'frame: loop {
             let Some(fi) = self.agent.frames.len().checked_sub(1) else {
                 return Err(self.internal("no frame to run"));
             };
-            let frame = self.agent.frames[fi];
+            // Field by field, the widths the frame was written with: copying
+            // the record whole reads what was stored a moment ago in
+            // different pieces, which the processor cannot forward.
+            let frame = {
+                let live = &self.agent.frames[fi];
+                HotFrame {
+                    script: live.script,
+                    func: live.func,
+                    pc: live.pc,
+                    base: live.base,
+                    env: live.env,
+                    flags: live.flags,
+                    realm: live.realm,
+                }
+            };
             if cached.as_ref().map(|c| c.0) != Some(frame.script) {
                 let Some(Some(linked)) = self.agent.scripts.get(frame.script as usize) else {
                     self.unwind_all();
@@ -472,9 +502,10 @@ impl Cx<'_> {
                     frame.script,
                     Arc::clone(&linked.code),
                     Arc::clone(&linked.keys),
+                    Arc::clone(&linked.globals),
                 ));
             }
-            let Some((_, script, keys)) = cached.as_ref() else {
+            let Some((_, script, keys, globals)) = cached.as_ref() else {
                 return Err(self.internal("no script"));
             };
             let Some(f) = script.functions.get(frame.func as usize) else {
@@ -588,8 +619,8 @@ impl Cx<'_> {
                     op::LoadGlobalThis => {
                         reg!(a) = Value::object(self.agent.realms[frame.realm as usize].global);
                     }
-                    op::LoadCallee => reg!(a) = frame.callee,
-                    op::LoadNewTarget => reg!(a) = frame.new_target,
+                    op::LoadCallee => reg!(a) = self.agent.frames[fi].callee,
+                    op::LoadNewTarget => reg!(a) = self.agent.frames[fi].new_target,
                     op::CheckTdz => {
                         let k = key!(ext!());
                         if reg!(a).is_uninit() {
@@ -709,17 +740,57 @@ impl Cx<'_> {
                         heap.set_slot(record, 1, Value::object(object));
                         set_env!(Value::object(record));
                     }
-                    op::GetGlobal => {
-                        let k = key!(ext!());
-                        reg!(a) = tri!(self.get_global(k, false));
-                    }
-                    op::GetGlobalT => {
-                        let k = key!(ext!());
-                        reg!(a) = tri!(self.get_global(k, true));
+                    op::GetGlobal | op::GetGlobalT => {
+                        let x = ext!() as usize;
+                        let cache = globals.get(x);
+                        let word = cache.map_or(0, |c| c.load(Relaxed));
+                        let heap = &self.agent.heap;
+                        let mut found = None;
+                        if (word >> 32) as u32 == heap.epoch && word != 0 {
+                            let realm = &self.agent.realms[frame.realm as usize];
+                            let holder = if word & GLOBAL_IN_ENV != 0 {
+                                realm.global_env
+                            } else {
+                                realm.global
+                            };
+                            let slots = heap.objects[heap.idx(holder)].slots;
+                            let value = heap.slots.get(slots, (word & GLOBAL_SLOT) as usize);
+                            if !value.is_internal() {
+                                found = Some(value);
+                            }
+                        }
+                        reg!(a) = match found {
+                            Some(value) => value,
+                            None => {
+                                let typeof_ = ins_op(ins) == op::GetGlobalT;
+                                tri!(self.get_global(key!(x), typeof_, cache))
+                            }
+                        };
                     }
                     op::SetGlobal => {
-                        let k = key!(ext!());
-                        tri!(self.set_global(k, reg!(a), strict));
+                        let x = ext!() as usize;
+                        let cache = globals.get(x);
+                        let word = cache.map_or(0, |c| c.load(Relaxed));
+                        let value = reg!(a);
+                        let heap = &mut self.agent.heap;
+                        let mut done = false;
+                        if (word >> 32) as u32 == heap.epoch && word & GLOBAL_WRITABLE != 0 {
+                            let realm = &self.agent.realms[frame.realm as usize];
+                            let holder = if word & GLOBAL_IN_ENV != 0 {
+                                realm.global_env
+                            } else {
+                                realm.global
+                            };
+                            let i = heap.idx(holder);
+                            let slot = (word & GLOBAL_SLOT) as usize;
+                            if !heap.slots.get(heap.objects[i].slots, slot).is_internal() {
+                                heap.set_slot_at(i, slot, value);
+                                done = true;
+                            }
+                        }
+                        if !done {
+                            tri!(self.set_global(key!(x), value, strict, cache));
+                        }
                     }
                     op::InitGlobal => {
                         let k = key!(ext!());
@@ -1244,10 +1315,11 @@ impl Cx<'_> {
                         tri!(self.iterator_close(reg!(a), b != 0));
                     }
                     op::CreateArguments => {
-                        reg!(a) = Value::object(self.create_arguments(&frame, f, env));
+                        let whole = self.agent.frames[fi];
+                        reg!(a) = Value::object(self.create_arguments(&whole, f, env));
                     }
                     op::CreateRest => {
-                        let values = self.list_values(frame.args);
+                        let values = self.list_values(self.agent.frames[fi].args);
                         let rest = values.get(b..).unwrap_or(&[]);
                         reg!(a) = Value::object(self.array_from(rest));
                     }
@@ -1261,6 +1333,12 @@ impl Cx<'_> {
             };
 
             self.agent.frames[fi].pc = pc as u32;
+            // An exception raised while the heap refuses to grow, or after
+            // a stale reference was seen, is not one script may catch.
+            let thrown = match self.agent.heap.poison() {
+                Some(why) if thrown == Thrown::Exception => self.poisoned(why),
+                _ => thrown,
+            };
             match thrown {
                 Thrown::Exception => {
                     if !self.unwind() {
@@ -1279,6 +1357,7 @@ impl Cx<'_> {
 
     /// `base.key` for a name that is not an array index.
     #[inline]
+    #[inline(never)]
     fn get_field(&mut self, base: Value, key: Key) -> JsResult<Value> {
         if let Some(o) = base.as_object() {
             let heap = &self.agent.heap;
@@ -1309,6 +1388,7 @@ impl Cx<'_> {
 
     /// `base.key = value`.
     #[inline]
+    #[inline(never)]
     fn put_field(&mut self, base: Value, key: Key, value: Value, strict: bool) -> JsResult<()> {
         if let Some(o) = base.as_object() {
             let heap = &mut self.agent.heap;
@@ -1328,6 +1408,7 @@ impl Cx<'_> {
 
     /// `base[key]`.
     #[inline]
+    #[inline(never)]
     fn get_index(&mut self, base: Value, key: Value) -> JsResult<Value> {
         if let (Some(o), Some(index)) = (base.as_object(), key.as_int())
             && index >= 0
@@ -1348,6 +1429,7 @@ impl Cx<'_> {
 
     /// `base[key] = value`.
     #[inline]
+    #[inline(never)]
     fn put_index(&mut self, base: Value, key: Value, value: Value, strict: bool) -> JsResult<()> {
         if let (Some(o), Some(index)) = (base.as_object(), key.as_int())
             && index >= 0
@@ -1369,6 +1451,7 @@ impl Cx<'_> {
     }
 
     /// `delete base[key]`.
+    #[inline(never)]
     fn delete_value(&mut self, base: Value, key: PropKey, strict: bool) -> JsResult<Value> {
         let object = self.to_object(base)?;
         let deleted = self.delete(object, key)?;
@@ -1450,6 +1533,7 @@ impl Cx<'_> {
 
     /// The elements of the array at `regs[abs + 2]` become the arguments
     /// of the call at `abs`.
+    #[inline(never)]
     fn spread_arguments(&mut self, abs: usize) -> JsResult<usize> {
         let values = match self.agent.regs[abs + 2].as_object() {
             Some(list) => {
@@ -1468,6 +1552,7 @@ impl Cx<'_> {
     }
 
     /// 10.4.4.6 / 10.4.4.7: the arguments object of the running function.
+    #[inline(never)]
     fn create_arguments(&mut self, frame: &Frame, f: &FunctionCode, env: Value) -> ObjRef {
         let values = self.list_values(frame.args);
         let proto = self.intrinsic_in(frame.realm, Intrinsic::ObjectPrototype);
@@ -1532,6 +1617,7 @@ impl Cx<'_> {
     /// The next key of a `for-in` loop (14.7.5.9
     /// EnumerateObjectProperties): own keys before inherited ones, each
     /// name once, keys deleted before their turn skipped.
+    #[inline(never)]
     fn for_in_next(&mut self, state: Value) -> JsResult<Option<Value>> {
         let Some(state) = state.as_object() else {
             return Ok(None);
@@ -1749,6 +1835,7 @@ impl Cx<'_> {
 
     /// 19.2.1.1 PerformEval for a direct eval: compiles `source` and
     /// pushes a frame for it, whose result goes to `regs[abs]`.
+    #[inline(never)]
     fn push_eval_frame(&mut self, abs: usize, source: StrRef, caller: &EvalCaller) -> JsResult<()> {
         let text = self.agent.heap.str_lossy(source);
         let context = crate::EvalContext {

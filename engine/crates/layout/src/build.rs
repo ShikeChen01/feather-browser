@@ -11,11 +11,10 @@ use std::sync::Arc;
 
 use feather_dom::{Document, Namespace, NodeId, NodeKind, QuirksMode, atom};
 use feather_style::{
-    ComputedStyle, Content, ContentItem, Display, Float, ListStyleImage, ListStylePosition,
+    BackgroundImage, ComputedStyle, Content, ContentItem, Display, Float, ListStyleImage, ListStylePosition,
     ListStyleType, Overflow, Position, Styles, TextTransform, WhiteSpace,
 };
 
-use crate::compat;
 use crate::fonts::{NO_IMAGE, Resources};
 use crate::lists;
 use crate::tree::{BoxId, Item, ItemKind, Kind, LBox, NIL, Tree, flag};
@@ -164,6 +163,7 @@ impl<'a, 'r> Builder<'a, 'r> {
             boxes: Vec::new(),
             styles: style_table,
             style_font,
+            style_bg: Vec::new(),
             fonts: Vec::new(),
             images: Vec::new(),
             text: String::new(),
@@ -235,9 +235,19 @@ impl<'a, 'r> Builder<'a, 'r> {
         if self.t.style_font.len() < self.t.styles.len() {
             self.t.style_font.resize(self.t.styles.len(), u32::MAX);
         }
+        if self.t.style_bg.len() < self.t.styles.len() {
+            self.t.style_bg.resize(self.t.styles.len(), None);
+        }
         if self.t.style_font[index] == u32::MAX {
             let font = self.res.font_for(&self.t.styles[index]);
             self.t.style_font[index] = font;
+            let style = &self.t.styles[index];
+            if let BackgroundImage::Url(address) = &style.paint.background_image {
+                let repeat = style.paint.background_repeat;
+                self.t.style_bg[index] =
+                    self.res
+                        .background(address, repeat.repeats_x(), repeat.repeats_y());
+            }
         }
     }
 
@@ -350,6 +360,7 @@ impl<'a, 'r> Builder<'a, 'r> {
             if let Some(frame) = frame
                 && frame.owns_box
             {
+                self.first_letter(frame.node, frame.box_id);
                 self.finish_box(frame.box_id);
             }
         } else {
@@ -768,15 +779,15 @@ impl<'a, 'r> Builder<'a, 'r> {
                 }
                 ContentItem::OpenQuote => {
                     let depth = self.quote_depth.max(0) as usize;
-                    let (open, _) = compat::quotes(style, depth);
-                    self.add_generated_text(box_id, text_style, open, 0);
+                    let open = style.quotes().open(depth).to_string();
+                    self.add_generated_text(box_id, text_style, &open, 0);
                     self.quote_depth = self.quote_depth.saturating_add(1);
                 }
                 ContentItem::CloseQuote => {
                     if self.quote_depth > 0 {
                         self.quote_depth -= 1;
-                        let (_, close) = compat::quotes(style, self.quote_depth as usize);
-                        self.add_generated_text(box_id, text_style, close, 0);
+                        let close = style.quotes().close(self.quote_depth as usize).to_string();
+                        self.add_generated_text(box_id, text_style, &close, 0);
                     }
                 }
                 ContentItem::NoOpenQuote => {
@@ -813,6 +824,191 @@ impl<'a, 'r> Builder<'a, 'r> {
             self.t.boxes[box_id as usize].flags &= !flag::LIST_ITEM;
         }
         self.finish_box(box_id);
+    }
+
+    // ----- ::first-letter (5.12.2) -----
+
+    /// Gives the first letter of the first line of a block container the
+    /// style of its `::first-letter`, in an inline box of its own (or a
+    /// float): the letter with the punctuation around it.
+    fn first_letter(&mut self, node: NodeId, block: BoxId) {
+        let styles = self.styles;
+        let Some(style) = styles.first_letter(node) else {
+            return;
+        };
+        {
+            let b = &self.t.boxes[block as usize];
+            if !matches!(b.kind, Kind::Block | Kind::Cell | Kind::Caption) {
+                return;
+            }
+        }
+        // The first text of the first line, through inline boxes and the
+        // blocks the box starts with.
+        let mut at = self.t.boxes[block as usize].first_child;
+        let mut steps = 0u32;
+        let target = loop {
+            steps += 1;
+            if at == NIL || steps > 100_000 {
+                return;
+            }
+            let b = &self.t.boxes[at as usize];
+            if b.out_of_flow() || b.kind == Kind::Marker {
+                at = self.next_in_first_line(at, block);
+                continue;
+            }
+            match b.kind {
+                Kind::Text => {
+                    if b.has(flag::BREAK | flag::FIRST_LETTER) {
+                        return;
+                    }
+                    if b.has(flag::WS_ONLY) {
+                        at = self.next_in_first_line(at, block);
+                        continue;
+                    }
+                    break at;
+                }
+                Kind::Inline => {
+                    if b.has(flag::FIRST_LETTER) {
+                        return;
+                    }
+                    at = if b.first_child != NIL {
+                        b.first_child
+                    } else {
+                        self.next_in_first_line(at, block)
+                    };
+                }
+                Kind::Block if !b.has(flag::INLINE_LEVEL | flag::BFC) => {
+                    if b.first_child == NIL {
+                        return;
+                    }
+                    at = b.first_child;
+                }
+                _ => return,
+            }
+        };
+        let source = self.t.boxes[target as usize].a;
+        let text: String = match self.text_src.get(source as usize) {
+            Some(&TextSrc::Node(node)) => self.doc.text(node).unwrap_or("").to_string(),
+            Some(&TextSrc::Owned(start, len)) => self
+                .owned
+                .get(start as usize..(start + len) as usize)
+                .unwrap_or("")
+                .to_string(),
+            None => return,
+        };
+        // White space before it, punctuation, one letter, punctuation.
+        let mut end = 0usize;
+        let mut chars = text.char_indices().peekable();
+        while let Some(&(_, ch)) = chars.peek() {
+            if !is_collapsible_space(ch) {
+                break;
+            }
+            chars.next();
+        }
+        let letter_start = chars.peek().map_or(text.len(), |&(index, _)| index);
+        while let Some(&(index, ch)) = chars.peek() {
+            if !crate::punct::is_punctuation(ch) {
+                break;
+            }
+            end = index + ch.len_utf8();
+            chars.next();
+        }
+        if let Some(&(index, ch)) = chars.peek()
+            && !ch.is_whitespace()
+        {
+            end = index + ch.len_utf8();
+            chars.next();
+            // Marks that combine with the letter stay with it.
+            while let Some(&(index, ch)) = chars.peek() {
+                let combining = matches!(ch as u32, 0x300..=0x36F | 0x1AB0..=0x1AFF | 0x20D0..=0x20FF);
+                if !combining && !crate::punct::is_punctuation(ch) {
+                    break;
+                }
+                end = index + ch.len_utf8();
+                chars.next();
+            }
+        }
+        if end <= letter_start {
+            return;
+        }
+        let parent = self.t.boxes[target as usize].parent;
+        if parent == NIL {
+            return;
+        }
+        let letter_style = self.extra_style(style);
+        let text_style = self.anon_style(letter_style, Display::Inline);
+        let floated = style.layout.float != Float::None;
+        let holder = if floated {
+            let side = if style.layout.float == Float::Left {
+                flag::FLOAT_LEFT
+            } else {
+                flag::FLOAT_RIGHT
+            };
+            self.new_box(
+                Kind::Block,
+                0,
+                letter_style,
+                side | flag::BFC | flag::ANON | flag::FIRST_LETTER,
+            )
+        } else {
+            self.new_box(
+                Kind::Inline,
+                0,
+                letter_style,
+                flag::ANON | flag::FIRST_LETTER,
+            )
+        };
+        self.t.insert_before(parent, holder, target);
+        let first = self.owned_text(&text[..end]);
+        let letter = self.new_box(
+            Kind::Text,
+            0,
+            text_style,
+            flag::GENERATED | flag::ANON | flag::FIRST_LETTER,
+        );
+        self.t.boxes[letter as usize].a = first;
+        self.t.append(holder, letter);
+        if floated {
+            self.finish_box(holder);
+        }
+        // What is left of the text.
+        let rest = &text[end..];
+        if rest.is_empty() {
+            self.kill(target);
+        } else {
+            let white_space = self.t.style(target).text.white_space;
+            let ws_only = is_ws_only(rest, white_space);
+            let rest = self.owned_text(rest);
+            let b = &mut self.t.boxes[target as usize];
+            b.a = rest;
+            if ws_only {
+                b.flags |= flag::WS_ONLY;
+            }
+        }
+    }
+
+    /// The box after `at` in document order without going into it, inside
+    /// `block`; `NIL` at the end.
+    fn next_in_first_line(&self, at: BoxId, block: BoxId) -> BoxId {
+        let mut at = at;
+        let mut guard = 0u32;
+        loop {
+            let b = &self.t.boxes[at as usize];
+            if b.next != NIL {
+                return b.next;
+            }
+            guard += 1;
+            // Past the end of an inline box the line goes on; past the
+            // end of a block it does not.
+            if b.parent == NIL
+                || b.parent == block
+                || self.t.boxes[b.parent as usize].kind != Kind::Inline
+                || guard > MAX_BOX_DEPTH
+            {
+                return NIL;
+            }
+            at = b.parent;
+        }
     }
 
     // ----- counters -----
@@ -893,13 +1089,23 @@ impl<'a, 'r> Builder<'a, 'r> {
     }
 
     fn apply_counters(&mut self, style: &ComputedStyle) {
-        for (name, value) in compat::counter_resets(style) {
-            let id = self.counter_id(name);
-            self.reset_counter(id, *value, 1);
+        // 12.4: resets first, then increments (then `counter-set`).
+        for entry in style.counter_reset() {
+            let id = self.counter_id(&entry.name);
+            self.reset_counter(id, entry.value, 1);
         }
-        for (name, amount) in compat::counter_increments(style) {
-            let id = self.counter_id(name);
-            self.increment_counter(id, Some(*amount));
+        for entry in style.counter_increment() {
+            let id = self.counter_id(&entry.name);
+            self.increment_counter(id, Some(entry.value));
+        }
+        for entry in style.counter_set() {
+            let id = self.counter_id(&entry.name);
+            if self.counters[id as usize].is_empty() {
+                self.reset_counter(id, 0, 1);
+            }
+            if let Some(top) = self.counters[id as usize].last_mut() {
+                top.value = entry.value;
+            }
         }
     }
 
