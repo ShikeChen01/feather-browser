@@ -1,0 +1,308 @@
+//! Preferred widths (CSS 2.1 section 10.3.5): the preferred minimum
+//! width of a box's contents (every line broken wherever it may be) and
+//! the preferred width (no line broken except where it must be).
+//! Percentages count as zero or `auto`, as nothing is known to resolve
+//! them against. The result for each box is kept: it depends on nothing
+//! but the box.
+
+use feather_style::{BoxSizing, MaxSize, Size, WordBreak};
+
+use crate::breaks;
+use crate::layout::{Layout, fin};
+use crate::tree::{BoxId, ItemKind, Kind, LEFT, NIL, RIGHT, flag};
+
+#[derive(Clone, Copy)]
+enum Last {
+    Nothing,
+    Char(char, Option<char>, bool),
+    Object(bool),
+}
+
+impl Layout<'_> {
+    /// Preferred minimum and preferred width of the contents of a box
+    /// (of its content box).
+    pub(crate) fn content_intrinsic(&mut self, id: BoxId) -> [f32; 2] {
+        if let Some(memo) = self.intrinsic.get(id as usize)
+            && !memo[0].is_nan()
+        {
+            return *memo;
+        }
+        let (kind, flags) = {
+            let b = &self.t.boxes[id as usize];
+            (b.kind, b.flags)
+        };
+        let result = match kind {
+            Kind::Replaced => {
+                let edges = self.edges(id, 0.0);
+                let (w, _) = self.replaced_size(id, &edges, None, None);
+                [w, w]
+            }
+            Kind::TableWrapper => self.table_intrinsic(id),
+            _ if flags & flag::INLINE_KIDS != 0 => self.inline_intrinsic(id),
+            _ => self.block_intrinsic(id),
+        };
+        let result = [fin(result[0]).max(0.0), fin(result[1]).max(0.0)];
+        let result = [result[0], result[1].max(result[0])];
+        if let Some(slot) = self.intrinsic.get_mut(id as usize) {
+            *slot = result;
+        }
+        result
+    }
+
+    /// What a box adds to the preferred widths of its container: its
+    /// margin box.
+    pub(crate) fn outer_intrinsic(&mut self, id: BoxId) -> [f32; 2] {
+        let edges = self.edges(id, 0.0);
+        let kind = self.t.boxes[id as usize].kind;
+        let inset = edges.h_inset();
+        let extra = edges.m(LEFT) + edges.m(RIGHT) + inset;
+        let (width, min_width, max_width) = {
+            let style = self.t.style(id);
+            let border_box = style.size.box_sizing == BoxSizing::BorderBox;
+            let adjust = |value: f32| {
+                if border_box {
+                    (value - inset).max(0.0)
+                } else {
+                    value.max(0.0)
+                }
+            };
+            let width = match &style.size.width {
+                Size::Px(px) => Some(adjust(*px)),
+                _ => None,
+            };
+            let min_width = match &style.size.min_width {
+                Size::Px(px) => adjust(*px),
+                _ => 0.0,
+            };
+            let max_width = match &style.size.max_width {
+                MaxSize::Px(px) => Some(adjust(*px)),
+                _ => None,
+            };
+            (width, min_width, max_width)
+        };
+        let [mut min, mut max] = match (kind, width) {
+            (Kind::Replaced | Kind::TableWrapper, _) | (_, None) => self.content_intrinsic(id),
+            (_, Some(width)) => [width, width],
+        };
+        if kind != Kind::Replaced {
+            if let Some(limit) = max_width {
+                min = min.min(limit);
+                max = max.min(limit);
+            }
+            min = min.max(min_width);
+            max = max.max(min_width);
+        }
+        [fin(min + extra).max(0.0), fin(max + extra).max(0.0)]
+    }
+
+    fn block_intrinsic(&mut self, id: BoxId) -> [f32; 2] {
+        let mut min = 0.0f32;
+        let mut max = 0.0f32;
+        // Floats in a row add up.
+        let mut float_run = 0.0f32;
+        let mut at = self.t.boxes[id as usize].first_child;
+        while at != NIL {
+            let child = at;
+            let (next, flags, kind) = {
+                let c = &self.t.boxes[child as usize];
+                (c.next, c.flags, c.kind)
+            };
+            at = next;
+            if flags & (flag::ABS | flag::FIXED | flag::DEAD) != 0
+                || matches!(kind, Kind::Col | Kind::ColGroup)
+            {
+                continue;
+            }
+            let [child_min, child_max] = self.outer_intrinsic_any(child);
+            min = min.max(child_min);
+            if flags & flag::FLOAT != 0 {
+                float_run += child_max;
+                max = max.max(float_run);
+            } else {
+                // A box that keeps clear of floats stands beside them.
+                let independent = kind != Kind::Block || flags & flag::BFC != 0;
+                if independent {
+                    max = max.max(float_run + child_max);
+                } else {
+                    max = max.max(child_max);
+                }
+                float_run = 0.0;
+            }
+        }
+        [min, max]
+    }
+
+    /// As [`outer_intrinsic`](Self::outer_intrinsic), also for the table
+    /// parts a block may hold when laid out without a table.
+    fn outer_intrinsic_any(&mut self, id: BoxId) -> [f32; 2] {
+        match self.t.boxes[id as usize].kind {
+            Kind::Table | Kind::RowGroup | Kind::Row => self.block_intrinsic(id),
+            _ => self.outer_intrinsic(id),
+        }
+    }
+
+    fn inline_intrinsic(&mut self, id: BoxId) -> [f32; 2] {
+        let (start, count) = self.t.boxes[id as usize].items;
+        let mut min = 0.0f32;
+        let mut max = 0.0f32;
+        let mut run = 0.0f32;
+        let mut line = 0.0f32;
+        let mut trail = 0.0f32;
+        let mut last = Last::Nothing;
+        {
+            let b = &self.t.boxes[id as usize];
+            let indented = !(b.has(flag::ANON) && b.prev != NIL);
+            if indented
+                && let Some(indent) = self.t.style(id).text.text_indent.as_px()
+            {
+                run += fin(indent);
+                line += fin(indent);
+            }
+        }
+        for index in start..start + count {
+            let item = self.t.items[index as usize];
+            match item.kind {
+                ItemKind::Open => {
+                    let (edge, _) = self.inline_edges(item.box_id, 0.0);
+                    run += edge;
+                    line += edge;
+                }
+                ItemKind::Close => {
+                    let (_, edge) = self.inline_edges(item.box_id, 0.0);
+                    run += edge;
+                    line += edge;
+                }
+                ItemKind::Abs => {}
+                ItemKind::Float => {
+                    let [float_min, float_max] = self.outer_intrinsic(item.box_id);
+                    min = min.max(float_min);
+                    line += float_max;
+                    trail = 0.0;
+                }
+                ItemKind::Break => {
+                    max = max.max(line - trail);
+                    min = min.max(run);
+                    line = 0.0;
+                    trail = 0.0;
+                    run = 0.0;
+                    last = Last::Nothing;
+                }
+                ItemKind::Atomic => {
+                    let wraps = self.t.style(item.box_id).text.white_space.wraps();
+                    let opportunity = match last {
+                        Last::Nothing => false,
+                        Last::Char(ch, _, before) => {
+                            let class = breaks::class(ch);
+                            if class == breaks::Class::Sp {
+                                before
+                            } else {
+                                before && wraps && class != breaks::Class::Gl
+                            }
+                        }
+                        Last::Object(before) => before && wraps,
+                    };
+                    if opportunity {
+                        min = min.max(run);
+                        run = 0.0;
+                    }
+                    let [atomic_min, atomic_max] = self.outer_intrinsic(item.box_id);
+                    run += atomic_min;
+                    line += atomic_max;
+                    trail = 0.0;
+                    last = Last::Object(wraps);
+                }
+                ItemKind::Marker => {
+                    let text = &self.t.text[item.start as usize..(item.start + item.len) as usize];
+                    let text_width: f32 = self.t.advances
+                        [item.adv as usize..item.adv as usize + text.chars().count()]
+                        .iter()
+                        .sum();
+                    let advance = self.marker_metrics(item.box_id, text_width).advance;
+                    run += advance;
+                    line += advance;
+                    trail = 0.0;
+                }
+                ItemKind::Tab => {
+                    let font = self.t.font(item.box_id);
+                    let width = fin(self.t.style(item.box_id).text.tab_size).max(0.0) * font.space;
+                    run += width;
+                    line += width;
+                    trail = 0.0;
+                    last = Last::Char(' ', None, false);
+                }
+                ItemKind::Text => {
+                    let (collapses, wraps, break_all) = {
+                        let style = self.t.style(item.box_id);
+                        let white_space = style.text.white_space;
+                        (
+                            white_space.collapses_spaces(),
+                            white_space.wraps(),
+                            style.text.word_break == WordBreak::BreakAll,
+                        )
+                    };
+                    let text = &self.t.text[item.start as usize..(item.start + item.len) as usize];
+                    for (ch_index, ch) in text.chars().enumerate() {
+                        let advance = self
+                            .t
+                            .advances
+                            .get(item.adv as usize + ch_index)
+                            .copied()
+                            .unwrap_or(0.0);
+                        let is_space = ch == ' ';
+                        if is_space && collapses && matches!(last, Last::Nothing) {
+                            continue;
+                        }
+                        let opportunity = match last {
+                            Last::Nothing => false,
+                            Last::Char(before, earlier, before_wraps) => {
+                                if breaks::class(before) == breaks::Class::Sp {
+                                    before_wraps && !is_space
+                                } else if !(before_wraps && wraps) {
+                                    false
+                                } else if break_all
+                                    && before.is_alphanumeric()
+                                    && ch.is_alphanumeric()
+                                {
+                                    true
+                                } else {
+                                    breaks::may_break(earlier, before, ch)
+                                }
+                            }
+                            Last::Object(before_wraps) => {
+                                before_wraps
+                                    && wraps
+                                    && !is_space
+                                    && breaks::class(ch) != breaks::Class::Gl
+                            }
+                        };
+                        if opportunity {
+                            min = min.max(run);
+                            run = 0.0;
+                        }
+                        line += advance;
+                        if is_space && (collapses || wraps) {
+                            // A space at the end of a line takes no room.
+                            trail += advance;
+                            if wraps {
+                                min = min.max(run);
+                            } else {
+                                run += advance;
+                            }
+                        } else {
+                            run += advance;
+                            trail = 0.0;
+                        }
+                        let earlier = match last {
+                            Last::Char(ch, _, _) => Some(ch),
+                            _ => None,
+                        };
+                        last = Last::Char(ch, earlier, wraps);
+                    }
+                }
+            }
+        }
+        max = max.max(line - trail);
+        min = min.max(run);
+        [min, max]
+    }
+}

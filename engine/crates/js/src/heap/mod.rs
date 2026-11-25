@@ -1,0 +1,1227 @@
+//! The heap of one agent: a few vectors, no allocation per object.
+//!
+//! * `objects`: one 16-byte [`ObjRec`] per object: its shape, the offset of
+//!   its slot block, its elements, and a word of kind, flags, slot capacity
+//!   and generation. A record never moves; an [`ObjRef`] is its index.
+//! * `slots`: one store of values in blocks of power-of-two sizes with free
+//!   lists. An object's named properties (preceded by the internal slots of
+//!   its kind) are a block; dense elements are another. A block has exactly
+//!   one owner.
+//! * `sparse`: ordered maps for elements that are mostly holes or carry
+//!   attributes.
+//! * `strings`, `symbols` and `shapes`: see `string.rs` and `shape.rs`.
+//!
+//! Environments, accessor pairs and the lists native code keeps are object
+//! records too (kinds [`Kind::Env`], [`Kind::Pair`], [`Kind::List`]), so the
+//! collector has one thing to trace.
+//!
+//! Nothing here can fail or panic on a script's behalf. A stale reference
+//! (generation mismatch) or an allocation beyond the hard limit *poisons*
+//! the heap: the operation acts on a reserved dummy record, and the
+//! interpreter terminates the script at its next safepoint.
+
+pub(crate) mod gc;
+pub(crate) mod shape;
+pub(crate) mod string;
+
+use crate::value::{ObjRef, StrRef, SymRef, Value};
+use shape::ShapeTable;
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use string::StringTable;
+
+/// What an object record is. Decides its internal slots and which exotic
+/// behaviour its internal methods have.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum Kind {
+    /// A record on the free list.
+    Free = 0,
+    Ordinary,
+    /// Array exotic object. Dense elements have no trailing unrepresented
+    /// part: the array's length is the element count (or the `length` of
+    /// its sparse table).
+    Array,
+    /// Function compiled from source. Slots: code, environment, home object.
+    Closure,
+    /// Built-in function. Slots: native id, realm, then captured values.
+    Native,
+    /// Bound function exotic object. Slots: target, bound this, argument list.
+    Bound,
+    /// Has [[ErrorData]].
+    Error,
+    /// Wrappers. Slot: the primitive.
+    BooleanObj,
+    NumberObj,
+    StringObj,
+    SymbolObj,
+    /// Arguments exotic object. Slot: the environment its mapped elements
+    /// alias, or undefined.
+    Arguments,
+    /// Declarative environment record. Slot: parent environment. Its shape
+    /// names the bindings.
+    Env,
+    /// Object environment record of a `with` statement. Slots: parent, object.
+    WithEnv,
+    /// Getter and setter of an accessor property. Slots: get, set.
+    Pair,
+    /// State of a `for-in` loop. Slots: object, key list, position.
+    ForIn,
+    /// A list of values for the engine's own use (dense elements only).
+    List,
+    /// Built-in iterators. Slots: target, position, kind.
+    ArrayIterator,
+    StringIterator,
+    /// Iterator record held by bytecode. Slots: iterator, next method, done.
+    IteratorRecord,
+}
+
+impl Kind {
+    fn from_bits(bits: u32) -> Kind {
+        const ALL: [Kind; 20] = [
+            Kind::Free,
+            Kind::Ordinary,
+            Kind::Array,
+            Kind::Closure,
+            Kind::Native,
+            Kind::Bound,
+            Kind::Error,
+            Kind::BooleanObj,
+            Kind::NumberObj,
+            Kind::StringObj,
+            Kind::SymbolObj,
+            Kind::Arguments,
+            Kind::Env,
+            Kind::WithEnv,
+            Kind::Pair,
+            Kind::ForIn,
+            Kind::List,
+            Kind::ArrayIterator,
+            Kind::StringIterator,
+            Kind::IteratorRecord,
+        ];
+        ALL.get(bits as usize).copied().unwrap_or(Kind::Free)
+    }
+
+    /// Callable kinds.
+    #[inline]
+    pub(crate) fn is_function(self) -> bool {
+        matches!(self, Kind::Closure | Kind::Native | Kind::Bound)
+    }
+
+    /// Kinds a script can never hold a reference to.
+    pub(crate) fn is_internal(self) -> bool {
+        matches!(
+            self,
+            Kind::Free
+                | Kind::Env
+                | Kind::WithEnv
+                | Kind::Pair
+                | Kind::ForIn
+                | Kind::List
+                | Kind::IteratorRecord
+        )
+    }
+}
+
+/// [[Extensible]] is false.
+pub(crate) const F_NONEXT: u32 = 1;
+/// `elems` is an index into the sparse tables, not a slot block.
+pub(crate) const F_SPARSE: u32 = 2;
+/// Function: `length`, `name` and `prototype` are not materialised yet.
+/// Global object: some slots hold [`Value::lazy`] markers.
+pub(crate) const F_LAZY: u32 = 4;
+/// Kind-specific. Array: `length` is not writable. Env: a variable
+/// environment (function, script or eval). Function: has been used as a
+/// constructor's `prototype` source (unused so far).
+pub(crate) const F_K1: u32 = 8;
+/// Kind-specific. Env: bindings may be added by a sloppy direct eval.
+pub(crate) const F_K2: u32 = 16;
+
+const KIND_BITS: u32 = 6;
+const CLASS_SHIFT: u32 = 6;
+const CLASS_BITS: u32 = 5;
+const FLAG_SHIFT: u32 = 11;
+const FLAG_BITS: u32 = 5;
+const GEN_SHIFT: u32 = 16;
+
+/// One object. 16 bytes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ObjRec {
+    /// Shape id; for a free record, the next free record.
+    pub shape: u32,
+    /// Offset of the slot block in the slot store (capacity by `class`).
+    pub slots: u32,
+    /// Offset of the dense element block (0: none), or, with `F_SPARSE`,
+    /// the index of a sparse table.
+    pub elems: u32,
+    meta: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<ObjRec>() == 16);
+
+impl ObjRec {
+    #[inline]
+    pub(crate) fn kind(&self) -> Kind {
+        Kind::from_bits(self.meta & ((1 << KIND_BITS) - 1))
+    }
+
+    #[inline]
+    pub(crate) fn kind_bits(&self) -> u32 {
+        self.meta & ((1 << KIND_BITS) - 1)
+    }
+
+    #[inline]
+    pub(crate) fn set_kind(&mut self, kind: Kind) {
+        self.meta = (self.meta & !((1 << KIND_BITS) - 1)) | kind as u32;
+    }
+
+    /// Size class of the slot block.
+    #[inline]
+    pub(crate) fn class(&self) -> u8 {
+        ((self.meta >> CLASS_SHIFT) & ((1 << CLASS_BITS) - 1)) as u8
+    }
+
+    #[inline]
+    fn set_class(&mut self, class: u8) {
+        let mask = ((1 << CLASS_BITS) - 1) << CLASS_SHIFT;
+        self.meta = (self.meta & !mask) | (u32::from(class) << CLASS_SHIFT);
+    }
+
+    #[inline]
+    pub(crate) fn flags(&self) -> u32 {
+        (self.meta >> FLAG_SHIFT) & ((1 << FLAG_BITS) - 1)
+    }
+
+    #[inline]
+    pub(crate) fn has(&self, flag: u32) -> bool {
+        self.meta & (flag << FLAG_SHIFT) != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_flag(&mut self, flag: u32) {
+        self.meta |= flag << FLAG_SHIFT;
+    }
+
+    #[inline]
+    pub(crate) fn clear_flag(&mut self, flag: u32) {
+        self.meta &= !(flag << FLAG_SHIFT);
+    }
+
+    #[inline]
+    pub(crate) fn generation(&self) -> u16 {
+        (self.meta >> GEN_SHIFT) as u16
+    }
+
+    /// An ordinary object with dense or no elements and nothing lazy: the
+    /// fast paths apply.
+    #[inline]
+    pub(crate) fn is_plain(&self) -> bool {
+        self.meta & (((1 << KIND_BITS) - 1) | ((F_SPARSE | F_LAZY) << FLAG_SHIFT))
+            == Kind::Ordinary as u32
+    }
+}
+
+/// Number of slots in a block of the given size class.
+#[inline]
+pub(crate) fn class_capacity(class: u8) -> usize {
+    if class == 0 { 0 } else { 1usize << (class - 1) }
+}
+
+/// The smallest size class that holds `n` slots.
+#[inline]
+pub(crate) fn class_for(n: usize) -> u8 {
+    if n == 0 {
+        0
+    } else {
+        (usize::BITS - (n - 1).leading_zeros()) as u8 + 1
+    }
+}
+
+/// Largest size class: 2^30 slots, 8 GiB, far above any heap limit.
+const MAX_CLASS: u8 = 31;
+
+/// The store of slot blocks.
+pub(crate) struct SlotStore {
+    pub(crate) data: Vec<Value>,
+    /// Head of the free list of each size class (0: empty). A free block
+    /// keeps the offset of the next one in its first slot.
+    free: [u32; 32],
+    /// Slots on the free lists.
+    pub(crate) free_slots: usize,
+}
+
+impl SlotStore {
+    fn new() -> SlotStore {
+        SlotStore {
+            // Offset 0 means "no block".
+            data: vec![Value::UNDEFINED],
+            free: [0; 32],
+            free_slots: 0,
+        }
+    }
+
+    /// A block of the class, every slot `fill`. `None` when the store cannot
+    /// grow.
+    fn alloc(&mut self, class: u8, fill: Value) -> Option<u32> {
+        if class == 0 {
+            return Some(0);
+        }
+        let cap = class_capacity(class);
+        let head = self.free[class as usize & 31];
+        if head != 0 {
+            let at = head as usize;
+            let next = self.data.get(at).and_then(|v| v.as_raw()).unwrap_or(0);
+            self.free[class as usize & 31] = next;
+            self.free_slots = self.free_slots.saturating_sub(cap);
+            if let Some(block) = self.data.get_mut(at..at + cap) {
+                block.fill(fill);
+            }
+            return Some(head);
+        }
+        let at = self.data.len();
+        if class > MAX_CLASS || at + cap > u32::MAX as usize {
+            return None;
+        }
+        if self.data.try_reserve(cap).is_err() {
+            return None;
+        }
+        self.data.resize(at + cap, fill);
+        Some(at as u32)
+    }
+
+    fn free(&mut self, offset: u32, class: u8) {
+        if class == 0 || offset == 0 {
+            return;
+        }
+        let head = self.free[class as usize & 31];
+        if let Some(first) = self.data.get_mut(offset as usize) {
+            *first = Value::raw(head);
+            self.free[class as usize & 31] = offset;
+            self.free_slots += class_capacity(class);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, offset: u32, index: usize) -> Value {
+        self.data
+            .get(offset as usize + index)
+            .copied()
+            .unwrap_or(Value::UNDEFINED)
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, offset: u32, index: usize, value: Value) {
+        if let Some(slot) = self.data.get_mut(offset as usize + index) {
+            *slot = value;
+        }
+    }
+}
+
+/// An element outside the dense block: its value (for an accessor, a
+/// reference to a [`Kind::Pair`]) and its attributes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SparseProp {
+    pub value: Value,
+    pub attrs: u8,
+}
+
+/// Elements kept as an ordered map: mostly holes, or with attributes.
+#[derive(Default)]
+pub(crate) struct SparseElems {
+    pub map: BTreeMap<u32, SparseProp>,
+    /// `length` of the array that owns the table (unused otherwise).
+    pub length: u32,
+}
+
+pub(crate) struct SymRec {
+    /// The description: a string, or undefined.
+    pub description: Value,
+    pub generation: u16,
+    pub live: bool,
+}
+
+/// The well-known symbols, at fixed indices in every agent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+pub enum WellKnown {
+    Iterator = 1,
+    AsyncIterator,
+    HasInstance,
+    IsConcatSpreadable,
+    Match,
+    MatchAll,
+    Replace,
+    Search,
+    Species,
+    Split,
+    ToPrimitive,
+    ToStringTag,
+    Unscopables,
+}
+
+pub(crate) const WELL_KNOWN_SYMBOLS: [(WellKnown, &str); 13] = [
+    (WellKnown::Iterator, "Symbol.iterator"),
+    (WellKnown::AsyncIterator, "Symbol.asyncIterator"),
+    (WellKnown::HasInstance, "Symbol.hasInstance"),
+    (WellKnown::IsConcatSpreadable, "Symbol.isConcatSpreadable"),
+    (WellKnown::Match, "Symbol.match"),
+    (WellKnown::MatchAll, "Symbol.matchAll"),
+    (WellKnown::Replace, "Symbol.replace"),
+    (WellKnown::Search, "Symbol.search"),
+    (WellKnown::Species, "Symbol.species"),
+    (WellKnown::Split, "Symbol.split"),
+    (WellKnown::ToPrimitive, "Symbol.toPrimitive"),
+    (WellKnown::ToStringTag, "Symbol.toStringTag"),
+    (WellKnown::Unscopables, "Symbol.unscopables"),
+];
+
+impl WellKnown {
+    /// The symbol itself. Well-known symbols are never collected, so their
+    /// generation stays 0.
+    #[inline]
+    pub fn symbol(self) -> SymRef {
+        SymRef::new(self as u32, 0)
+    }
+
+    #[inline]
+    pub(crate) fn key(self) -> PropKey {
+        PropKey::Key(Key::symbol(self as u32))
+    }
+}
+
+/// A property key that is not an array index: an interned string or a
+/// symbol, as one integer. Equal keys are equal integers.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Key(pub(crate) u32);
+
+const KEY_SYMBOL: u32 = 1 << 31;
+
+impl Key {
+    /// The key of the interned string with this record index.
+    #[inline]
+    pub(crate) const fn atom(index: u32) -> Key {
+        Key(index)
+    }
+
+    #[inline]
+    pub(crate) const fn symbol(index: u32) -> Key {
+        Key(index | KEY_SYMBOL)
+    }
+
+    #[inline]
+    pub fn is_symbol(self) -> bool {
+        self.0 & KEY_SYMBOL != 0
+    }
+
+    /// Index of the string record or symbol record.
+    #[inline]
+    pub(crate) fn index(self) -> u32 {
+        self.0 & !KEY_SYMBOL
+    }
+}
+
+/// A property key (6.1.7): an array index, or a string or symbol.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PropKey {
+    /// An array index: an integer from 0 to 2^32 - 2.
+    Index(u32),
+    Key(Key),
+}
+
+/// Bytes charged for one record of each table, for the heap accounting.
+const OBJECT_BYTES: usize = 16;
+const STRING_BYTES: usize = 40;
+const SHAPE_BYTES: usize = 72;
+
+pub(crate) struct Heap {
+    pub(crate) objects: Vec<ObjRec>,
+    obj_free: u32,
+    pub(crate) slots: SlotStore,
+    pub(crate) sparse: Vec<SparseElems>,
+    sparse_free: Vec<u32>,
+    pub(crate) strings: StringTable,
+    pub(crate) symbols: Vec<SymRec>,
+    sym_free: Vec<u32>,
+    pub(crate) shapes: ShapeTable,
+
+    /// Bytes allocated since the last collection.
+    pub(crate) since_gc: usize,
+    /// Collect when `since_gc` passes this.
+    pub(crate) threshold: usize,
+    /// A collection is wanted at the next safepoint.
+    pub(crate) gc_pending: bool,
+    /// Collect at every safepoint.
+    pub(crate) stress: bool,
+    /// Soft limit on the heap's size in bytes: checked at safepoints, after
+    /// a collection.
+    pub(crate) limit: usize,
+    /// Why the heap is poisoned, if it is.
+    poison: Cell<Option<&'static str>>,
+    /// Number of collections so far.
+    pub(crate) collections: u64,
+
+    pub(crate) marks: gc::Marks,
+}
+
+/// The object record every poisoned operation lands on.
+const DUMMY: usize = 0;
+
+impl Heap {
+    pub(crate) fn new(limit: usize) -> Heap {
+        let mut heap = Heap {
+            objects: Vec::new(),
+            obj_free: 0,
+            slots: SlotStore::new(),
+            sparse: Vec::new(),
+            sparse_free: Vec::new(),
+            strings: StringTable::new(),
+            symbols: Vec::new(),
+            sym_free: Vec::new(),
+            shapes: ShapeTable::new(),
+            since_gc: 0,
+            threshold: 1 << 20,
+            gc_pending: false,
+            stress: false,
+            limit,
+            poison: Cell::new(None),
+            collections: 0,
+            marks: gc::Marks::default(),
+        };
+        // Record 0: the dummy. Ordinary, null prototype, never collected.
+        let shape = heap.shapes.root(Value::NULL, 0);
+        heap.objects.push(ObjRec {
+            shape,
+            slots: 0,
+            elems: 0,
+            meta: Kind::Ordinary as u32,
+        });
+        // Symbol 0 is unused, so that a symbol key is never 0.
+        heap.symbols.push(SymRec {
+            description: Value::UNDEFINED,
+            generation: 0,
+            live: true,
+        });
+        for (which, name) in WELL_KNOWN_SYMBOLS {
+            let description = heap.strings.intern_str(name);
+            // These symbols are never swept, so their names must stay.
+            heap.strings.set_permanent(description);
+            let index = heap.symbols.len() as u32;
+            debug_assert_eq!(index, which as u32);
+            heap.symbols.push(SymRec {
+                description: Value::string(heap.strings.atom_ref(description)),
+                generation: 0,
+                live: true,
+            });
+        }
+        heap
+    }
+
+    // ----- failure -----
+
+    /// Marks the heap unusable: the script will be terminated.
+    #[cold]
+    pub(crate) fn set_poison(&self, why: &'static str) {
+        if self.poison.get().is_none() {
+            self.poison.set(Some(why));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn poison(&self) -> Option<&'static str> {
+        self.poison.get()
+    }
+
+    pub(crate) fn clear_poison(&self) {
+        self.poison.set(None);
+    }
+
+    /// Bytes the heap holds: live data and garbage not yet collected.
+    pub(crate) fn bytes(&self) -> usize {
+        self.objects.len() * OBJECT_BYTES
+            + self.slots.data.len() * 8
+            + self.strings.bytes()
+            + self.strings.len() * STRING_BYTES
+            + self.shapes.len() * SHAPE_BYTES
+            + self.sparse.len() * 48
+    }
+
+    /// Bytes of the heap's own free lists (reusable without growing).
+    pub(crate) fn free_bytes(&self) -> usize {
+        self.slots.free_slots * 8
+    }
+
+    #[inline]
+    pub(crate) fn charge(&mut self, bytes: usize) {
+        self.since_gc += bytes;
+        if self.since_gc > self.threshold || self.stress {
+            self.gc_pending = true;
+        }
+    }
+
+    /// Refuses growth far beyond the limit. Between safepoints the heap may
+    /// run past its limit by a quarter; beyond that the script is stopped.
+    fn may_grow(&self, bytes: usize) -> bool {
+        let hard = self.limit.saturating_add(self.limit / 4);
+        if self.bytes().saturating_add(bytes) > hard.saturating_add(self.free_bytes()) {
+            self.set_poison("heap limit exceeded");
+            return false;
+        }
+        true
+    }
+
+    // ----- object records -----
+
+    /// Index of the record `r` names, or of the dummy record if `r` is
+    /// stale.
+    #[inline]
+    pub(crate) fn idx(&self, r: ObjRef) -> usize {
+        match self.objects.get(r.index as usize) {
+            Some(rec) if rec.generation() == r.generation && rec.kind_bits() != 0 => {
+                r.index as usize
+            }
+            _ => self.stale(),
+        }
+    }
+
+    #[cold]
+    fn stale(&self) -> usize {
+        self.set_poison("internal error: stale object reference");
+        DUMMY
+    }
+
+    #[inline]
+    pub(crate) fn rec(&self, r: ObjRef) -> &ObjRec {
+        &self.objects[self.idx(r)]
+    }
+
+    #[inline]
+    pub(crate) fn rec_mut(&mut self, r: ObjRef) -> &mut ObjRec {
+        let i = self.idx(r);
+        &mut self.objects[i]
+    }
+
+    #[inline]
+    pub(crate) fn kind(&self, r: ObjRef) -> Kind {
+        self.rec(r).kind()
+    }
+
+    /// The reference to the live record at `index`.
+    #[inline]
+    pub(crate) fn obj_ref(&self, index: u32) -> ObjRef {
+        let generation = self
+            .objects
+            .get(index as usize)
+            .map_or(0, ObjRec::generation);
+        ObjRef::new(index, generation)
+    }
+
+    /// A new object of `kind` with `shape` and room for `nslots` slots, all
+    /// undefined.
+    pub(crate) fn alloc_object(&mut self, kind: Kind, shape: u32, nslots: usize) -> ObjRef {
+        let class = class_for(nslots);
+        let bytes = OBJECT_BYTES + class_capacity(class) * 8;
+        if !self.may_grow(bytes) {
+            return ObjRef::new(0, 0);
+        }
+        let Some(slots) = self.slots.alloc(class, Value::UNDEFINED) else {
+            self.set_poison("out of memory");
+            return ObjRef::new(0, 0);
+        };
+        self.charge(bytes);
+        let index = if self.obj_free != 0 {
+            let index = self.obj_free;
+            self.obj_free = self.objects[index as usize].shape;
+            index
+        } else {
+            if self.objects.len() >= u32::MAX as usize || self.objects.try_reserve(1).is_err() {
+                self.slots.free(slots, class);
+                self.set_poison("out of memory");
+                return ObjRef::new(0, 0);
+            }
+            self.objects.push(ObjRec {
+                shape: 0,
+                slots: 0,
+                elems: 0,
+                meta: 0,
+            });
+            (self.objects.len() - 1) as u32
+        };
+        let rec = &mut self.objects[index as usize];
+        let generation = rec.generation();
+        rec.shape = shape;
+        rec.slots = slots;
+        rec.elems = 0;
+        rec.meta = (u32::from(generation) << GEN_SHIFT) | kind as u32;
+        rec.set_class(class);
+        ObjRef::new(index, generation)
+    }
+
+    /// Frees the record at `index` and everything it owns. Collector only.
+    pub(crate) fn free_object(&mut self, index: usize) {
+        let rec = self.objects[index];
+        self.slots.free(rec.slots, rec.class());
+        if rec.has(F_SPARSE) {
+            if let Some(table) = self.sparse.get_mut(rec.elems as usize) {
+                *table = SparseElems::default();
+                self.sparse_free.push(rec.elems);
+            }
+        } else if rec.elems != 0 {
+            let (_, class) = self.dense_header(rec.elems);
+            self.slots.free(rec.elems, class);
+        }
+        let rec = &mut self.objects[index];
+        rec.meta = u32::from(rec.generation().wrapping_add(1)) << GEN_SHIFT;
+        rec.shape = self.obj_free;
+        rec.slots = 0;
+        rec.elems = 0;
+        self.obj_free = index as u32;
+    }
+
+    // ----- slots -----
+
+    #[inline]
+    pub(crate) fn slot(&self, r: ObjRef, index: usize) -> Value {
+        let rec = self.rec(r);
+        if index < class_capacity(rec.class()) {
+            self.slots.get(rec.slots, index)
+        } else {
+            Value::UNDEFINED
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_slot(&mut self, r: ObjRef, index: usize, value: Value) {
+        let i = self.idx(r);
+        self.set_slot_at(i, index, value);
+    }
+
+    /// Stores into slot `index` of the record at `i`, growing its block.
+    pub(crate) fn set_slot_at(&mut self, i: usize, index: usize, value: Value) {
+        let rec = self.objects[i];
+        if index >= class_capacity(rec.class()) && !self.grow_slots(i, index + 1) {
+            return;
+        }
+        let offset = self.objects[i].slots;
+        self.slots.set(offset, index, value);
+    }
+
+    /// Makes room for `n` slots in the record at `i`.
+    pub(crate) fn grow_slots(&mut self, i: usize, n: usize) -> bool {
+        if i == DUMMY {
+            return false;
+        }
+        let rec = self.objects[i];
+        let old_cap = class_capacity(rec.class());
+        if n <= old_cap {
+            return true;
+        }
+        let class = class_for(n);
+        let bytes = class_capacity(class) * 8;
+        if !self.may_grow(bytes) {
+            return false;
+        }
+        let Some(new) = self.slots.alloc(class, Value::UNDEFINED) else {
+            self.set_poison("out of memory");
+            return false;
+        };
+        self.charge(bytes);
+        self.slots
+            .data
+            .copy_within(rec.slots as usize..rec.slots as usize + old_cap, new as usize);
+        self.slots.free(rec.slots, rec.class());
+        let rec = &mut self.objects[i];
+        rec.slots = new;
+        rec.set_class(class);
+        true
+    }
+
+    // ----- dense elements -----
+    //
+    // A dense block is a header slot, then the elements. The header holds
+    // the element count and the block's size class.
+
+    #[inline]
+    fn dense_header(&self, offset: u32) -> (u32, u8) {
+        let bits = self.slots.get(offset, 0).bits();
+        (bits as u32, ((bits >> 32) & 31) as u8)
+    }
+
+    #[inline]
+    fn set_dense_header(&mut self, offset: u32, len: u32, class: u8) {
+        // The class rides in bits 32..37 of an internal raw value.
+        let header = Value::from_bits(Value::raw(len).bits() | (u64::from(class) << 32));
+        self.slots.set(offset, 0, header);
+    }
+
+    /// Number of dense elements (holes included) of the record at `i`.
+    #[inline]
+    pub(crate) fn dense_len(&self, i: usize) -> u32 {
+        let rec = &self.objects[i];
+        if rec.elems == 0 || rec.has(F_SPARSE) {
+            0
+        } else {
+            self.dense_header(rec.elems).0
+        }
+    }
+
+    /// The dense elements of the record at `i`.
+    #[inline]
+    pub(crate) fn dense(&self, i: usize) -> &[Value] {
+        let rec = &self.objects[i];
+        if rec.elems == 0 || rec.has(F_SPARSE) {
+            return &[];
+        }
+        let (len, _) = self.dense_header(rec.elems);
+        let start = rec.elems as usize + 1;
+        self.slots.data.get(start..start + len as usize).unwrap_or(&[])
+    }
+
+    #[inline]
+    pub(crate) fn dense_mut(&mut self, i: usize) -> &mut [Value] {
+        let rec = self.objects[i];
+        if rec.elems == 0 || rec.has(F_SPARSE) {
+            return &mut [];
+        }
+        let (len, _) = self.dense_header(rec.elems);
+        let start = rec.elems as usize + 1;
+        self.slots
+            .data
+            .get_mut(start..start + len as usize)
+            .unwrap_or(&mut [])
+    }
+
+    /// Element `index` of the dense block, or the hole.
+    #[inline]
+    pub(crate) fn dense_get(&self, i: usize, index: u32) -> Value {
+        let rec = &self.objects[i];
+        if rec.elems == 0 || rec.has(F_SPARSE) {
+            return Value::HOLE;
+        }
+        let (len, _) = self.dense_header(rec.elems);
+        if index < len {
+            self.slots.get(rec.elems, index as usize + 1)
+        } else {
+            Value::HOLE
+        }
+    }
+
+    /// May a dense block of `capacity` elements grow to hold `len`? Past a
+    /// quarter of a million elements only doubling is allowed, so that
+    /// `a[4000000000] = 1` does not allocate the holes.
+    #[inline]
+    pub(crate) fn dense_growth_ok(capacity: u32, len: u64) -> bool {
+        len <= 1 << 18 || len <= u64::from(capacity) * 2 + 16
+    }
+
+    /// Element capacity of the dense block of the record at `i`.
+    #[inline]
+    pub(crate) fn dense_capacity(&self, i: usize) -> u32 {
+        let rec = &self.objects[i];
+        if rec.elems == 0 || rec.has(F_SPARSE) {
+            0
+        } else {
+            (class_capacity(self.dense_header(rec.elems).1) - 1) as u32
+        }
+    }
+
+    /// Makes the dense block of the record at `i` hold at least `capacity`
+    /// elements. The record must not have sparse elements.
+    pub(crate) fn dense_reserve(&mut self, i: usize, capacity: u32) -> bool {
+        if i == DUMMY || self.objects[i].has(F_SPARSE) {
+            return false;
+        }
+        let old = self.objects[i].elems;
+        let (len, old_class) = if old == 0 {
+            (0, 0)
+        } else {
+            self.dense_header(old)
+        };
+        if old != 0 && capacity as usize + 1 <= class_capacity(old_class) {
+            return true;
+        }
+        let class = class_for(capacity as usize + 1);
+        let bytes = class_capacity(class) * 8;
+        if !self.may_grow(bytes) {
+            return false;
+        }
+        let Some(new) = self.slots.alloc(class, Value::HOLE) else {
+            self.set_poison("out of memory");
+            return false;
+        };
+        self.charge(bytes);
+        if old != 0 {
+            let from = old as usize + 1;
+            self.slots
+                .data
+                .copy_within(from..from + len as usize, new as usize + 1);
+            self.slots.free(old, old_class);
+        }
+        self.set_dense_header(new, len, class);
+        self.objects[i].elems = new;
+        true
+    }
+
+    /// Sets the dense element count of the record at `i`: new elements are
+    /// holes, dropped ones are forgotten.
+    pub(crate) fn dense_set_len(&mut self, i: usize, len: u32) -> bool {
+        let old_len = self.dense_len(i);
+        if len > old_len {
+            if len > self.dense_capacity(i) {
+                let doubled = self.dense_capacity(i).saturating_mul(2);
+                if !self.dense_reserve(i, len.max(doubled.min(len.saturating_add(1 << 16)))) {
+                    return false;
+                }
+            }
+        } else if self.objects[i].elems == 0 {
+            return true;
+        }
+        let offset = self.objects[i].elems;
+        let (_, class) = self.dense_header(offset);
+        if len < old_len {
+            let start = offset as usize + 1;
+            if let Some(dropped) = self.slots.data.get_mut(start + len as usize..start + old_len as usize)
+            {
+                dropped.fill(Value::HOLE);
+            }
+        }
+        self.set_dense_header(offset, len, class);
+        true
+    }
+
+    /// Stores `value` at `index` of the dense block of the record at `i`,
+    /// extending it with holes if needed. The caller has checked
+    /// [`Heap::dense_growth_ok`].
+    pub(crate) fn dense_set(&mut self, i: usize, index: u32, value: Value) -> bool {
+        if index >= self.dense_len(i) && !self.dense_set_len(i, index + 1) {
+            return false;
+        }
+        let offset = self.objects[i].elems;
+        self.slots.set(offset, index as usize + 1, value);
+        true
+    }
+
+    /// Appends to the dense block of the record at `i`.
+    #[inline]
+    pub(crate) fn dense_push(&mut self, i: usize, value: Value) -> bool {
+        let len = self.dense_len(i);
+        if len == u32::MAX {
+            return false;
+        }
+        self.dense_set(i, len, value)
+    }
+
+    // ----- sparse elements -----
+
+    /// The sparse table of the record at `i`, if its elements are sparse.
+    #[inline]
+    pub(crate) fn sparse_of(&self, i: usize) -> Option<&SparseElems> {
+        let rec = &self.objects[i];
+        if rec.has(F_SPARSE) {
+            self.sparse.get(rec.elems as usize)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sparse_of_mut(&mut self, i: usize) -> Option<&mut SparseElems> {
+        let rec = self.objects[i];
+        if rec.has(F_SPARSE) {
+            self.sparse.get_mut(rec.elems as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Turns the dense elements of the record at `i` into a sparse table
+    /// (every element writable, enumerable and configurable) and returns it.
+    pub(crate) fn make_sparse(&mut self, i: usize) -> &mut SparseElems {
+        if i != DUMMY && !self.objects[i].has(F_SPARSE) {
+            let mut table = SparseElems::default();
+            let len = self.dense_len(i);
+            table.length = len;
+            for (index, value) in self.dense(i).iter().enumerate() {
+                if !value.is_hole() {
+                    table.map.insert(
+                        index as u32,
+                        SparseProp {
+                            value: *value,
+                            attrs: shape::ATTR_DEFAULT,
+                        },
+                    );
+                }
+            }
+            self.charge(48 + table.map.len() * 32);
+            let old = self.objects[i].elems;
+            if old != 0 {
+                let (_, class) = self.dense_header(old);
+                self.slots.free(old, class);
+            }
+            let slot = match self.sparse_free.pop() {
+                Some(slot) => {
+                    self.sparse[slot as usize] = table;
+                    slot
+                }
+                None => {
+                    self.sparse.push(table);
+                    (self.sparse.len() - 1) as u32
+                }
+            };
+            let rec = &mut self.objects[i];
+            rec.elems = slot;
+            rec.set_flag(F_SPARSE);
+        }
+        if i == DUMMY || self.sparse_of(i).is_none() {
+            // The dummy record absorbs writes into a scratch table.
+            if self.sparse.is_empty() {
+                self.sparse.push(SparseElems::default());
+            }
+            let last = self.sparse.len() - 1;
+            return &mut self.sparse[last];
+        }
+        let slot = self.objects[i].elems as usize;
+        &mut self.sparse[slot]
+    }
+
+    /// Charges the accounting for one more sparse element.
+    pub(crate) fn charge_sparse_entry(&mut self) {
+        self.charge(32);
+    }
+
+    // ----- symbols -----
+
+    pub(crate) fn alloc_symbol(&mut self, description: Value) -> SymRef {
+        self.charge(24);
+        if let Some(index) = self.sym_free.pop() {
+            let rec = &mut self.symbols[index as usize];
+            rec.description = description;
+            rec.live = true;
+            return SymRef::new(index, rec.generation);
+        }
+        if self.symbols.len() >= (1 << 31) - 1 {
+            self.set_poison("out of memory");
+            return WellKnown::Iterator.symbol();
+        }
+        self.symbols.push(SymRec {
+            description,
+            generation: 0,
+            live: true,
+        });
+        SymRef::new((self.symbols.len() - 1) as u32, 0)
+    }
+
+    /// The description of a symbol: a string or undefined.
+    pub(crate) fn symbol_description(&self, sym: SymRef) -> Value {
+        match self.symbols.get(sym.index as usize) {
+            Some(rec) if rec.live && rec.generation == sym.generation => rec.description,
+            _ => {
+                self.set_poison("internal error: stale symbol reference");
+                Value::UNDEFINED
+            }
+        }
+    }
+
+    /// The symbol a key names. The key must be a symbol key.
+    pub(crate) fn key_symbol(&self, key: Key) -> SymRef {
+        let index = key.index();
+        let generation = self.symbols.get(index as usize).map_or(0, |s| s.generation);
+        SymRef::new(index, generation)
+    }
+
+    /// The string or symbol a key names, as a value.
+    pub(crate) fn key_value(&self, key: Key) -> Value {
+        if key.is_symbol() {
+            Value::symbol(self.key_symbol(key))
+        } else {
+            Value::string(self.strings.atom_ref(key.index()))
+        }
+    }
+
+    // ----- strings (conveniences over the table) -----
+
+    #[inline]
+    pub(crate) fn str_ref_ok(&self, s: StrRef) -> u32 {
+        self.strings.check(s, &self.poison)
+    }
+
+    /// A new string from text.
+    pub(crate) fn alloc_str(&mut self, text: &str) -> StrRef {
+        let (r, bytes) = self.strings.alloc_str(text);
+        self.charge(bytes);
+        r
+    }
+
+    /// A new string from UTF-16 code units.
+    pub(crate) fn alloc_utf16(&mut self, units: &[u16]) -> StrRef {
+        let (r, bytes) = self.strings.alloc_utf16(units);
+        self.charge(bytes);
+        r
+    }
+
+    /// A new string from Latin-1 bytes (one byte per code unit).
+    pub(crate) fn alloc_latin1(&mut self, bytes: Vec<u8>) -> StrRef {
+        let (r, charged) = self.strings.alloc_latin1(bytes);
+        self.charge(charged);
+        r
+    }
+
+    /// The concatenation of two strings. The caller has checked the length
+    /// limit.
+    pub(crate) fn concat(&mut self, a: StrRef, b: StrRef) -> StrRef {
+        let ia = self.str_ref_ok(a);
+        let ib = self.str_ref_ok(b);
+        let (r, bytes) = self.strings.concat(ia, ib);
+        self.charge(bytes);
+        r
+    }
+
+    /// The interned string equal to `s`, as a key.
+    pub(crate) fn intern(&mut self, s: StrRef) -> Key {
+        let index = self.str_ref_ok(s);
+        Key::atom(self.strings.intern(index))
+    }
+
+    /// The key for a name given as text.
+    pub(crate) fn intern_units(&mut self, units: &[u16]) -> Key {
+        let before = self.strings.len();
+        let atom = self.strings.intern_units(units);
+        if self.strings.len() != before {
+            self.charge(STRING_BYTES + units.len() * 2);
+        }
+        Key::atom(atom)
+    }
+
+    pub(crate) fn intern_str(&mut self, text: &str) -> Key {
+        let before = self.strings.len();
+        let atom = self.strings.intern_str(text);
+        if self.strings.len() != before {
+            self.charge(STRING_BYTES + text.len());
+        }
+        Key::atom(atom)
+    }
+
+    /// The property key a string denotes: an array index if it is the
+    /// canonical decimal form of one, otherwise the interned string.
+    pub(crate) fn string_key(&mut self, s: StrRef) -> PropKey {
+        let index = self.str_ref_ok(s);
+        match self.strings.array_index(index) {
+            Some(i) => PropKey::Index(i),
+            None => PropKey::Key(Key::atom(self.strings.intern(index))),
+        }
+    }
+
+    /// Length of a string in code units.
+    #[inline]
+    pub(crate) fn str_len(&self, s: StrRef) -> u32 {
+        self.strings.length(self.str_ref_ok(s))
+    }
+
+    /// The string as text, lone surrogates replaced by U+FFFD.
+    pub(crate) fn str_lossy(&mut self, s: StrRef) -> String {
+        let index = self.str_ref_ok(s);
+        self.strings.to_string_lossy(index)
+    }
+
+    /// The code units of a string, copied out.
+    pub(crate) fn str_units(&mut self, s: StrRef) -> Vec<u16> {
+        let index = self.str_ref_ok(s);
+        self.strings.units(index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_classes() {
+        assert_eq!(class_for(0), 0);
+        assert_eq!(class_for(1), 1);
+        assert_eq!(class_for(2), 2);
+        assert_eq!(class_for(3), 3);
+        assert_eq!(class_for(4), 3);
+        assert_eq!(class_for(5), 4);
+        for n in 0..5000 {
+            let class = class_for(n);
+            assert!(class_capacity(class) >= n);
+            if class > 1 {
+                assert!(class_capacity(class - 1) < n);
+            }
+        }
+    }
+
+    #[test]
+    fn slot_blocks_are_reused() {
+        let mut heap = Heap::new(1 << 30);
+        let shape = heap.shapes.root(Value::NULL, 0);
+        let a = heap.alloc_object(Kind::Ordinary, shape, 3);
+        heap.set_slot(a, 0, Value::int(1));
+        heap.set_slot(a, 2, Value::int(3));
+        assert_eq!(heap.slot(a, 0), Value::int(1));
+        assert_eq!(heap.slot(a, 1), Value::UNDEFINED);
+        assert_eq!(heap.slot(a, 2), Value::int(3));
+        // Growing keeps the contents.
+        heap.set_slot(a, 9, Value::int(10));
+        assert_eq!(heap.slot(a, 0), Value::int(1));
+        assert_eq!(heap.slot(a, 9), Value::int(10));
+        assert_eq!(heap.slot(a, 100), Value::UNDEFINED);
+        let before = heap.slots.data.len();
+        let ia = heap.idx(a);
+        heap.free_object(ia);
+        let b = heap.alloc_object(Kind::Ordinary, shape, 9);
+        assert_eq!(heap.slots.data.len(), before);
+        assert_eq!(b.index, a.index);
+        assert_ne!(b.generation, a.generation);
+        // A freed block comes back clean.
+        assert_eq!(heap.slot(b, 9), Value::UNDEFINED);
+        assert_eq!(heap.poison(), None);
+        // The old reference is stale and lands on the dummy.
+        assert_eq!(heap.idx(a), DUMMY);
+        assert!(heap.poison().is_some());
+    }
+
+    #[test]
+    fn dense_elements() {
+        let mut heap = Heap::new(1 << 30);
+        let shape = heap.shapes.root(Value::NULL, 0);
+        let a = heap.alloc_object(Kind::Array, shape, 0);
+        let i = heap.idx(a);
+        assert_eq!(heap.dense_len(i), 0);
+        assert!(heap.dense_get(i, 0).is_hole());
+        for n in 0..100 {
+            assert!(heap.dense_push(i, Value::int(n)));
+        }
+        assert_eq!(heap.dense_len(i), 100);
+        assert_eq!(heap.dense_get(i, 99), Value::int(99));
+        assert!(heap.dense_set(i, 150, Value::TRUE));
+        assert_eq!(heap.dense_len(i), 151);
+        assert!(heap.dense_get(i, 120).is_hole());
+        assert!(heap.dense_set_len(i, 10));
+        assert_eq!(heap.dense(i).len(), 10);
+        assert!(heap.dense_set_len(i, 20));
+        assert!(heap.dense_get(i, 15).is_hole());
+        let table = heap.make_sparse(i);
+        assert_eq!(table.length, 20);
+        assert_eq!(table.map.len(), 10);
+        assert_eq!(heap.dense_len(i), 0);
+        assert!(heap.sparse_of(i).is_some());
+        assert_eq!(heap.poison(), None);
+    }
+
+    #[test]
+    fn the_limit_poisons_instead_of_growing() {
+        let mut heap = Heap::new(64 * 1024);
+        let shape = heap.shapes.root(Value::NULL, 0);
+        let mut last = ObjRef::new(0, 0);
+        for _ in 0..100_000 {
+            last = heap.alloc_object(Kind::Ordinary, shape, 4);
+            if heap.poison().is_some() {
+                break;
+            }
+        }
+        assert_eq!(heap.poison(), Some("heap limit exceeded"));
+        assert_eq!(last.index, 0);
+        assert!(heap.bytes() < 128 * 1024);
+    }
+}

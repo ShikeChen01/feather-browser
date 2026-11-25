@@ -1,0 +1,596 @@
+//! Register bytecode: what the compiler produces and the machine runs.
+//!
+//! An instruction is a `u32`: the opcode in the low byte, then three 8-bit
+//! operands `A`, `B`, `C`, or `A` and a 16-bit `Bx`, or a 24-bit `Ax`.
+//! Register operands are relative to the frame's base. Instructions that
+//! need more (a name, a jump offset, a wide operand) are followed by one
+//! *extension word* that is not an instruction; the table below marks them
+//! with `+x`.
+//!
+//! Compiled code is immutable and refers to names through the script's own
+//! name table, so one compiled script can be linked into any number of
+//! agents (`vm::Agent::link`).
+
+use std::sync::Arc;
+
+macro_rules! opcodes {
+    ($( $(#[$doc:meta])* $name:ident = $text:literal, )*) => {
+        #[allow(dead_code, clippy::enum_variant_names)]
+        #[repr(u8)]
+        enum OpNumber { $($name,)* Count }
+
+        /// Opcode numbers.
+        #[allow(non_upper_case_globals, dead_code)]
+        pub(crate) mod op {
+            use super::OpNumber;
+            $( $(#[$doc])* pub const $name: u8 = OpNumber::$name as u8; )*
+            pub const COUNT: u8 = OpNumber::Count as u8;
+        }
+
+        /// Opcode names, for the disassembler.
+        pub(crate) const OP_NAMES: &[&str] = &[$($text,)*];
+    };
+}
+
+opcodes! {
+    Nop = "nop",
+    /// `R[A] = R[B]`
+    Move = "move",
+    LoadUndef = "load_undef",
+    LoadNull = "load_null",
+    LoadTrue = "load_true",
+    LoadFalse = "load_false",
+    /// `R[A] =` the uninitialised-binding marker.
+    LoadUninit = "load_uninit",
+    /// `R[A] =` the hole marker (an elision in an array literal).
+    LoadHole = "load_hole",
+    /// `R[A] = sBx`
+    LoadInt = "load_int",
+    /// `R[A] = numbers[Bx]`
+    LoadNum = "load_num",
+    /// `R[A] = names[x]` as a string. `+x`
+    LoadStr = "load_str",
+    LoadThis = "load_this",
+    /// `R[A] =` the global object of the function's realm.
+    LoadGlobalThis = "load_global_this",
+    /// `R[A] =` the running function.
+    LoadCallee = "load_callee",
+    LoadNewTarget = "load_new_target",
+    /// ReferenceError if `R[A]` is uninitialised; `x` names the binding. `+x`
+    CheckTdz = "check_tdz",
+    /// TypeError: assignment to the constant named `x`. `+x`
+    ThrowConst = "throw_const",
+    /// ReferenceError: invalid assignment target.
+    ThrowRef = "throw_ref",
+    /// `R[A] = env(B hops up).slot[C]`
+    GetEnv = "get_env",
+    /// `env(B hops up).slot[C] = R[A]`
+    SetEnv = "set_env",
+    /// As `GetEnv` with `x = hops << 20 | slot`. `+x`
+    GetEnvX = "get_env_x",
+    SetEnvX = "set_env_x",
+    /// New environment of scope `Bx`, child of the current one.
+    PushEnv = "push_env",
+    PopEnv = "pop_env",
+    /// Replaces the current environment by a copy (a fresh binding per
+    /// loop iteration).
+    CloneEnv = "clone_env",
+    /// `R[A] =` the current environment.
+    SaveEnv = "save_env",
+    /// The current environment `= R[A]`.
+    RestoreEnv = "restore_env",
+    /// New object environment for `with (R[A])`.
+    PushWith = "push_with",
+    /// `R[A] =` the global binding `x`; ReferenceError if there is none. `+x`
+    GetGlobal = "get_global",
+    /// As `GetGlobal`, but undefined if there is none (`typeof x`). `+x`
+    GetGlobalT = "get_global_t",
+    /// Assigns `R[A]` to the global binding `x`. `+x`
+    SetGlobal = "set_global",
+    /// Initialises the global lexical binding `x` with `R[A]`. `+x`
+    InitGlobal = "init_global",
+    /// `R[A] =` the binding `x` found through the environment chain. `+x`
+    GetName = "get_name",
+    GetNameT = "get_name_t",
+    /// Assigns `R[A]` to the binding `x` found through the chain. `+x`
+    SetName = "set_name",
+    /// `R[A] =` the environment that has the binding `x` now (a reference's
+    /// base), for an assignment whose right side runs first. `+x`
+    ResolveName = "resolve_name",
+    /// PutValue: assigns `R[A]` to `x` in the base `R[B]`. `+x`
+    PutName = "put_name",
+    /// `R[A] =` the binding `x`, `R[A + 1] =` the `this` a call of it gets
+    /// (the object of a `with`, or undefined). `+x`
+    GetNameCall = "get_name_call",
+    /// `R[A] = delete x` (sloppy code). `+x`
+    DeleteName = "delete_name",
+    /// GetValue: `R[A] =` the binding `x` of the base `R[B]`. `+x`
+    GetNameFrom = "get_name_from",
+    /// Declares `x` in the variable environment. B: 0 a `var`, 1 a function
+    /// with the value `R[A]`, 2 an Annex B function name, 3 the Annex B
+    /// assignment of `R[A]`. `+x`
+    DeclareVar = "declare_var",
+    /// TypeError if `R[A]` is undefined or null.
+    RequireCoercible = "require_coercible",
+    /// `R[A] = R[B].x` `+x` (a property site)
+    GetField = "get_field",
+    /// `R[A].x = R[B]` `+x`
+    SetField = "set_field",
+    /// `R[A] = R[B][R[C]]`
+    GetIndex = "get_index",
+    /// `R[A][R[B]] = R[C]`
+    SetIndex = "set_index",
+    /// `R[A] = delete R[B].x` `+x`
+    DeleteField = "delete_field",
+    /// `R[A] = delete R[B][R[C]]`
+    DeleteIndex = "delete_index",
+    /// Defines the own data property `x` of `R[A]` as `R[B]`. `+x`
+    DefineField = "define_field",
+    /// Defines the own data property `R[B]` of `R[A]` as `R[C]`.
+    DefineIndex = "define_index",
+    /// Defines a getter / setter `R[C]` under the key `R[B]` of `R[A]`.
+    DefineGetter = "define_getter",
+    DefineSetter = "define_setter",
+    /// Names the function `R[A]` after the key `R[B]`; C: 0 plain, 1 `get`,
+    /// 2 `set`.
+    SetFunctionName = "set_function_name",
+    /// `__proto__: R[B]` in the object literal `R[A]`.
+    SetProto = "set_proto",
+    /// Copies the own enumerable properties of `R[B]` into `R[A]`.
+    CopyDataProps = "copy_data_props",
+    /// `R[A] = ToPropertyKey(R[B])`
+    ToPropertyKey = "to_property_key",
+    /// `R[A] = ToNumeric(R[B])`
+    ToNumeric = "to_numeric",
+    /// `R[A] = ToString(R[B])`
+    ToString = "to_string",
+    NewObject = "new_object",
+    /// `R[A] =` a new array with room for `Bx` elements.
+    NewArray = "new_array",
+    /// Appends `R[B]` (possibly the hole) to the array `R[A]`.
+    ArrayPush = "array_push",
+    /// Appends everything `R[B]` iterates to the array `R[A]`.
+    ArraySpread = "array_spread",
+    /// `R[A] =` a closure of function `Bx` of the script.
+    NewClosure = "new_closure",
+    /// As `NewClosure` with the function in `x`. `+x`
+    NewClosureX = "new_closure_x",
+
+    // `R[A] = R[B] op R[C]`
+    Add = "add",
+    Sub = "sub",
+    Mul = "mul",
+    Div = "div",
+    Mod = "mod",
+    Exp = "exp",
+    BitAnd = "bit_and",
+    BitOr = "bit_or",
+    BitXor = "bit_xor",
+    Shl = "shl",
+    Shr = "shr",
+    UShr = "ushr",
+    Eq = "eq",
+    Ne = "ne",
+    StrictEq = "strict_eq",
+    StrictNe = "strict_ne",
+    Lt = "lt",
+    Le = "le",
+    Gt = "gt",
+    Ge = "ge",
+    In = "in",
+    InstanceOf = "instance_of",
+    /// `R[A] = R[B] + sC` and friends: the right operand is a small integer.
+    AddI = "add_i",
+    SubI = "sub_i",
+    // `R[A] = op R[B]`
+    Neg = "neg",
+    /// Unary plus: ToNumber.
+    Plus = "plus",
+    Not = "not",
+    BitNot = "bit_not",
+    Typeof = "typeof",
+    /// `R[A] = R[B] + 1` where `R[B]` is already numeric.
+    Inc = "inc",
+    Dec = "dec",
+
+    /// `pc += sAx`
+    Jump = "jump",
+    /// A backward jump: also the place where the budget is checked.
+    Loop = "loop",
+    /// Jump by `x` if `R[A]` is truthy. `+x`
+    JumpIfTrue = "jump_if_true",
+    JumpIfFalse = "jump_if_false",
+    JumpIfNullish = "jump_if_nullish",
+    JumpIfNotNullish = "jump_if_not_nullish",
+    JumpIfUndef = "jump_if_undef",
+    JumpIfNotUndef = "jump_if_not_undef",
+    /// Jump by `x` if `R[A]` is the integer `B`. `+x`
+    JumpIfInt = "jump_if_int",
+    /// Jump by `x` unless `R[B] < R[C]` (A unused); the fused loop test. `+x`
+    JumpIfNotLt = "jump_if_not_lt",
+    JumpIfNotLe = "jump_if_not_le",
+    JumpIfNotGt = "jump_if_not_gt",
+    JumpIfNotGe = "jump_if_not_ge",
+
+    /// Calls `R[A]` with this `R[A + 1]` and `B` arguments from `R[A + 2]`;
+    /// the result goes to `R[A]`.
+    Call = "call",
+    /// As `Call`, the arguments being the elements of the array `R[A + 2]`.
+    CallSpread = "call_spread",
+    /// `new R[A]` with `B` arguments from `R[A + 2]`; result in `R[A]`.
+    New = "new",
+    NewSpread = "new_spread",
+    /// As `Call`; if the callee is the realm's `eval` this is a direct
+    /// eval, whose code sees `this` in `R[C]` and `new.target` in `R[C + 1]`.
+    CallEval = "call_eval",
+    Return = "return",
+    ReturnUndef = "return_undef",
+    Throw = "throw",
+
+    /// `R[A] =` a key enumerator for `for (.. in R[B])`.
+    ForInPrep = "for_in_prep",
+    /// `R[A] =` the next key of the enumerator `R[B]`; jump by `x` when
+    /// there is none. `+x`
+    ForInNext = "for_in_next",
+    /// `R[A] =` an iterator record for the iterable `R[B]`.
+    GetIterator = "get_iterator",
+    /// `R[A] =` the next value of the iterator record `R[B]`; jump by `x`
+    /// when it is done. `+x`
+    IterNext = "iter_next",
+    /// Closes the iterator record `R[A]` (calls `return`). B = 1: an
+    /// exception is on its way, errors of `return` are ignored.
+    IterClose = "iter_close",
+
+    /// `R[A] =` the arguments object.
+    CreateArguments = "create_arguments",
+    /// `R[A] =` an array of the arguments from index `B` on.
+    CreateRest = "create_rest",
+    Debugger = "debugger",
+    /// Stops the script: the feature named `x` is not implemented yet. `+x`
+    Unsupported = "unsupported",
+}
+
+/// Does the opcode take an extension word?
+pub(crate) fn has_ext(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        op::LoadStr
+            | op::CheckTdz
+            | op::ThrowConst
+            | op::GetEnvX
+            | op::SetEnvX
+            | op::GetGlobal
+            | op::GetGlobalT
+            | op::SetGlobal
+            | op::InitGlobal
+            | op::GetName
+            | op::GetNameT
+            | op::SetName
+            | op::ResolveName
+            | op::PutName
+            | op::GetNameCall
+            | op::DeleteName
+            | op::GetField
+            | op::SetField
+            | op::DeleteField
+            | op::DefineField
+            | op::NewClosureX
+            | op::JumpIfTrue
+            | op::JumpIfFalse
+            | op::JumpIfNullish
+            | op::JumpIfNotNullish
+            | op::JumpIfUndef
+            | op::JumpIfNotUndef
+            | op::JumpIfInt
+            | op::JumpIfNotLt
+            | op::JumpIfNotLe
+            | op::JumpIfNotGt
+            | op::JumpIfNotGe
+            | op::GetNameFrom
+            | op::DeclareVar
+            | op::ForInNext
+            | op::IterNext
+            | op::Unsupported
+    )
+}
+
+#[inline]
+pub(crate) const fn abc(opcode: u8, a: u8, b: u8, c: u8) -> u32 {
+    opcode as u32 | (a as u32) << 8 | (b as u32) << 16 | (c as u32) << 24
+}
+
+#[inline]
+pub(crate) const fn abx(opcode: u8, a: u8, bx: u16) -> u32 {
+    opcode as u32 | (a as u32) << 8 | (bx as u32) << 16
+}
+
+#[inline]
+pub(crate) const fn asbx(opcode: u8, a: u8, sbx: i16) -> u32 {
+    abx(opcode, a, sbx as u16)
+}
+
+/// An instruction with a signed 24-bit operand.
+#[inline]
+pub(crate) const fn sax(opcode: u8, offset: i32) -> u32 {
+    opcode as u32 | ((offset as u32) << 8)
+}
+
+pub(crate) const SAX_MAX: i32 = (1 << 23) - 1;
+pub(crate) const SAX_MIN: i32 = -(1 << 23);
+
+#[inline(always)]
+pub(crate) const fn ins_op(ins: u32) -> u8 {
+    ins as u8
+}
+
+#[inline(always)]
+pub(crate) const fn ins_a(ins: u32) -> usize {
+    ((ins >> 8) & 0xFF) as usize
+}
+
+#[inline(always)]
+pub(crate) const fn ins_b(ins: u32) -> usize {
+    ((ins >> 16) & 0xFF) as usize
+}
+
+#[inline(always)]
+pub(crate) const fn ins_c(ins: u32) -> usize {
+    (ins >> 24) as usize
+}
+
+#[inline(always)]
+pub(crate) const fn ins_bx(ins: u32) -> usize {
+    (ins >> 16) as usize
+}
+
+#[inline(always)]
+pub(crate) const fn ins_sbx(ins: u32) -> i32 {
+    (ins >> 16) as u16 as i16 as i32
+}
+
+#[inline(always)]
+pub(crate) const fn ins_sax(ins: u32) -> i32 {
+    (ins as i32) >> 8
+}
+
+/// Flags of a compiled function.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub(crate) struct CodeFlags(pub u32);
+
+impl CodeFlags {
+    pub const STRICT: u32 = 1;
+    pub const ARROW: u32 = 1 << 1;
+    /// May be called with `new`: an ordinary function, not an arrow,
+    /// method, accessor, generator or async function.
+    pub const CONSTRUCTOR: u32 = 1 << 2;
+    /// The actual arguments are kept as a list for `arguments` or a rest
+    /// parameter.
+    pub const KEEP_ARGUMENTS: u32 = 1 << 3;
+    /// The `arguments` object is mapped (sloppy, simple parameters).
+    pub const MAPPED_ARGUMENTS: u32 = 1 << 4;
+    /// Top-level code of a script.
+    pub const SCRIPT: u32 = 1 << 5;
+    /// Top-level code of an eval.
+    pub const EVAL: u32 = 1 << 6;
+    pub const METHOD: u32 = 1 << 7;
+    pub const GENERATOR: u32 = 1 << 8;
+    pub const ASYNC: u32 = 1 << 9;
+    /// Getter or setter (no `prototype`, like a method).
+    pub const ACCESSOR: u32 = 1 << 10;
+    /// Code in which `new.target` is meaningful (a function, or eval code
+    /// inside one).
+    pub const IN_FUNCTION: u32 = 1 << 11;
+    /// A function expression that has a binding for its own name.
+    pub const NAMED_EXPRESSION: u32 = 1 << 12;
+
+    #[inline]
+    pub fn has(self, flag: u32) -> bool {
+        self.0 & flag != 0
+    }
+}
+
+/// A `try` range: an exception thrown at a `pc` in `start..end` continues
+/// at `target` with the value in register `reg`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Handler {
+    pub start: u32,
+    pub end: u32,
+    pub target: u32,
+    pub reg: u8,
+}
+
+/// Attribute bits of a binding in a scope description.
+pub(crate) const BIND_MUTABLE: u8 = 1;
+/// `var`-like: a `var` of the same name in eval code is no clash.
+pub(crate) const BIND_VAR: u8 = 2;
+/// Starts uninitialised (`let`, `const`).
+pub(crate) const BIND_LEXICAL: u8 = 4;
+/// Assignment throws even in sloppy code (`const`).
+pub(crate) const BIND_STRICT: u8 = 8;
+
+/// The layout of one environment record: its bindings in slot order.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScopeDesc {
+    /// Name (index into the script's names) and `BIND_*` bits per slot.
+    pub bindings: Vec<(u32, u8)>,
+    /// A variable environment: `var`s of sloppy eval code land here.
+    pub is_var_scope: bool,
+    /// The parameter scope of a function whose body has a scope of its
+    /// own. For eval code in a parameter initialiser it stands in for the
+    /// separate variable environment of 10.2.11 step 20: its `var`s land
+    /// here, but must not have the name of a parameter.
+    pub is_param_scope: bool,
+}
+
+/// Declarations instantiated by name before a script or eval code runs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TopDeclarations {
+    /// Names (indices into the script's names).
+    pub vars: Vec<u32>,
+    /// Name and function index, in source order, one entry per name (the
+    /// last declaration).
+    pub functions: Vec<(u32, u32)>,
+    /// Name and constness.
+    pub lexical: Vec<(u32, bool)>,
+    /// Annex B.3.3 function names.
+    pub annex_functions: Vec<u32>,
+}
+
+/// One compiled function (or the top-level code of a script or eval).
+#[derive(Debug, Default)]
+pub(crate) struct FunctionCode {
+    pub code: Vec<u32>,
+    pub numbers: Vec<f64>,
+    pub handlers: Vec<Handler>,
+    pub scopes: Vec<ScopeDesc>,
+    /// Property sites: the name each `GetField`-like instruction uses.
+    /// Indexed by the instruction's extension word, so that a cache can sit
+    /// beside the code, per agent.
+    pub sites: Vec<u32>,
+    /// Registers the frame needs.
+    pub nregs: u32,
+    /// Formal parameters (they arrive in the first registers).
+    pub nparams: u32,
+    /// The `length` property: parameters before the first default or rest.
+    pub length: u32,
+    /// Index into the script's names, or `u32::MAX`.
+    pub name: u32,
+    pub flags: CodeFlags,
+    /// Source range, for `Function.prototype.toString`.
+    pub span: (u32, u32),
+    /// Parameter index -> environment slot, for a mapped arguments object
+    /// (`u32::MAX`: not mapped).
+    pub mapped: Vec<u32>,
+    /// `(pc, source offset)` pairs in increasing pc order.
+    pub positions: Vec<(u32, u32)>,
+    pub decls: Option<Box<TopDeclarations>>,
+}
+
+/// A compiled script: every function in it, their names, and the source.
+#[derive(Debug)]
+pub struct ScriptCode {
+    pub(crate) source: Box<str>,
+    /// Function 0 is the top-level code.
+    pub(crate) functions: Vec<FunctionCode>,
+    /// Name texts (WTF-8, lone surrogates as three-byte sequences),
+    /// concatenated; `name_ends[i]` is where name `i` ends.
+    pub(crate) name_bytes: Vec<u8>,
+    pub(crate) name_ends: Vec<u32>,
+}
+
+impl ScriptCode {
+    pub(crate) fn name_count(&self) -> usize {
+        self.name_ends.len()
+    }
+
+    /// The WTF-8 bytes of name `index`.
+    pub(crate) fn name(&self, index: u32) -> &[u8] {
+        let i = index as usize;
+        let Some(&end) = self.name_ends.get(i) else {
+            return &[];
+        };
+        let start = if i == 0 { 0 } else { self.name_ends[i - 1] };
+        self.name_bytes
+            .get(start as usize..end as usize)
+            .unwrap_or(&[])
+    }
+
+    /// Bytes of bytecode and tables, for memory accounting.
+    pub fn heap_bytes(&self) -> usize {
+        let mut total = self.source.len() + self.name_bytes.len() + self.name_ends.len() * 4;
+        for f in &self.functions {
+            total += f.code.len() * 4
+                + f.numbers.len() * 8
+                + f.handlers.len() * std::mem::size_of::<Handler>()
+                + f.sites.len() * 4
+                + f.positions.len() * 8
+                + f.mapped.len() * 4
+                + std::mem::size_of::<FunctionCode>();
+        }
+        total
+    }
+
+    /// Number of instruction words in the whole script.
+    pub fn instruction_words(&self) -> usize {
+        self.functions.iter().map(|f| f.code.len()).sum()
+    }
+
+    /// A listing of the bytecode, for tests and debugging.
+    pub fn disassemble(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for (index, f) in self.functions.iter().enumerate() {
+            let name = String::from_utf8_lossy(self.name(f.name)).into_owned();
+            let _ = writeln!(
+                out,
+                "function {index} {name:?}: {} registers, {} parameters, flags {:#x}",
+                f.nregs, f.nparams, f.flags.0
+            );
+            let mut pc = 0;
+            while pc < f.code.len() {
+                let ins = f.code[pc];
+                let opcode = ins_op(ins);
+                let name = OP_NAMES.get(opcode as usize).copied().unwrap_or("?");
+                let _ = write!(
+                    out,
+                    "  {pc:5}  {name:<20} {:3} {:3} {:3}",
+                    ins_a(ins),
+                    ins_b(ins),
+                    ins_c(ins)
+                );
+                if has_ext(opcode) {
+                    pc += 1;
+                    let ext = f.code.get(pc).copied().unwrap_or(0);
+                    let _ = write!(out, "   x={}", ext as i32);
+                }
+                if opcode == op::Jump || opcode == op::Loop {
+                    let _ = write!(out, "   -> {}", pc as i64 + 1 + i64::from(ins_sax(ins)));
+                }
+                out.push('\n');
+                pc += 1;
+            }
+            for h in &f.handlers {
+                let _ = writeln!(
+                    out,
+                    "  handler {}..{} -> {} (r{})",
+                    h.start, h.end, h.target, h.reg
+                );
+            }
+        }
+        out
+    }
+}
+
+/// A compiled script, ready to run in any agent. Cheap to clone.
+#[derive(Clone, Debug)]
+pub struct Script(pub(crate) Arc<ScriptCode>);
+
+impl Script {
+    /// The compiled code, for inspection.
+    pub fn code(&self) -> &ScriptCode {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoding_round_trips() {
+        let i = abc(op::Add, 1, 2, 255);
+        assert_eq!(ins_op(i), op::Add);
+        assert_eq!((ins_a(i), ins_b(i), ins_c(i)), (1, 2, 255));
+        let i = asbx(op::LoadInt, 7, -32768);
+        assert_eq!((ins_a(i), ins_sbx(i)), (7, -32768));
+        let i = abx(op::NewClosure, 3, 65535);
+        assert_eq!((ins_a(i), ins_bx(i)), (3, 65535));
+        for offset in [0, 1, -1, SAX_MAX, SAX_MIN, 12345, -54321] {
+            let i = sax(op::Jump, offset);
+            assert_eq!(ins_op(i), op::Jump);
+            assert_eq!(ins_sax(i), offset);
+        }
+        assert_eq!(OP_NAMES.len(), op::COUNT as usize);
+        assert_eq!(OP_NAMES[op::Unsupported as usize], "unsupported");
+    }
+}

@@ -1,0 +1,10 @@
+# Build output, wherever cargo was run from.
+target/
+
+# Other projects' code, fetched for tests, not ours to keep here.
+/third_party
+node_modules/
+
+# The conformance suites are fetched by engine/conformance/fetch.mjs at the
+# commits pinned in engine/conformance/suites.json.
+/engine/conformance/*/

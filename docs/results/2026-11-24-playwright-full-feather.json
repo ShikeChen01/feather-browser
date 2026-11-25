@@ -1,0 +1,921 @@
+{
+  "total": {
+    "passed": 2544,
+    "failed": 46,
+    "skipped": 56
+  },
+  "rows": {
+    "page/elementhandle-bounding-box.spec.ts": {
+      "passed": 9,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/elementhandle-click.spec.ts": {
+      "passed": 9,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/elementhandle-content-frame.spec.ts": {
+      "passed": 5,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/elementhandle-convenience.spec.ts": {
+      "passed": 15,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/elementhandle-eval-on-selector.spec.ts": {
+      "passed": 6,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/elementhandle-misc.spec.ts": {
+      "passed": 10,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/elementhandle-owner-frame.spec.ts": {
+      "passed": 6,
+      "failed": 1,
+      "skipped": 0
+    },
+    "page/elementhandle-press.spec.ts": {
+      "passed": 5,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/elementhandle-query-selector.spec.ts": {
+      "passed": 6,
+      "failed": 1,
+      "skipped": 0
+    },
+    "page/elementhandle-screenshot.spec.ts": {
+      "passed": 19,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/elementhandle-scroll-into-view.spec.ts": {
+      "passed": 10,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/elementhandle-select-text.spec.ts": {
+      "passed": 5,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/elementhandle-type.spec.ts": {
+      "passed": 5,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/elementhandle-wait-for-element-state.spec.ts": {
+      "passed": 12,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/eval-on-selector-all.spec.ts": {
+      "passed": 9,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/eval-on-selector.spec.ts": {
+      "passed": 26,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/expect-boolean.spec.ts": {
+      "passed": 86,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/expect-builtins.spec.ts": {
+      "passed": 278,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/expect-matcher-result.spec.ts": {
+      "passed": 5,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/expect-misc.spec.ts": {
+      "passed": 63,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/expect-timeout.spec.ts": {
+      "passed": 15,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/expect-to-have-accessible.spec.ts": {
+      "passed": 15,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/expect-to-have-text.spec.ts": {
+      "passed": 28,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/expect-to-have-value.spec.ts": {
+      "passed": 11,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/expect-with-snapshot.spec.ts": {
+      "passed": 14,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/firefox-network-response.spec.ts": {
+      "passed": 0,
+      "failed": 0,
+      "skipped": 5
+    },
+    "page/frame-evaluate.spec.ts": {
+      "passed": 13,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/frame-frame-element.spec.ts": {
+      "passed": 6,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/frame-goto.spec.ts": {
+      "passed": 4,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/frame-hierarchy.spec.ts": {
+      "passed": 13,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/interception.spec.ts": {
+      "passed": 13,
+      "failed": 0,
+      "skipped": 1
+    },
+    "page/jshandle-as-element.spec.ts": {
+      "passed": 4,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/jshandle-evaluate.spec.ts": {
+      "passed": 2,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/jshandle-json-value.spec.ts": {
+      "passed": 3,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/jshandle-properties.spec.ts": {
+      "passed": 8,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/jshandle-to-string.spec.ts": {
+      "passed": 6,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/locator-any-frame.spec.ts": {
+      "passed": 51,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/locator-click.spec.ts": {
+      "passed": 5,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/locator-convenience.spec.ts": {
+      "passed": 22,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/locator-element-handle.spec.ts": {
+      "passed": 5,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/locator-evaluate.spec.ts": {
+      "passed": 5,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/locator-frame.spec.ts": {
+      "passed": 25,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/locator-highlight.spec.ts": {
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/locator-is-visible.spec.ts": {
+      "passed": 11,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/locator-list.spec.ts": {
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/locator-misc-1.spec.ts": {
+      "passed": 11,
+      "failed": 0,
+      "skipped": 2
+    },
+    "page/locator-misc-2.spec.ts": {
+      "passed": 17,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/locator-query.spec.ts": {
+      "passed": 26,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/locator-wait-for-function.spec.ts": {
+      "passed": 11,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/matchers.misc.spec.ts": {
+      "passed": 2,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/network-post-data.spec.ts": {
+      "passed": 6,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-add-init-script-callback.spec.ts": {
+      "passed": 12,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-add-init-script.spec.ts": {
+      "passed": 11,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-add-locator-handler.spec.ts": {
+      "passed": 13,
+      "failed": 0,
+      "skipped": 1
+    },
+    "page/page-add-script-tag.spec.ts": {
+      "passed": 12,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-add-style-tag.spec.ts": {
+      "passed": 8,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-aria-snapshot-ai.spec.ts": {
+      "passed": 46,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-aria-snapshot-json.spec.ts": {
+      "passed": 11,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-aria-snapshot.spec.ts": {
+      "passed": 46,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-autowaiting-basic.spec.ts": {
+      "passed": 12,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-autowaiting-no-hang.spec.ts": {
+      "passed": 10,
+      "failed": 1,
+      "skipped": 0
+    },
+    "page/page-basic.spec.ts": {
+      "passed": 17,
+      "failed": 3,
+      "skipped": 0
+    },
+    "page/page-cache-storage.spec.ts": {
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-check.spec.ts": {
+      "passed": 17,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-click-during-navigation.spec.ts": {
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-click-react.spec.ts": {
+      "passed": 3,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-click-scroll.spec.ts": {
+      "passed": 11,
+      "failed": 0,
+      "skipped": 1
+    },
+    "page/page-click-timeout-1.spec.ts": {
+      "passed": 3,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-click-timeout-2.spec.ts": {
+      "passed": 2,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-click-timeout-3.spec.ts": {
+      "passed": 4,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-click-timeout-4.spec.ts": {
+      "passed": 3,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-click.spec.ts": {
+      "passed": 88,
+      "failed": 2,
+      "skipped": 2
+    },
+    "page/page-dialog.spec.ts": {
+      "passed": 13,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-dispatchevent.spec.ts": {
+      "passed": 17,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-drag.spec.ts": {
+      "passed": 0,
+      "failed": 0,
+      "skipped": 22
+    },
+    "page/page-drop.spec.ts": {
+      "passed": 7,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-emulate-media.spec.ts": {
+      "passed": 12,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-evaluate-callback.spec.ts": {
+      "passed": 23,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-evaluate-handle.spec.ts": {
+      "passed": 11,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-evaluate-no-stall.spec.ts": {
+      "passed": 3,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-evaluate.spec.ts": {
+      "passed": 100,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-event-console.spec.ts": {
+      "passed": 19,
+      "failed": 1,
+      "skipped": 0
+    },
+    "page/page-event-load.spec.ts": {
+      "passed": 2,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-event-network.spec.ts": {
+      "passed": 8,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-event-pageerror.spec.ts": {
+      "passed": 14,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-event-popup.spec.ts": {
+      "passed": 0,
+      "failed": 14,
+      "skipped": 0
+    },
+    "page/page-event-request.spec.ts": {
+      "passed": 16,
+      "failed": 1,
+      "skipped": 0
+    },
+    "page/page-expose-function.spec.ts": {
+      "passed": 21,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-filechooser.spec.ts": {
+      "passed": 26,
+      "failed": 2,
+      "skipped": 0
+    },
+    "page/page-fill.spec.ts": {
+      "passed": 41,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-focus.spec.ts": {
+      "passed": 10,
+      "failed": 0,
+      "skipped": 3
+    },
+    "page/page-goto.spec.ts": {
+      "passed": 67,
+      "failed": 0,
+      "skipped": 1
+    },
+    "page/page-history.spec.ts": {
+      "passed": 15,
+      "failed": 1,
+      "skipped": 0
+    },
+    "page/page-keyboard.spec.ts": {
+      "passed": 45,
+      "failed": 3,
+      "skipped": 5
+    },
+    "page/page-leaks.spec.ts": {
+      "passed": 4,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-listeners.spec.ts": {
+      "passed": 3,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-localstorage.spec.ts": {
+      "passed": 8,
+      "failed": 1,
+      "skipped": 0
+    },
+    "page/page-mouse.spec.ts": {
+      "passed": 10,
+      "failed": 0,
+      "skipped": 6
+    },
+    "page/page-navigation.spec.ts": {
+      "passed": 3,
+      "failed": 1,
+      "skipped": 0
+    },
+    "page/page-network-idle.spec.ts": {
+      "passed": 13,
+      "failed": 1,
+      "skipped": 0
+    },
+    "page/page-network-request.spec.ts": {
+      "passed": 28,
+      "failed": 1,
+      "skipped": 0
+    },
+    "page/page-network-response.spec.ts": {
+      "passed": 29,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-network-sizes.spec.ts": {
+      "passed": 13,
+      "failed": 0,
+      "skipped": 2
+    },
+    "page/page-request-continue.spec.ts": {
+      "passed": 39,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-request-fallback.spec.ts": {
+      "passed": 14,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-request-fulfill.spec.ts": {
+      "passed": 24,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-request-gc.spec.ts": {
+      "passed": 1,
+      "failed": 0,
+      "skipped": 1
+    },
+    "page/page-request-intercept.spec.ts": {
+      "passed": 14,
+      "failed": 0,
+      "skipped": 1
+    },
+    "page/page-route.spec.ts": {
+      "passed": 59,
+      "failed": 0,
+      "skipped": 1
+    },
+    "page/page-screenshot.spec.ts": {
+      "passed": 70,
+      "failed": 0,
+      "skipped": 1
+    },
+    "page/page-select-option.spec.ts": {
+      "passed": 34,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-set-content.spec.ts": {
+      "passed": 18,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-set-extra-http-headers.spec.ts": {
+      "passed": 5,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-set-input-files.spec.ts": {
+      "passed": 19,
+      "failed": 3,
+      "skipped": 0
+    },
+    "page/page-strict.spec.ts": {
+      "passed": 10,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-transition.spec.ts": {
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-wait-for-function.spec.ts": {
+      "passed": 26,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-wait-for-load-state.spec.ts": {
+      "passed": 10,
+      "failed": 8,
+      "skipped": 0
+    },
+    "page/page-wait-for-navigation.spec.ts": {
+      "passed": 15,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-wait-for-request.spec.ts": {
+      "passed": 8,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-wait-for-response.spec.ts": {
+      "passed": 8,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-wait-for-selector-1.spec.ts": {
+      "passed": 17,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-wait-for-selector-2.spec.ts": {
+      "passed": 33,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/page-wait-for-url.spec.ts": {
+      "passed": 11,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/queryselector.spec.ts": {
+      "passed": 17,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/retarget.spec.ts": {
+      "passed": 15,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/selectors-css.spec.ts": {
+      "passed": 27,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/selectors-frame.spec.ts": {
+      "passed": 35,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/selectors-get-by.spec.ts": {
+      "passed": 27,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/selectors-misc.spec.ts": {
+      "passed": 21,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/selectors-register.spec.ts": {
+      "passed": 6,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/selectors-role.spec.ts": {
+      "passed": 16,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/selectors-text.spec.ts": {
+      "passed": 22,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/to-match-aria-snapshot.spec.ts": {
+      "passed": 36,
+      "failed": 0,
+      "skipped": 0
+    },
+    "page/wheel.spec.ts": {
+      "passed": 6,
+      "failed": 1,
+      "skipped": 0
+    },
+    "page/workers.spec.ts": {
+      "passed": 25,
+      "failed": 0,
+      "skipped": 1
+    }
+  },
+  "failures": [
+    {
+      "file": "page/elementhandle-owner-frame.spec.ts",
+      "title": "EH-061 should work for adopted elements",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/elementhandle-query-selector.spec.ts",
+      "title": "EH-069 should work for adopted elements",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-autowaiting-no-hang.spec.ts",
+      "title": "AW-019 opening a popup",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-basic.spec.ts",
+      "title": "PA-003 should provide access to the opener page",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-basic.spec.ts",
+      "title": "PA-011 page.close should work with window.close",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-basic.spec.ts",
+      "title": "PA-018 has navigator.webdriver set to true",
+      "error": "Error: expect(received).toBe(expected) // Object.is equality"
+    },
+    {
+      "file": "page/page-click.spec.ts",
+      "title": "CL-002 should click button inside frameset",
+      "error": "Error: expect(received).toBe(expected) // Object.is equality"
+    },
+    {
+      "file": "page/page-click.spec.ts",
+      "title": "CL-003 should issue clicks in parallel in page and popup",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-event-console.spec.ts",
+      "title": "CM-010 should not throw when there are console messages in detached iframes",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-event-popup.spec.ts",
+      "title": "PO-001 should work @smoke",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-event-popup.spec.ts",
+      "title": "PO-002 should work with window features",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-event-popup.spec.ts",
+      "title": "PO-003 should emit for immediately closed popups",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-event-popup.spec.ts",
+      "title": "PO-004 should emit for immediately closed popups 2",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-event-popup.spec.ts",
+      "title": "PO-005 should be able to capture alert",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-event-popup.spec.ts",
+      "title": "PO-006 should work with empty url",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-event-popup.spec.ts",
+      "title": "PO-007 should work with noopener and no url",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-event-popup.spec.ts",
+      "title": "PO-008 should work with noopener and about:blank",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-event-popup.spec.ts",
+      "title": "PO-009 should work with noopener and url",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-event-popup.spec.ts",
+      "title": "PO-010 should work with clicking target=_blank",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-event-popup.spec.ts",
+      "title": "PO-011 should work with fake-clicking target=_blank and rel=noopener",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-event-popup.spec.ts",
+      "title": "PO-012 should work with clicking target=_blank and rel=noopener",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-event-popup.spec.ts",
+      "title": "PO-013 should report popup opened from iframes",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-event-popup.spec.ts",
+      "title": "PO-030 should finish loading after opening a popup while a cross-site iframe is loading",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-event-request.spec.ts",
+      "title": "NE-096 should report requests and responses handled by service worker with routing",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-filechooser.spec.ts",
+      "title": "FC-027 should open file chooser with user activation",
+      "error": "Tearing down \"page\" exceeded the test timeout of 30000ms."
+    },
+    {
+      "file": "page/page-filechooser.spec.ts",
+      "title": "FC-001 should upload multiple large files",
+      "error": "Error: fileChooser.setFiles: Cannot transfer files larger than 50Mb to a browser not co-located with the server"
+    },
+    {
+      "file": "page/page-history.spec.ts",
+      "title": "NA-086 should reload proper page",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-keyboard.spec.ts",
+      "title": "KB-014 should press plus",
+      "error": "Error: expect(received).toBe(expected) // Object.is equality"
+    },
+    {
+      "file": "page/page-keyboard.spec.ts",
+      "title": "KB-018 should shift raw codes",
+      "error": "Error: expect(received).toBe(expected) // Object.is equality"
+    },
+    {
+      "file": "page/page-keyboard.spec.ts",
+      "title": "KB-052 should have correct Keydown/Keyup order when pressing Escape key",
+      "error": "Error: expect(received).toBe(expected) // Object.is equality"
+    },
+    {
+      "file": "page/page-localstorage.spec.ts",
+      "title": "ST-027 localStorage.removeItem removes a single item",
+      "error": "Error: expect(received).toEqual(expected) // deep equality"
+    },
+    {
+      "file": "page/page-navigation.spec.ts",
+      "title": "NA-069 should work with _blank target in form",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-network-idle.spec.ts",
+      "title": "NE-079 should wait for networkidle from the popup",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-network-request.spec.ts",
+      "title": "NE-027 should not allow to access frame on popup main request",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-set-input-files.spec.ts",
+      "title": "IF-008 should upload a file after popup",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-set-input-files.spec.ts",
+      "title": "IF-009 should upload large file",
+      "error": "Error: locator.setInputFiles: Cannot transfer files larger than 50Mb to a browser not co-located with the server"
+    },
+    {
+      "file": "page/page-set-input-files.spec.ts",
+      "title": "IF-011 should upload large file with relative path",
+      "error": "Error: locator.setInputFiles: Cannot transfer files larger than 50Mb to a browser not co-located with the server"
+    },
+    {
+      "file": "page/page-wait-for-load-state.spec.ts",
+      "title": "WA-082 should work with pages that have loaded before being connected to",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-wait-for-load-state.spec.ts",
+      "title": "WA-083 should wait for load state of empty url popup",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-wait-for-load-state.spec.ts",
+      "title": "WA-084 should wait for load state of about:blank popup ",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-wait-for-load-state.spec.ts",
+      "title": "WA-085 should wait for load state of about:blank popup with noopener ",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-wait-for-load-state.spec.ts",
+      "title": "WA-086 should wait for load state of popup with network url ",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-wait-for-load-state.spec.ts",
+      "title": "WA-087 should wait for load state of popup with network url and noopener ",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-wait-for-load-state.spec.ts",
+      "title": "WA-088 should work with clicking target=_blank",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/page-wait-for-load-state.spec.ts",
+      "title": "WA-090 should resolve after popup load",
+      "error": "Test timeout of 30000ms exceeded."
+    },
+    {
+      "file": "page/wheel.spec.ts",
+      "title": "MO-018 should dispatch wheel events after popup was opened @smoke",
+      "error": "Test timeout of 30000ms exceeded."
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+[package]
+name = "feather-encoding"
+description = "Finds the character encoding of a page and decodes its bytes (WHATWG Encoding Standard, HTML encoding sniffing)."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dev-dependencies]
+serde_json = "1"

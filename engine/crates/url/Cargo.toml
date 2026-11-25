@@ -1,0 +1,12 @@
+[package]
+name = "feather-url"
+description = "Feather engine: URL parser, host parser and IDNA (WHATWG URL Standard, UTS #46)"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "feather_url"
+
+[dev-dependencies]
+serde_json = "1"

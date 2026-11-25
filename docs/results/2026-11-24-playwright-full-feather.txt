@@ -1,0 +1,233 @@
+spec file                                     passed  failed  skipped
+elementhandle-bounding-box.spec.ts                 9       0        0
+elementhandle-click.spec.ts                        9       0        0
+elementhandle-content-frame.spec.ts                5       0        0
+elementhandle-convenience.spec.ts                 15       0        0
+elementhandle-eval-on-selector.spec.ts             6       0        0
+elementhandle-misc.spec.ts                        10       0        0
+elementhandle-owner-frame.spec.ts                  6       1        0
+elementhandle-press.spec.ts                        5       0        0
+elementhandle-query-selector.spec.ts               6       1        0
+elementhandle-screenshot.spec.ts                  19       0        0
+elementhandle-scroll-into-view.spec.ts            10       0        0
+elementhandle-select-text.spec.ts                  5       0        0
+elementhandle-type.spec.ts                         5       0        0
+elementhandle-wait-for-element-state.spec.ts      12       0        0
+eval-on-selector-all.spec.ts                       9       0        0
+eval-on-selector.spec.ts                          26       0        0
+expect-boolean.spec.ts                            86       0        0
+expect-builtins.spec.ts                          278       0        0
+expect-matcher-result.spec.ts                      5       0        0
+expect-misc.spec.ts                               63       0        0
+expect-timeout.spec.ts                            15       0        0
+expect-to-have-accessible.spec.ts                 15       0        0
+expect-to-have-text.spec.ts                       28       0        0
+expect-to-have-value.spec.ts                      11       0        0
+expect-with-snapshot.spec.ts                      14       0        0
+firefox-network-response.spec.ts                   0       0        5
+frame-evaluate.spec.ts                            13       0        0
+frame-frame-element.spec.ts                        6       0        0
+frame-goto.spec.ts                                 4       0        0
+frame-hierarchy.spec.ts                           13       0        0
+interception.spec.ts                              13       0        1
+jshandle-as-element.spec.ts                        4       0        0
+jshandle-evaluate.spec.ts                          2       0        0
+jshandle-json-value.spec.ts                        3       0        0
+jshandle-properties.spec.ts                        8       0        0
+jshandle-to-string.spec.ts                         6       0        0
+locator-any-frame.spec.ts                         51       0        0
+locator-click.spec.ts                              5       0        0
+locator-convenience.spec.ts                       22       0        0
+locator-element-handle.spec.ts                     5       0        0
+locator-evaluate.spec.ts                           5       0        0
+locator-frame.spec.ts                             25       0        0
+locator-highlight.spec.ts                          1       0        0
+locator-is-visible.spec.ts                        11       0        0
+locator-list.spec.ts                               1       0        0
+locator-misc-1.spec.ts                            11       0        2
+locator-misc-2.spec.ts                            17       0        0
+locator-query.spec.ts                             26       0        0
+locator-wait-for-function.spec.ts                 11       0        0
+matchers.misc.spec.ts                              2       0        0
+network-post-data.spec.ts                          6       0        0
+page-add-init-script-callback.spec.ts             12       0        0
+page-add-init-script.spec.ts                      11       0        0
+page-add-locator-handler.spec.ts                  13       0        1
+page-add-script-tag.spec.ts                       12       0        0
+page-add-style-tag.spec.ts                         8       0        0
+page-aria-snapshot-ai.spec.ts                     46       0        0
+page-aria-snapshot-json.spec.ts                   11       0        0
+page-aria-snapshot.spec.ts                        46       0        0
+page-autowaiting-basic.spec.ts                    12       0        0
+page-autowaiting-no-hang.spec.ts                  10       1        0
+page-basic.spec.ts                                17       3        0
+page-cache-storage.spec.ts                         1       0        0
+page-check.spec.ts                                17       0        0
+page-click-during-navigation.spec.ts               1       0        0
+page-click-react.spec.ts                           3       0        0
+page-click-scroll.spec.ts                         11       0        1
+page-click-timeout-1.spec.ts                       3       0        0
+page-click-timeout-2.spec.ts                       2       0        0
+page-click-timeout-3.spec.ts                       4       0        0
+page-click-timeout-4.spec.ts                       3       0        0
+page-click.spec.ts                                88       2        2
+page-dialog.spec.ts                               13       0        0
+page-dispatchevent.spec.ts                        17       0        0
+page-drag.spec.ts                                  0       0       22
+page-drop.spec.ts                                  7       0        0
+page-emulate-media.spec.ts                        12       0        0
+page-evaluate-callback.spec.ts                    23       0        0
+page-evaluate-handle.spec.ts                      11       0        0
+page-evaluate-no-stall.spec.ts                     3       0        0
+page-evaluate.spec.ts                            100       0        0
+page-event-console.spec.ts                        19       1        0
+page-event-load.spec.ts                            2       0        0
+page-event-network.spec.ts                         8       0        0
+page-event-pageerror.spec.ts                      14       0        0
+page-event-popup.spec.ts                           0      14        0
+page-event-request.spec.ts                        16       1        0
+page-expose-function.spec.ts                      21       0        0
+page-filechooser.spec.ts                          26       2        0
+page-fill.spec.ts                                 41       0        0
+page-focus.spec.ts                                10       0        3
+page-goto.spec.ts                                 67       0        1
+page-history.spec.ts                              15       1        0
+page-keyboard.spec.ts                             45       3        5
+page-leaks.spec.ts                                 4       0        0
+page-listeners.spec.ts                             3       0        0
+page-localstorage.spec.ts                          8       1        0
+page-mouse.spec.ts                                10       0        6
+page-navigation.spec.ts                            3       1        0
+page-network-idle.spec.ts                         13       1        0
+page-network-request.spec.ts                      28       1        0
+page-network-response.spec.ts                     29       0        0
+page-network-sizes.spec.ts                        13       0        2
+page-request-continue.spec.ts                     39       0        0
+page-request-fallback.spec.ts                     14       0        0
+page-request-fulfill.spec.ts                      24       0        0
+page-request-gc.spec.ts                            1       0        1
+page-request-intercept.spec.ts                    14       0        1
+page-route.spec.ts                                59       0        1
+page-screenshot.spec.ts                           70       0        1
+page-select-option.spec.ts                        34       0        0
+page-set-content.spec.ts                          18       0        0
+page-set-extra-http-headers.spec.ts                5       0        0
+page-set-input-files.spec.ts                      19       3        0
+page-strict.spec.ts                               10       0        0
+page-transition.spec.ts                            1       0        0
+page-wait-for-function.spec.ts                    26       0        0
+page-wait-for-load-state.spec.ts                  10       8        0
+page-wait-for-navigation.spec.ts                  15       0        0
+page-wait-for-request.spec.ts                      8       0        0
+page-wait-for-response.spec.ts                     8       0        0
+page-wait-for-selector-1.spec.ts                  17       0        0
+page-wait-for-selector-2.spec.ts                  33       0        0
+page-wait-for-url.spec.ts                         11       0        0
+queryselector.spec.ts                             17       0        0
+retarget.spec.ts                                  15       0        0
+selectors-css.spec.ts                             27       0        0
+selectors-frame.spec.ts                           35       0        0
+selectors-get-by.spec.ts                          27       0        0
+selectors-misc.spec.ts                            21       0        0
+selectors-register.spec.ts                         6       0        0
+selectors-role.spec.ts                            16       0        0
+selectors-text.spec.ts                            22       0        0
+to-match-aria-snapshot.spec.ts                    36       0        0
+wheel.spec.ts                                      6       1        0
+workers.spec.ts                                   25       0        1
+TOTAL                                           2544      46       56
+pass rate of tests that ran: 98.2%
+
+failures:
+- elementhandle-owner-frame.spec.ts: EH-061 should work for adopted elements
+    Test timeout of 30000ms exceeded.
+- elementhandle-query-selector.spec.ts: EH-069 should work for adopted elements
+    Test timeout of 30000ms exceeded.
+- page-autowaiting-no-hang.spec.ts: AW-019 opening a popup
+    Test timeout of 30000ms exceeded.
+- page-basic.spec.ts: PA-003 should provide access to the opener page
+    Test timeout of 30000ms exceeded.
+- page-basic.spec.ts: PA-011 page.close should work with window.close
+    Test timeout of 30000ms exceeded.
+- page-basic.spec.ts: PA-018 has navigator.webdriver set to true
+    Error: expect(received).toBe(expected) // Object.is equality
+- page-click.spec.ts: CL-002 should click button inside frameset
+    Error: expect(received).toBe(expected) // Object.is equality
+- page-click.spec.ts: CL-003 should issue clicks in parallel in page and popup
+    Test timeout of 30000ms exceeded.
+- page-event-console.spec.ts: CM-010 should not throw when there are console messages in detached iframes
+    Test timeout of 30000ms exceeded.
+- page-event-popup.spec.ts: PO-001 should work @smoke
+    Test timeout of 30000ms exceeded.
+- page-event-popup.spec.ts: PO-002 should work with window features
+    Test timeout of 30000ms exceeded.
+- page-event-popup.spec.ts: PO-003 should emit for immediately closed popups
+    Test timeout of 30000ms exceeded.
+- page-event-popup.spec.ts: PO-004 should emit for immediately closed popups 2
+    Test timeout of 30000ms exceeded.
+- page-event-popup.spec.ts: PO-005 should be able to capture alert
+    Test timeout of 30000ms exceeded.
+- page-event-popup.spec.ts: PO-006 should work with empty url
+    Test timeout of 30000ms exceeded.
+- page-event-popup.spec.ts: PO-007 should work with noopener and no url
+    Test timeout of 30000ms exceeded.
+- page-event-popup.spec.ts: PO-008 should work with noopener and about:blank
+    Test timeout of 30000ms exceeded.
+- page-event-popup.spec.ts: PO-009 should work with noopener and url
+    Test timeout of 30000ms exceeded.
+- page-event-popup.spec.ts: PO-010 should work with clicking target=_blank
+    Test timeout of 30000ms exceeded.
+- page-event-popup.spec.ts: PO-011 should work with fake-clicking target=_blank and rel=noopener
+    Test timeout of 30000ms exceeded.
+- page-event-popup.spec.ts: PO-012 should work with clicking target=_blank and rel=noopener
+    Test timeout of 30000ms exceeded.
+- page-event-popup.spec.ts: PO-013 should report popup opened from iframes
+    Test timeout of 30000ms exceeded.
+- page-event-popup.spec.ts: PO-030 should finish loading after opening a popup while a cross-site iframe is loading
+    Test timeout of 30000ms exceeded.
+- page-event-request.spec.ts: NE-096 should report requests and responses handled by service worker with routing
+    Test timeout of 30000ms exceeded.
+- page-filechooser.spec.ts: FC-027 should open file chooser with user activation
+    Tearing down "page" exceeded the test timeout of 30000ms.
+- page-filechooser.spec.ts: FC-001 should upload multiple large files
+    Error: fileChooser.setFiles: Cannot transfer files larger than 50Mb to a browser not co-located with the server
+- page-history.spec.ts: NA-086 should reload proper page
+    Test timeout of 30000ms exceeded.
+- page-keyboard.spec.ts: KB-014 should press plus
+    Error: expect(received).toBe(expected) // Object.is equality
+- page-keyboard.spec.ts: KB-018 should shift raw codes
+    Error: expect(received).toBe(expected) // Object.is equality
+- page-keyboard.spec.ts: KB-052 should have correct Keydown/Keyup order when pressing Escape key
+    Error: expect(received).toBe(expected) // Object.is equality
+- page-localstorage.spec.ts: ST-027 localStorage.removeItem removes a single item
+    Error: expect(received).toEqual(expected) // deep equality
+- page-navigation.spec.ts: NA-069 should work with _blank target in form
+    Test timeout of 30000ms exceeded.
+- page-network-idle.spec.ts: NE-079 should wait for networkidle from the popup
+    Test timeout of 30000ms exceeded.
+- page-network-request.spec.ts: NE-027 should not allow to access frame on popup main request
+    Test timeout of 30000ms exceeded.
+- page-set-input-files.spec.ts: IF-008 should upload a file after popup
+    Test timeout of 30000ms exceeded.
+- page-set-input-files.spec.ts: IF-009 should upload large file
+    Error: locator.setInputFiles: Cannot transfer files larger than 50Mb to a browser not co-located with the server
+- page-set-input-files.spec.ts: IF-011 should upload large file with relative path
+    Error: locator.setInputFiles: Cannot transfer files larger than 50Mb to a browser not co-located with the server
+- page-wait-for-load-state.spec.ts: WA-082 should work with pages that have loaded before being connected to
+    Test timeout of 30000ms exceeded.
+- page-wait-for-load-state.spec.ts: WA-083 should wait for load state of empty url popup
+    Test timeout of 30000ms exceeded.
+- page-wait-for-load-state.spec.ts: WA-084 should wait for load state of about:blank popup 
+    Test timeout of 30000ms exceeded.
+- page-wait-for-load-state.spec.ts: WA-085 should wait for load state of about:blank popup with noopener 
+    Test timeout of 30000ms exceeded.
+- page-wait-for-load-state.spec.ts: WA-086 should wait for load state of popup with network url 
+    Test timeout of 30000ms exceeded.
+- page-wait-for-load-state.spec.ts: WA-087 should wait for load state of popup with network url and noopener 
+    Test timeout of 30000ms exceeded.
+- page-wait-for-load-state.spec.ts: WA-088 should work with clicking target=_blank
+    Test timeout of 30000ms exceeded.
+- page-wait-for-load-state.spec.ts: WA-090 should resolve after popup load
+    Test timeout of 30000ms exceeded.
+- wheel.spec.ts: MO-018 should dispatch wheel events after popup was opened @smoke
+    Test timeout of 30000ms exceeded.

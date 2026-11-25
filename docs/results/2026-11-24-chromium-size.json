@@ -1,0 +1,1536 @@
+{
+  "measured": "2026-11-25T00:46:16.731Z",
+  "apiCalls": 761,
+  "bytesPerLine": 39.07247877930477,
+  "sampledFiles": 167,
+  "total": {
+    "code": 32058959,
+    "test": 23353646
+  },
+  "rows": [
+    {
+      "name": "chrome/browser",
+      "files": 41359,
+      "codeLines": 4948883,
+      "testLines": 5023673
+    },
+    {
+      "name": "third_party/blink",
+      "files": 32441,
+      "codeLines": 2863177,
+      "testLines": 3532145
+    },
+    {
+      "name": "components",
+      "files": 24423,
+      "codeLines": 2763359,
+      "testLines": 2449644
+    },
+    {
+      "name": "v8 (separate repository)",
+      "files": 18231,
+      "codeLines": 2158133,
+      "testLines": 1848957
+    },
+    {
+      "name": "third_party/rust",
+      "files": 9105,
+      "codeLines": 3159189,
+      "testLines": 203794
+    },
+    {
+      "name": "content",
+      "files": 6815,
+      "codeLines": 1028309,
+      "testLines": 1178321
+    },
+    {
+      "name": "ios",
+      "files": 13643,
+      "codeLines": 1166904,
+      "testLines": 848252
+    },
+    {
+      "name": "skia (separate repository)",
+      "files": 6611,
+      "codeLines": 1617006,
+      "testLines": 365320
+    },
+    {
+      "name": "ui",
+      "files": 7773,
+      "codeLines": 1124718,
+      "testLines": 676239
+    },
+    {
+      "name": "ash",
+      "files": 7100,
+      "codeLines": 908812,
+      "testLines": 635757
+    },
+    {
+      "name": "chrome/android",
+      "files": 3577,
+      "codeLines": 538142,
+      "testLines": 780427
+    },
+    {
+      "name": "chrome/test",
+      "files": 6422,
+      "codeLines": 0,
+      "testLines": 1097604
+    },
+    {
+      "name": "net",
+      "files": 2898,
+      "codeLines": 429107,
+      "testLines": 657535
+    },
+    {
+      "name": "media",
+      "files": 3411,
+      "codeLines": 499068,
+      "testLines": 471452
+    },
+    {
+      "name": "chromeos",
+      "files": 5165,
+      "codeLines": 487324,
+      "testLines": 392723
+    },
+    {
+      "name": "third_party/protobuf",
+      "files": 1856,
+      "codeLines": 591107,
+      "testLines": 255169
+    },
+    {
+      "name": "third_party/grpc",
+      "files": 2925,
+      "codeLines": 751641,
+      "testLines": 9519
+    },
+    {
+      "name": "base",
+      "files": 3765,
+      "codeLines": 406367,
+      "testLines": 333114
+    },
+    {
+      "name": "services",
+      "files": 3266,
+      "codeLines": 366319,
+      "testLines": 329478
+    },
+    {
+      "name": "third_party/google-closure-library",
+      "files": 1631,
+      "codeLines": 454498,
+      "testLines": 200656
+    },
+    {
+      "name": "tools",
+      "files": 3219,
+      "codeLines": 374543,
+      "testLines": 166344
+    },
+    {
+      "name": "extensions",
+      "files": 2218,
+      "codeLines": 310393,
+      "testLines": 118083
+    },
+    {
+      "name": "gpu",
+      "files": 1144,
+      "codeLines": 315097,
+      "testLines": 92294
+    },
+    {
+      "name": "cc",
+      "files": 1160,
+      "codeLines": 193333,
+      "testLines": 205959
+    },
+    {
+      "name": "third_party/webxr_test_pages",
+      "files": 53,
+      "codeLines": 328482,
+      "testLines": 441
+    },
+    {
+      "name": "device",
+      "files": 1416,
+      "codeLines": 188965,
+      "testLines": 102589
+    },
+    {
+      "name": "remoting",
+      "files": 1824,
+      "codeLines": 186805,
+      "testLines": 92351
+    },
+    {
+      "name": "third_party/win_build_output",
+      "files": 243,
+      "codeLines": 275617,
+      "testLines": 2013
+    },
+    {
+      "name": "third_party/abseil-cpp",
+      "files": 890,
+      "codeLines": 161094,
+      "testLines": 113882
+    },
+    {
+      "name": "third_party/mediapipe",
+      "files": 1489,
+      "codeLines": 252558,
+      "testLines": 20422
+    },
+    {
+      "name": "android_webview",
+      "files": 1265,
+      "codeLines": 137168,
+      "testLines": 129813
+    },
+    {
+      "name": "third_party/sentencepiece",
+      "files": 90,
+      "codeLines": 212552,
+      "testLines": 7327
+    },
+    {
+      "name": "third_party/google_input_tools",
+      "files": 416,
+      "codeLines": 199135,
+      "testLines": 209
+    },
+    {
+      "name": "third_party/crashpad",
+      "files": 1037,
+      "codeLines": 122905,
+      "testLines": 59686
+    },
+    {
+      "name": "mojo",
+      "files": 982,
+      "codeLines": 98379,
+      "testLines": 69313
+    },
+    {
+      "name": "third_party/wpt_tools",
+      "files": 362,
+      "codeLines": 159395,
+      "testLines": 2691
+    },
+    {
+      "name": "build",
+      "files": 785,
+      "codeLines": 97664,
+      "testLines": 39868
+    },
+    {
+      "name": "chromecast",
+      "files": 1100,
+      "codeLines": 89004,
+      "testLines": 46095
+    },
+    {
+      "name": "chrome/updater",
+      "files": 526,
+      "codeLines": 66699,
+      "testLines": 52588
+    },
+    {
+      "name": "third_party/tflite_support",
+      "files": 733,
+      "codeLines": 73452,
+      "testLines": 27983
+    },
+    {
+      "name": "testing",
+      "files": 333,
+      "codeLines": 0,
+      "testLines": 93114
+    },
+    {
+      "name": "third_party/hunspell",
+      "files": 32,
+      "codeLines": 18416,
+      "testLines": 72416
+    },
+    {
+      "name": "third_party/opus",
+      "files": 270,
+      "codeLines": 84329,
+      "testLines": 5323
+    },
+    {
+      "name": "third_party/libvpx",
+      "files": 129,
+      "codeLines": 88043,
+      "testLines": 814
+    },
+    {
+      "name": "third_party/libxml",
+      "files": 130,
+      "codeLines": 88636,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/simdutf",
+      "files": 2,
+      "codeLines": 82305,
+      "testLines": 0
+    },
+    {
+      "name": "sandbox",
+      "files": 494,
+      "codeLines": 47749,
+      "testLines": 32456
+    },
+    {
+      "name": "storage",
+      "files": 323,
+      "codeLines": 42993,
+      "testLines": 37182
+    },
+    {
+      "name": "chrome/renderer",
+      "files": 337,
+      "codeLines": 40671,
+      "testLines": 37328
+    },
+    {
+      "name": "chrome/services",
+      "files": 430,
+      "codeLines": 38089,
+      "testLines": 37329
+    },
+    {
+      "name": "pdf",
+      "files": 270,
+      "codeLines": 37397,
+      "testLines": 37883
+    },
+    {
+      "name": "third_party/chromium-bidi",
+      "files": 296,
+      "codeLines": 33071,
+      "testLines": 42144
+    },
+    {
+      "name": "chrome/installer",
+      "files": 361,
+      "codeLines": 42659,
+      "testLines": 29364
+    },
+    {
+      "name": "google_apis",
+      "files": 304,
+      "codeLines": 34603,
+      "testLines": 30353
+    },
+    {
+      "name": "chrome/common",
+      "files": 405,
+      "codeLines": 39371,
+      "testLines": 22277
+    },
+    {
+      "name": "third_party/iamf_tools",
+      "files": 249,
+      "codeLines": 58667,
+      "testLines": 410
+    },
+    {
+      "name": "third_party/brotli",
+      "files": 112,
+      "codeLines": 56266,
+      "testLines": 47
+    },
+    {
+      "name": "third_party/zlib",
+      "files": 105,
+      "codeLines": 44505,
+      "testLines": 6522
+    },
+    {
+      "name": "third_party/libaom",
+      "files": 51,
+      "codeLines": 49050,
+      "testLines": 302
+    },
+    {
+      "name": "agents",
+      "files": 154,
+      "codeLines": 22740,
+      "testLines": 25109
+    },
+    {
+      "name": "fuchsia_web",
+      "files": 246,
+      "codeLines": 19416,
+      "testLines": 19201
+    },
+    {
+      "name": "chrome/credential_provider",
+      "files": 145,
+      "codeLines": 21401,
+      "testLines": 16928
+    },
+    {
+      "name": "third_party/material_web_components",
+      "files": 663,
+      "codeLines": 37685,
+      "testLines": 521
+    },
+    {
+      "name": "third_party/libpng",
+      "files": 36,
+      "codeLines": 37390,
+      "testLines": 174
+    },
+    {
+      "name": "third_party/libunwindstack",
+      "files": 201,
+      "codeLines": 36932,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/ipcz",
+      "files": 159,
+      "codeLines": 24476,
+      "testLines": 12338
+    },
+    {
+      "name": "third_party/polymer",
+      "files": 152,
+      "codeLines": 35514,
+      "testLines": 93
+    },
+    {
+      "name": "third_party/libxslt",
+      "files": 66,
+      "codeLines": 35340,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/lzma_sdk",
+      "files": 114,
+      "codeLines": 30691,
+      "testLines": 477
+    },
+    {
+      "name": "printing",
+      "files": 178,
+      "codeLines": 20907,
+      "testLines": 9026
+    },
+    {
+      "name": "crypto",
+      "files": 145,
+      "codeLines": 15618,
+      "testLines": 13167
+    },
+    {
+      "name": "url",
+      "files": 110,
+      "codeLines": 15252,
+      "testLines": 11148
+    },
+    {
+      "name": "third_party/axe-core",
+      "files": 3,
+      "codeLines": 25562,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/unrar",
+      "files": 154,
+      "codeLines": 24424,
+      "testLines": 58
+    },
+    {
+      "name": "third_party/windows_app_sdk_headers",
+      "files": 8,
+      "codeLines": 24423,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/libzip",
+      "files": 176,
+      "codeLines": 23478,
+      "testLines": 515
+    },
+    {
+      "name": "third_party/d3",
+      "files": 3,
+      "codeLines": 22187,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/logilab",
+      "files": 74,
+      "codeLines": 21024,
+      "testLines": 192
+    },
+    {
+      "name": "headless",
+      "files": 235,
+      "codeLines": 9018,
+      "testLines": 11831
+    },
+    {
+      "name": "sql",
+      "files": 64,
+      "codeLines": 10262,
+      "testLines": 9815
+    },
+    {
+      "name": "third_party/fontconfig",
+      "files": 15,
+      "codeLines": 20059,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/libusb",
+      "files": 40,
+      "codeLines": 19810,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/closure_compiler",
+      "files": 59,
+      "codeLines": 19466,
+      "testLines": 0
+    },
+    {
+      "name": "(top-level files)",
+      "files": 3,
+      "codeLines": 9612,
+      "testLines": 9574
+    },
+    {
+      "name": "chrome/utility",
+      "files": 86,
+      "codeLines": 13072,
+      "testLines": 5974
+    },
+    {
+      "name": "third_party/aria-practices",
+      "files": 76,
+      "codeLines": 17616,
+      "testLines": 0
+    },
+    {
+      "name": "skia",
+      "files": 125,
+      "codeLines": 11397,
+      "testLines": 5962
+    },
+    {
+      "name": "third_party/jni_zero",
+      "files": 105,
+      "codeLines": 11155,
+      "testLines": 4922
+    },
+    {
+      "name": "third_party/chromevox",
+      "files": 1,
+      "codeLines": 14923,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/pylint",
+      "files": 40,
+      "codeLines": 14837,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/androidx",
+      "files": 29,
+      "codeLines": 14693,
+      "testLines": 139
+    },
+    {
+      "name": "third_party/shell-encryption",
+      "files": 60,
+      "codeLines": 6346,
+      "testLines": 7379
+    },
+    {
+      "name": "dbus",
+      "files": 52,
+      "codeLines": 8174,
+      "testLines": 5470
+    },
+    {
+      "name": "third_party/mako",
+      "files": 66,
+      "codeLines": 6446,
+      "testLines": 7099
+    },
+    {
+      "name": "chrome/enterprise_companion",
+      "files": 94,
+      "codeLines": 7215,
+      "testLines": 5763
+    },
+    {
+      "name": "third_party/jinja2",
+      "files": 25,
+      "codeLines": 12360,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/lottie",
+      "files": 3,
+      "codeLines": 11619,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/libdmg-hfsplus",
+      "files": 48,
+      "codeLines": 11546,
+      "testLines": 9
+    },
+    {
+      "name": "third_party/cloud_authenticator",
+      "files": 15,
+      "codeLines": 11105,
+      "testLines": 346
+    },
+    {
+      "name": "third_party/inspector_protocol",
+      "files": 47,
+      "codeLines": 6540,
+      "testLines": 4463
+    },
+    {
+      "name": "third_party/weston",
+      "files": 7,
+      "codeLines": 10344,
+      "testLines": 0
+    },
+    {
+      "name": "gin",
+      "files": 93,
+      "codeLines": 7147,
+      "testLines": 2246
+    },
+    {
+      "name": "third_party/selenium-atoms",
+      "files": 2,
+      "codeLines": 9126,
+      "testLines": 0
+    },
+    {
+      "name": "ipc",
+      "files": 60,
+      "codeLines": 5979,
+      "testLines": 2271
+    },
+    {
+      "name": "third_party/liblouis",
+      "files": 7,
+      "codeLines": 7756,
+      "testLines": 19
+    },
+    {
+      "name": "chrome/app",
+      "files": 48,
+      "codeLines": 6318,
+      "testLines": 797
+    },
+    {
+      "name": "third_party/puffin",
+      "files": 48,
+      "codeLines": 4986,
+      "testLines": 1995
+    },
+    {
+      "name": "infra",
+      "files": 39,
+      "codeLines": 4073,
+      "testLines": 2517
+    },
+    {
+      "name": "rlz",
+      "files": 61,
+      "codeLines": 4447,
+      "testLines": 2141
+    },
+    {
+      "name": "third_party/pefile_py3",
+      "files": 4,
+      "codeLines": 6446,
+      "testLines": 0
+    },
+    {
+      "name": "chrome/chrome_elf",
+      "files": 56,
+      "codeLines": 4257,
+      "testLines": 2187
+    },
+    {
+      "name": "third_party/federated_compute",
+      "files": 50,
+      "codeLines": 4730,
+      "testLines": 1400
+    },
+    {
+      "name": "third_party/markdown",
+      "files": 29,
+      "codeLines": 6027,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/iaccessible2",
+      "files": 1,
+      "codeLines": 5926,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/android_sdk",
+      "files": 38,
+      "codeLines": 5894,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/pffft",
+      "files": 11,
+      "codeLines": 5087,
+      "testLines": 791
+    },
+    {
+      "name": "third_party/android_build_tools",
+      "files": 25,
+      "codeLines": 5657,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/pyyaml",
+      "files": 17,
+      "codeLines": 5567,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/tflite",
+      "files": 289,
+      "codeLines": 5408,
+      "testLines": 123
+    },
+    {
+      "name": "third_party/ocmock",
+      "files": 79,
+      "codeLines": 5463,
+      "testLines": 0
+    },
+    {
+      "name": "chrome/install_static",
+      "files": 29,
+      "codeLines": 3496,
+      "testLines": 1959
+    },
+    {
+      "name": "chrome/tools",
+      "files": 33,
+      "codeLines": 4617,
+      "testLines": 806
+    },
+    {
+      "name": "third_party/decklink",
+      "files": 26,
+      "codeLines": 5374,
+      "testLines": 0
+    },
+    {
+      "name": "chrome/windows_services",
+      "files": 59,
+      "codeLines": 3186,
+      "testLines": 1918
+    },
+    {
+      "name": "third_party/ply",
+      "files": 3,
+      "codeLines": 4670,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/libtess2",
+      "files": 18,
+      "codeLines": 4544,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/zxcvbn-cpp",
+      "files": 23,
+      "codeLines": 3197,
+      "testLines": 1289
+    },
+    {
+      "name": "third_party/sqlite",
+      "files": 27,
+      "codeLines": 1247,
+      "testLines": 3225
+    },
+    {
+      "name": "third_party/tensorflow-text",
+      "files": 23,
+      "codeLines": 4307,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/liburlpattern",
+      "files": 18,
+      "codeLines": 2569,
+      "testLines": 1542
+    },
+    {
+      "name": "third_party/s2cellid",
+      "files": 19,
+      "codeLines": 3957,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/simplejson",
+      "files": 7,
+      "codeLines": 3942,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/webrtc_overrides",
+      "files": 48,
+      "codeLines": 3345,
+      "testLines": 579
+    },
+    {
+      "name": "third_party/woff2",
+      "files": 30,
+      "codeLines": 3825,
+      "testLines": 8
+    },
+    {
+      "name": "third_party/private_membership",
+      "files": 32,
+      "codeLines": 2545,
+      "testLines": 1167
+    },
+    {
+      "name": "third_party/readability",
+      "files": 15,
+      "codeLines": 3646,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/leveldatabase",
+      "files": 13,
+      "codeLines": 2522,
+      "testLines": 1086
+    },
+    {
+      "name": "chrome/app_shim",
+      "files": 14,
+      "codeLines": 2526,
+      "testLines": 1049
+    },
+    {
+      "name": "third_party/libbrlapi",
+      "files": 6,
+      "codeLines": 3524,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/fft2d",
+      "files": 2,
+      "codeLines": 3241,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/libdisplay-info",
+      "files": 1,
+      "codeLines": 3228,
+      "testLines": 0
+    },
+    {
+      "name": "chrome/elevation_service",
+      "files": 18,
+      "codeLines": 1900,
+      "testLines": 1204
+    },
+    {
+      "name": "apps",
+      "files": 25,
+      "codeLines": 2304,
+      "testLines": 786
+    },
+    {
+      "name": "buildtools",
+      "files": 32,
+      "codeLines": 2393,
+      "testLines": 693
+    },
+    {
+      "name": "third_party/mutter",
+      "files": 6,
+      "codeLines": 2925,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/xnnpack",
+      "files": 2,
+      "codeLines": 2877,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/fdlibm",
+      "files": 3,
+      "codeLines": 2802,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/libaddressinput",
+      "files": 30,
+      "codeLines": 1637,
+      "testLines": 1015
+    },
+    {
+      "name": "third_party/private-join-and-compute",
+      "files": 13,
+      "codeLines": 2447,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/pyjson5",
+      "files": 15,
+      "codeLines": 1560,
+      "testLines": 794
+    },
+    {
+      "name": "third_party/libjingle_xmpp",
+      "files": 21,
+      "codeLines": 1357,
+      "testLines": 977
+    },
+    {
+      "name": "third_party/tensorflow_models",
+      "files": 17,
+      "codeLines": 2296,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/ml_dtypes",
+      "files": 3,
+      "codeLines": 2290,
+      "testLines": 0
+    },
+    {
+      "name": "codelabs",
+      "files": 35,
+      "codeLines": 2228,
+      "testLines": 21
+    },
+    {
+      "name": "third_party/openxr",
+      "files": 4,
+      "codeLines": 2028,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/xcbproto",
+      "files": 7,
+      "codeLines": 1984,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/six",
+      "files": 4,
+      "codeLines": 1110,
+      "testLines": 770
+    },
+    {
+      "name": "third_party/android_platform",
+      "files": 5,
+      "codeLines": 1298,
+      "testLines": 375
+    },
+    {
+      "name": "third_party/win_virtual_display",
+      "files": 19,
+      "codeLines": 1662,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/android_swipe_refresh",
+      "files": 3,
+      "codeLines": 1618,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/x11proto",
+      "files": 1,
+      "codeLines": 1531,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/apache-portable-runtime",
+      "files": 3,
+      "codeLines": 1440,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/grpc-java",
+      "files": 3,
+      "codeLines": 1436,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/r8",
+      "files": 6,
+      "codeLines": 1405,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/android_deps",
+      "files": 8,
+      "codeLines": 1298,
+      "testLines": 50
+    },
+    {
+      "name": "third_party/utf",
+      "files": 42,
+      "codeLines": 1095,
+      "testLines": 204
+    },
+    {
+      "name": "third_party/freetype",
+      "files": 3,
+      "codeLines": 1254,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/flatbuffers",
+      "files": 2,
+      "codeLines": 0,
+      "testLines": 1228
+    },
+    {
+      "name": "third_party/byte_buddy",
+      "files": 1,
+      "codeLines": 1035,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/modp_b64",
+      "files": 3,
+      "codeLines": 1019,
+      "testLines": 0
+    },
+    {
+      "name": "chrome/notification_helper",
+      "files": 16,
+      "codeLines": 760,
+      "testLines": 228
+    },
+    {
+      "name": "third_party/dav1d",
+      "files": 24,
+      "codeLines": 899,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/rnnoise",
+      "files": 3,
+      "codeLines": 894,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/dav2d",
+      "files": 21,
+      "codeLines": 876,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/fusejs",
+      "files": 2,
+      "codeLines": 798,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/android_opengl",
+      "files": 2,
+      "codeLines": 771,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/updater",
+      "files": 12,
+      "codeLines": 748,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/logdog",
+      "files": 5,
+      "codeLines": 743,
+      "testLines": 0
+    },
+    {
+      "name": "docs",
+      "files": 4,
+      "codeLines": 735,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/fuchsia-gn-sdk",
+      "files": 5,
+      "codeLines": 667,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/isimpledom",
+      "files": 3,
+      "codeLines": 637,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/rjsmin",
+      "files": 1,
+      "codeLines": 634,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/chevron",
+      "files": 6,
+      "codeLines": 583,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/libsync",
+      "files": 7,
+      "codeLines": 576,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/markupsafe",
+      "files": 5,
+      "codeLines": 527,
+      "testLines": 0
+    },
+    {
+      "name": "chrome/views_examples",
+      "files": 7,
+      "codeLines": 191,
+      "testLines": 294
+    },
+    {
+      "name": "third_party/pthreadpool",
+      "files": 2,
+      "codeLines": 290,
+      "testLines": 170
+    },
+    {
+      "name": "third_party/openh264rs",
+      "files": 3,
+      "codeLines": 432,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/pipewire",
+      "files": 3,
+      "codeLines": 416,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/googletest",
+      "files": 6,
+      "codeLines": 391,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/rapidhash",
+      "files": 2,
+      "codeLines": 367,
+      "testLines": 15
+    },
+    {
+      "name": "chrome/gpu",
+      "files": 4,
+      "codeLines": 378,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/libx11",
+      "files": 2,
+      "codeLines": 363,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/lit",
+      "files": 4,
+      "codeLines": 360,
+      "testLines": 0
+    },
+    {
+      "name": "chrome",
+      "files": 2,
+      "codeLines": 314,
+      "testLines": 40
+    },
+    {
+      "name": "third_party/snappy",
+      "files": 6,
+      "codeLines": 351,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/jdk",
+      "files": 1,
+      "codeLines": 343,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/webgpu-cts",
+      "files": 6,
+      "codeLines": 322,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/android_toolchain",
+      "files": 2,
+      "codeLines": 315,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/glib",
+      "files": 10,
+      "codeLines": 311,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/speech-dispatcher",
+      "files": 2,
+      "codeLines": 306,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/robolectric",
+      "files": 2,
+      "codeLines": 305,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/ukey2",
+      "files": 7,
+      "codeLines": 0,
+      "testLines": 264
+    },
+    {
+      "name": "third_party/node",
+      "files": 7,
+      "codeLines": 179,
+      "testLines": 74
+    },
+    {
+      "name": "third_party/breakpad",
+      "files": 4,
+      "codeLines": 172,
+      "testLines": 75
+    },
+    {
+      "name": "third_party/android_provider",
+      "files": 1,
+      "codeLines": 234,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/one_euro_filter",
+      "files": 2,
+      "codeLines": 233,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/wayland",
+      "files": 4,
+      "codeLines": 216,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/mockito",
+      "files": 2,
+      "codeLines": 170,
+      "testLines": 44
+    },
+    {
+      "name": "third_party/libphonenumber",
+      "files": 6,
+      "codeLines": 172,
+      "testLines": 28
+    },
+    {
+      "name": "third_party/libprotobuf-mutator",
+      "files": 3,
+      "codeLines": 168,
+      "testLines": 26
+    },
+    {
+      "name": "third_party/libva_protected_content",
+      "files": 1,
+      "codeLines": 184,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/kotlinc",
+      "files": 1,
+      "codeLines": 170,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/google-java-format",
+      "files": 1,
+      "codeLines": 148,
+      "testLines": 0
+    },
+    {
+      "name": ".gemini",
+      "files": 2,
+      "codeLines": 58,
+      "testLines": 87
+    },
+    {
+      "name": "third_party/checkstyle",
+      "files": 2,
+      "codeLines": 145,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/typescript",
+      "files": 2,
+      "codeLines": 141,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/expat",
+      "files": 2,
+      "codeLines": 104,
+      "testLines": 23
+    },
+    {
+      "name": "third_party/enterprise_companion",
+      "files": 11,
+      "codeLines": 124,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/agility-sdk",
+      "files": 2,
+      "codeLines": 122,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/harfbuzz",
+      "files": 2,
+      "codeLines": 0,
+      "testLines": 122
+    },
+    {
+      "name": "third_party/metrics_proto",
+      "files": 2,
+      "codeLines": 42,
+      "testLines": 67
+    },
+    {
+      "name": "chrome/child",
+      "files": 4,
+      "codeLines": 106,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/apple_apsl",
+      "files": 1,
+      "codeLines": 100,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/test_fonts",
+      "files": 3,
+      "codeLines": 98,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/turbine",
+      "files": 1,
+      "codeLines": 98,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/jsoncpp",
+      "files": 2,
+      "codeLines": 21,
+      "testLines": 64
+    },
+    {
+      "name": "chrome/chrome_proxy",
+      "files": 1,
+      "codeLines": 81,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/anonymous_tokens",
+      "files": 3,
+      "codeLines": 52,
+      "testLines": 26
+    },
+    {
+      "name": "third_party/coremltools",
+      "files": 1,
+      "codeLines": 76,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/libxcb-keysyms",
+      "files": 1,
+      "codeLines": 73,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/libinput",
+      "files": 2,
+      "codeLines": 70,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/widevine",
+      "files": 1,
+      "codeLines": 61,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/libei",
+      "files": 2,
+      "codeLines": 52,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/js_code_coverage",
+      "files": 2,
+      "codeLines": 46,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/boringssl",
+      "files": 2,
+      "codeLines": 22,
+      "testLines": 21
+    },
+    {
+      "name": "third_party/ced",
+      "files": 1,
+      "codeLines": 0,
+      "testLines": 43
+    },
+    {
+      "name": "third_party/libgudev",
+      "files": 3,
+      "codeLines": 43,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/webview2",
+      "files": 1,
+      "codeLines": 38,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/wtl",
+      "files": 1,
+      "codeLines": 38,
+      "testLines": 0
+    },
+    {
+      "name": "third_party",
+      "files": 1,
+      "codeLines": 37,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/hyphenation-patterns",
+      "files": 1,
+      "codeLines": 36,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/jacoco",
+      "files": 1,
+      "codeLines": 36,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/libgav1",
+      "files": 1,
+      "codeLines": 26,
+      "testLines": 0
+    },
+    {
+      "name": ".github",
+      "files": 1,
+      "codeLines": 24,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/arcore-android-sdk",
+      "files": 1,
+      "codeLines": 24,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/ktfmt",
+      "files": 1,
+      "codeLines": 17,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/nearby",
+      "files": 1,
+      "codeLines": 16,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/ots",
+      "files": 1,
+      "codeLines": 0,
+      "testLines": 16
+    },
+    {
+      "name": "third_party/cardboard",
+      "files": 1,
+      "codeLines": 13,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/cros-components",
+      "files": 1,
+      "codeLines": 13,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/microsoft_dxheaders",
+      "files": 1,
+      "codeLines": 12,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/sframe",
+      "files": 1,
+      "codeLines": 9,
+      "testLines": 0
+    },
+    {
+      "name": "third_party/crc32c",
+      "files": 1,
+      "codeLines": 7,
+      "testLines": 0
+    }
+  ]
+}

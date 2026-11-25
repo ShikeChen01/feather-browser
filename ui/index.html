@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Feather</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #e4e8ec;
+    --bar: #fafbfc;
+    --text: #1b1f24;
+    --muted: #626b77;
+    --field: #e9edf1;
+    --hover: rgba(27, 31, 36, 0.08);
+    --border: #d0d6dd;
+    --accent: #0f766e;
+    --accent-soft: rgba(15, 118, 110, 0.14);
+    --warn: #b45309;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #131518;
+      --bar: #212429;
+      --text: #e7e9ec;
+      --muted: #9aa2ad;
+      --field: #131518;
+      --hover: rgba(231, 233, 236, 0.09);
+      --border: #2e3238;
+      --accent: #2dd4bf;
+      --accent-soft: rgba(45, 212, 191, 0.14);
+      --warn: #fbbf24;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    font: 13px/1.3 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    color: var(--text); background: var(--bg);
+    user-select: none; cursor: default;
+  }
+  button { font: inherit; color: inherit; border: 0; background: none; padding: 0; cursor: default; }
+  svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+
+  /* ---- tab strip: 38px ---- */
+  #strip { height: 38px; display: flex; align-items: flex-end; padding: 0 6px; gap: 2px; }
+  #tabs { display: flex; align-items: flex-end; gap: 2px; min-width: 0; flex: 0 1 auto; }
+  /* width + flex-basis: the strip takes the tabs' full width and shrinks them evenly when crowded */
+  .tab {
+    flex: 0 1 220px; width: 220px; min-width: 44px; height: 32px;
+    display: flex; align-items: center; gap: 8px; padding: 0 6px 0 10px;
+    border-radius: 9px 9px 0 0; color: var(--muted);
+  }
+  .tab:hover { background: var(--hover); }
+  .tab.active { background: var(--bar); color: var(--text); }
+  .tab .icon { width: 16px; height: 16px; flex: none; display: grid; place-items: center; }
+  .tab .icon img { width: 16px; height: 16px; border-radius: 3px; }
+  .tab .icon .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; opacity: 0.45; }
+  .tab .spinner {
+    width: 13px; height: 13px; border-radius: 50%;
+    border: 2px solid var(--accent-soft); border-top-color: var(--accent);
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .tab .title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .tab .badge { flex: none; font-size: 10px; letter-spacing: 0.02em; color: var(--muted); display: none; }
+  .tab.sleeping .badge, .tab.unloaded .badge, .tab.audible .badge { display: block; }
+  .tab.sleeping .icon, .tab.unloaded .icon { opacity: 0.45; filter: grayscale(1); }
+  .tab.unloaded .title { opacity: 0.7; }
+  .tab.audible .badge { color: var(--accent); }
+  .tab .close { flex: none; width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center; opacity: 0; }
+  .tab .close svg { width: 12px; height: 12px; }
+  .tab:hover .close, .tab.active .close { opacity: 0.75; }
+  .tab .close:hover { background: var(--hover); opacity: 1; }
+  #new-tab { flex: none; width: 30px; height: 30px; margin: 0 0 1px 2px; border-radius: 8px; display: grid; place-items: center; color: var(--muted); }
+  #new-tab:hover { background: var(--hover); color: var(--text); }
+
+  /* ---- toolbar: 42px ---- */
+  #bar {
+    height: 42px; background: var(--bar); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 2px; padding: 0 8px;
+  }
+  .tool { width: 32px; height: 30px; border-radius: 8px; display: grid; place-items: center; flex: none; }
+  .tool:hover:not(:disabled) { background: var(--hover); }
+  .tool:disabled { opacity: 0.32; }
+  #address-wrap {
+    flex: 1; min-width: 80px; height: 30px; margin: 0 6px; padding: 0 12px;
+    display: flex; align-items: center; gap: 8px;
+    background: var(--field); border: 1px solid transparent; border-radius: 15px;
+  }
+  #address-wrap:focus-within { border-color: var(--accent); background: var(--bar); }
+  #secure { flex: none; font-size: 11px; color: var(--muted); display: none; }
+  #secure.warn { display: block; color: var(--warn); }
+  #address, #start-search {
+    flex: 1; min-width: 0; border: 0; outline: 0; background: none;
+    font: inherit; color: inherit; user-select: text; cursor: text;
+  }
+  #shield { width: auto; min-width: 32px; padding: 0 8px; display: flex; gap: 5px; align-items: center; }
+  #shield.on { color: var(--accent); }
+  #shield-count { font-size: 11px; font-variant-numeric: tabular-nums; }
+  #memory {
+    flex: none; height: 26px; padding: 0 10px; margin-left: 4px; border-radius: 13px;
+    background: var(--accent-soft); color: var(--accent);
+    font-size: 12px; font-variant-numeric: tabular-nums; display: flex; align-items: center; gap: 6px;
+  }
+  #memory:hover { filter: brightness(1.1); }
+
+  /* ---- start page, shown when the tab has nothing loaded ---- */
+  #start { height: calc(100% - 80px); display: none; flex-direction: column; align-items: center; padding-top: 14vh; gap: 26px; }
+  body.blank #start { display: flex; }
+  #start h1 { margin: 0; font: 600 34px/1 "Segoe UI Variable Display", "Segoe UI", sans-serif; letter-spacing: -0.02em; }
+  #start h1 span { color: var(--accent); }
+  #start-wrap {
+    width: min(560px, 80vw); height: 46px; padding: 0 20px; display: flex; align-items: center; gap: 10px;
+    background: var(--bar); border: 1px solid var(--border); border-radius: 23px; font-size: 15px;
+  }
+  #start-wrap:focus-within { border-color: var(--accent); }
+  #stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; width: min(680px, 90vw); }
+  .stat { background: var(--bar); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+  .stat b { display: block; font: 600 22px/1.1 "Segoe UI Variable Display", "Segoe UI", sans-serif; font-variant-numeric: tabular-nums; }
+  .stat small { display: block; margin-top: 6px; color: var(--muted); font-size: 12px; }
+  #notice { display: none; color: var(--warn); font-size: 13px; }
+  body.unloaded #notice { display: block; }
+  body.unloaded #stats, body.unloaded #hint { display: none; }
+  #hint { color: var(--muted); font-size: 12px; text-align: center; line-height: 1.7; }
+  kbd { font: 11px "Cascadia Mono", Consolas, monospace; background: var(--hover); border-radius: 4px; padding: 1px 5px; }
+</style>
+</head>
+<body>
+  <div id="strip">
+    <div id="tabs"></div>
+    <button id="new-tab" title="New tab (Ctrl+T)" aria-label="New tab">
+      <svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></svg>
+    </button>
+  </div>
+
+  <div id="bar">
+    <button class="tool" id="back" title="Back (Alt+Left)" aria-label="Back" disabled>
+      <svg viewBox="0 0 16 16"><path d="M9.5 3.5 5 8l4.5 4.5"/></svg>
+    </button>
+    <button class="tool" id="forward" title="Forward (Alt+Right)" aria-label="Forward" disabled>
+      <svg viewBox="0 0 16 16"><path d="M6.5 3.5 11 8l-4.5 4.5"/></svg>
+    </button>
+    <button class="tool" id="reload" title="Reload (F5)" aria-label="Reload">
+      <svg viewBox="0 0 16 16" id="reload-icon"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.5v3h-3"/></svg>
+      <svg viewBox="0 0 16 16" id="stop-icon" style="display:none"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+    </button>
+
+    <form id="address-wrap" autocomplete="off">
+      <span id="secure">Not secure</span>
+      <input id="address" type="text" spellcheck="false" placeholder="Search or enter address" aria-label="Address">
+    </form>
+
+    <button class="tool" id="shield" aria-label="Tracker blocking">
+      <svg viewBox="0 0 16 16"><path d="M8 2 3 4v4c0 3 2.2 5 5 6 2.8-1 5-3 5-6V4L8 2z"/></svg>
+      <span id="shield-count"></span>
+    </button>
+    <button id="memory" title="Unload all background tabs now"></button>
+  </div>
+
+  <div id="start">
+    <h1>Feather<span>.</span></h1>
+    <form id="start-wrap" autocomplete="off">
+      <svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.2"/><path d="m10.2 10.2 3.3 3.3"/></svg>
+      <input id="start-search" type="text" spellcheck="false" placeholder="Search or enter address" aria-label="Search">
+    </form>
+    <div id="notice">This page stopped unexpectedly. Press <kbd>F5</kbd> or the reload button to load it again.</div>
+    <div id="stats">
+      <div class="stat"><b id="stat-memory">–</b><small>memory in use</small></div>
+      <div class="stat"><b id="stat-processes">–</b><small>processes</small></div>
+      <div class="stat"><b id="stat-tabs">–</b><small id="stat-tabs-detail">tabs</small></div>
+      <div class="stat"><b id="stat-blocked">–</b><small>requests blocked</small></div>
+    </div>
+    <div id="hint">
+      Background tabs are frozen after <span id="hint-suspend"></span> and unloaded after <span id="hint-discard"></span>.<br>
+      <kbd>Ctrl+T</kbd> new tab &nbsp; <kbd>Ctrl+W</kbd> close &nbsp; <kbd>Ctrl+L</kbd> address bar &nbsp;
+      <kbd>Ctrl+Tab</kbd> next tab &nbsp; <kbd>Ctrl+Shift+T</kbd> reopen
+    </div>
+  </div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const post = (message) => window.ipc.postMessage(JSON.stringify(message));
+
+  const tabsEl = $("tabs");
+  const address = $("address");
+  const startSearch = $("start-search");
+  const tabNodes = new Map();   // tab id -> element
+  let state = null;
+  let shownTab = null;          // id of the tab whose URL is in the address bar
+  let shownUrl = null;
+
+  const CLOSE_ICON = '<svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg>';
+
+  function makeTab(id) {
+    const el = document.createElement("div");
+    el.className = "tab";
+    el.innerHTML =
+      '<span class="icon"></span><span class="title"></span><span class="badge"></span>' +
+      '<button class="close" aria-label="Close tab">' + CLOSE_ICON + "</button>";
+    el.addEventListener("mousedown", (event) => {
+      if (event.button === 0 && !event.target.closest(".close")) post({ cmd: "activate", id });
+      if (event.button === 1) event.preventDefault();
+    });
+    el.addEventListener("auxclick", (event) => {
+      if (event.button === 1) post({ cmd: "close_tab", id });
+    });
+    el.querySelector(".close").addEventListener("click", () => post({ cmd: "close_tab", id }));
+    return el;
+  }
+
+  function setIcon(el, tab) {
+    const key = tab.loading ? "loading" : (tab.favicon || "none");
+    if (el.dataset.icon === key) return;
+    el.dataset.icon = key;
+    const holder = el.querySelector(".icon");
+    holder.textContent = "";
+    if (tab.loading) {
+      holder.appendChild(Object.assign(document.createElement("span"), { className: "spinner" }));
+    } else if (/^(https?:|data:image\/)/i.test(tab.favicon)) {
+      const img = document.createElement("img");
+      img.alt = "";
+      img.referrerPolicy = "no-referrer";
+      img.addEventListener("error", () => {
+        holder.textContent = "";
+        holder.appendChild(Object.assign(document.createElement("span"), { className: "dot" }));
+      });
+      img.src = tab.favicon;
+      holder.appendChild(img);
+    } else {
+      holder.appendChild(Object.assign(document.createElement("span"), { className: "dot" }));
+    }
+  }
+
+  function renderTabs() {
+    const seen = new Set();
+    state.tabs.forEach((tab, index) => {
+      seen.add(tab.id);
+      let el = tabNodes.get(tab.id);
+      if (!el) {
+        el = makeTab(tab.id);
+        tabNodes.set(tab.id, el);
+      }
+      if (tabsEl.children[index] !== el) tabsEl.insertBefore(el, tabsEl.children[index] || null);
+
+      const title = tab.title || tab.url || "New tab";
+      const titleEl = el.querySelector(".title");
+      if (titleEl.textContent !== title) titleEl.textContent = title;
+
+      el.className = "tab" +
+        (tab.id === state.active ? " active" : "") +
+        (tab.state === "sleeping" ? " sleeping" : "") +
+        (tab.state === "unloaded" ? " unloaded" : "") +
+        (tab.audible ? " audible" : "");
+
+      const badge = tab.audible ? "♪" : tab.state === "sleeping" ? "zz" : tab.state === "unloaded" ? "off" : "";
+      const badgeEl = el.querySelector(".badge");
+      if (badgeEl.textContent !== badge) badgeEl.textContent = badge;
+
+      const tip = title + (tab.state === "sleeping" ? "\nFrozen to save memory"
+        : tab.state === "unloaded" ? "\nUnloaded to save memory – click to reload" : "");
+      if (el.title !== tip) el.title = tip;
+
+      setIcon(el, tab);
+    });
+    for (const [id, el] of tabNodes) {
+      if (!seen.has(id)) {
+        el.remove();
+        tabNodes.delete(id);
+      }
+    }
+  }
+
+  function formatMb(mb) {
+    return mb >= 1024 ? (mb / 1024).toFixed(2) + " GB" : Math.round(mb) + " MB";
+  }
+
+  function formatDuration(secs) {
+    if (!secs) return "never";
+    if (secs < 90) return secs + " s";
+    return Math.round(secs / 60) + " min";
+  }
+
+  function render() {
+    renderTabs();
+    const active = state.tabs.find((tab) => tab.id === state.active);
+    document.body.classList.toggle("blank", state.blank);
+    // An unloaded tab is reloaded the moment it is selected, so one that is
+    // on screen without a page has lost its renderer.
+    document.body.classList.toggle("unloaded", !!active && active.state === "unloaded");
+
+    $("back").disabled = !state.canBack;
+    $("forward").disabled = !state.canForward;
+    const loading = !!(active && active.loading);
+    // SVG elements have no `hidden` property, so toggle display directly.
+    $("reload-icon").style.display = loading ? "none" : "";
+    $("stop-icon").style.display = loading ? "" : "none";
+    $("reload").title = loading ? "Stop loading" : "Reload (F5)";
+
+    // Never overwrite what the user is typing; do follow tab switches and
+    // navigations of the page itself.
+    const url = active ? active.url : "";
+    const switched = shownTab !== state.active;
+    if (switched || (url !== shownUrl && document.activeElement !== address)) {
+      address.value = url;
+      shownTab = state.active;
+      shownUrl = url;
+    }
+    $("secure").classList.toggle("warn", /^http:\/\//i.test(url) && !/^http:\/\/(localhost|127\.)/i.test(url));
+
+    const shield = $("shield");
+    shield.classList.toggle("on", state.blocker.enabled);
+    $("shield-count").textContent = state.blocker.enabled && state.blocker.tab ? String(state.blocker.tab) : "";
+    shield.title = state.blocker.enabled
+      ? "Tracker blocking is on – " + state.blocker.tab + " blocked on this page (" + state.blocker.domains + " domains listed). Click to turn off."
+      : "Tracker blocking is off. Click to turn on.";
+
+    const mem = state.memory;
+    $("memory").textContent = formatMb(mem.mb);
+    $("memory").title = formatMb(mem.mb) + " in use across " + mem.processes + " processes (" +
+      formatMb(mem.commitMb) + " committed).\nClick to unload all background tabs now.";
+
+    $("stat-memory").textContent = formatMb(mem.mb);
+    $("stat-processes").textContent = mem.processes;
+    $("stat-tabs").textContent = state.tabs.length;
+    const count = (name) => state.tabs.filter((tab) => tab.state === name).length;
+    $("stat-tabs-detail").textContent =
+      "tabs · " + count("live") + " live, " + count("sleeping") + " frozen, " + count("unloaded") + " unloaded";
+    $("stat-blocked").textContent = state.blocker.total;
+    $("hint-suspend").textContent = formatDuration(state.policy.suspendSecs);
+    $("hint-discard").textContent = formatDuration(state.policy.discardSecs) +
+      (state.policy.budgetMb ? ", or sooner once the browser passes " + formatMb(state.policy.budgetMb) : "");
+  }
+
+  function submit(input) {
+    const text = input.value.trim();
+    if (text) post({ cmd: "navigate", text });
+    input.blur();
+  }
+
+  $("address-wrap").addEventListener("submit", (event) => { event.preventDefault(); submit(address); });
+  $("start-wrap").addEventListener("submit", (event) => { event.preventDefault(); submit(startSearch); startSearch.value = ""; });
+  address.addEventListener("focus", () => address.select());
+  address.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      address.value = shownUrl || "";
+      address.blur();
+      post({ cmd: "focus_page" });
+    }
+  });
+
+  $("new-tab").addEventListener("click", () => post({ cmd: "new_tab" }));
+  $("strip").addEventListener("dblclick", (event) => {
+    if (event.target.id === "strip") post({ cmd: "new_tab" });
+  });
+  $("back").addEventListener("click", () => post({ cmd: "back" }));
+  $("forward").addEventListener("click", () => post({ cmd: "forward" }));
+  $("reload").addEventListener("click", () => {
+    const active = state && state.tabs.find((tab) => tab.id === state.active);
+    post({ cmd: active && active.loading ? "stop" : "reload" });
+  });
+  $("shield").addEventListener("click", () => post({ cmd: "toggle_blocker" }));
+  $("memory").addEventListener("click", () => post({ cmd: "free_memory" }));
+
+  // Dropping a link or file here must not replace the toolbar with it.
+  for (const type of ["dragover", "drop"]) {
+    window.addEventListener(type, (event) => event.preventDefault());
+  }
+
+  // Keep the native menu for text fields only.
+  window.addEventListener("contextmenu", (event) => {
+    if (!event.target.closest("input")) event.preventDefault();
+  });
+
+  window.feather = {
+    setState(next) {
+      state = next;
+      render();
+    },
+    // `blank` comes from the shell: this can run before the matching setState.
+    focusAddress(blank) {
+      document.body.classList.toggle("blank", blank);
+      const input = blank ? startSearch : address;
+      input.focus();
+      input.select();
+    },
+  };
+
+  post({ cmd: "ready" });
+})();
+</script>
+</body>
+</html>

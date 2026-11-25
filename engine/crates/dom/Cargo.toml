@@ -1,0 +1,9 @@
+[package]
+name = "feather-dom"
+description = "Feather engine: compact arena document tree with interned names"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "feather_dom"

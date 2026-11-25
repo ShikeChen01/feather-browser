@@ -1,0 +1,32 @@
+/*
+ * The rules of the HTML standard's "Rendering" section that apply "in
+ * quirks mode" only. The margin-collapsing quirks of section 15.3.9 are
+ * not here: they depend on which siblings have content, which is not a
+ * selector.
+ */
+
+/* 15.3.3 Flow content */
+form { margin-block-end: 1em; }
+
+/* 15.3.7 Lists */
+li { list-style-position: inside; }
+li :is(dir, menu, ol, ul) { list-style-position: outside; }
+:is(dir, menu, ol, ul) :is(dir, menu, ol, ul, li) { list-style-position: unset; }
+
+/* 15.3.8 Tables */
+table {
+  font-weight: initial;
+  font-style: initial;
+  font-variant: initial;
+  font-size: initial;
+  line-height: initial;
+  white-space: initial;
+  text-align: initial;
+}
+
+/* 15.4.2 Images */
+img[align=left i] { margin-right: 3px; }
+img[align=right i] { margin-left: 3px; }
+
+/* 15.3.10 Form controls */
+input:not([type=image i]), textarea { box-sizing: border-box; }

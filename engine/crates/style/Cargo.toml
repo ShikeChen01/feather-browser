@@ -1,0 +1,22 @@
+[package]
+name = "feather-style"
+description = "Feather engine: selector matching, the cascade and computed values"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "feather_style"
+
+[dependencies]
+feather-css = { path = "../css" }
+feather-dom = { path = "../dom" }
+feather-url = { path = "../url" }
+
+[dev-dependencies]
+feather-encoding = { path = "../encoding" }
+feather-html = { path = "../html" }
+feather-xml = { path = "../xml" }
+feather-net = { path = "../net" }
+feather-viewer = { path = "../viewer" }
+serde_json = "1"

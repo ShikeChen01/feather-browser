@@ -1,0 +1,9 @@
+[package]
+name = "feather-net"
+description = "Fetches URLs through WinHTTP: the proxy, certificates, TLS, HTTP/2 and decompression are the operating system's."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[build-dependencies]
+cc = "1"

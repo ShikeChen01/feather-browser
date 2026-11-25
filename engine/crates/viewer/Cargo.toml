@@ -1,0 +1,21 @@
+[package]
+name = "feather-viewer"
+description = "Loads and draws a page with the Feather engine: fetch, decode, parse, style, layout, paint."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+feather-css = { path = "../css" }
+feather-dom = { path = "../dom" }
+feather-encoding = { path = "../encoding" }
+feather-gfx = { path = "../gfx" }
+feather-html = { path = "../html" }
+feather-layout = { path = "../layout" }
+feather-net = { path = "../net" }
+feather-style = { path = "../style" }
+feather-url = { path = "../url" }
+feather-xml = { path = "../xml" }
+
+[build-dependencies]
+cc = "1"

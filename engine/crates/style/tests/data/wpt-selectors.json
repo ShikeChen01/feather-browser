@@ -1,0 +1,1992 @@
+[
+  {
+    "source": "css/selectors/child-indexed-pseudo-class.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html id=\"html\"><head id=\"head\"></head><body id=\"body\"></body></html>",
+    "cases": [
+      { "selector": ":first-child", "element": "html", "matches": true, "note": "rootOfSubtreeSelectors checked against document.documentElement (the root has no parent element but is still child-indexed)" },
+      { "selector": ":last-child", "element": "html", "matches": true },
+      { "selector": ":only-child", "element": "html", "matches": true },
+      { "selector": ":first-of-type", "element": "html", "matches": true },
+      { "selector": ":last-of-type", "element": "html", "matches": true },
+      { "selector": ":only-of-type", "element": "html", "matches": true },
+      { "selector": ":nth-child(1)", "element": "html", "matches": true },
+      { "selector": ":nth-child(n)", "element": "html", "matches": true },
+      { "selector": ":nth-last-child(1)", "element": "html", "matches": true },
+      { "selector": ":nth-last-child(n)", "element": "html", "matches": true },
+      { "selector": ":nth-of-type(1)", "element": "html", "matches": true },
+      { "selector": ":nth-of-type(n)", "element": "html", "matches": true },
+      { "selector": ":nth-last-of-type(1)", "element": "html", "matches": true },
+      { "selector": ":nth-last-of-type(n)", "element": "html", "matches": true },
+      { "selector": ":nth-child(0)", "element": "html", "matches": false },
+      { "selector": ":nth-child(2)", "element": "html", "matches": false },
+      { "selector": ":nth-last-child(2)", "element": "html", "matches": false },
+      { "selector": ":nth-of-type(2)", "element": "html", "matches": false },
+      { "selector": ":nth-last-of-type(2)", "element": "html", "matches": false },
+      { "selector": ":only-child", "scope": null, "expect": ["html"], "note": "the WPT test asserts qsa(sel)[0] is the root element; full list worked out for this minimal document (head and body are siblings)" },
+      { "selector": ":first-child", "scope": null, "expect": ["html", "head"], "note": "the WPT test asserts qsa(sel)[0] is the root element; full list worked out for this minimal document (head and body are siblings)" },
+      { "selector": ":last-child", "scope": null, "expect": ["html", "body"], "note": "the WPT test asserts qsa(sel)[0] is the root element; full list worked out for this minimal document (head and body are siblings)" }
+    ]
+  },
+  {
+    "source": "css/selectors/child-indexed-no-parent.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><p id=\"a\">Should be green</p><p id=\"b\">Should be green</p><p id=\"c\">Should be green</p><p id=\"d\">Should be green</p><p id=\"e\">Should be green</p><p id=\"f\">Should be green</p><p id=\"g\">Should be green</p><p id=\"h\">Should be green</p><p id=\"i\">Should be green</p>",
+    "cases": [
+      { "selector": ":root:first-child #a", "scope": null, "expect": ["a"], "note": "reftest: each rule must make its paragraph green" },
+      { "selector": ":root:nth-child(n) #b", "scope": null, "expect": ["b"] },
+      { "selector": ":root:first-of-type #c", "scope": null, "expect": ["c"] },
+      { "selector": ":root:nth-of-type(1) #d", "scope": null, "expect": ["d"] },
+      { "selector": ":root:last-of-type #e", "scope": null, "expect": ["e"] },
+      { "selector": ":root:last-child #f", "scope": null, "expect": ["f"] },
+      { "selector": ":root:nth-last-child(1) #g", "scope": null, "expect": ["g"] },
+      { "selector": ":root:nth-last-of-type(n) #h", "scope": null, "expect": ["h"] },
+      { "selector": ":root:nth-last-child(2) #i", "scope": null, "expect": [], "note": "reftest comment: \"not matching intentionally\"" }
+    ]
+  },
+  {
+    "source": "css/selectors/selector-structural-pseudo-root.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html id=\"html\"><head><title>t</title></head><body></body></html>",
+    "cases": [
+      { "selector": "html:nth-child(1):nth-last-child(1):nth-of-type(1):nth-last-of-type(1):first-child:last-child:only-child:first-of-type:last-of-type:only-of-type", "scope": null, "expect": ["html"], "note": "reftest: the rule must turn the root green" }
+    ]
+  },
+  {
+    "source": "css/selectors/first-child.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><body><div>\n  <div id=\"target1\">Whitespace nodes should be ignored.</div>\n</div><div>\n  <div id=\"target2\">There is the second child element.</div>\n  <blockquote></blockquote>\n</div><div>\n  <!-- -->\n  <div id=\"target3\">A comment node should be ignored.</div>\n</div><div>\n  .\n  <div id=\"target4\">Non-whitespace text node should be ignored.</div>\n</div><div>\n  <blockquote></blockquote>\n  <div id=\"target5\" data-expected=\"false\">The second child should not be matched.</div>\n</div>",
+    "cases": [
+      { "selector": ":first-child", "element": "target1", "matches": true },
+      { "selector": ":first-child", "element": "target2", "matches": true },
+      { "selector": ":first-child", "element": "target3", "matches": true },
+      { "selector": ":first-child", "element": "target4", "matches": true },
+      { "selector": ":first-child", "element": "target5", "matches": false }
+    ]
+  },
+  {
+    "source": "css/selectors/last-child.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><body><div>\n  <div id=\"target1\">Whitespace nodes should be ignored.</div>\n</div><div>\n  <blockquote></blockquote>\n  <div id=\"target2\">There is a prior child element.</div>\n</div><div>\n  <div id=\"target3\">A comment node should be ignored.</div>\n  <!-- -->\n</div><div>\n  <div id=\"target4\">Non-whitespace text node should be ignored.</div>\n  .\n</div><div>\n  <div id=\"target5\" data-expected=\"false\">The first child should not be matched.</div>\n  <blockquote></blockquote>\n</div>",
+    "cases": [
+      { "selector": ":last-child", "element": "target1", "matches": true },
+      { "selector": ":last-child", "element": "target2", "matches": true },
+      { "selector": ":last-child", "element": "target3", "matches": true },
+      { "selector": ":last-child", "element": "target4", "matches": true },
+      { "selector": ":last-child", "element": "target5", "matches": false }
+    ]
+  },
+  {
+    "source": "css/selectors/only-child.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><body><div>\n  <div id=\"target1\">Whitespace nodes should be ignored.</div>\n</div><div>\n  <div id=\"target2\">A comment node should be ignored.</div>\n  <!-- -->\n</div><div>\n  <div id=\"target3\">Non-whitespace text node should be ignored.</div>\n  .\n</div><div>\n  <blockquote></blockquote>\n  <div id=\"target4\" data-expected=\"false\">There is another child element.</div>\n</div><div>\n  <div id=\"target5\"></div>\n</div>",
+    "cases": [
+      { "selector": ":only-child", "element": "target1", "matches": true },
+      { "selector": ":only-child", "element": "target2", "matches": true },
+      { "selector": ":only-child", "element": "target3", "matches": true },
+      { "selector": ":only-child", "element": "target4", "matches": false },
+      { "selector": ":only-child", "element": "target5", "matches": true, "note": "initial state of the \"Dynamic addition and removal\" subtest" }
+    ]
+  },
+  {
+    "source": "css/selectors/first-of-type.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><body><div>\n  <div id=\"target1\">Whitespace nodes should be ignored.</div>\n</div><div>\n  <div id=\"target2\">Thre is another child element of the same type.</div>\n  <div></div>\n</div><div>\n  <blockquote></blockquote>\n  <div id=\"target3\">There is a prior child element of another type.</div>\n</div><div>\n  <div></div>\n  <blockquote>\n    <div id=\"target4\">A previous element of the parent should not affect.</div>\n  </blockquote>\n</div><div>\n  <div>\n    <div id=\"target5\">The parent element of the same type should not affect.</div>\n  </div>\n</div><div>\n  <blockquote>\n    <div></div>\n  </blockquote>\n  <div id=\"target6\">A child of the previous element should not affect.</div>\n</div><div>\n  <div></div>\n  <div id=\"target7\" data-expected=\"false\">The second child element of the same type should not match.</div>\n</div><div>\n  <DIV></DIV>\n  <div id=\"target8\" data-expected=\"false\">The second child element of the same type should not match, the first child has case-different tag name.</div>\n</div><div>\n  <div id=\"insertBefore1\"></div>\n</div>",
+    "cases": [
+      { "selector": "div:first-of-type", "element": "target1", "matches": true },
+      { "selector": "div:first-of-type", "element": "target2", "matches": true },
+      { "selector": "div:first-of-type", "element": "target3", "matches": true },
+      { "selector": "div:first-of-type", "element": "target4", "matches": true },
+      { "selector": "div:first-of-type", "element": "target5", "matches": true },
+      { "selector": "div:first-of-type", "element": "target6", "matches": true },
+      { "selector": "div:first-of-type", "element": "target7", "matches": false },
+      { "selector": "div:first-of-type", "element": "target8", "matches": false, "note": "the first sibling is written <DIV>: same element type in an HTML document" },
+      { "selector": "div:first-of-type", "element": "insertBefore1", "matches": true, "note": "initial state of the \"Dynamic insertion and removal\" subtest" }
+    ]
+  },
+  {
+    "source": "css/selectors/last-of-type.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><body><div>\n  <div></div>\n  <div id=\"target2\">Thre is another child element of the same type.</div>\n</div><div>\n  <div id=\"target3\">There is a posterior child element of another type.</div>\n  <blockquote></blockquote>\n</div><div>\n  <blockquote>\n    <div id=\"target4\">A next element of the parent should not affect.</div>\n  </blockquote>\n  <div></div>\n</div><div>\n  <div id=\"target6\">A child of the next element should not affect.</div>\n  <blockquote>\n    <div></div>\n  </blockquote>\n</div><div>\n  <div id=\"target7\" data-expected=\"false\">The first child element of the same type should not match.</div>\n  <div></div>\n</div><div>\n  <div id=\"target8\" data-expected=\"false\">The first child element of the same type should not match, the last child has a case-different tag name.</div>\n  <DIV></DIV>\n</div>",
+    "cases": [
+      { "selector": "div:last-of-type", "element": "target2", "matches": true },
+      { "selector": "div:last-of-type", "element": "target3", "matches": true },
+      { "selector": "div:last-of-type", "element": "target4", "matches": true },
+      { "selector": "div:last-of-type", "element": "target6", "matches": true },
+      { "selector": "div:last-of-type", "element": "target7", "matches": false },
+      { "selector": "div:last-of-type", "element": "target8", "matches": false }
+    ]
+  },
+  {
+    "source": "css/selectors/only-of-type.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><body><div>\n  <div id=\"target1\">Whitespace nodes should be ignored.</div>\n</div><div>\n  <div id=\"target2\">A comment node should be ignored.</div>\n  <!-- -->\n</div><div>\n  <div id=\"target3\">Non-whitespace text node should be ignored.</div>\n  .\n</div><div>\n  <blockquote></blockquote>\n  <div id=\"target4\" data-expected=\"false\">There is another child element of a different type.</div>\n</div><div>\n  <div id=\"target5\"></div>\n</div>",
+    "cases": [
+      { "selector": ":only-of-type", "element": "target1", "matches": true },
+      { "selector": ":only-of-type", "element": "target2", "matches": true },
+      { "selector": ":only-of-type", "element": "target3", "matches": true },
+      { "selector": ":only-of-type", "element": "target4", "matches": true, "note": "the sibling is a <blockquote>, so the div is still the only one of its type (the test asserts true for every target)" },
+      { "selector": ":only-of-type", "element": "target5", "matches": true, "note": "initial state of the \"Dynamic addition and removal\" subtest" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-child-of-attribute.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><p>Test passes if there is a filled green square and <strong>no red</strong>.</p><div id=\"container\" class=\"container\"><div id=\"c1\" class=\"reference\"></div><div id=\"c2\" class=\"reference\" align=\"left\"></div><div id=\"c3\" class=\"test\" align=\"left\"></div><div id=\"c4\" class=\"reference\" align=\"left\"></div><div id=\"c5\" class=\"reference\" align=\"left\"></div><div id=\"c6\" class=\"reference\"></div><div id=\"c7\" class=\"test\" align=\"left\"></div><div id=\"c8\" class=\"reference\" align=\"left\"></div><div id=\"c9\" class=\"reference\" align=\"left\"></div><div id=\"c10\" class=\"test\" align=\"left\"></div></div>",
+    "cases": [
+      { "selector": "div:nth-child(3n-1 of [align])", "scope": "container", "expect": ["c3", "c7", "c10"], "note": "reftest: selects the 2nd, 5th and 8th of the divs that have an align attribute (the class=test ones); ids added" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-child-of-classname.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><p id=\"p1\">White</p><p id=\"p2\" class=\"webkit\">White</p><p id=\"p3\">White</p><p id=\"p4\">White</p><p id=\"p5\" class=\"fast\">Green!</p><p id=\"p6\">White</p><p id=\"p7\">White</p><p id=\"p8\" class=\"webkit\">White</p><p id=\"p9\">White</p><p id=\"p10\" class=\"webkit\">Green!</p><p id=\"p11\">White</p></body></html>",
+    "cases": [
+      { "selector": "p:nth-child(even of .webkit, .fast)", "scope": null, "expect": ["p5", "p10"], "note": "reftest: the paragraphs that say \"Green!\" get the lime background; ids added" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-child-of-classname-002.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><p>Test passes if there is a filled green square and <strong>no red</strong>.</p><div id=\"container\" class=\"container\"><div id=\"c1\" class=\"reference\"></div><div id=\"c2\" class=\"test\"></div><div id=\"c3\" class=\"reference\"></div><div id=\"c4\" class=\"test\"></div><div id=\"c5\" class=\"reference\"></div><div id=\"c6\" class=\"reference\"></div><div id=\"c7\" class=\"reference\"></div><div id=\"c8\" class=\"test\"></div><div id=\"c9\" class=\"reference\"></div><div id=\"c10\" class=\"reference\"></div></div>",
+    "cases": [
+      { "selector": "div:nth-child(-n+3 of .test)", "scope": "container", "expect": ["c2", "c4", "c8"], "note": "reftest: selects the first 3 with class test" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-child-of-complex-selector.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><p id=\"p1\">White</p><p id=\"p2\">White</p><p id=\"p3\">White</p><p id=\"p4\">White</p><p id=\"p5\">Green</p><p id=\"p6\">White</p><p id=\"p7\">White</p><p id=\"p8\">White</p><p id=\"p9\">Green</p></body></html>",
+    "cases": [
+      { "selector": "p:nth-child(4n of html:root>body>p+p:not(empty), :not(*), p:not(p), span, .notthere)", "scope": null, "expect": ["p5", "p9"], "note": "reftest: every 4th of the paragraphs that follow another paragraph; \"empty\" is a type selector" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-child-of-compound-selector.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><p id=\"p1\" class=\"foobar foo\"></p><p id=\"p2\">White!</p><p id=\"p3\" class=\"foobar\">White!</p><p id=\"p4\" class=\"foobar foo\">White!</p><p id=\"p5\">White!</p><p id=\"p6\" class=\"foo foobar\">White!</p><p id=\"p7\">White!</p><p id=\"p8\" class=\"foobar foo\">Green</p><p id=\"p9\" class=\"foobar\">White!</p><p id=\"p10\" class=\"foo foobar\">White!</p><p id=\"p11\" class=\"foobar\">White!</p><p id=\"p12\" class=\"foo foobar baz\">White!</p><p id=\"p13\">White!</p></body></html>",
+    "cases": [
+      { "selector": "p:nth-child(3n+1 of p.foobar:not([class=foobar]))", "scope": null, "expect": ["p1", "p8"], "note": "reftest: p8 is the visible \"Green\" paragraph; p1 (empty, first of the matching set) matches too but paints nothing in the reftest" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-child-of-has.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><p>Test passes if there is a filled green square and <strong>no red</strong>.</p><div id=\"container\" class=\"container\"><div id=\"c1\" class=\"reference\"></div><div id=\"c2\" class=\"reference\"><span></span></div><div id=\"c3\" class=\"reference\"></div><div id=\"c4\" class=\"test\"><span></span></div><div id=\"c5\" class=\"reference\"></div><div id=\"c6\" class=\"reference\"><span></span></div><div id=\"c7\" class=\"reference\"></div><div id=\"c8\" class=\"test\"><span></span></div><div id=\"c9\" class=\"reference\"></div><div id=\"c10\" class=\"reference\"><span></span></div></div>",
+    "cases": [
+      { "selector": "div:nth-child(even of :has(span))", "scope": "container", "expect": ["c4", "c8"], "note": "reftest: the class=test divs must be selected" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-child-of-nesting.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><p id=\"p1\">White</p><p id=\"p2\" class=\"target\">Green</p><p id=\"p3\">White</p><p id=\"p4\" class=\"target\">White</p><p id=\"p5\">White</p><p id=\"p6\" class=\"target\">Green</p><p id=\"p7\">White</p><p id=\"p8\" class=\"target\">White</p><p id=\"p9\">White</p><p id=\"p10\" class=\"target\">Green</p><p id=\"p11\">White</p><p id=\"p12\" class=\"target\">White</p></body></html>",
+    "cases": [
+      { "selector": ":nth-child(2n + 1 of :nth-child(n of .target))", "scope": null, "expect": ["p2", "p6", "p10"], "note": "reftest: the \"Green\" paragraphs" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-last-child-of-nesting.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><p id=\"p1\">White</p><p id=\"p2\" class=\"target\">Green</p><p id=\"p3\">White</p><p id=\"p4\" class=\"target\">White</p><p id=\"p5\">White</p><p id=\"p6\" class=\"target\">Green</p><p id=\"p7\">White</p><p id=\"p8\" class=\"target\">White</p><p id=\"p9\">White</p><p id=\"p10\" class=\"target\">Green</p><p id=\"p11\">White</p><p id=\"p12\" class=\"target\">White</p></body></html>",
+    "cases": [
+      { "selector": ":nth-last-child(2n - 2 of :nth-last-child(n of .target))", "scope": null, "expect": ["p2", "p6", "p10"], "note": "reftest: the \"Green\" paragraphs" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-child-of-no-space-after-of.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><p>Testing no space between \"of\" and the selector list.</p><div></div><target id=\"tg1\">Foo</target><div></div><target id=\"tg2\">Bar</target><div></div><target id=\"tg3\">Success</target><div></div><div id=\"ct1\" class=target>Foo</div><div></div><div id=\"ct2\" class=target>Bar</div><div></div><div id=\"ct3\" class=target>Success</div><div></div><div id=\"at1\" target>Foo</div><div></div><div id=\"at2\" target>Bar</div><div></div><div id=\"at3\" target>Success</div></body></html>",
+    "cases": [
+      { "selector": ":nth-child(3 of/* my comment */target)", "scope": null, "expect": ["tg3"], "note": "reftest: every \"Success\" element must be selected; ids added" },
+      { "selector": ":nth-child(3 of.target)", "scope": null, "expect": ["ct3"] },
+      { "selector": ":nth-child(3 of[target])", "scope": null, "expect": ["at3"] }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-last-child-of-no-space-after-of.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><p>Testing no space between \"of\" and the selector list.</p><div></div><target id=\"tg1\">Foo</target><div></div><target id=\"tg2\">Bar</target><div></div><target id=\"tg3\">Success</target><div></div><div id=\"ct1\" class=target>Foo</div><div></div><div id=\"ct2\" class=target>Bar</div><div></div><div id=\"ct3\" class=target>Success</div><div></div><div id=\"at1\" target>Foo</div><div></div><div id=\"at2\" target>Bar</div><div></div><div id=\"at3\" target>Success</div></body></html>",
+    "cases": [
+      { "selector": ":nth-last-child(1 of/* my comment */target)", "scope": null, "expect": ["tg3"], "note": "reftest: every \"Success\" element must be selected; ids added" },
+      { "selector": ":nth-last-child(1 of.target)", "scope": null, "expect": ["ct3"] },
+      { "selector": ":nth-last-child(1 of[target])", "scope": null, "expect": ["at3"] }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-child-of-not.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><p>Test passes if there is a filled green square and <strong>no red</strong>.</p><div id=\"container\" class=\"container\"><div id=\"c1\" class=\"reference\"></div><div id=\"c2\" class=\"test fallback\"></div><div id=\"c3\" class=\"reference\"></div><div id=\"c4\" class=\"test\"></div><div id=\"c5\" class=\"test fallback\"></div><div id=\"c6\" class=\"reference\"></div><div id=\"c7\" class=\"reference\"></div><div id=\"c8\" class=\"test\"></div><div id=\"c9\" class=\"test fallback\"></div><div id=\"c10\" class=\"reference\"></div></div>",
+    "cases": [
+      { "selector": "div:nth-child(even of :not(.reference))", "scope": "container", "expect": ["c4", "c8"], "note": "reftest: selects the even ones of the divs without class reference. Scoped to the container: document-wide the container itself would match too (2nd non-.reference child of body)" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-child-of-nth-child.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><p>Test passes if there is a filled green square and <strong>no red</strong>.</p><div id=\"container\" class=\"container\"><div id=\"c1\" class=\"reference\"></div><div id=\"c2\" class=\"reference\"></div><div id=\"c3\" class=\"reference\"></div><div id=\"c4\" class=\"test\"></div><div id=\"c5\" class=\"reference\"></div><div id=\"c6\" class=\"reference\"></div><div id=\"c7\" class=\"reference\"></div><div id=\"c8\" class=\"test\"></div><div id=\"c9\" class=\"reference\"></div><div id=\"c10\" class=\"reference\"></div></div>",
+    "cases": [
+      { "selector": "div:nth-child(even of :nth-child(even))", "scope": "container", "expect": ["c4", "c8"], "note": "reftest: every other of every other" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-child-of-pseudo.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><div id=\"d1\" class=\"a\">a</div><div id=\"d2\" class=\"b\">b</div><div id=\"d3\" class=\"a\">a</div><div id=\"d4\" class=\"b\">b</div><div id=\"d5\" class=\"a\">a</div><div id=\"d6\" class=\"b\">b</div>",
+    "cases": [
+      { "selector": "div:nth-child(odd of .b)", "scope": null, "expect": ["d2", "d6"], "note": "adapted: the reftest rule is \"div:nth-child(odd of .b)::before\"; the reference shows the generated \"x\" on the 1st and 3rd .b" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-child-of-tagname.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><webkit id=\"e1\"></webkit><p id=\"e2\">White!</p><p id=\"e3\">White!</p><p id=\"e4\">White!</p><fast id=\"e5\">White!</fast><p id=\"e6\">White!</p><p id=\"e7\">White!</p><webkit id=\"e8\">Green</webkit><p id=\"e9\">White!</p><webkit id=\"e10\">White!</webkit><p id=\"e11\">White!</p></body></html>",
+    "cases": [
+      { "selector": ":nth-child(odd of webkit, fast)", "scope": null, "expect": ["e1", "e8"], "note": "reftest: e8 is the visible \"Green\" element; e1 (empty <webkit>, first of the set) matches too but paints nothing" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-child-of-universal-selector.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><p>Test passes if there is a filled green square and <strong>no red</strong>.</p><div id=\"container\" class=\"container\"><div id=\"c1\" class=\"reference\"></div><div id=\"c2\" class=\"test\"></div><div id=\"c3\" class=\"reference\"></div><div id=\"c4\" class=\"test\"></div><div id=\"c5\" class=\"reference\"></div><div id=\"c6\" class=\"test\"></div><div id=\"c7\" class=\"reference\"></div><div id=\"c8\" class=\"test\"></div><div id=\"c9\" class=\"reference\"></div><div id=\"c10\" class=\"test\"></div></div>",
+    "cases": [
+      { "selector": "div:nth-child(even of *|*)", "scope": "container", "expect": ["c2", "c4", "c6", "c8", "c10"], "note": "reftest. Uses the any-namespace prefix \"*|*\" (valid without @namespace). Scoped to the container: document-wide the container itself (2nd child of body) would match too" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-last-child-of-classname.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><p id=\"p1\">White</p><p id=\"p2\">White</p><p id=\"p3\">White</p><p id=\"p4\" class=\"webkit\">Green!</p><p id=\"p5\">White</p><p id=\"p6\">White</p><p id=\"p7\" class=\"webkit\">White</p><p id=\"p8\">White</p><p id=\"p9\" class=\"fast\">Green!</p><p id=\"p10\">White</p><p id=\"p11\" class=\"webkit\">White</p></body></html>",
+    "cases": [
+      { "selector": "p:nth-last-child(even of .webkit, .fast)", "scope": null, "expect": ["p4", "p9"], "note": "reftest: the paragraphs that say \"Green!\"" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-last-child-of-complex-selector.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><p id=\"p1\">White</p><p id=\"p2\">Green</p><p id=\"p3\">White</p><p id=\"p4\">White</p><p id=\"p5\">White</p><p id=\"p6\">Green</p><p id=\"p7\">White</p><p id=\"p8\">White</p><p id=\"p9\">White</p></body></html>",
+    "cases": [
+      { "selector": "p:nth-last-child(4n of html:root>body>p+p:not(empty), :not(*), p:not(p), span, .notthere)", "scope": null, "expect": ["p2", "p6"], "note": "reftest: the \"Green\" paragraphs" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-last-child-of-compound-selector.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><p id=\"p1\">White!</p><p id=\"p2\">White!</p><p id=\"p3\" class=\"foo foobar baz\">White!</p><p id=\"p4\" class=\"foobar\">White!</p><p id=\"p5\" class=\"foo foobar\">White!</p><p id=\"p6\" class=\"foobar\">White!</p><p id=\"p7\" class=\"foobar foo\">Green</p><p id=\"p8\">White!</p><p id=\"p9\" class=\"foo foobar\">White!</p><p id=\"p10\">White!</p><p id=\"p11\" class=\"foobar foo\">White!</p><p id=\"p12\" class=\"foobar\">White!</p><p id=\"p13\" class=\"foobar foo\"></p></body></html>",
+    "cases": [
+      { "selector": "p:nth-last-child(3n+1 of p.foobar:not([class=foobar]))", "scope": null, "expect": ["p7", "p13"], "note": "reftest: p7 is the visible \"Green\" paragraph; p13 (empty, last of the matching set) matches too but paints nothing" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-last-child-of-tagname.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><p id=\"e1\">White!</p><p id=\"e2\">White!</p><webkit id=\"e3\">White!</webkit><p id=\"e4\">White!</p><webkit id=\"e5\">Green</webkit><webkit id=\"e6\">White!</webkit><p id=\"e7\">White!</p><p id=\"e8\">White!</p><fast id=\"e9\">Green</fast><p id=\"e10\">White!</p><p id=\"e11\">White!</p></body></html>",
+    "cases": [
+      { "selector": ":nth-last-child(odd of webkit, fast)", "scope": null, "expect": ["e5", "e9"], "note": "reftest: the \"Green\" elements" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-child-and-nth-last-child.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><p>Test the matching of an element only if it is the only child matching the selector list.</p><div><div></div><target1 id=\"a1\">Foo</target1><div></div><target1 id=\"a2\">Bar</target1><div></div></div><div><div></div><div></div><target1 id=\"a3\">Success</target1><div></div></div><div><div class=\"nottarget\"></div><target id=\"b1\" class=\"target\">Foo</target><div class=\"nottarget\"></div><target id=\"b2\" class=\"target\">Bar</target><div class=\"nottarget\"></div></div><div><div class=\"nottarget\"></div><div class=\"nottarget\"></div><target id=\"b3\" class=\"target\">Success</target><div class=\"nottarget\"></div></div><div><div data-not-target></div><target id=\"c1\" data-target>Foo</target><div data-not-target></div><target id=\"c2\" data-target>Bar</target><div data-not-target></div></div><div><div data-not-target></div><div data-not-target></div><target id=\"c3\" data-target>Success</target><div data-not-target></div></div></body></html>",
+    "cases": [
+      { "selector": ":nth-child(1 of target1):nth-last-child(1 of target1)", "scope": null, "expect": ["a3"], "note": "reftest: only the \"Success\" elements (the only child matching the selector list) may match; ids added" },
+      { "selector": ":nth-child(1 of .target):nth-last-child(1 of .target)", "scope": null, "expect": ["b3"] },
+      { "selector": ":nth-child(1 of [data-target]):nth-last-child(1 of [data-target])", "scope": null, "expect": ["c3"] }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-of-invalid.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><p>Test passes if there is a filled green square and <strong>no red</strong>.</p><div id=\"container\" class=\"container\"><div id=\"c1\" class=\"test\"></div><div id=\"c2\" class=\"test\"></div><div id=\"c3\" class=\"test\"></div><div id=\"c4\" class=\"test\"></div><div id=\"c5\" class=\"test\"></div></div>",
+    "cases": [
+      { "selector": "div:nth-last-child(even of even)", "scope": "container", "expect": [], "note": "test comment: \"valid just not matching\" (\"even\" after \"of\" is a type selector)" },
+      { "selector": "div:nth-child(1 of)", "invalid": true, "note": "nth-of-invalid.html is a reftest (\"no red\"): the rule must not apply; per the An+B / \"of S\" grammar the selector is invalid" },
+      { "selector": "div:nth-last-child(n of)", "invalid": true, "note": "nth-of-invalid.html is a reftest (\"no red\"): the rule must not apply; per the An+B / \"of S\" grammar the selector is invalid" },
+      { "selector": "div:nth-child(even .test)", "invalid": true, "note": "nth-of-invalid.html is a reftest (\"no red\"): the rule must not apply; per the An+B / \"of S\" grammar the selector is invalid" },
+      { "selector": "div:nth-child(of .test)", "invalid": true, "note": "nth-of-invalid.html is a reftest (\"no red\"): the rule must not apply; per the An+B / \"of S\" grammar the selector is invalid" },
+      { "selector": "div:nth-last-child(n + 1of)", "invalid": true, "note": "nth-of-invalid.html is a reftest (\"no red\"): the rule must not apply; per the An+B / \"of S\" grammar the selector is invalid" },
+      { "selector": "div:nth-child(\"1\" of div)", "invalid": true, "note": "nth-of-invalid.html is a reftest (\"no red\"): the rule must not apply; per the An+B / \"of S\" grammar the selector is invalid" },
+      { "selector": "div:nth-last-child(1 \"of\" div)", "invalid": true, "note": "nth-of-invalid.html is a reftest (\"no red\"): the rule must not apply; per the An+B / \"of S\" grammar the selector is invalid" },
+      { "selector": "div:nth-of-type(n of div)", "invalid": true, "note": "nth-of-invalid.html is a reftest (\"no red\"): the rule must not apply; per the An+B / \"of S\" grammar the selector is invalid (\"of S\" is not allowed in :nth-of-type; test comment: \"gotcha\")" },
+      { "selector": "div:nth-last-of-type(n of div)", "invalid": true, "note": "nth-of-invalid.html is a reftest (\"no red\"): the rule must not apply; per the An+B / \"of S\" grammar the selector is invalid" }
+    ]
+  },
+  {
+    "source": "css/selectors/nth-last-child-invalid.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><div id=\"target\">Test passes if this line is green.</div>",
+    "cases": [
+      { "selector": "#target:nth-last-child()", "invalid": true, "note": "the test asserts the rule with this selector does not apply (no argument is a parse error)" }
+    ]
+  },
+  {
+    "source": "css/selectors/parsing/parse-anplusb.html",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><ol id=\"list\"><li id=\"l1\">1</li><li id=\"l2\">2</li><li id=\"l3\">3</li><li id=\"l4\">4</li><li id=\"l5\">5</li><li id=\"l6\">6</li><li id=\"l7\">7</li><li id=\"l8\">8</li></ol>",
+    "cases": [
+      { "selector": "li:nth-child( +n + 7 )", "scope": null, "expect": ["l7", "l8"], "note": "parse-anplusb.html asserts this parses and serializes as \":nth-child(n+7)\"; the matched set follows from that An+B (document written for this file)" },
+      { "selector": "li:nth-of-type(+n+3)", "scope": null, "expect": ["l3", "l4", "l5", "l6", "l7", "l8"], "note": "parse-anplusb.html asserts this parses and serializes as \":nth-of-type(n+3)\"; the matched set follows from that An+B (document written for this file)" },
+      { "selector": "li:nth-child(-n\n- 1)", "scope": null, "expect": [], "note": "parse-anplusb.html asserts this parses and serializes as \":nth-child(-n-1)\"; the matched set follows from that An+B (document written for this file)" },
+      { "selector": "li:nth-last-child(  N- 123)", "scope": null, "expect": ["l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8"], "note": "parse-anplusb.html asserts this parses and serializes as \":nth-last-child(n-123)\"; the matched set follows from that An+B (document written for this file)" },
+      { "selector": "li:nth-last-of-type(-n+0)", "scope": null, "expect": [], "note": "parse-anplusb.html asserts this parses and serializes as \":nth-last-of-type(-n)\"; the matched set follows from that An+B (document written for this file)" },
+      { "selector": ":nth-child(n- 1 2)", "invalid": true, "note": "assert_invalid_selector in parse-anplusb.html (run for all four :nth-* pseudo-classes)" },
+      { "selector": ":nth-child(n-b1)", "invalid": true, "note": "assert_invalid_selector in parse-anplusb.html (run for all four :nth-* pseudo-classes)" },
+      { "selector": ":nth-child(n-+1)", "invalid": true, "note": "assert_invalid_selector in parse-anplusb.html (run for all four :nth-* pseudo-classes)" },
+      { "selector": ":nth-child(n-1n)", "invalid": true, "note": "assert_invalid_selector in parse-anplusb.html (run for all four :nth-* pseudo-classes)" },
+      { "selector": ":nth-last-child(-n -b1)", "invalid": true, "note": "assert_invalid_selector in parse-anplusb.html (run for all four :nth-* pseudo-classes)" },
+      { "selector": ":nth-last-child(-1n- b1)", "invalid": true, "note": "assert_invalid_selector in parse-anplusb.html (run for all four :nth-* pseudo-classes)" },
+      { "selector": ":nth-of-type(-n-13b1)", "invalid": true, "note": "assert_invalid_selector in parse-anplusb.html (run for all four :nth-* pseudo-classes)" },
+      { "selector": ":nth-of-type(-n+n)", "invalid": true, "note": "assert_invalid_selector in parse-anplusb.html (run for all four :nth-* pseudo-classes)" },
+      { "selector": ":nth-last-of-type(+ 1n)", "invalid": true, "note": "assert_invalid_selector in parse-anplusb.html (run for all four :nth-* pseudo-classes)" },
+      { "selector": ":nth-last-of-type(  12 n )", "invalid": true, "note": "assert_invalid_selector in parse-anplusb.html (run for all four :nth-* pseudo-classes)" },
+      { "selector": ":nth-child(+12n-0+1)", "invalid": true, "note": "assert_invalid_selector in parse-anplusb.html (run for all four :nth-* pseudo-classes)" },
+      { "selector": ":nth-child(+12N -- 1)", "invalid": true, "note": "assert_invalid_selector in parse-anplusb.html (run for all four :nth-* pseudo-classes)" },
+      { "selector": ":nth-child(+ n + 7)", "invalid": true, "note": "assert_invalid_selector in parse-anplusb.html (run for all four :nth-* pseudo-classes)" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-27.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html id=\"t1\"><head><title>:root pseudo-class</title></head><body><p>The background of the document should be green</p></body></html>",
+    "cases": [
+      { "selector": "*:root", "scope": null, "expect": ["t1"], "note": "XHTML test converted to HTML markup; the test asserts the root (id t1) gets the lime background" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-28.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>:nth-child() pseudo-class</title></head><body><ul><li class=\"red\" id=\"t1\">1</li><li>2</li><li class=\"red\" id=\"t2\">3</li><li>4</li><li class=\"red\" id=\"t3\">5</li><li>6</li></ul><ol><li>1</li><li class=\"red\" id=\"t4\">2</li><li>3</li><li class=\"red\" id=\"t5\">4</li><li>5</li><li class=\"red\" id=\"t6\">6</li></ol><div><table border=\"1\" class=\"t1\"><tr class=\"red\" id=\"t7\"><td>1.1</td><td>1.2</td><td>1.3</td></tr><tr class=\"red\" id=\"t8\"><td>2.1</td><td>2.2</td><td>2.3</td></tr><tr class=\"red\" id=\"t9\"><td>3.1</td><td>3.2</td><td>3.3</td></tr><tr class=\"red\" id=\"t10\"><td>4.1</td><td>4.2</td><td>4.3</td></tr><tr><td>5.1</td><td>5.2</td><td>5.3</td></tr><tr><td>6.1</td><td>6.2</td><td>6.3</td></tr></table><table class=\"t2\" border=\"1\"><tr><td class=\"red\" id=\"t11\">green cell</td><td>1.2</td><td>1.3</td><td class=\"red\" id=\"t12\">green cell</td><td>1.5</td><td>1.6</td><td class=\"red\" id=\"t13\">green cell</td><td>1.8</td></tr><tr><td class=\"red\" id=\"t14\">green cell</td><td>2.2</td><td>2.3</td><td class=\"red\" id=\"t15\">green cell</td><td>2.5</td><td>2.6</td><td class=\"red\" id=\"t16\">green cell</td><td>2.8</td></tr><tr><td class=\"red\" id=\"t17\">green cell</td><td>3.2</td><td>3.3</td><td class=\"red\" id=\"t18\">green cell</td><td>3.5</td><td>3.6</td><td class=\"red\" id=\"t19\">green cell</td><td>3.8</td></tr></table></div><script></script></body></html>",
+    "cases": [
+      { "selector": "ul > li:nth-child(odd)", "scope": null, "expect": ["t1", "t2", "t3"], "note": "XHTML test converted to HTML markup; the test asserts t1..t19 are green; in HTML the rows get an implied <tbody>, which does not change the row/cell indices" },
+      { "selector": "ol > li:nth-child(even)", "scope": null, "expect": ["t4", "t5", "t6"] },
+      { "selector": "table.t1 tr:nth-child(-n+4)", "scope": null, "expect": ["t7", "t8", "t9", "t10"] },
+      { "selector": "table.t2 td:nth-child(3n+1)", "scope": null, "expect": ["t11", "t12", "t13", "t14", "t15", "t16", "t17", "t18", "t19"] }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-29.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>:nth-last-child() pseudo-class</title></head><body><ul><li>1</li><li class=\"red\" id=\"t1\">2</li><li>3</li><li class=\"red\" id=\"t2\">4</li><li>5</li><li class=\"red\" id=\"t3\">6</li></ul><ol><li class=\"red\" id=\"t4\">1</li><li>2</li><li class=\"red\" id=\"t5\">3</li><li>4</li><li class=\"red\" id=\"t6\">5</li><li>6</li></ol><div><table border=\"1\" class=\"t1\"><tr><td>1.1</td><td>1.2</td><td>1.3</td></tr><tr><td>2.1</td><td>2.2</td><td>2.3</td></tr><tr class=\"red\" id=\"t7\"><td>3.1</td><td>3.2</td><td>3.3</td></tr><tr class=\"red\" id=\"t8\"><td>4.1</td><td>4.2</td><td>4.3</td></tr><tr class=\"red\" id=\"t9\"><td>5.1</td><td>5.2</td><td>5.3</td></tr><tr class=\"red\" id=\"t10\"><td>6.1</td><td>6.2</td><td>6.3</td></tr></table><p></p><table class=\"t2\" border=\"1\"><tr><td>1.1</td><td class=\"red\" id=\"t11\">green cell</td><td>1.3</td><td>1.4</td><td class=\"red\" id=\"t12\">green cell</td><td>1.6</td><td>1.7</td><td class=\"red\" id=\"t13\">green cell</td></tr><tr><td>2.1</td><td class=\"red\" id=\"t14\">green cell</td><td>2.3</td><td>2.4</td><td class=\"red\" id=\"t15\">green cell</td><td>2.6</td><td>2.7</td><td class=\"red\" id=\"t16\">green cell</td></tr><tr><td>3.1</td><td class=\"red\" id=\"t17\">green cell</td><td>3.3</td><td>3.4</td><td class=\"red\" id=\"t18\">green cell</td><td>3.6</td><td>3.7</td><td class=\"red\" id=\"t19\">green cell</td></tr></table></div><script></script></body></html>",
+    "cases": [
+      { "selector": "ul > li:nth-last-child(odd)", "scope": null, "expect": ["t1", "t2", "t3"], "note": "XHTML test converted to HTML markup; the test asserts t1..t19 are green" },
+      { "selector": "ol > li:nth-last-child(even)", "scope": null, "expect": ["t4", "t5", "t6"] },
+      { "selector": "table.t1 tr:nth-last-child(-n+4)", "scope": null, "expect": ["t7", "t8", "t9", "t10"] },
+      { "selector": "table.t2 td:nth-last-child(3n+1)", "scope": null, "expect": ["t11", "t12", "t13", "t14", "t15", "t16", "t17", "t18", "t19"] }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-73.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>NEGATED :nth-child() pseudo-class</title></head><body><ul><li>1</li><li class=\"red\" id=\"t1\">2</li><li>3</li><li class=\"red\" id=\"t2\">4</li><li>5</li><li class=\"red\" id=\"t3\">6</li></ul><ol><li class=\"red\" id=\"t4\">1</li><li>2</li><li class=\"red\" id=\"t5\">3</li><li>4</li><li class=\"red\" id=\"t6\">5</li><li>6</li></ol><div><table border=\"1\" class=\"t1\"><tr><td>1.1</td><td>1.2</td><td>1.3</td></tr><tr><td>2.1</td><td>2.2</td><td>2.3</td></tr><tr><td>3.1</td><td>3.2</td><td>3.3</td></tr><tr><td>4.1</td><td>4.2</td><td>4.3</td></tr><tr class=\"red\" id=\"t7\"><td>5.1</td><td>5.2</td><td>5.3</td></tr><tr class=\"red\" id=\"t8\"><td>6.1</td><td>6.2</td><td>6.3</td></tr></table></div><script></script></body></html>",
+    "cases": [
+      { "selector": "ul > li:not(:nth-child(odd))", "scope": null, "expect": ["t1", "t2", "t3"], "note": "XHTML test converted to HTML markup; second table (table.t2) left out" },
+      { "selector": "ol > li:not(:nth-child(even))", "scope": null, "expect": ["t4", "t5", "t6"] },
+      { "selector": "table.t1 tr:not(:nth-child(-n+4))", "scope": null, "expect": ["t7", "t8"] }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-30.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>:nth-of-type() pseudo-class</title></head><body><p>This paragraph is here only to fill space in the DOM</p><address>And this address too..</address><p>So does this paragraph !</p><p id=\"t1\" class=\"red\">But this one should have green background</p><dl><dt id=\"t2\" class=\"red\">term 1</dt><dd id=\"t3\" class=\"red\">definition 1</dd><dt>term 2</dt><dd>definition 2</dd><dt>term 3</dt><dd>definition 3</dd><dt id=\"t4\" class=\"red\">term 4</dt><dd id=\"t5\" class=\"red\">definition 4</dd><dt>term 5</dt><dd>definition 5</dd><dt>term 6</dt><dd>definition 6</dd></dl><script></script></body></html>",
+    "cases": [
+      { "selector": "p:nth-of-type(3)", "scope": null, "expect": ["t1"], "note": "XHTML test converted to HTML markup; the test asserts t1..t5 are green" },
+      { "selector": "dl > :nth-of-type(3n+1)", "scope": null, "expect": ["t2", "t3", "t4", "t5"] }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-31.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>:nth-last-of-type() pseudo-class</title></head><body><p id=\"t1\" class=\"red\">This paragraph should have green background</p><address>But this address is here only to fill space in the dom..</address><p>So does this paragraph !</p><p>And so does this one too.</p><dl><dt>term 1</dt><dd>definition 1</dd><dt>term 2</dt><dd>definition 2</dd><dt id=\"t2\" class=\"red\">term 3</dt><dd id=\"t3\" class=\"red\">definition 3</dd><dt>term 4</dt><dd>definition 4</dd><dt>term 5</dt><dd>definition 5</dd><dt id=\"t4\" class=\"red\">term 6</dt><dd id=\"t5\" class=\"red\">definition 6</dd></dl><script></script></body></html>",
+    "cases": [
+      { "selector": "p:nth-last-of-type(3)", "scope": null, "expect": ["t1"], "note": "XHTML test converted to HTML markup; the test asserts t1..t5 are green" },
+      { "selector": "dl > :nth-last-of-type(3n+1)", "scope": null, "expect": ["t2", "t3", "t4", "t5"] }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-75.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>NEGATED :nth-of-type() pseudo-class</title></head><body><p class=\"red\" id=\"t1\">This paragraph should have green background</p><address>And this address should be unstyled.</address><p class=\"red\" id=\"t2\">This paragraph should also have green background!</p><p>But this one should be unstyled again.</p><dl><dt>term 1</dt><dd>definition 1</dd><dt id=\"t3\" class=\"red\">term 2</dt><dd id=\"t4\" class=\"red\">definition 2</dd><dt id=\"t5\" class=\"red\">term 3</dt><dd id=\"t6\" class=\"red\">definition 3</dd><dt>term 4</dt><dd>definition 4</dd><dt id=\"t7\" class=\"red\">term 5</dt><dd id=\"t8\" class=\"red\">definition 5</dd><dt id=\"t9\" class=\"red\">term 6</dt><dd id=\"t10\" class=\"red\">definition 6</dd></dl><script></script></body></html>",
+    "cases": [
+      { "selector": "p:not(:nth-of-type(3))", "scope": null, "expect": ["t1", "t2"], "note": "XHTML test converted to HTML markup; the test asserts t1..t10 are green" },
+      { "selector": "dl > *:not(:nth-of-type(3n+1))", "scope": null, "expect": ["t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10"] }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-32.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>:first-child pseudo-class</title></head><body><div><table class=\"t1\" border=\"1\"><tr><td class=\"red\" id=\"t1\">green cell</td><td>1.2</td><td>1.3</td></tr><tr><td class=\"red\" id=\"t2\">green cell</td><td>2.2</td><td>2.3</td></tr><tr><td class=\"red\" id=\"t3\">green cell</td><td>3.2</td><td>3.3</td></tr></table></div><p>This paragraph contains some text <span id=\"t4\">and a span that should have a green background</span></p><script></script></body></html>",
+    "cases": [
+      { "selector": ".t1 td:first-child", "scope": null, "expect": ["t1", "t2", "t3"], "note": "XHTML test converted to HTML markup; the test asserts t1..t4 are green" },
+      { "selector": "p > *:first-child", "scope": null, "expect": ["t4"], "note": "the span is preceded only by a text node" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-33.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>:last-child pseudo-class</title></head><body><div><table class=\"t1\" border=\"1\"><tr><td>1.1</td><td>1.2</td><td class=\"red\" id=\"t1\">green cell</td></tr><tr><td>2.1</td><td>2.2</td><td class=\"red\" id=\"t2\">green cell</td></tr><tr><td>3.1</td><td>3.2</td><td class=\"red\" id=\"t3\">green cell</td></tr></table></div><p><span id=\"t4\">This paragraph contains a span that should have a green background</span> and some text after it.</p><script></script></body></html>",
+    "cases": [
+      { "selector": ".t1 td:last-child", "scope": null, "expect": ["t1", "t2", "t3"], "note": "XHTML test converted to HTML markup; the test asserts t1..t4 are green" },
+      { "selector": "p > *:last-child", "scope": null, "expect": ["t4"], "note": "the span is followed only by a text node" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-77.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>NEGATED :first-child pseudo-class</title></head><body><div><table class=\"t1\" border=\"1\"><tr><td id=\"f1\">1.1</td><td id=\"t1\" class=\"red\">green cell</td><td id=\"t2\" class=\"red\">green cell</td></tr><tr><td id=\"f2\">2.1</td><td id=\"t3\" class=\"red\">green cell</td><td id=\"t4\" class=\"red\">green cell</td></tr><tr><td id=\"f3\">3.1</td><td id=\"t5\" class=\"red\">green cell</td><td id=\"t6\" class=\"red\">green cell</td></tr></table></div><p>This paragraph <span id=\"f4\">should be</span> unstyled.</p><script></script></body></html>",
+    "cases": [
+      { "selector": ".t1 td:not(:first-child)", "scope": null, "expect": ["t1", "t2", "t3", "t4", "t5", "t6"], "note": "XHTML test converted to HTML markup; the test asserts t1..t6 green and f1..f4 not green" },
+      { "selector": "p > *:not(:first-child)", "scope": null, "expect": [] }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-34.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>:first-of-type pseudo-class</title></head><body><div>This div contains 3 addresses:<address id=\"t1\" class=\"red\">A first address that should have a green background</address><address id=\"t2\">A second address with normal background</address><address id=\"t3\">A third address with normal background</address></div><script></script></body></html>",
+    "cases": [
+      { "selector": "address:first-of-type", "scope": null, "expect": ["t1"], "note": "XHTML test converted to HTML markup; ids t2/t3 added" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-35.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>:last-of-type pseudo-class</title></head><body><div><address id=\"t1\">A first address with normal background</address><address id=\"t2\">A second address with normal background</address><address id=\"t3\" class=\"red\">A third address that should have a green background</address>This div contains 3 addresses above this sentence.</div><script></script></body></html>",
+    "cases": [
+      { "selector": "address:last-of-type", "scope": null, "expect": ["t3"], "note": "XHTML test converted to HTML markup; the test asserts t3 green, t1 and t2 not" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-36.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>:only-child pseudo-class</title></head><body><p id=\"p0\">This paragraph should have normal background</p><div>This div contains only one paragraph <p id=\"t1\" class=\"red\">This paragraph should have green background</p></div><script></script></body></html>",
+    "cases": [
+      { "selector": "p:only-child", "scope": null, "expect": ["t1"], "note": "XHTML test converted to HTML markup; id p0 added" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-37.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>:only-of-type pseudo-class</title></head><body><div class=\"t1\"><p>This paragraph should have normal background</p><address class=\"red\" id=\"t1\">But this address should have green background</address><p>This paragraph should have normal background</p></div><script></script></body></html>",
+    "cases": [
+      { "selector": ".t1 :only-of-type", "scope": null, "expect": ["t1"], "note": "XHTML test converted to HTML markup; only the address is the single element of its type" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-82.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html><head><title>NEGATED :only-of-type pseudo-class</title></head><body><div class=\"t1\"><p id=\"t1\" class=\"red\">This paragraph should have green background.</p><address id=\"t3\">But this address should be unstyled.</address><p id=\"t2\" class=\"red\">This paragraph should have green background.</p></div><script></script></body></html>",
+    "cases": [
+      { "selector": ".t1 *:not(:only-of-type)", "scope": null, "expect": ["t1", "t2"], "note": "XHTML test converted to HTML markup; the test asserts t1, t2 green and t3 not" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-72.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html id=\"html\"><head><title>NEGATED :root pseudo-class</title></head><body><div><p id=\"t1\">This paragraph should have a green background and there should be no red anywhere.</p></div><script></script></body></html>",
+    "cases": [
+      { "selector": "p:not(:root)", "scope": null, "expect": ["t1"], "note": "XHTML test converted to HTML markup; id added on <html>" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-72b.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><html id=\"html\"><head><title>NEGATED :root pseudo-class</title></head><body><div><p id=\"t1\">This paragraph should have a green background and there should be no red anywhere.</p></div><script></script></body></html>",
+    "cases": [
+      { "selector": "html:not(:root), test:not(:root)", "scope": null, "expect": [], "note": "XHTML test converted to HTML markup; the test asserts the root does not get the red background" },
+      { "selector": "html:not(:root)", "element": "html", "matches": false }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-148.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><p id=\"t1\">This line should have a green background.</p>",
+    "cases": [
+      { "selector": "p:empty", "scope": null, "expect": [], "note": "XHTML test converted to HTML markup; reftest: an element with text is not :empty; id added" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-149.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><address id=\"t1\"></address><div class=\"text\">This line should have a green background.</div>",
+    "cases": [
+      { "selector": "address:empty", "scope": null, "expect": ["t1"], "note": "XHTML test converted to HTML markup; reftest; id added" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-151.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><address id=\"t1\"> </address><div class=\"text\">This line should have a green background.</div>",
+    "cases": [
+      { "selector": "address:empty", "scope": null, "expect": [], "note": "XHTML test converted to HTML markup; reftest: an element containing only a space is NOT :empty in this test (the behaviour browsers implement; the Selectors 4 prose would make it match)" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-152.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><address id=\"t1\"><span></span></address><div class=\"text\">This line should have a green background.</div>",
+    "cases": [
+      { "selector": "address:empty", "scope": null, "expect": [], "note": "XHTML test converted to HTML markup; reftest: an element with a child element is not :empty" },
+      { "selector": ":empty", "element": "t1", "matches": false }
+    ]
+  },
+  {
+    "source": "css/selectors/selectors-empty-001.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><p>Below there should be fifteen big green boxes and no red.</p><tests type=\"positive\"><test1 id=\"p1\"></test1><test2 id=\"p2\"></test2><test3 id=\"p3\"><!-- --></test3><test5 id=\"p5\" title=\"data\"></test5></tests><tests type=\"negative\"><test1 id=\"n1\"><test1> </test1></test1><test2 id=\"n2\">green!</test2><test3 id=\"n3\">&gt;&lt;</test3><test4 id=\"n4\">&#x2211;</test4><test5 id=\"n5\"><test5></test5></test5><test6 id=\"n6\"> </test6><test7 id=\"n7\"> <!-- --></test7><test9 id=\"n9\"><!-- --> </test9></tests>",
+    "cases": [
+      { "selector": "tests[type=positive] > :empty", "scope": null, "expect": ["p1", "p2", "p3", "p5"], "note": "XML reftest converted to HTML (custom elements, no namespace); the rows that use processing instructions (positive test4, negative test8/test10) are left out; ids added" },
+      { "selector": "tests[type=negative] > :not(:empty)", "scope": null, "expect": ["n1", "n2", "n3", "n4", "n5", "n6", "n7", "n9"], "note": "whitespace-only content (n6, n7, n9) is not :empty in this test" },
+      { "selector": ":empty", "element": "p3", "matches": true, "note": "only a comment inside" },
+      { "selector": ":empty", "element": "n6", "matches": false, "note": "a single space inside" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-d4.xml",
+    "category": "child-indexed",
+    "html": "<!DOCTYPE html><div><div><p id=\"four\">This line should be unstyled. (4 moving to 1)</p><p id=\"two\">This line should be unstyled. (2)</p><p id=\"three\">This line should have a green background. (3)</p></div></div>",
+    "cases": [
+      { "selector": "#two:first-child", "scope": null, "expect": [], "note": "dynamic test, state after the script moved #four in front of #two" },
+      { "selector": "#three:last-child", "scope": null, "expect": ["three"], "note": "same state: #three is now the last child" }
+    ]
+  },
+  {
+    "source": "css/selectors/is-where-basic.html",
+    "category": "is-where-not",
+    "html": "<!DOCTYPE html><main id=\"main\"><div id=\"a\"><div id=\"d\"></div></div><div id=\"b\"><div id=\"e\"></div></div><div id=\"c\"><div id=\"f\"></div></div></main>",
+    "cases": [
+      { "selector": ":is()", "scope": "main", "expect": [], "note": "empty :is() is valid and matches nothing" },
+      { "selector": ":is(#a)", "scope": "main", "expect": ["a"] },
+      { "selector": ":is(#a, #f)", "scope": "main", "expect": ["a", "f"] },
+      { "selector": ":is(#a, #c) :where(#a #d, #c #f)", "scope": "main", "expect": ["d", "f"] },
+      { "selector": "#c > :is(#c > #f)", "scope": "main", "expect": ["f"] },
+      { "selector": "#c > :is(#b > #f)", "scope": "main", "expect": [] },
+      { "selector": "#a div:is(#d)", "scope": "main", "expect": ["d"] },
+      { "selector": ":is(div) > div", "scope": "main", "expect": ["d", "e", "f"] },
+      { "selector": ":is(*) > div", "scope": "main", "expect": ["a", "d", "b", "e", "c", "f"] },
+      { "selector": ":is(*) div", "scope": "main", "expect": ["a", "d", "b", "e", "c", "f"] },
+      { "selector": "div > :where(#e, #f)", "scope": "main", "expect": ["e", "f"] },
+      { "selector": "div > :where(*)", "scope": "main", "expect": ["d", "e", "f"] },
+      { "selector": ":is(*) > :where(*)", "scope": "main", "expect": ["a", "d", "b", "e", "c", "f"] },
+      { "selector": ":is(#a + #b) + :is(#c)", "scope": "main", "expect": ["c"] },
+      { "selector": ":is(#a, #b) + div", "scope": "main", "expect": ["b", "c"] }
+    ]
+  },
+  {
+    "source": "css/selectors/is-where-not.html",
+    "category": "is-where-not",
+    "html": "<!DOCTYPE html><main id=\"main\"><div id=\"a\"><div id=\"d\"></div></div><div id=\"b\"><div id=\"e\"></div></div><div id=\"c\"><div id=\"f\"></div></div></main>",
+    "cases": [
+      { "selector": ":not(:is(#a))", "scope": "main", "expect": ["d", "b", "e", "c", "f"] },
+      { "selector": ":not(:where(#b))", "scope": "main", "expect": ["a", "d", "e", "c", "f"] },
+      { "selector": ":not(:where(:root #c))", "scope": "main", "expect": ["a", "d", "b", "e", "f"] },
+      { "selector": ":not(:is(#a, #b))", "scope": "main", "expect": ["d", "e", "c", "f"] },
+      { "selector": ":not(:is(#b div))", "scope": "main", "expect": ["a", "d", "b", "c", "f"] },
+      { "selector": ":not(:is(#a div, div + div))", "scope": "main", "expect": ["a", "e", "f"] },
+      { "selector": ":not(:is(span))", "scope": "main", "expect": ["a", "d", "b", "e", "c", "f"] },
+      { "selector": ":not(:is(div))", "scope": "main", "expect": [] },
+      { "selector": ":not(:is(*))", "scope": "main", "expect": [] },
+      { "selector": ":not(:is(:not(div)))", "scope": "main", "expect": ["a", "d", "b", "e", "c", "f"] },
+      { "selector": ":not(:is(span, b, i))", "scope": "main", "expect": ["a", "d", "b", "e", "c", "f"] },
+      { "selector": ":not(:is(span, b, i, div))", "scope": "main", "expect": [] },
+      { "selector": ":not(:is(#b ~ div div, * + #c))", "scope": "main", "expect": ["a", "d", "b", "e"] },
+      { "selector": ":not(:is(div > :not(#e)))", "scope": "main", "expect": ["a", "b", "e", "c"] },
+      { "selector": ":not(:is(div > :not(:where(#e, #f))))", "scope": "main", "expect": ["a", "b", "e", "c", "f"], "note": "the three rows of this file that use namespace prefixes (*|div, *|*, svg|div) are left out" }
+    ]
+  },
+  {
+    "source": "css/selectors/not-complex.html",
+    "category": "is-where-not",
+    "html": "<!DOCTYPE html><main id=\"main\"><div id=\"a\"><div id=\"d\"></div></div><div id=\"b\"><div id=\"e\"></div></div><div id=\"c\"><div id=\"f\"></div></div></main>",
+    "cases": [
+      { "selector": ":not(#a)", "scope": "main", "expect": ["d", "b", "e", "c", "f"] },
+      { "selector": ":not(#a #d)", "scope": "main", "expect": ["a", "b", "e", "c", "f"] },
+      { "selector": ":not(#b div)", "scope": "main", "expect": ["a", "d", "b", "c", "f"] },
+      { "selector": ":not(div div)", "scope": "main", "expect": ["a", "b", "c"] },
+      { "selector": ":not(div + div)", "scope": "main", "expect": ["a", "d", "e", "f"] },
+      { "selector": ":not(main > div)", "scope": "main", "expect": ["d", "e", "f"] },
+      { "selector": ":not(#a, #b)", "scope": "main", "expect": ["d", "e", "c", "f"] },
+      { "selector": ":not(#f, main > div)", "scope": "main", "expect": ["d", "e"] },
+      { "selector": ":not(div + div + div, div + div > div)", "scope": "main", "expect": ["a", "d", "b"] },
+      { "selector": ":not(div:nth-child(1))", "scope": "main", "expect": ["b", "c"] },
+      { "selector": ":not(:not(div))", "scope": "main", "expect": ["a", "d", "b", "e", "c", "f"] },
+      { "selector": ":not(:not(:not(div)))", "scope": "main", "expect": [] },
+      { "selector": ":not(div, span)", "scope": "main", "expect": [] },
+      { "selector": ":not(span, p)", "scope": "main", "expect": ["a", "d", "b", "e", "c", "f"] },
+      { "selector": ":not(#unknown, .unknown)", "scope": "main", "expect": ["a", "d", "b", "e", "c", "f"] },
+      { "selector": ":not(#unknown > div, span)", "scope": "main", "expect": ["a", "d", "b", "e", "c", "f"] },
+      { "selector": ":not(#unknown ~ div, span)", "scope": "main", "expect": ["a", "d", "b", "e", "c", "f"] },
+      { "selector": ":not(:link div)", "scope": "main", "expect": ["a", "d", "b", "e", "c", "f"], "note": "the :hover and :visited rows of this file are left out" }
+    ]
+  },
+  {
+    "source": "css/selectors/is-where-pseudo-classes.html",
+    "category": "is-where-not",
+    "html": "<!DOCTYPE html><main><button id=\"a\">A</button><button id=\"b\">B</button><button id=\"c\">C</button><button id=\"d\" disabled>D</button><button id=\"e\" disabled>E</button><button id=\"f\" disabled>F</button></main>",
+    "cases": [
+      { "selector": ":is(main :where(main #a), #c:nth-child(odd), #d):is(:enabled)", "scope": null, "expect": ["a", "c"], "note": "computed-style test turned into matching: stylesheet comment \"Selects #a, #c\" (a and c must be green)" },
+      { "selector": "button:is(:nth-child(even), span #e):is(:enabled, :where(:disabled))", "scope": null, "expect": ["b", "d", "f"], "note": "stylesheet comment \"Selects #b, #d, #f\" (b, d, f must be blue, e stays black)" }
+    ]
+  },
+  {
+    "source": "css/selectors/is-where-error-recovery.html",
+    "category": "is-where-not",
+    "html": "<!DOCTYPE html><div id=\"test-div\"></div><script></script>",
+    "cases": [
+      { "selector": ":is(:total-nonsense)", "scope": null, "expect": [], "note": "forgiving parsing: must parse, never matches (querySelector returns null)" },
+      { "selector": ":is(:total-nonsense, #test-div)", "scope": null, "expect": ["test-div"], "note": "the invalid argument is dropped, the valid one still matches" },
+      { "selector": ":is(:total-nonsense and-more-stuff, #test-div)", "scope": null, "expect": ["test-div"] },
+      { "selector": ":is(weird-token || and-more-stuff, #test-div)", "scope": null, "expect": ["test-div"] },
+      { "selector": ":where(:total-nonsense)", "scope": null, "expect": [] },
+      { "selector": ":where(:total-nonsense, #test-div)", "scope": null, "expect": ["test-div"] },
+      { "selector": ":where(weird-token || and-more-stuff, #test-div)", "scope": null, "expect": ["test-div"] }
+    ]
+  },
+  {
+    "source": "css/selectors/is-nested.html",
+    "category": "is-where-not",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><div class=\"a\"></div><div class=\"b\" id=\"b2\"></div><div class=\"c\" id=\"c2\"><div class=\"e\"></div><div class=\"d\" id=\"d1\">Yellow</div></div><div class=\"a\"></div><div class=\"c\" id=\"c3\"><div class=\"e\" id=\"e1\">Red</div></div><script></script></body></html>",
+    "cases": [
+      { "selector": ".e:is(.b+.f, .e:is(*, .c>.e, .g, *))+.d", "element": "d1", "matches": true, "note": "computed-style test turned into matching: d1 must get the font-size that only this rule sets. The duplicated id \"c2\" of the original was renamed to c3" },
+      { "selector": ".e:is(.b+.f, :is(.c>.e, .g))", "element": "e1", "matches": true, "note": "e1 must get the red colour that only this rule sets" }
+    ]
+  },
+  {
+    "source": "css/selectors/query/query-is.html",
+    "category": "is-where-not",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><div id=\"a1\" class=\"a\"><div class=\"b\" id=\"b1\"></div><div class=\"c\" id=\"c1\"></div><div class=\"c\" id=\"d\"></div><div class=\"e\" id=\"e1\"></div><div class=\"f\" id=\"f1\"></div><div class=\"g\"><div class=\"b\" id=\"b2\"><div class=\"b\" id=\"b3\"></div></div></div><div class=\"h\" id=\"h1\"></div></div><div class=\"c\" id=\"c2\"><div id=\"a2\" class=\"a\"></div><div class=\"e\" id=\"e2\"></div></div><script></script></body></html>",
+    "cases": [
+      { "selector": ".a :is(.b, .c)", "scope": null, "expect": ["b1", "c1", "d", "b2", "b3"], "note": "simple selector arguments" },
+      { "selector": ".a :is(.c#d, .e)", "scope": null, "expect": ["d", "e1"], "note": "compound selector arguments" },
+      { "selector": ".a :is(.e+.f, .g>.b, .h)", "scope": null, "expect": ["f1", "b2", "h1"], "note": "complex selector arguments" },
+      { "selector": ".a+:is(.b+.f, :is(.c>.e, .g))", "scope": null, "expect": ["e2"], "note": "nested :is" },
+      { "selector": ".a :is(:where(:where(.b ~ .c)))", "scope": null, "expect": ["c1", "d"], "note": "nested :where" },
+      { "selector": ".b + :is(.c + .c + .c, .b + .c:not(span), .b + .c + .e) ~ .h", "scope": null, "expect": ["h1"], "note": "nested :not" }
+    ]
+  },
+  {
+    "source": "css/selectors/query/query-where.html",
+    "category": "is-where-not",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><div id=\"a1\" class=\"a\"><div class=\"b\" id=\"b1\"></div><div class=\"c\" id=\"c1\"></div><div class=\"c\" id=\"d\"></div><div class=\"e\" id=\"e1\"></div><div class=\"f\" id=\"f1\"></div><div class=\"g\"><div class=\"b\" id=\"b2\"><div class=\"b\" id=\"b3\"></div></div></div><div class=\"h\" id=\"h1\"></div></div><div class=\"c\" id=\"c2\"><div id=\"a2\" class=\"a\"></div><div class=\"e\" id=\"e2\"></div></div><script></script></body></html>",
+    "cases": [
+      { "selector": ".a :where(.b, .c)", "scope": null, "expect": ["b1", "c1", "d", "b2", "b3"] },
+      { "selector": ".a :where(.c#d, .e)", "scope": null, "expect": ["d", "e1"] },
+      { "selector": ".a :where(.e+.f, .g>.b, .h)", "scope": null, "expect": ["f1", "b2", "h1"] },
+      { "selector": ".a+:where(.b+.f, :where(.c>.e, .g))", "scope": null, "expect": ["e2"] },
+      { "selector": ".a :where(:is(:is(.b ~ .c)))", "scope": null, "expect": ["c1", "d"] },
+      { "selector": ".b + :where(.c + .c + .c, .b + .c:not(span), .b + .c + .e) ~ .h", "scope": null, "expect": ["h1"] }
+    ]
+  },
+  {
+    "source": "css/selectors/not-links.html",
+    "category": "is-where-not",
+    "html": "<!DOCTYPE html><body><div><a id=\"a1\" href=\"#\">Unvisited (<span id=\"s1\">Green</span>)</a> <a id=\"a2\" href=\"#\">Visited (<span id=\"s2\">Green</span>)</a> <span id=\"s3\">Green</span></div><p>Only \"Green\" should have green backgrounds.</p></body>",
+    "cases": [
+      { "selector": "div *:not(:link):not(:visited)", "scope": null, "expect": ["s1", "s2", "s3"], "note": "reftest: only the three \"Green\" spans may match, never the links (a link is :link or :visited whichever way history goes, so the result does not depend on visitedness); ids added" }
+    ]
+  },
+  {
+    "source": "css/selectors/parsing/parse-not.html",
+    "category": "is-where-not",
+    "html": "<!DOCTYPE html><p id=\"p\">x</p>",
+    "cases": [
+      { "selector": ":not()", "invalid": true, "note": "test_invalid_selector in parse-not.html" },
+      { "selector": ":not(:not())", "invalid": true },
+      { "selector": ":not(::before)", "invalid": true },
+      { "selector": ":not(:unknownpseudo)", "invalid": true },
+      { "selector": ":not(.a, :unknownpseudo)", "invalid": true, "note": ":not() is not forgiving: one bad argument invalidates the whole selector" },
+      { "selector": ":not(:unknownpseudo, .a)", "invalid": true }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-14d.xml",
+    "category": "is-where-not",
+    "html": "<!DOCTYPE html><p class=\"t1 t2\" id=\"target\">This line should be green.</p><div id=\"log\"></div><script></script>",
+    "cases": [
+      { "selector": ".t1:not(.t2)", "scope": null, "expect": [], "note": "XHTML test converted to HTML markup; the test asserts none of the four red rules applies to #target" },
+      { "selector": ":not(.t2).t1", "scope": null, "expect": [] },
+      { "selector": ".t2:not(.t1)", "scope": null, "expect": [] },
+      { "selector": ":not(.t1).t2", "scope": null, "expect": [] }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-14e.xml",
+    "category": "is-where-not",
+    "html": "<!DOCTYPE html><p class=\"t1 t2\" id=\"t1\">This line should be green.</p><div class=\"t3\" id=\"t2\">This line should be green.</div><address class=\"t4 t5 t6\" id=\"t3\">This line should be green.</address><script></script>",
+    "cases": [
+      { "selector": "p:not(.t1):not(.t2)", "scope": null, "expect": [], "note": "XHTML test converted to HTML markup; the test asserts t1, t2, t3 are green" },
+      { "selector": "div:not(.t1)", "scope": null, "expect": ["t2"] },
+      { "selector": "address:not(.t5):not(.t5)", "scope": null, "expect": [] }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-59.xml",
+    "category": "is-where-not",
+    "html": "<!DOCTYPE html><div class=\"stub\"><p id=\"p1\">This paragraph should be in green characters.</p><p id=\"p2\" class=\"bar foofoo tut\">This paragraph should be in green characters.</p><p id=\"p3\" class=\"bar foo tut\"><span id=\"s1\" class=\"tut foo2\">This paragraph should be in green characters.</span></p></div>",
+    "cases": [
+      { "selector": "div.stub *:not(.foo)", "scope": null, "expect": ["p1", "p2", "s1"], "note": "XHTML test converted to HTML markup; reftest (all text green: p3 itself is not matched, its span is); ids added" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-60.xml",
+    "category": "is-where-not",
+    "html": "<!DOCTYPE html><div class=\"stub\"><p id=\"p1\">This paragraph should be in green characters.</p><p id=\"foo2\">This paragraph should be in green characters.</p><p id=\"foo\"><span id=\"s1\">This paragraph should be in green characters.</span></p></div>",
+    "cases": [
+      { "selector": "div.stub *:not(#foo)", "scope": null, "expect": ["p1", "foo2", "s1"], "note": "XHTML test converted to HTML markup; reftest; ids p1 and s1 added (neither is \"foo\", so the result is unchanged)" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-83.xml",
+    "category": "is-where-not",
+    "html": "<!DOCTYPE html><p id=\"p1\">This paragraph should have a green background</p>",
+    "cases": [
+      { "selector": "p:not(:not(p))", "scope": null, "expect": ["p1"], "note": "XHTML test converted to HTML markup; reftest; id added" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-176.xml",
+    "category": "is-where-not",
+    "html": "<!DOCTYPE html><p id=\"id\" class=\"class test\">This line should be green.</p><div id=\"theid\" class=\"class test\">This line should be green.</div>",
+    "cases": [
+      { "selector": "p:not(#other).class:not(.fail).test#id#id", "scope": null, "expect": ["id"], "note": "XHTML test converted to HTML markup; reftest: this rule makes the paragraph green" },
+      { "selector": "div:not(#theid).class:not(.fail).test#theid#theid", "scope": null, "expect": [], "note": "reftest: none of the div rules may apply" },
+      { "selector": "div:not(#other).notclass:not(.fail).test#theid#theid", "scope": null, "expect": [] },
+      { "selector": "div:not(#other).class:not(.test).test#theid#theid", "scope": null, "expect": [] },
+      { "selector": "div:not(#other).class:not(.fail).nottest#theid#other", "scope": null, "expect": [] }
+    ]
+  },
+  {
+    "source": "css/selectors/has-basic.html",
+    "category": "has",
+    "html": "<!DOCTYPE html><main id=\"main\"><div id=\"a\" class=\"ancestor\"><div id=\"b\" class=\"parent ancestor\"><div id=\"c\" class=\"sibling descendant\"><div id=\"d\" class=\"descendant\"></div></div><div id=\"e\" class=\"target descendant\"></div></div><div id=\"f\" class=\"parent ancestor\"><div id=\"g\" class=\"target descendant\"></div></div><div id=\"h\" class=\"parent ancestor\"><div id=\"i\" class=\"target descendant\"></div><div id=\"j\" class=\"sibling descendant\"><div id=\"k\" class=\"descendant\"></div></div></div></div></main>",
+    "cases": [
+      { "selector": ":has(#a)", "scope": "main", "expect": [], "note": "only #main (and its ancestors) contain #a, and the scope element itself is never returned" },
+      { "selector": ":has(.ancestor)", "scope": "main", "expect": ["a"] },
+      { "selector": ":has(.target)", "scope": "main", "expect": ["a", "b", "f", "h"] },
+      { "selector": ":has(.descendant)", "scope": "main", "expect": ["a", "b", "c", "f", "h", "j"] },
+      { "selector": ".parent:has(.target)", "scope": "main", "expect": ["b", "f", "h"] },
+      { "selector": ":has(.sibling ~ .target)", "scope": "main", "expect": ["a", "b"] },
+      { "selector": ".parent:has(.sibling ~ .target)", "scope": "main", "expect": ["b"] },
+      { "selector": ":has(:is(.target ~ .sibling .descendant))", "scope": "main", "expect": ["a", "h", "j"] },
+      { "selector": ".parent:has(:is(.target ~ .sibling .descendant))", "scope": "main", "expect": ["h"] },
+      { "selector": ".sibling:has(.descendant) ~ .target", "scope": "main", "expect": ["e"] },
+      { "selector": ":has(> .parent)", "scope": "main", "expect": ["a"] },
+      { "selector": ":has(> .target)", "scope": "main", "expect": ["b", "f", "h"] },
+      { "selector": ":has(> .parent, > .target)", "scope": "main", "expect": ["a", "b", "f", "h"] },
+      { "selector": ":has(+ #h)", "scope": "main", "expect": ["f"] },
+      { "selector": ".parent:has(~ #h)", "scope": "main", "expect": ["b", "f"] },
+      { "selector": ".sibling:has(.descendant)", "element": "c", "matches": true, "note": "test_selector: main.querySelector(sel) is #c" },
+      { "selector": ".ancestor:has(.descendant)", "element": "h", "matches": true, "note": "test_closest: k.closest(sel) is #h" },
+      { "selector": ".ancestor:has(.descendant)", "element": "k", "matches": false, "note": "test_closest: k.closest(sel) is #h, so k (and j) do not match" },
+      { "selector": ":has(.target ~ .sibling .descendant)", "element": "h", "matches": true, "note": "test_matches" }
+    ]
+  },
+  {
+    "source": "css/selectors/has-relative-argument.html",
+    "category": "has",
+    "html": "<!DOCTYPE html><main id=\"main\"><div id=\"d01\"><div id=\"d02\" class=\"x\"><div id=\"d03\" class=\"a\"></div><div id=\"d04\"></div><div id=\"d05\" class=\"b\"></div></div><div id=\"d06\" class=\"x\"><div id=\"d07\" class=\"x\"><div id=\"d08\" class=\"a\"></div></div></div><div id=\"d09\" class=\"x\"><div id=\"d10\" class=\"a\"><div id=\"d11\" class=\"b\"></div></div></div><div id=\"d12\" class=\"x\"><div id=\"d13\" class=\"a\"><div id=\"d14\"><div id=\"d15\" class=\"b\"></div></div></div><div id=\"d16\" class=\"b\"></div></div></div><div id=\"d17\"><div id=\"d18\" class=\"x\"></div><div id=\"d19\" class=\"x\"></div><div id=\"d20\" class=\"a\"></div><div id=\"d21\" class=\"x\"></div><div id=\"d22\" class=\"a\"><div id=\"d23\" class=\"b\"></div></div><div id=\"d24\" class=\"x\"></div><div id=\"d25\" class=\"a\"><div id=\"d26\"><div id=\"d27\" class=\"b\"></div></div></div><div id=\"d28\" class=\"x\"></div><div id=\"d29\" class=\"a\"></div><div id=\"d30\" class=\"b\"><div id=\"d31\" class=\"c\"></div></div><div id=\"d32\" class=\"x\"></div><div id=\"d33\" class=\"a\"></div><div id=\"d34\" class=\"b\"><div id=\"d35\"><div id=\"d36\" class=\"c\"></div></div></div><div id=\"d37\" class=\"x\"></div><div id=\"d38\" class=\"a\"></div><div id=\"d39\" class=\"b\"></div><div id=\"d40\" class=\"x\"></div><div id=\"d41\" class=\"a\"></div><div id=\"d42\"></div><div id=\"d43\" class=\"b\"><div id=\"d44\" class=\"x\"><div id=\"d45\" class=\"c\"></div></div></div><div id=\"d46\" class=\"x\"></div><div id=\"d47\" class=\"a\"></div></div><div><div id=\"d48\" class=\"x\"><div id=\"d49\" class=\"x\"><div id=\"d50\" class=\"x d\"><div id=\"d51\" class=\"x d\"><div id=\"d52\" class=\"x\"><div id=\"d53\" class=\"x e\"><div id=\"d54\" class=\"f\"></div></div></div></div></div></div></div><div id=\"d55\" class=\"x\"></div><div id=\"d56\" class=\"x d\"></div><div id=\"d57\" class=\"x d\"></div><div id=\"d58\" class=\"x\"></div><div id=\"d59\" class=\"x e\"></div><div id=\"d60\" class=\"f\"></div></div><div><div id=\"d61\" class=\"x\"></div><div id=\"d62\" class=\"x y\"></div><div id=\"d63\" class=\"x y\"><div id=\"d64\" class=\"y g\"><div id=\"d65\" class=\"y\"><div id=\"d66\" class=\"y h\"><div id=\"d67\" class=\"i\"></div></div></div></div></div><div id=\"d68\" class=\"x y\"><div id=\"d69\" class=\"x\"></div><div id=\"d70\" class=\"x\"></div><div id=\"d71\" class=\"x y\"><div id=\"d72\" class=\"y g\"><div id=\"d73\" class=\"y\"><div id=\"d74\" class=\"y h\"><div id=\"d75\" class=\"i\"></div></div></div></div></div><div id=\"d76\" class=\"x\"></div><div id=\"d77\" class=\"j\"><div id=\"d78\"><div id=\"d79\"></div></div></div></div><div id=\"d80\" class=\"j\"></div></div></main>",
+    "cases": [
+      { "selector": ".x:has(.a)", "scope": "main", "expect": ["d02", "d06", "d07", "d09", "d12"] },
+      { "selector": ".x:has(.a > .b)", "scope": "main", "expect": ["d09"] },
+      { "selector": ".x:has(.a .b)", "scope": "main", "expect": ["d09", "d12"] },
+      { "selector": ".x:has(.a + .b)", "scope": "main", "expect": ["d12"] },
+      { "selector": ".x:has(.a ~ .b)", "scope": "main", "expect": ["d02", "d12"] },
+      { "selector": ".x:has(> .a)", "scope": "main", "expect": ["d02", "d07", "d09", "d12"] },
+      { "selector": ".x:has(> .a > .b)", "scope": "main", "expect": ["d09"] },
+      { "selector": ".x:has(> .a .b)", "scope": "main", "expect": ["d09", "d12"] },
+      { "selector": ".x:has(> .a + .b)", "scope": "main", "expect": ["d12"] },
+      { "selector": ".x:has(> .a ~ .b)", "scope": "main", "expect": ["d02", "d12"] },
+      { "selector": ".x:has(+ .a)", "scope": "main", "expect": ["d19", "d21", "d24", "d28", "d32", "d37", "d40", "d46"] },
+      { "selector": ".x:has(+ .a > .b)", "scope": "main", "expect": ["d21"] },
+      { "selector": ".x:has(+ .a .b)", "scope": "main", "expect": ["d21", "d24"] },
+      { "selector": ".x:has(+ .a + .b)", "scope": "main", "expect": ["d28", "d32", "d37"] },
+      { "selector": ".x:has(+ .a ~ .b)", "scope": "main", "expect": ["d19", "d21", "d24", "d28", "d32", "d37", "d40"] },
+      { "selector": ".x:has(~ .a)", "scope": "main", "expect": ["d18", "d19", "d21", "d24", "d28", "d32", "d37", "d40", "d46"] },
+      { "selector": ".x:has(~ .a > .b)", "scope": "main", "expect": ["d18", "d19", "d21"] },
+      { "selector": ".x:has(~ .a .b)", "scope": "main", "expect": ["d18", "d19", "d21", "d24"] },
+      { "selector": ".x:has(~ .a + .b)", "scope": "main", "expect": ["d18", "d19", "d21", "d24", "d28", "d32", "d37"] },
+      { "selector": ".x:has(~ .a + .b > .c)", "scope": "main", "expect": ["d18", "d19", "d21", "d24", "d28"] },
+      { "selector": ".x:has(~ .a + .b .c)", "scope": "main", "expect": ["d18", "d19", "d21", "d24", "d28", "d32"] },
+      { "selector": ".x:has(.d .e)", "scope": "main", "expect": ["d48", "d49", "d50"] },
+      { "selector": ".x:has(.d .e) .f", "scope": "main", "expect": ["d54"] },
+      { "selector": ".x:has(> .d)", "scope": "main", "expect": ["d49", "d50"] },
+      { "selector": ".x:has(> .d) .f", "scope": "main", "expect": ["d54"] },
+      { "selector": ".x:has(~ .d ~ .e)", "scope": "main", "expect": ["d48", "d55", "d56"] },
+      { "selector": ".x:has(~ .d ~ .e) ~ .f", "scope": "main", "expect": ["d60"] },
+      { "selector": ".x:has(+ .d ~ .e)", "scope": "main", "expect": ["d55", "d56"] },
+      { "selector": ".x:has(+ .d ~ .e) ~ .f", "scope": "main", "expect": ["d60"] },
+      { "selector": ".y:has(> .g .h)", "scope": "main", "expect": ["d63", "d71"] },
+      { "selector": ".y:has(.g .h)", "scope": "main", "expect": ["d63", "d68", "d71"] },
+      { "selector": ".y:has(> .g .h) .i", "scope": "main", "expect": ["d67", "d75"] },
+      { "selector": ".y:has(.g .h) .i", "scope": "main", "expect": ["d67", "d75"] },
+      { "selector": ".d .x:has(.e)", "scope": "main", "expect": ["d51", "d52"] },
+      { "selector": ".d ~ .x:has(~ .e)", "scope": "main", "expect": ["d57", "d58"] }
+    ]
+  },
+  {
+    "source": "css/selectors/has-argument-with-explicit-scope.html",
+    "category": "has",
+    "html": "<!DOCTYPE html><main><div id=\"d01\" class=\"a\"><div id=\"scope1\" class=\"b\"><div id=\"d02\" class=\"c\"><div id=\"d03\" class=\"c\"><div id=\"d04\" class=\"d\"></div></div></div><div id=\"d05\" class=\"e\"></div></div></div><div id=\"d06\"><div id=\"scope2\" class=\"b\"><div id=\"d07\" class=\"c\"><div id=\"d08\" class=\"c\"><div id=\"d09\"></div></div></div></div></div><script></script></main>",
+    "cases": [
+      { "selector": ":has(:scope)", "scope": "scope1", "expect": [], "note": "descendants of the scope element cannot have the scope element as a descendant" },
+      { "selector": ":has(:scope .c)", "scope": "scope1", "expect": [] },
+      { "selector": ":has(.a :scope)", "scope": "scope1", "expect": [] },
+      { "selector": ".a:has(:scope) .c", "scope": "scope1", "expect": ["d02", "d03"] },
+      { "selector": ":is(.a :scope .c)", "scope": "scope1", "expect": ["d02", "d03"], "note": "compare_selector_all: same result as \".a:has(:scope) .c\"" },
+      { "selector": ".a:has(:scope) .c", "scope": "scope2", "expect": [] },
+      { "selector": ":is(.a :scope .c)", "scope": "scope2", "expect": [], "note": "compare_selector_all: same result as \".a:has(:scope) .c\"" },
+      { "selector": ".c:has(:is(:scope .d))", "scope": "scope1", "expect": ["d02", "d03"] },
+      { "selector": ":scope .c:has(.d)", "scope": "scope1", "expect": ["d02", "d03"], "note": "compare_selector_all: same result as \".c:has(:is(:scope .d))\"" },
+      { "selector": ".c:has(.d)", "scope": "scope1", "expect": ["d02", "d03"], "note": "compare_selector_all: same result as \".c:has(:is(:scope .d))\"" },
+      { "selector": ".c:has(:is(:scope .d))", "scope": "scope2", "expect": [] },
+      { "selector": ":scope .c:has(.d)", "scope": "scope2", "expect": [], "note": "compare_selector_all" },
+      { "selector": ".c:has(.d)", "scope": "scope2", "expect": [], "note": "compare_selector_all" }
+    ]
+  },
+  {
+    "source": "css/selectors/has-matches-to-uninserted-elements.html",
+    "category": "has",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><subject id=\"subject\"><child></child></subject></body></html>",
+    "cases": [
+      { "selector": ":has(child)", "element": "subject", "matches": true, "note": "JS-built tree transcribed as static HTML; in the original <subject> is not inserted in a document, here it is the only child of <body> (state 1: subject.innerHTML = \"<child></child>\")" },
+      { "selector": ":has(> child)", "element": "subject", "matches": true }
+    ]
+  },
+  {
+    "source": "css/selectors/has-matches-to-uninserted-elements.html",
+    "category": "has",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><subject id=\"subject\"><child><descendant></descendant></child></subject></body></html>",
+    "cases": [
+      { "selector": ":has(descendant)", "element": "subject", "matches": true, "note": "JS-built tree transcribed as static HTML; in the original <subject> is not inserted in a document, here it is the only child of <body> (state 2: \"<child><descendant></descendant></child>\")" },
+      { "selector": ":has(> descendant)", "element": "subject", "matches": false }
+    ]
+  },
+  {
+    "source": "css/selectors/has-matches-to-uninserted-elements.html",
+    "category": "has",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><subject id=\"subject\"><child id=\"child\"></child><direct_sibling></direct_sibling><indirect_sibling></indirect_sibling></subject></body></html>",
+    "cases": [
+      { "selector": ":has(~ direct_sibling)", "element": "child", "matches": true, "note": "JS-built tree transcribed as static HTML; in the original <subject> is not inserted in a document, here it is the only child of <body> (state 3: \"<child></child><direct_sibling></direct_sibling><indirect_sibling></indirect_sibling>\"; id added on <child>)" },
+      { "selector": ":has(+ direct_sibling)", "element": "child", "matches": true },
+      { "selector": ":has(~ indirect_sibling)", "element": "child", "matches": true },
+      { "selector": ":has(+ indirect_sibling)", "element": "child", "matches": false },
+      { "selector": ":has(*)", "element": "subject", "matches": true },
+      { "selector": ":has(> *)", "element": "subject", "matches": true },
+      { "selector": ":has(~ *)", "element": "subject", "matches": false, "note": "subject has no following sibling (it is the last child of body)" },
+      { "selector": ":has(+ *)", "element": "subject", "matches": false }
+    ]
+  },
+  {
+    "source": "css/selectors/has-style-sharing-001.html",
+    "category": "has",
+    "html": "<!DOCTYPE html><div id=\"d1\"><span></span></div><div id=\"d2\"></div>",
+    "cases": [
+      { "selector": ":has(> span)", "scope": null, "expect": ["d1"], "note": "reftest: only the first div turns green; ids added" }
+    ]
+  },
+  {
+    "source": "css/selectors/has-style-sharing-004.html",
+    "category": "has",
+    "html": "<!DOCTYPE html><div><span id=\"b1\" class=\"b\"></span><span></span></div><div><span id=\"b2\" class=\"b\"></span><span class=\"a\"></span></div>",
+    "cases": [
+      { "selector": ":has(> .a) .b", "scope": null, "expect": ["b2"], "note": "reftest: only the .b whose parent has an .a child turns green; ids added" }
+    ]
+  },
+  {
+    "source": "css/selectors/has-style-sharing-005.html",
+    "category": "has",
+    "html": "<!DOCTYPE html><div><span class=\"b\"><span id=\"c1\" class=\"c\"></span></span><span class=\"a\"></span></div><div><span class=\"b\"><span id=\"c2\" class=\"c\"></span></span><span></span></div>",
+    "cases": [
+      { "selector": ":has(> .a) .b .c", "scope": null, "expect": ["c1"], "note": "reftest; ids added" }
+    ]
+  },
+  {
+    "source": "css/selectors/has-style-sharing-007.html",
+    "category": "has",
+    "html": "<!DOCTYPE html><div class=\"sib\"><div id=\"k1\" class=\"cousin\"></div></div><br><div class=\"sib\"><div id=\"k2\" class=\"cousin special\"><span></span></div><br><div id=\"k3\" class=\"cousin special\"></div></div>",
+    "cases": [
+      { "selector": ".special.cousin:not(:has(span))", "scope": null, "expect": ["k3"], "note": "reftest: only the .special.cousin without a span turns blue; ids added" }
+    ]
+  },
+  {
+    "source": "css/selectors/parsing/parse-has.html",
+    "category": "has",
+    "html": "<!DOCTYPE html><p id=\"p\">x</p>",
+    "cases": [
+      { "selector": ":has", "invalid": true, "note": "test_invalid_selector in parse-has.html" },
+      { "selector": ".a:has", "invalid": true },
+      { "selector": ".a:has b", "invalid": true },
+      { "selector": ":has()", "invalid": true, "note": ":has() is unforgiving" },
+      { "selector": ":has(123)", "invalid": true },
+      { "selector": ":has(.a, 123)", "invalid": true }
+    ]
+  },
+  {
+    "source": "css/selectors/parsing/parse-has-disallow-nesting-has-inside-has.html",
+    "category": "has",
+    "html": "<!DOCTYPE html><html id=\"html\"><head><title>t</title><script></script></head><body></body></html>",
+    "cases": [
+      { "selector": ".a:has(.b:has(.c))", "invalid": true, "note": "test_invalid_selector: :has() may not be nested inside :has()" },
+      { "selector": ":has(:is(:has(*)))", "element": "html", "matches": false, "note": "checked on document.documentElement: the nested :has() is dropped by the forgiving :is(), which then matches nothing" },
+      { "selector": ":has(:where(:has(*)))", "element": "html", "matches": false },
+      { "selector": ":has(:is(:has(*), script))", "element": "html", "matches": true, "note": "the document contains a <script> element (kept as an empty element)" },
+      { "selector": ":has(:where(:has(*), script))", "element": "html", "matches": true }
+    ]
+  },
+  {
+    "source": "css/selectors/attribute-selectors/attribute-case/semantics.html",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><div id=\"foo_upper\" foo=\"BAR\"></div><div id=\"foo_lower\" foo=\"bar\"></div><div id=\"foo_empty\" foo=\"\"></div><div id=\"align_lower\" align=\"left\"></div><div id=\"align_upper\" align=\"LEFT\"></div><div id=\"class_mixed\" class=\"X a b\"></div><div id=\"class_upper\" class=\"X A B\"></div><div id=\"class_lower\" class=\"x a b\"></div><div id=\"lang_lower\" lang=\"a-b\"></div><div id=\"lang_upper\" lang=\"A-B\"></div><div id=\"lang_upper_xab\" lang=\"XAB\"></div><div id=\"lang_lower_xab\" lang=\"xab\"></div><div id=\"foo_a_combining_upper\" foo=\"A\u0308\"></div><div id=\"foo_a_combining_lower\" foo=\"a\u0308\"></div><div id=\"foo_a_umlaut_upper\" foo=\"\u00c4\"></div><div id=\"foo_i_dotted\" foo=\"\u0130\"></div><div id=\"foo_e_acute_upper\" foo=\"\u00c9\"></div><div id=\"baz_upper\" baz=\"BAR\"></div><div id=\"foo_space\" foo=\" \"></div></body></html>",
+    "cases": [
+      { "selector": "[class~='a']", "element": "class_mixed", "matches": true, "note": "match rows; the trailing /* sanity check */ comments of the test are dropped throughout" },
+      { "selector": "[lang|='a']", "element": "lang_lower", "matches": true },
+      { "selector": "[lang*='A']", "element": "lang_upper_xab", "matches": true },
+      { "selector": "[foo='bar' i]", "element": "foo_upper", "matches": true },
+      { "selector": "[foo='' i]", "element": "foo_empty", "matches": true },
+      { "selector": "[foo='a\u0308' i]", "element": "foo_a_combining_upper", "matches": true, "note": "a + U+0308 COMBINING DIAERESIS in both; only the ASCII letter is case-folded" },
+      { "selector": "[align='left' i]", "element": "align_upper", "matches": true },
+      { "selector": "[align='LEFT' i]", "element": "align_lower", "matches": true },
+      { "selector": "[class~='a' i]", "element": "class_upper", "matches": true },
+      { "selector": "[lang|='a' i]", "element": "lang_upper", "matches": true },
+      { "selector": "[lang*='A' i]", "element": "lang_lower_xab", "matches": true },
+      { "selector": "[foo='BAR'][foo='bar' i]", "element": "foo_upper", "matches": true },
+      { "selector": "[foo='bar' s]", "element": "foo_lower", "matches": true },
+      { "selector": "[foo='a\u0308' s]", "element": "foo_a_combining_lower", "matches": true },
+      { "selector": "[align='LEFT' s]", "element": "align_upper", "matches": true },
+      { "selector": "[class~='a' s]", "element": "class_lower", "matches": true },
+      { "selector": "[lang|='a' s]", "element": "lang_lower", "matches": true },
+      { "selector": "[foo='BAR' s][foo='BAR' s]", "element": "foo_upper", "matches": true },
+      { "selector": "[align='left']", "element": "align_upper", "matches": true, "note": "matchHTMLOnly row: in HTML documents the values of a fixed list of legacy attributes (align, lang, type, dir, ...) on HTML elements are matched ASCII case-insensitively (HTML spec, \"case-sensitivity of selectors\")" },
+      { "selector": "[align='LEFT']", "element": "align_lower", "matches": true, "note": "matchHTMLOnly row: in HTML documents the values of a fixed list of legacy attributes (align, lang, type, dir, ...) on HTML elements are matched ASCII case-insensitively (HTML spec, \"case-sensitivity of selectors\")" },
+      { "selector": "[lang|='a']", "element": "lang_upper", "matches": true, "note": "matchHTMLOnly row: in HTML documents the values of a fixed list of legacy attributes (align, lang, type, dir, ...) on HTML elements are matched ASCII case-insensitively (HTML spec, \"case-sensitivity of selectors\")" },
+      { "selector": "[lang*='A']", "element": "lang_lower_xab", "matches": true, "note": "matchHTMLOnly row: in HTML documents the values of a fixed list of legacy attributes (align, lang, type, dir, ...) on HTML elements are matched ASCII case-insensitively (HTML spec, \"case-sensitivity of selectors\")" },
+      { "selector": "[missingattr]", "element": "foo_upper", "matches": false, "note": "nomatch rows" },
+      { "selector": "[foo='bar']", "element": "foo_upper", "matches": false },
+      { "selector": "[class~='a']", "element": "class_upper", "matches": false, "note": "class is not in the legacy list: attribute selectors on class stay case-sensitive" },
+      { "selector": "[foo='' i]", "element": "foo_upper", "matches": false },
+      { "selector": "[foo='\u00e4' i]", "element": "foo_a_umlaut_upper", "matches": false, "note": "U+00E4 vs U+00C4: the i flag is ASCII-only" },
+      { "selector": "[foo='a\u0308' i]", "element": "foo_a_umlaut_upper", "matches": false, "note": "no Unicode normalization: a + U+0308 in the selector, precomposed U+00C4 in the attribute" },
+      { "selector": "[foo='a' i]", "element": "foo_a_combining_lower", "matches": false },
+      { "selector": "[foo='i' i]", "element": "foo_i_dotted", "matches": false, "note": "U+0130 does not fold to i" },
+      { "selector": "[foo='bar' i][foo='bar']", "element": "foo_upper", "matches": false },
+      { "selector": "[foo='bar' i]", "element": "baz_upper", "matches": false },
+      { "selector": "[foo^='\u00e9' i]", "element": "foo_e_acute_upper", "matches": false, "note": "U+00E9 vs U+00C9" },
+      { "selector": "[foo*='\u00e9' i]", "element": "foo_e_acute_upper", "matches": false },
+      { "selector": "[foo='\t' i]", "element": "foo_space", "matches": false, "note": "a TAB character in the selector string, a space in the attribute" },
+      { "selector": "[foo='bar' s]", "element": "foo_upper", "matches": false },
+      { "selector": "[align='left' s]", "element": "align_upper", "matches": false, "note": "the s flag switches the legacy case-insensitivity off" },
+      { "selector": "[class~='a' s]", "element": "class_upper", "matches": false },
+      { "selector": "[lang|='a' s]", "element": "lang_upper", "matches": false },
+      { "selector": "[lang*='A' s]", "element": "lang_lower_xab", "matches": false },
+      { "selector": "[foo='BAR' s][foo='bar']", "element": "foo_upper", "matches": false },
+      { "selector": "[foo='bar' s][foo='BAR']", "element": "foo_lower", "matches": false }
+    ]
+  },
+  {
+    "source": "css/selectors/attribute-selectors/attribute-case/semantics.html",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><div id=\"ab\"></div><div id=\"xa\"></div></body></html>",
+    "cases": [
+      { "selector": "[id^='a']", "element": "ab", "matches": true, "note": "rows whose attribute is id; the div carries exactly that id" },
+      { "selector": "[id$='A']", "element": "xa", "matches": false },
+      { "selector": "[id$='A' i]", "element": "xa", "matches": true },
+      { "selector": "[id$='A' s]", "element": "xa", "matches": false }
+    ]
+  },
+  {
+    "source": "css/selectors/attribute-selectors/attribute-case/semantics.html",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><div id=\"AB\"></div><div id=\"XA\"></div></body></html>",
+    "cases": [
+      { "selector": "[id^='a']", "element": "AB", "matches": false, "note": "rows whose attribute is id; the div carries exactly that id" },
+      { "selector": "[id^='a' i]", "element": "AB", "matches": true },
+      { "selector": "[id$='A']", "element": "XA", "matches": true },
+      { "selector": "[id$='A' s]", "element": "XA", "matches": true }
+    ]
+  },
+  {
+    "source": "css/selectors/attribute-selectors/attribute-case/syntax.html",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><div id=\"log\"></div><div id=\"test\" foo=\"BAR\" baz=\"quux\"></div><script></script></body></html>",
+    "cases": [
+      { "selector": "[foo='bar' i]", "scope": null, "expect": ["test"], "note": "valid list: must parse and match <div id=test foo=\"BAR\" baz=\"quux\">" },
+      { "selector": "[foo='bar' I]", "scope": null, "expect": ["test"] },
+      { "selector": "[foo=bar i]", "scope": null, "expect": ["test"] },
+      { "selector": "[foo=\"bar\" i]", "scope": null, "expect": ["test"] },
+      { "selector": "[foo='bar'i]", "scope": null, "expect": ["test"] },
+      { "selector": "[foo='bar'i ]", "scope": null, "expect": ["test"] },
+      { "selector": "[foo='bar' /**/ i]", "scope": null, "expect": ["test"] },
+      { "selector": "[foo='bar'/**/i/**/]", "scope": null, "expect": ["test"] },
+      { "selector": "[foo=bar/**/i]", "scope": null, "expect": ["test"] },
+      { "selector": "[foo='bar'\ti\t]", "scope": null, "expect": ["test"], "note": "TAB characters around the flag" },
+      { "selector": "[foo='bar'\ni\n]", "scope": null, "expect": ["test"], "note": "newline characters around the flag" },
+      { "selector": "[foo='bar' \\i]", "scope": null, "expect": ["test"], "note": "CSS escape: \\i is the identifier i" },
+      { "selector": "[foo='bar' \\69]", "scope": null, "expect": ["test"], "note": "CSS escape: \\69 is i" },
+      { "selector": "[foo='bar' \\49]", "scope": null, "expect": ["test"], "note": "CSS escape: \\49 is I" },
+      { "selector": "[foo~='bar' i]", "scope": null, "expect": ["test"] },
+      { "selector": "[foo^='bar' i]", "scope": null, "expect": ["test"] },
+      { "selector": "[foo$='bar' i]", "scope": null, "expect": ["test"] },
+      { "selector": "[foo*='bar' i]", "scope": null, "expect": ["test"] },
+      { "selector": "[foo|='bar' i]", "scope": null, "expect": ["test"] },
+      { "selector": "[baz='quux' s]", "scope": null, "expect": ["test"] },
+      { "selector": "[baz='quux' S]", "scope": null, "expect": ["test"] },
+      { "selector": "[baz=quux s]", "scope": null, "expect": ["test"] },
+      { "selector": "[baz='quux's]", "scope": null, "expect": ["test"] },
+      { "selector": "[baz='quux' \\73]", "scope": null, "expect": ["test"], "note": "CSS escape: \\73 is s" },
+      { "selector": "[baz~='quux' s]", "scope": null, "expect": ["test"] },
+      { "selector": "[baz|='quux' s]", "scope": null, "expect": ["test"] },
+      { "selector": "[foo[", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError (sanity check row)" },
+      { "selector": "[foo='bar' i i]", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError" },
+      { "selector": "[foo i ='bar']", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError" },
+      { "selector": "[foo= i 'bar']", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError" },
+      { "selector": "[i foo='bar']", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError" },
+      { "selector": "[foo='bar' \u0130]", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError (U+0130 is not the i flag)" },
+      { "selector": "[foo='bar' ii]", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError" },
+      { "selector": "[foo='bar' j]", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError" },
+      { "selector": "[foo='bar' \\\\i]", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError (escaped backslash followed by i)" },
+      { "selector": "[foo='bar' i()]", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError" },
+      { "selector": "[foo='bar' (i)]", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError" },
+      { "selector": "[foo='bar' 1i]", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError" },
+      { "selector": "[foo='bar' 'i']", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError" },
+      { "selector": "[foo='bar' ,i]", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError" },
+      { "selector": "[foo='bar' i,]", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError" },
+      { "selector": "[foo='bar']i", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError" },
+      { "selector": "[foo='bar' *]", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError" },
+      { "selector": "[foo i]", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError (a flag needs an operator and a value)" },
+      { "selector": "[foo/**/i]", "invalid": true, "note": "invalid list: querySelector must throw SyntaxError" }
+    ]
+  },
+  {
+    "source": "css/selectors/selectors-attr-white-space-001.html",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><p id=\"p1\" data-test-1=\"\">This text should be green.</p><p id=\"p2\" data-test-2=\"\">This text should be green.</p><p id=\"p3\" data-test-3=\"x\">This text should be green.</p><p id=\"p4\" data-test-4=\"\">This text should be green.</p>",
+    "cases": [
+      { "selector": "[ data-test-1]", "scope": null, "expect": ["p1"], "note": "reftest: white space inside the brackets; ids added. The two \"|data-test-4\" rules (namespace separator) are left out" },
+      { "selector": "[data-test-2 ]", "scope": null, "expect": ["p2"] },
+      { "selector": "[data-test-3 = x]", "scope": null, "expect": ["p3"] }
+    ]
+  },
+  {
+    "source": "css/selectors/attribute-selector-escape.html",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><div id=\"div\" style=\"                              \">hello</div>",
+    "cases": [
+      { "selector": "[style=\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ ]", "scope": null, "expect": ["div"], "note": "unquoted attribute value made of 30 CSS-escaped spaces against style=\"<30 spaces>\" (the original parses the markup with DOMParser and no doctype; doctype added here)" }
+    ]
+  },
+  {
+    "source": "css/selectors/selectors-attr-many.html",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><p id=\"p1\">This text should be black.</p><p id=\"p2\" color-me=\"unknown\">This text should be green.</p><p id=\"p3\" color-me=\"blue\">This text should be blue.</p>",
+    "cases": [
+      { "selector": "[color-me]", "scope": null, "expect": ["p2", "p3"], "note": "reftest with 50 [color-me=...] rules; ids added" },
+      { "selector": "[color-me='blue']", "scope": null, "expect": ["p3"] },
+      { "selector": "[color-me='blue1']", "scope": null, "expect": [] },
+      { "selector": "[color-me='green']", "scope": null, "expect": [], "note": "p2 is green through [color-me], not through this rule" },
+      { "selector": "[color-me='turquoise8']", "scope": null, "expect": [] }
+    ]
+  },
+  {
+    "source": "css/selectors/attribute-selectors/style-attribute-selector.html",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><div id=\"container\"><div id=\"t1\" class=\"test\" style></div><div id=\"t2\" class=\"test\" style=\"\"></div><div id=\"t3\" class=\"test\" style=\"text-decoration:underline\"></div><div id=\"t4\" class=\"test\"></div><div id=\"sibling\"></div></div>",
+    "cases": [
+      { "selector": ".test[style]", "scope": "container", "expect": ["t1", "t2", "t3"], "note": "initial (static) state; computed-style assertions turned into matching: each rule sets a different property" },
+      { "selector": ".test[style=\"\"]", "scope": "container", "expect": ["t1", "t2"], "note": "style without a value and style=\"\" both have the empty string as value" },
+      { "selector": ".test[style*=\"text-decoration\"]", "scope": "container", "expect": ["t3"] },
+      { "selector": ".test[style] + #sibling", "scope": "container", "expect": [], "note": "initially t4 has no style attribute" },
+      { "selector": ".test[style*=\"text-decoration\"] + #sibling", "scope": "container", "expect": [] }
+    ]
+  },
+  {
+    "source": "css/selectors/missing-right-token.html",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><html><head><meta id=\"expected\" charset=\"utf-8\"><title>t</title></head><body><div id=\"container\"><span id=\"s1\"></span><span id=\"s2\" class=\"cls\"></span></div><script></script></body></html>",
+    "cases": [
+      { "selector": "meta[charset=\"utf-8\"", "scope": null, "expect": ["expected"], "note": "missing \"]\" at the end of the selector: CSS tokenization closes open blocks at end of input, so this is valid" },
+      { "selector": "meta[charset=\"utf-8", "scope": null, "expect": ["expected"], "note": "unterminated string and missing \"]\"" },
+      { "selector": "span:not([class]", "scope": "container", "expect": ["s1"], "note": "missing \")\"; the test asserts exactly 1 match; id added on the span" },
+      { "selector": "span:not([class", "scope": "container", "expect": ["s1"], "note": "missing \"]\" and \")\"" }
+    ]
+  },
+  {
+    "source": "css/selectors/invalidation/attribute.html",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><div id=\"a1\" style=\"visibility: visible;\"><div id=\"b1\"><div id=\"c1\"></div></div></div><div id=\"d1\"></div><div id=\"a2\"><div id=\"b2\"><div id=\"c2\"></div></div></div><div id=\"d2\"></div><div id=\"a3\" class=\"p q r\"><div id=\"b3\"><div id=\"c3\"></div></div></div><div id=\"d3\"></div><div id=\"a4\" run=\"one-two-three\"><div id=\"b4\"><div id=\"c4\"></div></div></div><div id=\"d4\"></div><div id=\"a5\"><div id=\"b5\"><div id=\"c5\"></div></div></div><div id=\"d5\"></div><div id=\"a6\" class=\"p q r\"><div id=\"b6\"><div id=\"c6\"></div></div></div><div id=\"d6\"></div><script></script></body></html>",
+    "cases": [
+      { "selector": "#a1[style]", "scope": null, "expect": ["a1"], "note": "dynamic test, \"colorful\" state: a1 has a style attribute, the second block has id=a2, a3 has class=\"p q r\", a4 has run=\"one-two-three\"" },
+      { "selector": "[id=a2]", "scope": null, "expect": ["a2"] },
+      { "selector": "#a3[class~=q]", "scope": null, "expect": ["a3"] },
+      { "selector": "#a4[run|=one]", "scope": null, "expect": ["a4"] }
+    ]
+  },
+  {
+    "source": "css/selectors/invalidation/attribute.html",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><div id=\"a1\"><div id=\"b1\"><div id=\"c1\"></div></div></div><div id=\"d1\"></div><div id=\"a2-y\"><div id=\"b2\"><div id=\"c2\"></div></div></div><div id=\"d2\"></div><div id=\"a3\" class=\"q-r\"><div id=\"b3\"><div id=\"c3\"></div></div></div><div id=\"d3\"></div><div id=\"a4\" run=\"zero-one\"><div id=\"b4\"><div id=\"c4\"></div></div></div><div id=\"d4\"></div><div id=\"a5-y\"><div id=\"b5\"><div id=\"c5\"></div></div></div><div id=\"d5\"></div><div id=\"a6\" class=\"p r q-r\"><div id=\"b6\"><div id=\"c6\"></div></div></div><div id=\"d6\"></div><script></script></body></html>",
+    "cases": [
+      { "selector": "#a1[style]", "scope": null, "expect": [], "note": "dynamic test, final (\"gray\") state of every subtest: a1 without style, ids changed to a2-y / a5-y, a3 class=\"q-r\", a4 run=\"zero-one\", a6 class=\"p r q-r\"" },
+      { "selector": "[id=a2]", "scope": null, "expect": [] },
+      { "selector": "#a3[class~=q]", "scope": null, "expect": [], "note": "class=\"q-r\" has no word \"q\"" },
+      { "selector": "#a4[run|=one]", "scope": null, "expect": [], "note": "run=\"zero-one\"" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-5.xml",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><p id=\"t1\" title=\"title\">This paragraph should have a green background because its TITLE attribute is set.</p><script></script>",
+    "cases": [
+      { "selector": "p[title]", "scope": null, "expect": ["t1"], "note": "XHTML test converted to HTML markup; attribute existence" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-6.xml",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><address title=\"foo\" id=\"t1\"><span title=\"b\">This line should </span><span title=\"aa\">have a green background.</span></address><script></script>",
+    "cases": [
+      { "selector": "address[title=\"foo\"]", "scope": null, "expect": ["t1"], "note": "XHTML test converted to HTML markup; attribute value" },
+      { "selector": "span[title=\"a\"]", "scope": null, "expect": [], "note": "the red rule must not apply to the spans (title=\"b\", title=\"aa\")" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-7.xml",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><p id=\"t1\" class=\"a b c\">This paragraph should have green background because CLASS contains \"b\"</p><address id=\"t2\" title=\"tot foo bar\"><span class=\"a c\">This address should also</span> <span class=\"a bb c\">have green background because the selector in the last rule does not apply to the inner SPANs.</span></address><script></script>",
+    "cases": [
+      { "selector": "p[class~=\"b\"]", "scope": null, "expect": ["t1"], "note": "XHTML test converted to HTML markup; space-separated values" },
+      { "selector": "address[title~=\"foo\"]", "scope": null, "expect": ["t2"] },
+      { "selector": "span[class~=\"b\"]", "scope": null, "expect": [], "note": "the red rule must not apply (\"a c\", \"a bb c\")" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-7b.xml",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><p id=\"p1\" title=\"hello world\">This line should have a green background.</p>",
+    "cases": [
+      { "selector": "[title~=\"hello world\"]", "scope": null, "expect": [], "note": "XHTML test converted to HTML markup; reftest: a ~= value containing a space never matches; id added" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-8.xml",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><p id=\"t1\" lang=\"en-gb\">This paragraph should have green background because its language is \"en-gb\"</p><address id=\"t2\" lang=\"fi\"><span id=\"t3\" lang=\"en-us\">This address should also</span> <span id=\"t4\" lang=\"en-fr\">have green background because the language of the inner SPANs is not French.</span></address><script></script>",
+    "cases": [
+      { "selector": "p[lang|=\"en\"]", "scope": null, "expect": ["t1"], "note": "XHTML test converted to HTML markup; hyphen-separated values" },
+      { "selector": "address[lang=\"fi\"]", "scope": null, "expect": ["t2"] },
+      { "selector": "span[lang|=\"fr\"]", "scope": null, "expect": [], "note": "t3 (en-us) and t4 (en-fr) must not be red" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-9.xml",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><p id=\"t1\" title=\"foobar\">This paragraph should have a green background<br>because its title attribute begins with \"foo\"</p><script></script>",
+    "cases": [
+      { "selector": "p[title^=\"foo\"]", "scope": null, "expect": ["t1"], "note": "XHTML test converted to HTML markup; substring (beginning); <br></br> written as <br>" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-10.xml",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><p id=\"t1\" title=\"foobar\">This paragraph should have a green background because its title attribute ends with \"bar\"</p><script></script>",
+    "cases": [
+      { "selector": "p[title$=\"bar\"]", "scope": null, "expect": ["t1"], "note": "XHTML test converted to HTML markup; substring (end)" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-11.xml",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><p id=\"t1\" title=\"foobarufoo\">This paragraph should have a green background because its title attribute contains \"bar\"</p><script></script>",
+    "cases": [
+      { "selector": "p[title*=\"bar\"]", "scope": null, "expect": ["t1"], "note": "XHTML test converted to HTML markup; substring (contains)" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-184a.xml",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><p id=\"p1\" class=\"\">This text should be green.</p><p id=\"p2\">This text should be green.</p>",
+    "cases": [
+      { "selector": "p[class$=\"\"]", "scope": null, "expect": [], "note": "XHTML test converted to HTML markup; reftest; ids added. An empty value never matches with $=" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-184b.xml",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><p id=\"p1\" class=\"\">This text should be green.</p><p id=\"p2\">This text should be green.</p>",
+    "cases": [
+      { "selector": "p[class^=\"\"]", "scope": null, "expect": [], "note": "XHTML test converted to HTML markup; reftest; ids added. An empty value never matches with ^=" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-184c.xml",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><p id=\"p1\" class=\"\">This text should be green.</p><p id=\"p2\">This text should be green.</p>",
+    "cases": [
+      { "selector": "p[class*=\"\"]", "scope": null, "expect": [], "note": "XHTML test converted to HTML markup; reftest; ids added. An empty value never matches with *=" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-184d.xml",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><p id=\"p1\" class=\"\">This text should be green.</p><p id=\"p2\">This text should be green.</p>",
+    "cases": [
+      { "selector": "p:not([class$=\"\"])", "scope": null, "expect": ["p1", "p2"], "note": "XHTML test converted to HTML markup; reftest; ids added. Negated: both paragraphs match" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-184e.xml",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><p id=\"p1\" class=\"\">This text should be green.</p><p id=\"p2\">This text should be green.</p>",
+    "cases": [
+      { "selector": "p:not([class^=\"\"])", "scope": null, "expect": ["p1", "p2"], "note": "XHTML test converted to HTML markup; reftest; ids added. " }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-184f.xml",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><p id=\"p1\" class=\"\">This text should be green.</p><p id=\"p2\">This text should be green.</p>",
+    "cases": [
+      { "selector": "p:not([class*=\"\"])", "scope": null, "expect": ["p1", "p2"], "note": "XHTML test converted to HTML markup; reftest; ids added. " }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-54.xml",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><div class=\"stub\"><p id=\"p1\">This paragraph should be in green characters.</p><p id=\"p2\" title=\"on chante?\">This paragraph should be in green characters.</p><p id=\"p3\" title=\"si on chantait\"><span id=\"s1\" title=\"si il chantait\">This paragraph should be in green characters.</span></p></div>",
+    "cases": [
+      { "selector": "div.stub *:not([title^=\"si on\"])", "scope": null, "expect": ["p1", "p2", "s1"], "note": "XHTML test converted to HTML markup; reftest (all text green: p3 itself is not matched, its span is); ids added" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-55.xml",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><div class=\"stub\"><p id=\"p1\">This paragraph should be in green characters.</p><p id=\"p2\" title=\"on chante?\">This paragraph should be in green characters.</p><p id=\"p3\" title=\"si on chantait\"><span id=\"s1\" title=\"si il chante\">This paragraph should be in green characters.</span></p></div>",
+    "cases": [
+      { "selector": "div.stub *:not([title$=\"tait\"])", "scope": null, "expect": ["p1", "p2", "s1"], "note": "XHTML test converted to HTML markup; reftest (all text green: p3 itself is not matched, its span is); ids added" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-56.xml",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><div class=\"stub\"><p id=\"p1\">This paragraph should be in green characters.</p><p id=\"p2\" title=\"on chante?\">This paragraph should be in green characters.</p><p id=\"p3\" title=\"si on chantait\"><span id=\"s1\" title=\"si il chante\">This paragraph should be in green characters.</span></p></div>",
+    "cases": [
+      { "selector": "div.stub *:not([title*=\" on\"])", "scope": null, "expect": ["p1", "p2", "s1"], "note": "XHTML test converted to HTML markup; reftest (all text green: p3 itself is not matched, its span is); ids added" }
+    ]
+  },
+  {
+    "source": "css/selectors/i18n/css3-selectors-lang-021.html",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><html lang=\"en\"><head><title>t</title></head><body><div class=\"test\"><div id=\"box\" lang=\"es\">&#xA0;</div></div></body></html>",
+    "cases": [
+      { "selector": "#box[lang|='es']", "element": "box", "matches": true, "note": "offsetWidth assertion turned into matching: the rule with this selector must apply (lang attribute on the element itself)" }
+    ]
+  },
+  {
+    "source": "css/selectors/i18n/css3-selectors-lang-022.html",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><html lang=\"en\"><head><title>t</title></head><body><div class=\"test\" lang=\"es\"><div id=\"box\">&#xA0;</div></div></body></html>",
+    "cases": [
+      { "selector": "#box[lang|='es']", "element": "box", "matches": false, "note": "offsetWidth assertion turned into matching: the rule with this selector must not apply (the lang attribute is on the parent)" }
+    ]
+  },
+  {
+    "source": "css/selectors/i18n/css3-selectors-lang-041.html",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><html lang=\"en\"><head><title>t</title></head><body><div class=\"test\"><div id=\"box\" lang=\"es\">&#xA0;</div></div></body></html>",
+    "cases": [
+      { "selector": "#box[lang='es']", "element": "box", "matches": true, "note": "offsetWidth assertion turned into matching: the rule with this selector must apply" }
+    ]
+  },
+  {
+    "source": "css/selectors/i18n/css3-selectors-lang-042.html",
+    "category": "attribute",
+    "html": "<!DOCTYPE html><html lang=\"en\"><head><title>t</title></head><body><div class=\"test\" lang=\"es\"><div id=\"box\">&#xA0;</div></div></body></html>",
+    "cases": [
+      { "selector": "#box[lang='es']", "element": "box", "matches": false, "note": "offsetWidth assertion turned into matching: the rule with this selector must not apply (the lang attribute is on the parent)" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-43.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div class=\"t1\"><p id=\"t1\" class=\"red\">This paragraph should have a green background</p><table><tbody><tr><td><p id=\"t2\" class=\"red\">This paragraph should have a green background</p></td></tr></tbody></table></div><table><tbody><tr><td><p id=\"u1\" class=\"white\">This paragraph should be unstyled.</p></td></tr></tbody></table><script></script>",
+    "cases": [
+      { "selector": "div.t1 p", "scope": null, "expect": ["t1", "t2"], "note": "XHTML test converted to HTML markup; descendant combinator; the test asserts t1 and t2 are green; id u1 added on the unstyled paragraph" },
+      { "selector": "div.t1 p", "element": "u1", "matches": false, "note": "not inside div.t1" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-43b.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div class=\"t1\"><p id=\"t1\" class=\"white\">This paragraph should be unstyled</p><table><tbody><tr><td><p id=\"t2\" class=\"white\">This paragraph should be unstyled</p></td></tr></tbody></table></div><table><tbody><tr><td><p id=\"t3\" class=\"green\">This paragraph should have a green background</p></td></tr></tbody></table><script></script>",
+    "cases": [
+      { "selector": "div.t1 p", "element": "t3", "matches": false, "note": "XHTML test converted to HTML markup; the red rule must not reach t3 (asserted green)" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-44.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div><p id=\"t1\" class=\"red test\">This paragraph should have a green background</p><div><p id=\"t2\" class=\"red test\">This paragraph should have a green background</p></div></div><table><tbody><tr><td><p id=\"t3\" class=\"white test\">This paragraph should be unstyled.</p></td></tr></tbody></table><script></script>",
+    "cases": [
+      { "selector": "div > p.test", "scope": null, "expect": ["t1", "t2"], "note": "XHTML test converted to HTML markup; child combinator; the test asserts t1, t2 green and t3 not" },
+      { "selector": "div > p.test", "element": "t3", "matches": false, "note": "its parent is a <td>" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-44b.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div><p id=\"w1\" class=\"white test\">This paragraph should be unstyled.</p><div><p id=\"w2\" class=\"white test\">This paragraph should be unstyled.</p></div></div><table><tbody><tr><td><p id=\"t1\" class=\"green test\">This paragraph should have a green background.</p></td></tr></tbody></table><script></script>",
+    "cases": [
+      { "selector": "div > p.test", "element": "t1", "matches": false, "note": "XHTML test converted to HTML markup; the red rule must not reach t1 (asserted green); ids w1, w2 added" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-44c.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div id=\"t1\"> This should be unstyled. </div><div id=\"t2\" class=\"control\"> This should have a green background. </div><script></script>",
+    "cases": [
+      { "selector": ".fail > div", "scope": null, "expect": [], "note": "XHTML test converted to HTML markup; child combinator and classes: there is no .fail parent, so nothing may match (t1 must stay unstyled)" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-44d.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div id=\"unstyled\"> This should be unstyled. </div><p id=\"target\"> This should have a green background. </p><script></script>",
+    "cases": [
+      { "selector": "#fail > div", "scope": null, "expect": [], "note": "XHTML test converted to HTML markup; child combinator and IDs: nothing may match" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-45.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div class=\"stub\"><p id=\"u1\">This paragraph should be unstyled.</p><p class=\"red\" id=\"t1\">But this one should have a green background.</p><p class=\"red\" id=\"t2\">And this one should also have a green background.</p><address>This address is only here to fill some space between two paragraphs.</address><p id=\"u2\">This paragraph should be unstyled.</p></div><script></script>",
+    "cases": [
+      { "selector": "div.stub > p + p", "scope": null, "expect": ["t1", "t2"], "note": "XHTML test converted to HTML markup; next-sibling combinator; the test asserts t1 and t2 green; ids u1, u2 added (first paragraph, and the paragraph that follows the address)" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-45b.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div class=\"stub\"><p class=\"green\" id=\"t1\">This paragraph should have a green background.</p><p class=\"white\" id=\"t2\">But this one should be unstyled.</p><p class=\"white\" id=\"t3\">And this one should also be unstyled.</p><address class=\"green\" id=\"t4\">This address is only here to fill some space between two paragraphs and should have a green background.</address><p class=\"green\" id=\"t5\">This paragraph should have a green background too.</p></div><script></script>",
+    "cases": [
+      { "selector": "div.stub > p + p", "element": "t1", "matches": false, "note": "XHTML test converted to HTML markup; the red rule must not reach t1, t4, t5 (asserted green)" },
+      { "selector": "div.stub > p + p", "element": "t4", "matches": false },
+      { "selector": "div.stub > p + p", "element": "t5", "matches": false, "note": "preceded by an <address>, not a <p>" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-45c.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div id=\"t2\"> This should be unstyled. </div><div class=\"control\" id=\"t1\"> This should have a green background. </div><script></script>",
+    "cases": [
+      { "selector": ".fail + div", "scope": null, "expect": [], "note": "XHTML test converted to HTML markup; next-sibling combinator and classes: nothing may match" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-46.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div class=\"stub\"><p id=\"u1\">This paragraph should be unstyled.</p><p class=\"red\" id=\"t1\">But this one should have a green background</p><p class=\"red\" id=\"t2\">And this one should also have a green background</p><address>This address is only here to fill some space between two paragraphs</address><p class=\"red\" id=\"t3\">This paragraph should have a green background</p></div><script></script>",
+    "cases": [
+      { "selector": "div.stub > p ~ p", "scope": null, "expect": ["t1", "t2", "t3"], "note": "XHTML test converted to HTML markup; subsequent-sibling combinator; the test asserts t1, t2, t3 green; id u1 added" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-46b.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div class=\"stub\"><p id=\"first\">This paragraph should be unstyled.</p><p class=\"green\" id=\"t1\">But this one should have a green background</p><p class=\"green\" id=\"t2\">And this one should also have a green background</p><address>This address is only here to fill some space between two paragraphs</address><p class=\"green\" id=\"t3\">This paragraph should have a green background</p></div><script></script>",
+    "cases": [
+      { "selector": "div.stub > p ~ p", "element": "first", "matches": false, "note": "XHTML test converted to HTML markup; the red rule must not reach the first paragraph" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-86.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><blockquote><div><div><p id=\"t1\">This text should be green.</p></div></div></blockquote><script></script>",
+    "cases": [
+      { "selector": "blockquote > div p", "scope": null, "expect": ["t1"], "note": "XHTML test converted to HTML markup; needs backtracking: the div that is a child of the blockquote is not the nearest div ancestor" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-87.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><blockquote><div>This text should be unstyled.</div></blockquote><div>This text should be unstyled.</div><div>This text should be unstyled.</div><p id=\"p1\">This text should be green.</p>",
+    "cases": [
+      { "selector": "blockquote + div ~ p", "scope": null, "expect": ["p1"], "note": "XHTML test converted to HTML markup; reftest; id added" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-90.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><blockquote><div>This text should be unstyled.</div></blockquote><div>This text should be unstyled.</div><div>This text should be unstyled.</div><p id=\"p1\">This text should be green.</p>",
+    "cases": [
+      { "selector": "blockquote ~ div + p", "scope": null, "expect": ["p1"], "note": "XHTML test converted to HTML markup; reftest; id added" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-88.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><blockquote><div>This text should be unstyled.</div></blockquote><div><div><p id=\"t1\">This text should be green.</p></div></div><script></script>",
+    "cases": [
+      { "selector": "blockquote + div p", "scope": null, "expect": ["t1"], "note": "XHTML test converted to HTML markup; the div adjacent to the blockquote is the outer one" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-89.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><blockquote><div><div><p id=\"t1\">This text should be green.</p></div></div></blockquote><script></script>",
+    "cases": [
+      { "selector": "blockquote div > p", "scope": null, "expect": ["t1"], "note": "XHTML test converted to HTML markup; descendant then child" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-161.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><p id=\"t1\">This line should have a green background.</p><p id=\"p2\">UAs may render the following element as a pop up menu. <select id=\"t2\" size=\"1\"><option id=\"o1\">This should</option><option id=\"o2\">have a green</option><option id=\"o3\">background.</option></select></p><table id=\"t3\"><tbody id=\"tb\"><tr id=\"tr\"><td id=\"td\">This line should have a green background (or it might be unstyled).</td></tr></tbody></table><!-- only allowed to be unstyled if + and ~ are not supported --><script id=\"s\"></script></body></html>",
+    "cases": [
+      { "selector": "p   *", "scope": null, "expect": ["t2", "o1", "o2", "o3"], "note": "XHTML test converted to HTML markup; the test asserts t2 (via \"p *\" / \"p > *\") and t3 (via \"p + *\" / \"p ~ *\") are green; ids added on the other elements to list every match" },
+      { "selector": "p > *", "scope": null, "expect": ["t2"] },
+      { "selector": "p + *", "scope": null, "expect": ["p2", "t3"] },
+      { "selector": "p ~ *", "scope": null, "expect": ["p2", "t3", "s"], "note": "the trailing <script> of the test is a later sibling of the paragraphs too" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-27b.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><html id=\"html\"><head><title>t</title></head><body><p id=\"t1\">This line should be green (there should be no red on this page).</p><script></script></body></html>",
+    "cases": [
+      { "selector": "* html", "scope": null, "expect": [], "note": "XHTML test converted to HTML markup; \"impossible\" rules: the root has no ancestor element" },
+      { "selector": "* :root", "scope": null, "expect": [] }
+    ]
+  },
+  {
+    "source": "css/selectors/root-siblings.html",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><p>Test passes if there is a filled green square and <strong>no red</strong>.</p><div id=\"d\"></div>",
+    "cases": [
+      { "selector": "* ~ :root div", "scope": null, "expect": [], "note": "reftest, meta assert: \"* ~ :root should not match anything\"; id added" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-d2.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div><p> The following bar should be green. </p><div id=\"stub\"></div><div></div><div><div><!-- <div/> --><div><div id=\"test\"></div></div></div></div></div>",
+    "cases": [
+      { "selector": "#stub ~ div div + div > div", "scope": null, "expect": [], "note": "XHTML test converted to HTML markup; dynamic test, initial state: the parent of #test has no preceding element sibling (only a comment), asserted red" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-d2.xml",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div><p> The following bar should be green. </p><div id=\"stub\"></div><div></div><div><div><!-- <div/> --><div></div><div><div id=\"test\"></div></div></div></div></div>",
+    "cases": [
+      { "selector": "#stub ~ div div + div > div", "scope": null, "expect": ["test"], "note": "XHTML test converted to HTML markup; dynamic test, state after the script inserted a <div> before the parent of #test, asserted green" }
+    ]
+  },
+  {
+    "source": "css/selectors/is-nested.html",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><div class=\"a\"></div><div class=\"b\" id=\"b2\"></div><div class=\"c\" id=\"c2\"><div class=\"e\"></div><div class=\"d\" id=\"d1\">Yellow</div></div><div class=\"a\"></div><div class=\"c\" id=\"c3\"><div class=\"e\" id=\"e1\">Red</div></div><script></script></body></html>",
+    "cases": [
+      { "selector": ".a+.b+.c>.e+.d", "scope": null, "expect": ["d1"], "note": "computed-style test turned into matching: d1 must get the width and the yellow colour that only rules with this selector set. The duplicated id \"c2\" of the original was renamed to c3" }
+    ]
+  },
+  {
+    "source": "css/selectors/invalidation/sibling.html",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><div><div id=\"t1\" class=\"t1\"><div class=\"sibling\"></div><div id=\"r1\"></div><div id=\"u1\"></div></div></div><div><div id=\"t2\" class=\"t2\"><div class=\"sibling\"></div><div id=\"x2\"></div><div id=\"r2\"></div></div></div><div><div id=\"t3\" class=\"t3\"></div><div class=\"sibling\"></div><div id=\"r3\"></div></div><div><div id=\"t4\" class=\"t4\"></div><div id=\"r4\" class=\"sibling\"></div><div id=\"u4\" class=\"sibling\"></div></div><div><div id=\"t5\" class=\"t5\"></div><div id=\"r5\"></div><div id=\"u5\"></div></div><div><div id=\"t6\" class=\"t6\"></div><div></div><div id=\"r6\" class=\"sibling\"><div id=\"r6b\"></div></div><div id=\"u6\"></div></div><div><div id=\"t7\" class=\"t7\"><div class=\"child\"></div></div><div></div><div><div id=\"r7\" class=\"child\"></div></div><div><div id=\"u7\" class=\"child\"></div></div></div><script></script></body></html>",
+    "cases": [
+      { "selector": ".t1 .sibling + *", "scope": null, "expect": ["r1"], "note": "dynamic test, state after every tN got its class \"tN\"; the test asserts rN green and uN not. r1 green, u1 transparent" },
+      { "selector": ".t2 .sibling ~ *", "scope": null, "expect": ["x2", "r2"], "note": "id x2 added on the unnamed div between .sibling and r2 (it matches too)" },
+      { "selector": ".t3 + .sibling + *", "scope": null, "expect": ["r3"] },
+      { "selector": ".t4 + .sibling", "scope": null, "expect": ["r4"], "note": "u4 is .sibling but not adjacent to .t4" },
+      { "selector": ".t5 + *", "scope": null, "expect": ["r5"] },
+      { "selector": ".t6 ~ .sibling", "scope": null, "expect": ["r6"], "note": "r6b is green in the test only through background-color: inherit" },
+      { "selector": ".t7 + * + * .child", "scope": null, "expect": ["r7"], "note": "u7 is inside the third, not the second, sibling after .t7" }
+    ]
+  },
+  {
+    "source": "css/selectors/invalidation/insert-sibling-001.html",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div><div id=\"first\" class=\"a\"></div><div></div><div id=\"target\" class=\"c\"></div></div>",
+    "cases": [
+      { "selector": ".a + * + .c", "scope": null, "expect": ["target"], "note": "dynamic test, initial state (asserted green)" }
+    ]
+  },
+  {
+    "source": "css/selectors/invalidation/insert-sibling-001.html",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div><div></div><div id=\"target\" class=\"c\"></div></div>",
+    "cases": [
+      { "selector": ".a + * + .c", "scope": null, "expect": [], "note": "dynamic test, state after #first (the .a element) was removed (asserted blue: the rule no longer applies)" }
+    ]
+  },
+  {
+    "source": "css/selectors/invalidation/insert-sibling-002.html",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div><div id=\"first\" class=\"a\"></div><div class=\"c\"><div id=\"target\" class=\"d\"></div></div></div>",
+    "cases": [
+      { "selector": ".a + .c > .d", "scope": null, "expect": ["target"], "note": "dynamic test, initial state (asserted green)" }
+    ]
+  },
+  {
+    "source": "css/selectors/invalidation/insert-sibling-002.html",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div><div class=\"c\"><div id=\"target\" class=\"d\"></div></div></div>",
+    "cases": [
+      { "selector": ".a + .c > .d", "scope": null, "expect": [], "note": "dynamic test, state after #first (the .a element) was removed (asserted blue: the rule no longer applies)" }
+    ]
+  },
+  {
+    "source": "css/selectors/invalidation/insert-sibling-003.html",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div><div id=\"first\" class=\"a\"></div><div></div><div class=\"c\"><div id=\"mid\"><div id=\"target\"></div></div></div></div>",
+    "cases": [
+      { "selector": ".a + * + .c *", "scope": null, "expect": ["mid", "target"], "note": "dynamic test, initial state (asserted green); id mid added on the div between .c and #target (it matches too)" }
+    ]
+  },
+  {
+    "source": "css/selectors/invalidation/insert-sibling-003.html",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div><div></div><div class=\"c\"><div id=\"mid\"><div id=\"target\"></div></div></div></div>",
+    "cases": [
+      { "selector": ".a + * + .c *", "scope": null, "expect": [], "note": "dynamic test, state after #first (the .a element) was removed (asserted blue: the rule no longer applies)" }
+    ]
+  },
+  {
+    "source": "css/selectors/invalidation/insert-sibling-004.html",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div><div id=\"first\" class=\"a\"></div><div></div><div></div><div class=\"c\"><span id=\"target\"></span></div></div>",
+    "cases": [
+      { "selector": ".a ~ .c > span", "scope": null, "expect": ["target"], "note": "dynamic test, initial state (asserted green)" }
+    ]
+  },
+  {
+    "source": "css/selectors/invalidation/insert-sibling-004.html",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><div><div></div><div></div><div class=\"c\"><span id=\"target\"></span></div></div>",
+    "cases": [
+      { "selector": ".a ~ .c > span", "scope": null, "expect": [], "note": "dynamic test, state after #first (the .a element) was removed (asserted blue: the rule no longer applies)" }
+    ]
+  },
+  {
+    "source": "css/selectors/invalidation/attribute.html",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><div id=\"a1\" style=\"visibility: visible;\"><div id=\"b1\"><div id=\"c1\"></div></div></div><div id=\"d1\"></div><div id=\"a2\"><div id=\"b2\"><div id=\"c2\"></div></div></div><div id=\"d2\"></div><div id=\"a3\" class=\"p q r\"><div id=\"b3\"><div id=\"c3\"></div></div></div><div id=\"d3\"></div><div id=\"a4\" run=\"one-two-three\"><div id=\"b4\"><div id=\"c4\"></div></div></div><div id=\"d4\"></div><div id=\"a5\"><div id=\"b5\"><div id=\"c5\"></div></div></div><div id=\"d5\"></div><div id=\"a6\" class=\"p q r\"><div id=\"b6\"><div id=\"c6\"></div></div></div><div id=\"d6\"></div><script></script></body></html>",
+    "cases": [
+      { "selector": "#a1[style] > #b1", "scope": null, "expect": ["b1"], "note": "dynamic test, \"colorful\" state: a1 has a style attribute, the second block has id=a2, a3 has class=\"p q r\", a4 has run=\"one-two-three\"; the test asserts b green (child), c red (descendant), d yellow (next sibling)" },
+      { "selector": "#a1[style] #c1", "scope": null, "expect": ["c1"] },
+      { "selector": "#a1[style] + #d1", "scope": null, "expect": ["d1"] },
+      { "selector": "[id=a2] > #b2", "scope": null, "expect": ["b2"] },
+      { "selector": "[id=a2] #c2", "scope": null, "expect": ["c2"] },
+      { "selector": "[id=a2] + #d2", "scope": null, "expect": ["d2"] },
+      { "selector": "#a3[class~=q] > #b3", "scope": null, "expect": ["b3"] },
+      { "selector": "#a3[class~=q] #c3", "scope": null, "expect": ["c3"] },
+      { "selector": "#a3[class~=q] + #d3", "scope": null, "expect": ["d3"] },
+      { "selector": "#a4[run|=one] > #b4", "scope": null, "expect": ["b4"] },
+      { "selector": "#a4[run|=one] #c4", "scope": null, "expect": ["c4"] },
+      { "selector": "#a4[run|=one] + #d4", "scope": null, "expect": ["d4"] },
+      { "selector": "#a5 > #b5", "scope": null, "expect": ["b5"] },
+      { "selector": "#a5 #c5", "scope": null, "expect": ["c5"] },
+      { "selector": "#a5 + #d5", "scope": null, "expect": ["d5"] },
+      { "selector": "#a6.q > #b6", "scope": null, "expect": ["b6"] },
+      { "selector": "#a6.q #c6", "scope": null, "expect": ["c6"] },
+      { "selector": "#a6.q + #d6", "scope": null, "expect": ["d6"] }
+    ]
+  },
+  {
+    "source": "css/selectors/invalidation/attribute.html",
+    "category": "combinator",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><div id=\"a1\"><div id=\"b1\"><div id=\"c1\"></div></div></div><div id=\"d1\"></div><div id=\"a2-y\"><div id=\"b2\"><div id=\"c2\"></div></div></div><div id=\"d2\"></div><div id=\"a3\" class=\"q-r\"><div id=\"b3\"><div id=\"c3\"></div></div></div><div id=\"d3\"></div><div id=\"a4\" run=\"zero-one\"><div id=\"b4\"><div id=\"c4\"></div></div></div><div id=\"d4\"></div><div id=\"a5-y\"><div id=\"b5\"><div id=\"c5\"></div></div></div><div id=\"d5\"></div><div id=\"a6\" class=\"p r q-r\"><div id=\"b6\"><div id=\"c6\"></div></div></div><div id=\"d6\"></div><script></script></body></html>",
+    "cases": [
+      { "selector": "#a1[style] > #b1", "scope": null, "expect": [], "note": "dynamic test, final (\"gray\") state of every subtest: a1 without style, ids changed to a2-y / a5-y, a3 class=\"q-r\", a4 run=\"zero-one\", a6 class=\"p r q-r\"; all of b, c, d are asserted gray" },
+      { "selector": "[id=a2] #c2", "scope": null, "expect": [] },
+      { "selector": "#a3[class~=q] + #d3", "scope": null, "expect": [] },
+      { "selector": "#a4[run|=one] > #b4", "scope": null, "expect": [] },
+      { "selector": "#a5 + #d5", "scope": null, "expect": [] },
+      { "selector": "#a6.q #c6", "scope": null, "expect": [] }
+    ]
+  },
+  {
+    "source": "selectors-4#structure",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><div class=\"ancestor\"><p id=\"a\" class=\"foo bar\">both, child of .ancestor</p><p id=\"b\" class=\"foo\">foo only</p><p id=\"c\" class=\"bar\">bar only</p></div><div class=\"other\"><p id=\"d\" class=\"bar baz foo\">both, other parent</p></div>",
+    "cases": [
+      { "selector": ".foo.bar", "scope": null, "expect": ["a", "d"], "note": "\".foo.bar matches an element with both \"foo\" and \"bar\" classes\"" },
+      { "selector": ".ancestor > .foo.bar", "scope": null, "expect": ["a"], "note": "\"only those whose parent element has the \"ancestor\" class\"" }
+    ]
+  },
+  {
+    "source": "selectors-4#negation",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><form><button id=\"b1\">enabled</button><button id=\"b2\" disabled>disabled</button><button id=\"b3\" DISABLED=\"disabled\">disabled</button><input id=\"i1\"></form>",
+    "cases": [
+      { "selector": "button:not([DISABLED])", "scope": null, "expect": ["b1"], "note": "\"all button elements in an HTML document that are not disabled\"; attribute names are ASCII case-insensitive in HTML" }
+    ]
+  },
+  {
+    "source": "selectors-4#negation",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><div id=\"box\"><foo id=\"x1\">a FOO element</foo><bar id=\"x2\"><FOO id=\"x3\">nested FOO</FOO></bar><p id=\"x4\">p</p></div>",
+    "cases": [
+      { "selector": "*:not(FOO)", "scope": "box", "expect": ["x2", "x4"], "note": "\"all but FOO elements\"; element names are ASCII case-insensitive in HTML" }
+    ]
+  },
+  {
+    "source": "selectors-4#relational",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><p><a id=\"a1\" href=\"#\"><img alt=\"\"></a> <a id=\"a2\" href=\"#\"><span><img alt=\"\"></span></a> <a id=\"a3\" href=\"#\">text</a></p>",
+    "cases": [
+      { "selector": "a:has(> img)", "scope": null, "expect": ["a1"], "note": "\"matches only <a> elements that contain an <img> child\"" }
+    ]
+  },
+  {
+    "source": "selectors-4#relational",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><dl><dt id=\"t1\">A</dt><dt id=\"t2\">B</dt><dd>b</dd><dt id=\"t3\">C</dt><dd>c</dd></dl>",
+    "cases": [
+      { "selector": "dt:has(+ dt)", "scope": null, "expect": ["t1"], "note": "\"a <dt> element immediately followed by another <dt> element\"" }
+    ]
+  },
+  {
+    "source": "selectors-4#relational",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><section id=\"s1\"><h2>Title</h2><p>text</p></section><section id=\"s2\"><p>text only</p></section><section id=\"s3\"><h1>Only a heading</h1></section><section id=\"s4\"></section>",
+    "cases": [
+      { "selector": "section:not(:has(h1, h2, h3, h4, h5, h6))", "scope": null, "expect": ["s2", "s4"], "note": "\"<section> elements that don't contain any heading elements\"" },
+      { "selector": "section:has(:not(h1, h2, h3, h4, h5, h6))", "scope": null, "expect": ["s1", "s2"], "note": "\"any <section> element which contains anything that's not a heading element\"" }
+    ]
+  },
+  {
+    "source": "selectors-4#the-universal-selector",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><div id=\"box\"><a id=\"l1\" hreflang=\"en\">en</a> <a id=\"l2\" hreflang=\"en-US\">en-US</a> <a id=\"l3\" hreflang=\"fr\">fr</a> <a id=\"l4\">none</a></div>",
+    "cases": [
+      { "selector": "*[hreflang|=en]", "scope": "box", "expect": ["l1", "l2"], "note": "\"*[hreflang|=en] and [hreflang|=en] are equivalent\"" }
+    ]
+  },
+  {
+    "source": "selectors-4#attribute-representation",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><div id=\"box\"><h1 id=\"h1a\" title=\"x\">A</h1><h1 id=\"h1b\" title=\"\">B</h1><h1 id=\"h1c\">C</h1><span id=\"s1\" class=\"example\">a</span><span id=\"s2\" class=\"example other\">b</span><span id=\"s3\" class=\"Example\">c</span><span id=\"s4\" hello=\"Cleveland\" goodbye=\"Columbus\">d</span><span id=\"s5\" hello=\"Cleveland\">e</span><span id=\"s6\" hello=\"Cleveland\" goodbye=\"Cincinnati\">f</span><a id=\"a1\" rel=\"copyright copyleft copyeditor\">g</a><a id=\"a2\" rel=\"copyleft\">h</a><a id=\"a3\" hreflang=\"fr\">i</a><a id=\"a4\" hreflang=\"en\">j</a><a id=\"a5\" hreflang=\"en-US\">k</a><a id=\"a6\" hreflang=\"en-scouse\">l</a><a id=\"a7\" hreflang=\"english\">m</a></div>",
+    "cases": [
+      { "selector": "span[class=\"example\"]", "scope": "box", "expect": ["s1"], "note": "\"exactly the value example\"" },
+      { "selector": "span[hello=\"Cleveland\"][goodbye=\"Columbus\"]", "scope": "box", "expect": ["s4"] },
+      { "selector": "a[rel~=\"copyright\"]", "scope": "box", "expect": ["a1"], "note": "matches rel=\"copyright copyleft copyeditor\"" },
+      { "selector": "a[hreflang|=\"en\"]", "scope": "box", "expect": ["a4", "a5", "a6"], "note": "\"begins with en, including en, en-US, and en-scouse\" (but not \"english\")" }
+    ]
+  },
+  {
+    "source": "selectors-4#attribute-substrings",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><div id=\"box\"><object id=\"o1\" type=\"image/png\"></object><object id=\"o2\" type=\"text/html\"></object><a id=\"a1\" href=\"page.html\">x</a><a id=\"a2\" href=\"page.html#top\">y</a><a id=\"a3\" href=\"index.htm\">z</a><p id=\"p1\" title=\"say hello world\">p</p><p id=\"p2\" title=\"goodbye\">q</p></div>",
+    "cases": [
+      { "selector": "object[type^=\"image/\"]", "scope": "box", "expect": ["o1"] },
+      { "selector": "a[href$=\".html\"]", "scope": "box", "expect": ["a1"] }
+    ]
+  },
+  {
+    "source": "selectors-4#attribute-case",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><div id=\"box\"><table id=\"t1\" frame=\"hsides\"></table><table id=\"t2\" frame=\"HSIDES\"></table><table id=\"t3\" frame=\"hSides\"></table><table id=\"t4\" frame=\"void\"></table></div>",
+    "cases": [
+      { "selector": "[frame=hsides i]", "scope": "box", "expect": ["t1", "t2", "t3"], "note": "\"whether that value is represented as hsides, HSIDES, hSides, etc.\"" }
+    ]
+  },
+  {
+    "source": "selectors-4#attribute-case",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><div id=\"box\"><ol id=\"o1\" type=\"a\"><li>x</li></ol><ol id=\"o2\" type=\"A\"><li>y</li></ol><ol id=\"o3\" type=\"1\"><li>z</li></ol></div>",
+    "cases": [
+      { "selector": "[type=\"a\" s]", "scope": "box", "expect": ["o1"], "note": "\"will style lists with type=\"a\" differently than type=\"A\" even though HTML defines the type attribute to be case-insensitive\"" }
+    ]
+  },
+  {
+    "source": "selectors-4#class-html",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><div id=\"box\"><H1 id=\"h1\">Not green</H1><H1 id=\"h2\" class=\"pastoral\">Very green</H1><p id=\"p1\" class=\"pastoral blue aqua marine\">a</p><p id=\"p2\" class=\"pastoral blue\">b</p></div>",
+    "cases": [
+      { "selector": "H1.pastoral", "scope": "box", "expect": ["h2"], "note": "\"the first H1 instance below would not have green text, while the second would\"" },
+      { "selector": "p.pastoral.marine", "scope": "box", "expect": ["p1"], "note": "\"matches when class=\"pastoral blue aqua marine\" but does not match for class=\"pastoral blue\"\"" }
+    ]
+  },
+  {
+    "source": "selectors-4#the-lang-pseudo",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body id=\"body\" lang=fr><p id=\"p\">Je suis fran\u00e7ais.</p></body></html>",
+    "cases": [
+      { "selector": "[lang|=fr]", "scope": null, "expect": ["body"], "note": "\"only the BODY matches [lang|=fr] (because it has a LANG attribute)\"" },
+      { "selector": ":lang(fr)", "scope": null, "expect": ["body", "p"], "note": "\"both the BODY and the P match :lang(fr) (because both are in French)\"" }
+    ]
+  },
+  {
+    "source": "selectors-4#the-lang-pseudo",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><div id=\"box\"><p id=\"l1\" lang=\"de-DE\">a</p><p id=\"l2\" lang=\"de-DE-1996\">b</p><p id=\"l3\" lang=\"de-Latn-DE\">c</p><p id=\"l4\" lang=\"de-Latf-DE\">d</p><p id=\"l5\" lang=\"de-Latn-DE-1996\">e</p><p id=\"l6\" lang=\"de\">f</p><p id=\"l7\" lang=\"de-CH\">g</p></div>",
+    "cases": [
+      { "selector": ":lang(de-DE)", "scope": "box", "expect": ["l1", "l2", "l3", "l4", "l5"], "note": "\"implicit wildcard matching\": \":lang(de-DE) will match all of de-DE, de-DE-1996, de-Latn-DE, de-Latf-DE, de-Latn-DE-1996\" (RFC 4647 extended filtering)" },
+      { "selector": "[lang|=de-DE]", "scope": "box", "expect": ["l1", "l2"], "note": "\"[lang|=de-DE] will only match de-DE and de-DE-1996\"" }
+    ]
+  },
+  {
+    "source": "selectors-4#the-nth-child-pseudo",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><ul><li id=\"i1\" class=\"important\">1</li><li id=\"i2\">2</li><li id=\"i3\" class=\"important\">3</li><li id=\"i4\">4</li><li id=\"i5\" class=\"important\">5</li><li id=\"i6\" class=\"important\">6</li></ul>",
+    "cases": [
+      { "selector": ":nth-child(-n+3 of li.important)", "scope": null, "expect": ["i1", "i3", "i5"], "note": "\"matches the first three important list items\"" },
+      { "selector": "li.important:nth-child(-n+3)", "scope": null, "expect": ["i1", "i3"], "note": "\"just selects the first three children if they also happen to be important list items\"" }
+    ]
+  },
+  {
+    "source": "selectors-4#the-nth-child-pseudo",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><table><tbody><tr id=\"r1\"><td>1</td></tr><tr id=\"r2\" hidden><td>2</td></tr><tr id=\"r3\"><td>3</td></tr><tr id=\"r4\"><td>4</td></tr><tr id=\"r5\" hidden><td>5</td></tr><tr id=\"r6\"><td>6</td></tr></tbody></table>",
+    "cases": [
+      { "selector": "tr:nth-child(even of :not([hidden]))", "scope": null, "expect": ["r3", "r6"], "note": "zebra-striping that skips hidden rows: the even ones among r1, r3, r4, r6" }
+    ]
+  },
+  {
+    "source": "selectors-4#the-first-child-pseudo",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><p id=\"p0\">The last P before the note.</p><div class=\"note\"><p id=\"p1\">The first P inside the note.</p></div><p id=\"p2\">The last P before the note.</p><div class=\"note\"><h2>Note</h2><p id=\"p3\">The first P inside the note.</p></div>",
+    "cases": [
+      { "selector": "div > p:first-child", "scope": null, "expect": ["p1"], "note": "matches the p inside the first div, \"but cannot represent the second p\" in the fragment where an h2 precedes it" }
+    ]
+  },
+  {
+    "source": "selectors-4#the-nth-last-of-type-pseudo",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><h2 id=\"h1\">first</h2><p>x</p><h2 id=\"h2\">second</h2><h2 id=\"h3\">third</h2><p>y</p><h2 id=\"h4\">last</h2></body></html>",
+    "cases": [
+      { "selector": "body > h2:nth-of-type(n+2):nth-last-of-type(n+2)", "scope": null, "expect": ["h2", "h3"], "note": "\"all h2 children of an XHTML body except the first and last\"" }
+    ]
+  },
+  {
+    "source": "selectors-4#the-first-of-type-pseudo",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><dl><dt id=\"d1\">gigogne</dt><dd><dl><dt id=\"d2\">fus\u00e9e</dt><dd>multistage rocket</dd><dt id=\"d3\">table</dt><dd>nest of tables</dd></dl></dd></dl>",
+    "cases": [
+      { "selector": "dl dt:first-of-type", "scope": null, "expect": ["d1", "d2"], "note": "\"a valid description for the first two dt elements in the following example but not for the third one\"" }
+    ]
+  },
+  {
+    "source": "selectors-4#descendant-combinators",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><div><p id=\"p1\">child</p><section><p id=\"p2\">grandchild</p><blockquote><p id=\"p3\">deeper</p></blockquote></section></div><p id=\"p4\">outside</p>",
+    "cases": [
+      { "selector": "div * p", "scope": null, "expect": ["p2", "p3"], "note": "\"a p element that is a grandchild or later descendant of a div element\"" }
+    ]
+  },
+  {
+    "source": "selectors-4#descendant-combinators",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><div><p><a id=\"a1\" href=\"#x\">in p in div</a> <span><a id=\"a2\" href=\"#y\">deeper</a></span> <a id=\"a3\">no href</a></p><a id=\"a4\" href=\"#z\">in div, not in p</a></div><p><a id=\"a5\" href=\"#w\">in p, not in div</a></p>",
+    "cases": [
+      { "selector": "div p *[href]", "scope": null, "expect": ["a1", "a2"], "note": "\"an element that (1) has the href attribute set and (2) is inside a p that is itself inside a div\"" }
+    ]
+  },
+  {
+    "source": "selectors-4#child-combinators",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><div><ol><li><p id=\"p1\">match</p><ul><li><p id=\"p2\">match: still a descendant of the ol &gt; li</p></li></ul></li></ol><ul><li><p id=\"p3\">no ol</p></li></ul></div><ol><li><p id=\"p4\">no div</p></li></ol>",
+    "cases": [
+      { "selector": "div ol>li p", "scope": null, "expect": ["p1", "p2"], "note": "\"a p element that is a descendant of an li element; the li element must be the child of an ol element; the ol element must be a descendant of a div\"" }
+    ]
+  },
+  {
+    "source": "selectors-4#adjacent-sibling-combinators",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><h1 id=\"a\" class=\"opener\">A</h1><h2 id=\"b\">B</h2><h1 id=\"c\">C</h1><h2 id=\"d\">D</h2><h1 id=\"e\" class=\"opener\">E</h1><p>x</p><h2 id=\"f\">F</h2>",
+    "cases": [
+      { "selector": "h1.opener + h2", "scope": null, "expect": ["b"], "note": "the h1 must have class=\"opener\" and the h2 must immediately follow it" }
+    ]
+  },
+  {
+    "source": "selectors-4#general-sibling-combinators",
+    "category": "spec-example",
+    "html": "<!DOCTYPE html><pre id=\"x0\">before</pre><h1>Definition of the function a</h1><p>Function a(x) has to be applied to all figures in the table.</p><pre id=\"x1\">function a(x) = 12x/13.5</pre><div><pre id=\"x2\">nested, not a sibling</pre></div>",
+    "cases": [
+      { "selector": "h1 ~ pre", "scope": null, "expect": ["x1"], "note": "\"a pre element following an h1\" (same parent, not necessarily adjacent)" }
+    ]
+  },
+  {
+    "source": "css/selectors/i18n/css3-selectors-lang-004.html",
+    "category": "other",
+    "html": "<!DOCTYPE html><html lang=\"en\"><head><title>t</title></head><body><div class=\"test\"><div id=\"box\" lang=\"ES\">&#xA0;</div></div></body></html>",
+    "cases": [
+      { "selector": "#box:lang(es)", "element": "box", "matches": true, "note": "offsetWidth assertion turned into matching: the rule with this selector must apply (\":lang value will match a lang attribute value regardless of case differences\")" }
+    ]
+  },
+  {
+    "source": "css/selectors/i18n/css3-selectors-lang-006.html",
+    "category": "other",
+    "html": "<!DOCTYPE html><html lang=\"en\"><head><title>t</title></head><body><div class=\"test\"><div id=\"box\" lang=\"es\">&#xA0;</div></div></body></html>",
+    "cases": [
+      { "selector": "#box:lang(es-MX)", "element": "box", "matches": false, "note": "offsetWidth assertion turned into matching: the rule with this selector must not apply (the :lang value has more subtags than the lang attribute)" }
+    ]
+  },
+  {
+    "source": "css/selectors/i18n/css3-selectors-lang-016.html",
+    "category": "other",
+    "html": "<!DOCTYPE html><html lang=\"en\"><head><title>t</title></head><body><div class=\"test\"><div id=\"box\" xml:lang=\"es\">&#xA0;</div></div></body></html>",
+    "cases": [
+      { "selector": "#box:lang(es)", "element": "box", "matches": false, "note": "offsetWidth assertion turned into matching: the rule with this selector must not apply: xml:lang is ignored in a document served as HTML, the language stays \"en\" from <html lang>" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-22.xml",
+    "category": "other",
+    "html": "<!DOCTYPE html><ul><li lang=\"en-GB\" id=\"t1\">This list item should be green because its language is British English</li><li lang=\"en-GB-wa\" id=\"t2\">This list item should be green because its language is British English (Wales)</li></ul><ol><li lang=\"en-US\" id=\"t3\">This list item should NOT be green because its language is US English</li><li lang=\"fr\" id=\"t4\">This list item should NOT be green because its language is French</li></ol><script></script>",
+    "cases": [
+      { "selector": "li:lang(en-GB)", "scope": null, "expect": ["t1", "t2"], "note": "XHTML test converted to HTML markup; the test asserts t1, t2 green and t3, t4 not" }
+    ]
+  },
+  {
+    "source": "css/selectors/selectors-4/lang-002.html",
+    "category": "other",
+    "html": "<!DOCTYPE html><html lang=\"en-US\"><head><title>t</title></head><body><div class=\"test\"><span id=\"s\" lang=\"fr\">This should be green</span></div></body></html>",
+    "cases": [
+      { "selector": ":lang(\"FR\")", "scope": null, "expect": ["s"], "note": "reftest: string argument, compared case-insensitively; id added" }
+    ]
+  },
+  {
+    "source": "css/selectors/selectors-4/lang-007.html",
+    "category": "other",
+    "html": "<!DOCTYPE html><html lang=\"en-US\"><head><title>t</title></head><body><div class=\"test\"><span id=\"s\" lang=\"fr-CH\">This should be green</span></div></body></html>",
+    "cases": [
+      { "selector": ":lang(\"*-CH\")", "scope": null, "expect": ["s"], "note": "reftest: wildcard language range (RFC 4647 extended filtering); id added" }
+    ]
+  },
+  {
+    "source": "css/selectors/selectors-4/lang-012.html",
+    "category": "other",
+    "html": "<!DOCTYPE html><html lang=\"en-US\"><head><title>t</title></head><body><div class=\"test\"><span id=\"s\" lang=\"fr-Latn-FR\">This should be green</span></div></body></html>",
+    "cases": [
+      { "selector": ":lang(de, nl, fr)", "scope": null, "expect": ["s"], "note": "reftest: comma-separated list of language ranges; id added" }
+    ]
+  },
+  {
+    "source": "css/selectors/dir-selector-ltr-001.html",
+    "category": "other",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><p>Test passes if there is a filled green square and <strong>no red</strong>.</p><div id=\"d\" dir=\"ltr\"></div></body></html>",
+    "cases": [
+      { "selector": "div:dir(ltr)", "scope": null, "expect": ["d"], "note": "reftest; id added" }
+    ]
+  },
+  {
+    "source": "css/selectors/dir-selector-querySelector.html",
+    "category": "other",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><div id=\"outer\"><div id=\"div1\"></div><div id=\"div2\" dir=ltr><div id=\"div2_1\"></div><div id=\"div2_2\" dir=ltr></div><div id=\"div2_3\" dir=rtl></div></div><div id=\"div3\" dir=rtl><div id=\"div3_1\"><div id=\"div3_1_1\"></div></div><div id=\"div3_2\" dir=ltr></div><div id=\"div3_3\" dir=rtl></div></div><div id=\"div4\" dir=lol></div><div id=\"div5\" dir=auto></div></div><script></script></body></html>",
+    "cases": [
+      { "selector": ":dir(rtl)", "scope": "outer", "expect": ["div2_3", "div3", "div3_1", "div3_1_1", "div3_3"], "note": "the test asserts document.querySelector(\":dir(rtl)\") is div2_3 (everything before it is ltr); full list inside #outer worked out from the dir attributes (div3_1 and div3_1_1 inherit rtl)" },
+      { "selector": ":dir(lol)", "scope": null, "expect": [], "note": "\":dir() allows any ident value but strings other than ltr/rtl don't match\"" },
+      { "selector": ":dir()", "invalid": true, "note": "\":dir() requires exactly an ident argument\" (assert_throws SYNTAX_ERR)" },
+      { "selector": ":dir(ltr) + :dir(rtl) + * + *", "scope": "outer", "expect": ["div5"], "note": "the test asserts querySelector returns div5 (div2 + div3 + div4 + div5); it is the only match" }
+    ]
+  },
+  {
+    "source": "css/selectors/dir-selector-white-space-001.html",
+    "category": "other",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><div id=\"a\" dir=\"ltr\"></div><div id=\"b\" dir=\"ltr\"></div><div id=\"c\" dir=\"ltr\"></div></body></html>",
+    "cases": [
+      { "selector": "#c:dir( ltr )", "scope": null, "expect": ["c"], "note": "reftest: white space around the argument is allowed" }
+    ]
+  },
+  {
+    "source": "css/selectors/pseudo-enabled-disabled.html",
+    "category": "other",
+    "html": "<!DOCTYPE html><body><div id=\"container\"><button id=\"button_enabled\"></button><button id=\"button_disabled\" disabled></button><input id=\"input_enabled\"><input id=\"input_disabled\" disabled><select id=\"select_enabled\"></select><select id=\"select_disabled\" disabled></select><textarea id=\"textarea_enabled\"></textarea><textarea id=\"textarea_disabled\" disabled></textarea><span id=\"incapable\"></span></div></body>",
+    "cases": [
+      { "selector": ":enabled", "scope": "container", "expect": ["button_enabled", "input_enabled", "select_enabled", "textarea_enabled"], "note": "the WPT test only asserts that every match has such an id (a subset check); the exact list follows from the HTML definition of :enabled/:disabled" },
+      { "selector": ":disabled", "scope": "container", "expect": ["button_disabled", "input_disabled", "select_disabled", "textarea_disabled"], "note": "the WPT test only asserts that every match has such an id (a subset check); the exact list follows from the HTML definition of :enabled/:disabled" },
+      { "selector": ":not(:enabled)", "scope": "container", "expect": ["button_disabled", "input_disabled", "select_disabled", "textarea_disabled", "incapable"], "note": "disabled controls and non-controls; the WPT test only asserts that every match has such an id (a subset check); the exact list follows from the HTML definition of :enabled/:disabled" },
+      { "selector": ":not(:disabled)", "scope": "container", "expect": ["button_enabled", "input_enabled", "select_enabled", "textarea_enabled", "incapable"], "note": "enabled controls and non-controls; the WPT test only asserts that every match has such an id (a subset check); the exact list follows from the HTML definition of :enabled/:disabled" }
+    ]
+  },
+  {
+    "source": "css/selectors/invalidation/any-link-pseudo.html",
+    "category": "other",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><a id=\"link\">This link should have a green background.</a><div><div></div><div></div><div></div><div></div></div><script></script></body></html>",
+    "cases": [
+      { "selector": "#link:any-link", "scope": null, "expect": [], "note": "dynamic test, initial state: an <a> without href is not a link (asserted red)" }
+    ]
+  },
+  {
+    "source": "css/selectors/invalidation/any-link-pseudo.html",
+    "category": "other",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><a id=\"link\" href=\"not-visited.html\">This link should have a green background.</a><div><div></div><div></div><div></div><div></div></div><script></script></body></html>",
+    "cases": [
+      { "selector": "#link:any-link", "scope": null, "expect": ["link"], "note": "dynamic test, state after link.href = \"not-visited.html\" (asserted green)" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-16.xml",
+    "category": "other",
+    "html": "<!DOCTYPE html><p class=\"test\"><a id=\"a1\" href=\"http://unvisited.example.org/css3-modsel-16/\">This link should have green background.</a> (Don't follow this link.)</p>",
+    "cases": [
+      { "selector": "p.test *:link", "scope": null, "expect": ["a1"], "note": "XHTML test converted to HTML markup; reftest: an unvisited link; id added" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-25.xml",
+    "category": "other",
+    "html": "<!DOCTYPE html><p><input type=\"checkbox\" checked=\"checked\" id=\"t1\"> <span id=\"t2\">Everything in this paragraph should have a green background</span></p><script></script>",
+    "cases": [
+      { "selector": "input:checked, input:checked + span", "scope": null, "expect": ["t1", "t2"], "note": "XHTML test converted to HTML markup; the test asserts t1 and t2 are green" }
+    ]
+  },
+  {
+    "source": "css/selectors/selector-required.html",
+    "category": "other",
+    "html": "<!DOCTYPE html><html><head><title>t</title></head><body><p>You should see a green input box.</p><p><input id=\"i1\" required></p><p><input id=\"i2\" optional></p></body></html>",
+    "cases": [
+      { "selector": ":required", "scope": null, "expect": ["i1"], "note": "reftest: both inputs must get the green border, the first through :required; ids added" },
+      { "selector": ":optional", "scope": null, "expect": ["i2"], "note": "the second input has no required attribute (\"optional\" is not an HTML attribute), so it is :optional" }
+    ]
+  },
+  {
+    "source": "css/selectors/scope-selector.html",
+    "category": "other",
+    "html": "<!DOCTYPE html><html id=\"html\"><head><title>t</title></head><body><div id=\"shadowHost\"></div><script></script></body></html>",
+    "cases": [
+      { "selector": ":scope", "scope": null, "expect": ["html"], "note": "document.querySelector(\":scope\") is the document element and querySelectorAll(\":scope\").length is 1 (the shadow-root and DocumentFragment parts of the test are left out); id added on <html>" }
+    ]
+  },
+  {
+    "source": "css/selectors/scope-without-scoping.html",
+    "category": "other",
+    "html": "<!DOCTYPE html><html lang=\"en\"><head><title>t</title></head><body><p>Test passes if there is a filled green square and <strong>no red</strong>.</p><div id=\"d\"></div></body></html>",
+    "cases": [
+      { "selector": ":scope > body > div", "scope": null, "expect": ["d"], "note": "reftest: without a scoping root :scope is the document root; id added" }
+    ]
+  },
+  {
+    "source": "css/selectors/class-selector-escape-exclamation.html",
+    "category": "other",
+    "html": "<!DOCTYPE html><div id=\"div\" class=\"visible!\"></div><script></script>",
+    "cases": [
+      { "selector": ".visible\\!", "scope": null, "expect": ["div"], "note": "class selector with an escaped \"!\"" }
+    ]
+  },
+  {
+    "source": "css/selectors/old-tests/css3-modsel-14.xml",
+    "category": "other",
+    "html": "<!DOCTYPE html><p id=\"target1\" class=\"t1 t2\">This paragraph should have a green background and a green thick solid border because it carries both classes t1 and t2.</p><div id=\"target2\" class=\"test\">This line should be green.</div><script></script>",
+    "cases": [
+      { "selector": "div.teST", "scope": null, "expect": [], "note": "XHTML test converted to HTML markup; no-quirks document: class selectors are case-sensitive, so the red rule must not apply to class=\"test\"" }
+    ]
+  },
+  {
+    "source": "css/selectors/class-prefix-selector-matching-quirks.tentative.html",
+    "category": "other",
+    "html": "<meta charset=\"utf-8\"><title>quirks mode (no doctype)</title><div id=\"log\"></div><div id=\"target1\" class=\"foo-bar\"></div><div id=\"target2\" class=\"FOO-bar\"></div><div id=\"target3\" class=\"FOO\"></div><script></script>",
+    "cases": [
+      { "selector": ".FOO", "element": "target3", "matches": true, "note": "QUIRKS MODE document (no doctype). Only the non-tentative \"sanity check\" subtest is used: a regular class selector matches case-insensitively in quirks mode" },
+      { "selector": ".foo", "element": "target3", "matches": true }
+    ]
+  },
+  {
+    "source": "css/selectors/invalidation/quirks-mode-stylesheet-dynamic-add-001.html",
+    "category": "other",
+    "html": "<!-- Quirks mode --><meta charset=\"utf-8\"><title>quirks mode (no doctype)</title>Should see a green square below.<div id=\"foo\"></div><script></script><style></style>",
+    "cases": [
+      { "selector": "#FoO", "scope": null, "expect": ["foo"], "note": "QUIRKS MODE document (no doctype): ID selectors match case-insensitively; state after the script appended a <style> with the \"#FoO\" rule to the body (asserted green); that style element is kept, empty" }
+    ]
+  }
+]

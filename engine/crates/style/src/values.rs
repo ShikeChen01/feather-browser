@@ -1,0 +1,1632 @@
+//! The value types found in a [`ComputedStyle`](crate::ComputedStyle).
+//!
+//! Everything here is in computed form: lengths are CSS pixels (`f32`),
+//! colours are 8-bit RGBA, keywords are enums. What cannot be resolved
+//! without layout stays symbolic: percentages, `auto`, and `calc()`
+//! expressions that mix a percentage with a length.
+
+use std::hash::Hasher;
+use std::sync::Arc;
+
+/// Hashing for the style interner. `f32` has no `Hash`, so the groups of a
+/// computed style hash through this trait instead; floats hash by bit
+/// pattern (the cascade never stores a NaN or a negative zero).
+pub(crate) trait HashBits {
+    fn hash_bits<H: Hasher>(&self, state: &mut H);
+}
+
+impl HashBits for f32 {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        state.write_u32(self.to_bits());
+    }
+}
+
+macro_rules! hash_bits_via_hash {
+    ($($t:ty),* $(,)?) => {$(
+        impl HashBits for $t {
+            fn hash_bits<H: Hasher>(&self, state: &mut H) {
+                std::hash::Hash::hash(self, state);
+            }
+        }
+    )*};
+}
+
+hash_bits_via_hash!(
+    u8,
+    u16,
+    u32,
+    i32,
+    bool,
+    str,
+    Rgba,
+    Color,
+    TextDecorationLine
+);
+
+impl<T: HashBits> HashBits for Option<T> {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            None => state.write_u8(0),
+            Some(value) => {
+                state.write_u8(1);
+                value.hash_bits(state);
+            }
+        }
+    }
+}
+
+impl<T: HashBits + ?Sized> HashBits for Arc<T> {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        (**self).hash_bits(state);
+    }
+}
+
+impl<T: HashBits> HashBits for [T] {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        state.write_usize(self.len());
+        for item in self {
+            item.hash_bits(state);
+        }
+    }
+}
+
+/// Implements [`HashBits`] for a struct by hashing the named fields.
+macro_rules! hash_struct {
+    ($name:ident { $($field:ident),* $(,)? }) => {
+        impl $crate::values::HashBits for $name {
+            fn hash_bits<H: std::hash::Hasher>(&self, state: &mut H) {
+                $( $crate::values::HashBits::hash_bits(&self.$field, state); )*
+            }
+        }
+    };
+}
+pub(crate) use hash_struct;
+
+/// Defines a keyword enum: the variants in CSS order with their spelling.
+macro_rules! keyword_enum {
+    ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident = $css:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        #[repr(u8)]
+        pub enum $name {
+            $($(#[$vmeta])* $variant),+
+        }
+
+        impl $name {
+            /// Every value with its CSS spelling, in declaration order.
+            pub const ALL: &'static [(&'static str, $name)] = &[$(($css, $name::$variant)),+];
+
+            /// The CSS keyword for this value.
+            pub fn as_css(self) -> &'static str {
+                match self {
+                    $($name::$variant => $css),+
+                }
+            }
+
+            /// Parses the CSS keyword, ASCII case-insensitively.
+            pub fn from_css(keyword: &str) -> Option<$name> {
+                Self::ALL
+                    .iter()
+                    .find(|entry| entry.0.eq_ignore_ascii_case(keyword))
+                    .map(|entry| entry.1)
+            }
+
+            #[allow(dead_code)] // not every enum is stored by index
+            pub(crate) fn from_index(index: u8) -> $name {
+                match Self::ALL.get(index as usize) {
+                    Some(entry) => entry.1,
+                    None => Self::ALL[0].1,
+                }
+            }
+        }
+
+        impl $crate::values::HashBits for $name {
+            fn hash_bits<H: std::hash::Hasher>(&self, state: &mut H) {
+                state.write_u8(*self as u8);
+            }
+        }
+    };
+}
+
+// ----- colours -----
+
+/// An sRGB colour, 8 bits per channel, alpha not premultiplied.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    /// 0 is transparent, 255 opaque.
+    pub a: u8,
+}
+
+impl Rgba {
+    pub const BLACK: Rgba = Rgba::rgb(0, 0, 0);
+    pub const WHITE: Rgba = Rgba::rgb(255, 255, 255);
+    pub const TRANSPARENT: Rgba = Rgba::new(0, 0, 0, 0);
+
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Rgba {
+        Rgba { r, g, b, a }
+    }
+
+    /// An opaque colour.
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
+        Rgba { r, g, b, a: 255 }
+    }
+
+    pub fn is_transparent(self) -> bool {
+        self.a == 0
+    }
+}
+
+/// The computed value of a colour property other than `color` itself:
+/// either a colour, or `currentcolor`, which stands for the element's own
+/// `color` and is resolved with [`Color::resolve`] (the
+/// [`ComputedStyle`](crate::ComputedStyle) accessors do it for you).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Color {
+    CurrentColor,
+    Rgba(Rgba),
+}
+
+impl Color {
+    pub const TRANSPARENT: Color = Color::Rgba(Rgba::TRANSPARENT);
+
+    /// The colour to paint with, given the element's `color`.
+    pub fn resolve(self, current_color: Rgba) -> Rgba {
+        match self {
+            Color::CurrentColor => current_color,
+            Color::Rgba(rgba) => rgba,
+        }
+    }
+}
+
+// ----- lengths -----
+
+/// A `calc()`, `min()`, `max()` or `clamp()` expression that still contains
+/// a percentage after every length in it was converted to pixels. Evaluate
+/// it with [`CalcNode::resolve`] once the percentage basis is known.
+#[derive(Clone, PartialEq, Debug)]
+pub enum CalcNode {
+    Px(f32),
+    /// A percentage of the basis: `50%` is `Percent(50.0)`.
+    Percent(f32),
+    Sum(Box<[CalcNode]>),
+    /// A node multiplied by a number.
+    Scale(f32, Box<CalcNode>),
+    Min(Box<[CalcNode]>),
+    Max(Box<[CalcNode]>),
+    /// `clamp(min, value, max)`.
+    Clamp(Box<[CalcNode; 3]>),
+}
+
+impl CalcNode {
+    /// The value in pixels when a percentage is taken of `basis`.
+    pub fn resolve(&self, basis: f32) -> f32 {
+        // Trees are at most `calc::MAX_DEPTH` deep (the parser refuses
+        // deeper ones), so this recursion is bounded.
+        let value = match self {
+            CalcNode::Px(px) => *px,
+            CalcNode::Percent(percent) => basis * percent / 100.0,
+            CalcNode::Sum(terms) => terms.iter().map(|term| term.resolve(basis)).sum(),
+            CalcNode::Scale(factor, node) => factor * node.resolve(basis),
+            CalcNode::Min(items) => items
+                .iter()
+                .map(|item| item.resolve(basis))
+                .fold(f32::INFINITY, f32::min),
+            CalcNode::Max(items) => items
+                .iter()
+                .map(|item| item.resolve(basis))
+                .fold(f32::NEG_INFINITY, f32::max),
+            CalcNode::Clamp(parts) => {
+                let [min, value, max] = &**parts;
+                let (min, value, max) =
+                    (min.resolve(basis), value.resolve(basis), max.resolve(basis));
+                // CSS: clamp(a, b, c) is max(a, min(b, c)).
+                min.max(value.min(max))
+            }
+        };
+        if value.is_finite() { value } else { 0.0 }
+    }
+}
+
+impl HashBits for CalcNode {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            CalcNode::Px(px) => {
+                state.write_u8(0);
+                px.hash_bits(state);
+            }
+            CalcNode::Percent(percent) => {
+                state.write_u8(1);
+                percent.hash_bits(state);
+            }
+            CalcNode::Sum(items) => {
+                state.write_u8(2);
+                items.hash_bits(state);
+            }
+            CalcNode::Scale(factor, node) => {
+                state.write_u8(3);
+                factor.hash_bits(state);
+                node.hash_bits(state);
+            }
+            CalcNode::Min(items) => {
+                state.write_u8(4);
+                items.hash_bits(state);
+            }
+            CalcNode::Max(items) => {
+                state.write_u8(5);
+                items.hash_bits(state);
+            }
+            CalcNode::Clamp(parts) => {
+                state.write_u8(6);
+                parts[..].hash_bits(state);
+            }
+        }
+    }
+}
+
+/// A length, a percentage, or an expression mixing the two.
+#[derive(Clone, PartialEq, Debug)]
+pub enum LengthPercentage {
+    /// CSS pixels.
+    Px(f32),
+    /// A percentage: `50%` is `Percent(50.0)`.
+    Percent(f32),
+    Calc(Arc<CalcNode>),
+}
+
+impl LengthPercentage {
+    pub const ZERO: LengthPercentage = LengthPercentage::Px(0.0);
+
+    /// The value in pixels when a percentage is taken of `basis`.
+    pub fn resolve(&self, basis: f32) -> f32 {
+        match self {
+            LengthPercentage::Px(px) => *px,
+            LengthPercentage::Percent(percent) => basis * percent / 100.0,
+            LengthPercentage::Calc(node) => node.resolve(basis),
+        }
+    }
+
+    /// The value in pixels if it does not depend on a percentage basis.
+    pub fn as_px(&self) -> Option<f32> {
+        match self {
+            LengthPercentage::Px(px) => Some(*px),
+            _ => None,
+        }
+    }
+
+    /// True if resolving needs a percentage basis.
+    pub fn has_percentage(&self) -> bool {
+        !matches!(self, LengthPercentage::Px(_))
+    }
+
+    /// True for a plain `0px` or `0%`.
+    pub fn is_zero(&self) -> bool {
+        matches!(self, LengthPercentage::Px(v) | LengthPercentage::Percent(v) if *v == 0.0)
+    }
+}
+
+impl HashBits for LengthPercentage {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            LengthPercentage::Px(px) => {
+                state.write_u8(0);
+                px.hash_bits(state);
+            }
+            LengthPercentage::Percent(percent) => {
+                state.write_u8(1);
+                percent.hash_bits(state);
+            }
+            LengthPercentage::Calc(node) => {
+                state.write_u8(2);
+                node.hash_bits(state);
+            }
+        }
+    }
+}
+
+/// `auto`, or a length or percentage: margins and `top`/`right`/`bottom`/`left`.
+#[derive(Clone, PartialEq, Debug)]
+pub enum LengthPercentageAuto {
+    Auto,
+    Px(f32),
+    Percent(f32),
+    Calc(Arc<CalcNode>),
+}
+
+impl LengthPercentageAuto {
+    pub const ZERO: LengthPercentageAuto = LengthPercentageAuto::Px(0.0);
+
+    pub fn is_auto(&self) -> bool {
+        matches!(self, LengthPercentageAuto::Auto)
+    }
+
+    /// The value in pixels, or `None` for `auto`.
+    pub fn resolve(&self, basis: f32) -> Option<f32> {
+        match self {
+            LengthPercentageAuto::Auto => None,
+            LengthPercentageAuto::Px(px) => Some(*px),
+            LengthPercentageAuto::Percent(percent) => Some(basis * percent / 100.0),
+            LengthPercentageAuto::Calc(node) => Some(node.resolve(basis)),
+        }
+    }
+
+    /// The value in pixels, with `auto` as zero.
+    pub fn resolve_or_zero(&self, basis: f32) -> f32 {
+        self.resolve(basis).unwrap_or(0.0)
+    }
+}
+
+impl From<LengthPercentage> for LengthPercentageAuto {
+    fn from(value: LengthPercentage) -> Self {
+        match value {
+            LengthPercentage::Px(px) => LengthPercentageAuto::Px(px),
+            LengthPercentage::Percent(percent) => LengthPercentageAuto::Percent(percent),
+            LengthPercentage::Calc(node) => LengthPercentageAuto::Calc(node),
+        }
+    }
+}
+
+impl HashBits for LengthPercentageAuto {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            LengthPercentageAuto::Auto => state.write_u8(0),
+            LengthPercentageAuto::Px(px) => {
+                state.write_u8(1);
+                px.hash_bits(state);
+            }
+            LengthPercentageAuto::Percent(percent) => {
+                state.write_u8(2);
+                percent.hash_bits(state);
+            }
+            LengthPercentageAuto::Calc(node) => {
+                state.write_u8(3);
+                node.hash_bits(state);
+            }
+        }
+    }
+}
+
+/// `width`, `height`, `min-width`, `min-height` (and the size in
+/// `flex-basis`).
+#[derive(Clone, PartialEq, Debug)]
+pub enum Size {
+    Auto,
+    Px(f32),
+    Percent(f32),
+    Calc(Arc<CalcNode>),
+    MinContent,
+    MaxContent,
+    FitContent,
+}
+
+impl Size {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Size::Auto)
+    }
+
+    /// The size in pixels if it is a length or a percentage of `basis`;
+    /// `None` for `auto` and the content keywords.
+    pub fn resolve(&self, basis: f32) -> Option<f32> {
+        match self {
+            Size::Px(px) => Some(*px),
+            Size::Percent(percent) => Some(basis * percent / 100.0),
+            Size::Calc(node) => Some(node.resolve(basis)),
+            _ => None,
+        }
+    }
+
+    /// True if resolving needs a percentage basis.
+    pub fn has_percentage(&self) -> bool {
+        matches!(self, Size::Percent(_) | Size::Calc(_))
+    }
+}
+
+impl From<LengthPercentage> for Size {
+    fn from(value: LengthPercentage) -> Self {
+        match value {
+            LengthPercentage::Px(px) => Size::Px(px),
+            LengthPercentage::Percent(percent) => Size::Percent(percent),
+            LengthPercentage::Calc(node) => Size::Calc(node),
+        }
+    }
+}
+
+impl HashBits for Size {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Size::Auto => state.write_u8(0),
+            Size::Px(px) => {
+                state.write_u8(1);
+                px.hash_bits(state);
+            }
+            Size::Percent(percent) => {
+                state.write_u8(2);
+                percent.hash_bits(state);
+            }
+            Size::Calc(node) => {
+                state.write_u8(3);
+                node.hash_bits(state);
+            }
+            Size::MinContent => state.write_u8(4),
+            Size::MaxContent => state.write_u8(5),
+            Size::FitContent => state.write_u8(6),
+        }
+    }
+}
+
+/// `max-width` and `max-height`.
+#[derive(Clone, PartialEq, Debug)]
+pub enum MaxSize {
+    None,
+    Px(f32),
+    Percent(f32),
+    Calc(Arc<CalcNode>),
+    MinContent,
+    MaxContent,
+    FitContent,
+}
+
+impl MaxSize {
+    pub fn is_none(&self) -> bool {
+        matches!(self, MaxSize::None)
+    }
+
+    /// The limit in pixels if it is a length or a percentage of `basis`;
+    /// `None` for `none` and the content keywords.
+    pub fn resolve(&self, basis: f32) -> Option<f32> {
+        match self {
+            MaxSize::Px(px) => Some(*px),
+            MaxSize::Percent(percent) => Some(basis * percent / 100.0),
+            MaxSize::Calc(node) => Some(node.resolve(basis)),
+            _ => None,
+        }
+    }
+}
+
+impl HashBits for MaxSize {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            MaxSize::None => state.write_u8(0),
+            MaxSize::Px(px) => {
+                state.write_u8(1);
+                px.hash_bits(state);
+            }
+            MaxSize::Percent(percent) => {
+                state.write_u8(2);
+                percent.hash_bits(state);
+            }
+            MaxSize::Calc(node) => {
+                state.write_u8(3);
+                node.hash_bits(state);
+            }
+            MaxSize::MinContent => state.write_u8(4),
+            MaxSize::MaxContent => state.write_u8(5),
+            MaxSize::FitContent => state.write_u8(6),
+        }
+    }
+}
+
+/// Four values, one per side of a box.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Edges<T> {
+    pub top: T,
+    pub right: T,
+    pub bottom: T,
+    pub left: T,
+}
+
+impl<T: Clone> Edges<T> {
+    pub fn all(value: T) -> Edges<T> {
+        Edges {
+            top: value.clone(),
+            right: value.clone(),
+            bottom: value.clone(),
+            left: value,
+        }
+    }
+}
+
+impl<T: HashBits> HashBits for Edges<T> {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        self.top.hash_bits(state);
+        self.right.hash_bits(state);
+        self.bottom.hash_bits(state);
+        self.left.hash_bits(state);
+    }
+}
+
+// ----- keywords -----
+
+keyword_enum! {
+    /// `display`, after the adjustments of CSS 2.1 section 9.7 (a floated or
+    /// absolutely positioned element, the root element and a flex or grid
+    /// item are never `inline`).
+    Display {
+        Inline = "inline",
+        Block = "block",
+        InlineBlock = "inline-block",
+        ListItem = "list-item",
+        None = "none",
+        Contents = "contents",
+        FlowRoot = "flow-root",
+        Flex = "flex",
+        InlineFlex = "inline-flex",
+        Grid = "grid",
+        InlineGrid = "inline-grid",
+        Table = "table",
+        InlineTable = "inline-table",
+        TableRowGroup = "table-row-group",
+        TableHeaderGroup = "table-header-group",
+        TableFooterGroup = "table-footer-group",
+        TableRow = "table-row",
+        TableColumnGroup = "table-column-group",
+        TableColumn = "table-column",
+        TableCell = "table-cell",
+        TableCaption = "table-caption",
+    }
+}
+
+impl Display {
+    /// True for the values that take part in an inline formatting context
+    /// as a whole: `inline`, `inline-block`, `inline-flex`, `inline-grid`,
+    /// `inline-table`.
+    pub fn is_inline_level(self) -> bool {
+        matches!(
+            self,
+            Display::Inline
+                | Display::InlineBlock
+                | Display::InlineFlex
+                | Display::InlineGrid
+                | Display::InlineTable
+        )
+    }
+
+    /// True for the parts of a table other than the table itself.
+    pub fn is_table_internal(self) -> bool {
+        matches!(
+            self,
+            Display::TableRowGroup
+                | Display::TableHeaderGroup
+                | Display::TableFooterGroup
+                | Display::TableRow
+                | Display::TableColumnGroup
+                | Display::TableColumn
+                | Display::TableCell
+                | Display::TableCaption
+        )
+    }
+
+    /// The block-level counterpart (CSS 2.1 section 9.7, CSS Display 3
+    /// "blockification").
+    pub fn blockified(self) -> Display {
+        match self {
+            Display::Inline | Display::InlineBlock => Display::Block,
+            Display::InlineFlex => Display::Flex,
+            Display::InlineGrid => Display::Grid,
+            Display::InlineTable => Display::Table,
+            Display::TableRowGroup
+            | Display::TableHeaderGroup
+            | Display::TableFooterGroup
+            | Display::TableRow
+            | Display::TableColumnGroup
+            | Display::TableColumn
+            | Display::TableCell
+            | Display::TableCaption => Display::Block,
+            other => other,
+        }
+    }
+}
+
+keyword_enum! {
+    /// `position`.
+    Position {
+        Static = "static",
+        Relative = "relative",
+        Absolute = "absolute",
+        Fixed = "fixed",
+        Sticky = "sticky",
+    }
+}
+
+keyword_enum! {
+    /// `float`.
+    Float {
+        None = "none",
+        Left = "left",
+        Right = "right",
+    }
+}
+
+keyword_enum! {
+    /// `clear`.
+    Clear {
+        None = "none",
+        Left = "left",
+        Right = "right",
+        Both = "both",
+    }
+}
+
+keyword_enum! {
+    /// `box-sizing`.
+    BoxSizing {
+        ContentBox = "content-box",
+        BorderBox = "border-box",
+    }
+}
+
+keyword_enum! {
+    /// `visibility`.
+    Visibility {
+        Visible = "visible",
+        Hidden = "hidden",
+        Collapse = "collapse",
+    }
+}
+
+keyword_enum! {
+    /// `overflow-x` and `overflow-y`. When one axis is `visible` or `clip`
+    /// and the other is not, the computed values are already adjusted
+    /// (`visible` becomes `auto`, `clip` becomes `hidden`).
+    Overflow {
+        Visible = "visible",
+        Hidden = "hidden",
+        Clip = "clip",
+        Scroll = "scroll",
+        Auto = "auto",
+    }
+}
+
+keyword_enum! {
+    /// `font-style`.
+    FontStyle {
+        Normal = "normal",
+        Italic = "italic",
+        Oblique = "oblique",
+    }
+}
+
+keyword_enum! {
+    /// `font-variant` (`font-variant-caps`), CSS 2.1 values only.
+    FontVariantCaps {
+        Normal = "normal",
+        SmallCaps = "small-caps",
+    }
+}
+
+keyword_enum! {
+    /// `text-align`. `match-parent` is already resolved to `left` or
+    /// `right`. `Start` is the initial value: left in left-to-right text.
+    TextAlign {
+        Start = "start",
+        End = "end",
+        Left = "left",
+        Right = "right",
+        Center = "center",
+        Justify = "justify",
+    }
+}
+
+keyword_enum! {
+    /// `text-transform`.
+    TextTransform {
+        None = "none",
+        Capitalize = "capitalize",
+        Uppercase = "uppercase",
+        Lowercase = "lowercase",
+    }
+}
+
+keyword_enum! {
+    /// `white-space`.
+    WhiteSpace {
+        Normal = "normal",
+        Pre = "pre",
+        Nowrap = "nowrap",
+        PreWrap = "pre-wrap",
+        PreLine = "pre-line",
+        BreakSpaces = "break-spaces",
+    }
+}
+
+impl WhiteSpace {
+    /// True if runs of white space collapse to one space.
+    pub fn collapses_spaces(self) -> bool {
+        matches!(
+            self,
+            WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine
+        )
+    }
+
+    /// True if a line feed in the text ends the line.
+    pub fn preserves_newlines(self) -> bool {
+        !matches!(self, WhiteSpace::Normal | WhiteSpace::Nowrap)
+    }
+
+    /// True if lines may wrap at soft wrap opportunities.
+    pub fn wraps(self) -> bool {
+        !matches!(self, WhiteSpace::Pre | WhiteSpace::Nowrap)
+    }
+}
+
+keyword_enum! {
+    /// `text-decoration-style`.
+    TextDecorationStyle {
+        Solid = "solid",
+        Double = "double",
+        Dotted = "dotted",
+        Dashed = "dashed",
+        Wavy = "wavy",
+    }
+}
+
+/// `text-decoration-line`: a set of lines.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct TextDecorationLine {
+    bits: u8,
+}
+
+impl TextDecorationLine {
+    pub const NONE: TextDecorationLine = TextDecorationLine { bits: 0 };
+    pub const UNDERLINE: TextDecorationLine = TextDecorationLine { bits: 1 };
+    pub const OVERLINE: TextDecorationLine = TextDecorationLine { bits: 2 };
+    pub const LINE_THROUGH: TextDecorationLine = TextDecorationLine { bits: 4 };
+
+    pub fn is_none(self) -> bool {
+        self.bits == 0
+    }
+
+    pub fn underline(self) -> bool {
+        self.bits & 1 != 0
+    }
+
+    pub fn overline(self) -> bool {
+        self.bits & 2 != 0
+    }
+
+    pub fn line_through(self) -> bool {
+        self.bits & 4 != 0
+    }
+
+    /// Both sets of lines together.
+    pub fn union(self, other: TextDecorationLine) -> TextDecorationLine {
+        TextDecorationLine {
+            bits: self.bits | other.bits,
+        }
+    }
+
+    pub(crate) fn bits(self) -> u8 {
+        self.bits
+    }
+
+    pub(crate) fn from_bits(bits: u8) -> TextDecorationLine {
+        TextDecorationLine { bits: bits & 7 }
+    }
+}
+
+keyword_enum! {
+    /// `list-style-type`.
+    ListStyleType {
+        Disc = "disc",
+        Circle = "circle",
+        Square = "square",
+        Decimal = "decimal",
+        DecimalLeadingZero = "decimal-leading-zero",
+        LowerRoman = "lower-roman",
+        UpperRoman = "upper-roman",
+        LowerGreek = "lower-greek",
+        LowerAlpha = "lower-alpha",
+        UpperAlpha = "upper-alpha",
+        Armenian = "armenian",
+        Georgian = "georgian",
+        DisclosureOpen = "disclosure-open",
+        DisclosureClosed = "disclosure-closed",
+        None = "none",
+    }
+}
+
+keyword_enum! {
+    /// `list-style-position`.
+    ListStylePosition {
+        Outside = "outside",
+        Inside = "inside",
+    }
+}
+
+keyword_enum! {
+    /// `border-*-style`.
+    BorderStyle {
+        None = "none",
+        Hidden = "hidden",
+        Dotted = "dotted",
+        Dashed = "dashed",
+        Solid = "solid",
+        Double = "double",
+        Groove = "groove",
+        Ridge = "ridge",
+        Inset = "inset",
+        Outset = "outset",
+    }
+}
+
+impl BorderStyle {
+    /// False for `none` and `hidden`, which draw nothing and make the
+    /// border width compute to zero.
+    pub fn is_visible(self) -> bool {
+        !matches!(self, BorderStyle::None | BorderStyle::Hidden)
+    }
+}
+
+keyword_enum! {
+    /// `outline-style`.
+    OutlineStyle {
+        None = "none",
+        Auto = "auto",
+        Dotted = "dotted",
+        Dashed = "dashed",
+        Solid = "solid",
+        Double = "double",
+        Groove = "groove",
+        Ridge = "ridge",
+        Inset = "inset",
+        Outset = "outset",
+    }
+}
+
+keyword_enum! {
+    /// `cursor` (the keyword; `url()` cursors fall back to it).
+    Cursor {
+        Auto = "auto",
+        Default = "default",
+        None = "none",
+        ContextMenu = "context-menu",
+        Help = "help",
+        Pointer = "pointer",
+        Progress = "progress",
+        Wait = "wait",
+        Cell = "cell",
+        Crosshair = "crosshair",
+        Text = "text",
+        VerticalText = "vertical-text",
+        Alias = "alias",
+        Copy = "copy",
+        Move = "move",
+        NoDrop = "no-drop",
+        NotAllowed = "not-allowed",
+        Grab = "grab",
+        Grabbing = "grabbing",
+        EResize = "e-resize",
+        NResize = "n-resize",
+        NeResize = "ne-resize",
+        NwResize = "nw-resize",
+        SResize = "s-resize",
+        SeResize = "se-resize",
+        SwResize = "sw-resize",
+        WResize = "w-resize",
+        EwResize = "ew-resize",
+        NsResize = "ns-resize",
+        NeswResize = "nesw-resize",
+        NwseResize = "nwse-resize",
+        ColResize = "col-resize",
+        RowResize = "row-resize",
+        AllScroll = "all-scroll",
+        ZoomIn = "zoom-in",
+        ZoomOut = "zoom-out",
+    }
+}
+
+keyword_enum! {
+    /// `direction`.
+    Direction {
+        Ltr = "ltr",
+        Rtl = "rtl",
+    }
+}
+
+keyword_enum! {
+    /// `unicode-bidi`.
+    UnicodeBidi {
+        Normal = "normal",
+        Embed = "embed",
+        Isolate = "isolate",
+        BidiOverride = "bidi-override",
+        IsolateOverride = "isolate-override",
+        Plaintext = "plaintext",
+    }
+}
+
+keyword_enum! {
+    /// `border-collapse`.
+    BorderCollapse {
+        Separate = "separate",
+        Collapse = "collapse",
+    }
+}
+
+keyword_enum! {
+    /// `caption-side`.
+    CaptionSide {
+        Top = "top",
+        Bottom = "bottom",
+    }
+}
+
+keyword_enum! {
+    /// `empty-cells`.
+    EmptyCells {
+        Show = "show",
+        Hide = "hide",
+    }
+}
+
+keyword_enum! {
+    /// `table-layout`.
+    TableLayout {
+        Auto = "auto",
+        Fixed = "fixed",
+    }
+}
+
+keyword_enum! {
+    /// `word-break`.
+    WordBreak {
+        Normal = "normal",
+        BreakAll = "break-all",
+        KeepAll = "keep-all",
+        BreakWord = "break-word",
+    }
+}
+
+keyword_enum! {
+    /// `overflow-wrap` (also written `word-wrap`).
+    OverflowWrap {
+        Normal = "normal",
+        BreakWord = "break-word",
+        Anywhere = "anywhere",
+    }
+}
+
+keyword_enum! {
+    /// `pointer-events` (kept for hit testing).
+    PointerEvents {
+        Auto = "auto",
+        None = "none",
+    }
+}
+
+keyword_enum! {
+    /// `user-select` (kept for selection).
+    UserSelect {
+        Auto = "auto",
+        Text = "text",
+        None = "none",
+        All = "all",
+        Contain = "contain",
+    }
+}
+
+keyword_enum! {
+    /// `text-overflow`.
+    TextOverflow {
+        Clip = "clip",
+        Ellipsis = "ellipsis",
+    }
+}
+
+keyword_enum! {
+    /// `object-fit` (kept for images).
+    ObjectFit {
+        Fill = "fill",
+        Contain = "contain",
+        Cover = "cover",
+        None = "none",
+        ScaleDown = "scale-down",
+    }
+}
+
+keyword_enum! {
+    /// `flex-direction`.
+    FlexDirection {
+        Row = "row",
+        RowReverse = "row-reverse",
+        Column = "column",
+        ColumnReverse = "column-reverse",
+    }
+}
+
+keyword_enum! {
+    /// `flex-wrap`.
+    FlexWrap {
+        Nowrap = "nowrap",
+        Wrap = "wrap",
+        WrapReverse = "wrap-reverse",
+    }
+}
+
+keyword_enum! {
+    /// `justify-content` (and `justify-items` / `justify-self`, which reuse
+    /// the alignment keywords that apply to them).
+    JustifyContent {
+        Normal = "normal",
+        FlexStart = "flex-start",
+        FlexEnd = "flex-end",
+        Center = "center",
+        SpaceBetween = "space-between",
+        SpaceAround = "space-around",
+        SpaceEvenly = "space-evenly",
+        Stretch = "stretch",
+        Start = "start",
+        End = "end",
+        Left = "left",
+        Right = "right",
+    }
+}
+
+keyword_enum! {
+    /// `align-items`, and `align-self` (where `Auto` means "the parent's
+    /// `align-items`"; `align-items` itself is never `Auto`).
+    AlignItems {
+        Normal = "normal",
+        Stretch = "stretch",
+        FlexStart = "flex-start",
+        FlexEnd = "flex-end",
+        Center = "center",
+        Baseline = "baseline",
+        LastBaseline = "last baseline",
+        Start = "start",
+        End = "end",
+        SelfStart = "self-start",
+        SelfEnd = "self-end",
+        Auto = "auto",
+    }
+}
+
+keyword_enum! {
+    /// `align-content`.
+    AlignContent {
+        Normal = "normal",
+        FlexStart = "flex-start",
+        FlexEnd = "flex-end",
+        Center = "center",
+        SpaceBetween = "space-between",
+        SpaceAround = "space-around",
+        SpaceEvenly = "space-evenly",
+        Stretch = "stretch",
+        Start = "start",
+        End = "end",
+        Baseline = "baseline",
+    }
+}
+
+keyword_enum! {
+    /// The generic font families.
+    GenericFamily {
+        Serif = "serif",
+        SansSerif = "sans-serif",
+        Monospace = "monospace",
+        Cursive = "cursive",
+        Fantasy = "fantasy",
+        SystemUi = "system-ui",
+        UiSerif = "ui-serif",
+        UiSansSerif = "ui-sans-serif",
+        UiMonospace = "ui-monospace",
+        UiRounded = "ui-rounded",
+        Math = "math",
+        Emoji = "emoji",
+        Fangsong = "fangsong",
+    }
+}
+
+// ----- compound values -----
+
+/// One entry of `font-family`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum FontFamily {
+    /// A family name as written (quotes removed, inner white space
+    /// collapsed to single spaces).
+    Named(Arc<str>),
+    Generic(GenericFamily),
+}
+
+impl HashBits for FontFamily {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self, state);
+    }
+}
+
+/// `line-height`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum LineHeight {
+    /// Chosen by the font.
+    Normal,
+    /// A multiple of the element's own font size. Children inherit the
+    /// number, not the product.
+    Number(f32),
+    /// CSS pixels (a length, or a percentage of the font size, already
+    /// multiplied out).
+    Px(f32),
+}
+
+impl LineHeight {
+    /// The line height in pixels for an element with this font size, or
+    /// `None` for `normal`.
+    pub fn resolve(self, font_size: f32) -> Option<f32> {
+        match self {
+            LineHeight::Normal => None,
+            LineHeight::Number(number) => Some(number * font_size),
+            LineHeight::Px(px) => Some(px),
+        }
+    }
+}
+
+impl HashBits for LineHeight {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            LineHeight::Normal => state.write_u8(0),
+            LineHeight::Number(number) => {
+                state.write_u8(1);
+                number.hash_bits(state);
+            }
+            LineHeight::Px(px) => {
+                state.write_u8(2);
+                px.hash_bits(state);
+            }
+        }
+    }
+}
+
+/// `vertical-align`.
+#[derive(Clone, PartialEq, Debug)]
+pub enum VerticalAlign {
+    Baseline,
+    Sub,
+    Super,
+    TextTop,
+    TextBottom,
+    Middle,
+    Top,
+    Bottom,
+    /// Raise (positive) or lower the box by a length; a percentage refers
+    /// to the element's line height.
+    Offset(LengthPercentage),
+}
+
+impl HashBits for VerticalAlign {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            VerticalAlign::Baseline => state.write_u8(0),
+            VerticalAlign::Sub => state.write_u8(1),
+            VerticalAlign::Super => state.write_u8(2),
+            VerticalAlign::TextTop => state.write_u8(3),
+            VerticalAlign::TextBottom => state.write_u8(4),
+            VerticalAlign::Middle => state.write_u8(5),
+            VerticalAlign::Top => state.write_u8(6),
+            VerticalAlign::Bottom => state.write_u8(7),
+            VerticalAlign::Offset(offset) => {
+                state.write_u8(8);
+                offset.hash_bits(state);
+            }
+        }
+    }
+}
+
+/// `z-index`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ZIndex {
+    Auto,
+    Index(i32),
+}
+
+impl HashBits for ZIndex {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self, state);
+    }
+}
+
+/// `aspect-ratio`: `auto`, a ratio, or both (`auto 16 / 9`: the ratio is
+/// the fallback for a replaced element without an intrinsic one).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct AspectRatio {
+    /// The `auto` keyword was given (it also is when nothing else is).
+    pub auto: bool,
+    /// Width divided by height.
+    pub ratio: Option<f32>,
+}
+
+impl AspectRatio {
+    pub const AUTO: AspectRatio = AspectRatio {
+        auto: true,
+        ratio: None,
+    };
+}
+
+hash_struct!(AspectRatio { auto, ratio });
+
+/// `row-gap` and `column-gap`.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Gap {
+    /// Zero in flex and grid containers.
+    Normal,
+    Length(LengthPercentage),
+}
+
+impl Gap {
+    /// The gap in pixels (`normal` is zero).
+    pub fn resolve(&self, basis: f32) -> f32 {
+        match self {
+            Gap::Normal => 0.0,
+            Gap::Length(length) => length.resolve(basis),
+        }
+    }
+}
+
+impl HashBits for Gap {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Gap::Normal => state.write_u8(0),
+            Gap::Length(length) => {
+                state.write_u8(1);
+                length.hash_bits(state);
+            }
+        }
+    }
+}
+
+/// `flex-basis`.
+#[derive(Clone, PartialEq, Debug)]
+pub enum FlexBasis {
+    /// `content`: size by the content, ignoring `width`/`height`.
+    Content,
+    /// `auto` (use `width`/`height`) or a size.
+    Size(Size),
+}
+
+impl HashBits for FlexBasis {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            FlexBasis::Content => state.write_u8(0),
+            FlexBasis::Size(size) => {
+                state.write_u8(1);
+                size.hash_bits(state);
+            }
+        }
+    }
+}
+
+/// One piece of generated content.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum ContentItem {
+    /// Literal text; `attr()` has already been replaced by the attribute's
+    /// value.
+    Text(Arc<str>),
+    /// `url(...)`: an image. The address is as written, or absolute when
+    /// a base address was given (see [`SheetRef::with_base`](crate::SheetRef::with_base)).
+    Image(Arc<str>),
+    OpenQuote,
+    CloseQuote,
+    NoOpenQuote,
+    NoCloseQuote,
+    /// `counter(name, style)`.
+    Counter {
+        name: Arc<str>,
+        style: ListStyleType,
+    },
+    /// `counters(name, separator, style)`.
+    Counters {
+        name: Arc<str>,
+        separator: Arc<str>,
+        style: ListStyleType,
+    },
+}
+
+impl HashBits for ContentItem {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self, state);
+    }
+}
+
+/// `content`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Content {
+    /// The initial value. On `::before` and `::after` it computes to
+    /// `None`, so it is only seen on elements.
+    Normal,
+    None,
+    Items(Arc<[ContentItem]>),
+}
+
+impl HashBits for Content {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self, state);
+    }
+}
+
+/// `background-image`, first layer only, kept for the painter.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum BackgroundImage {
+    None,
+    /// `url(...)`. The address is as written, or absolute when a base
+    /// address was given (see [`SheetRef::with_base`](crate::SheetRef::with_base)).
+    Url(Arc<str>),
+    /// A gradient or another image function; not interpreted yet.
+    Other,
+}
+
+impl HashBits for BackgroundImage {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self, state);
+    }
+}
+
+/// `list-style-image`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum ListStyleImage {
+    None,
+    /// `url(...)`. The address is as written, or absolute when a base
+    /// address was given (see [`SheetRef::with_base`](crate::SheetRef::with_base)).
+    Url(Arc<str>),
+}
+
+impl HashBits for ListStyleImage {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self, state);
+    }
+}
+
+keyword_enum! {
+    /// `background-repeat` (first layer). The two-value forms of CSS
+    /// Backgrounds 3 compute to these four; `space` and `round` tile as
+    /// `repeat`.
+    BackgroundRepeat {
+        Repeat = "repeat",
+        RepeatX = "repeat-x",
+        RepeatY = "repeat-y",
+        NoRepeat = "no-repeat",
+    }
+}
+
+impl BackgroundRepeat {
+    /// True if the image is tiled horizontally.
+    pub fn repeats_x(self) -> bool {
+        matches!(self, BackgroundRepeat::Repeat | BackgroundRepeat::RepeatX)
+    }
+
+    /// True if the image is tiled vertically.
+    pub fn repeats_y(self) -> bool {
+        matches!(self, BackgroundRepeat::Repeat | BackgroundRepeat::RepeatY)
+    }
+}
+
+keyword_enum! {
+    /// `background-attachment` (first layer). `Local` is from CSS
+    /// Backgrounds 3.
+    BackgroundAttachment {
+        Scroll = "scroll",
+        Fixed = "fixed",
+        Local = "local",
+    }
+}
+
+/// `background-position` (first layer): where the image's own point at
+/// the same percentage is placed in the background positioning area.
+/// Keywords are percentages (`left` and `top` 0%, `center` 50%, `right`
+/// and `bottom` 100%); an offset from the right or bottom edge
+/// (`right 10px`) is a `calc()` of 100% minus the offset.
+///
+/// A percentage refers to the size of the positioning area *minus the
+/// size of the image* (CSS 2.1 section 14.2.1): resolve it with
+/// [`LengthPercentage::resolve`] against that difference.
+#[derive(Clone, PartialEq, Debug)]
+pub struct BackgroundPosition {
+    /// The horizontal position.
+    pub x: LengthPercentage,
+    /// The vertical position.
+    pub y: LengthPercentage,
+}
+
+impl BackgroundPosition {
+    /// The initial value, `0% 0%`: the top left corner.
+    pub const INITIAL: BackgroundPosition = BackgroundPosition {
+        x: LengthPercentage::Percent(0.0),
+        y: LengthPercentage::Percent(0.0),
+    };
+}
+
+hash_struct!(BackgroundPosition { x, y });
+
+/// The four edges of `clip: rect(top, right, bottom, left)`, in pixels
+/// from the top left corner of the element's border box (so `right` and
+/// `bottom` are positions, not insets). `None` is `auto`: the border
+/// box's own edge.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ClipRect {
+    pub top: Option<f32>,
+    pub right: Option<f32>,
+    pub bottom: Option<f32>,
+    pub left: Option<f32>,
+}
+
+hash_struct!(ClipRect {
+    top,
+    right,
+    bottom,
+    left
+});
+
+/// `clip`. It applies to absolutely positioned elements only (CSS 2.1
+/// section 11.1.2); the style keeps the value whatever the position.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Clip {
+    /// No clipping.
+    Auto,
+    Rect(Box<ClipRect>),
+}
+
+impl Clip {
+    /// The rectangle, unless the value is `auto`.
+    pub fn rect(&self) -> Option<&ClipRect> {
+        match self {
+            Clip::Auto => None,
+            Clip::Rect(rect) => Some(rect),
+        }
+    }
+}
+
+impl HashBits for Clip {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Clip::Auto => state.write_u8(0),
+            Clip::Rect(rect) => {
+                state.write_u8(1);
+                rect.hash_bits(state);
+            }
+        }
+    }
+}
+
+/// One entry of `counter-reset`, `counter-increment` or `counter-set`: a
+/// counter and the integer written after it, or the default when none was
+/// (0 for `counter-reset` and `counter-set`, 1 for `counter-increment`).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct CounterValue {
+    /// The counter's name, case-sensitive.
+    pub name: Arc<str>,
+    pub value: i32,
+}
+
+/// The computed value of `counter-reset`, `counter-increment` or
+/// `counter-set`: the counters in the order written, empty for `none`.
+/// A name can occur more than once; apply the entries in order.
+///
+/// Reads as a slice: `for entry in style.paint.counter_reset.iter()`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct CounterList(Option<Arc<Box<[CounterValue]>>>);
+
+impl CounterList {
+    /// `none`.
+    pub const NONE: CounterList = CounterList(None);
+
+    /// A list of these entries.
+    pub fn new(entries: Vec<CounterValue>) -> CounterList {
+        if entries.is_empty() {
+            CounterList(None)
+        } else {
+            CounterList(Some(Arc::new(entries.into_boxed_slice())))
+        }
+    }
+
+    /// The entries; empty for `none`.
+    pub fn as_slice(&self) -> &[CounterValue] {
+        match &self.0 {
+            Some(entries) => entries,
+            None => &[],
+        }
+    }
+
+    /// Where the list is in memory, to count a shared list once.
+    pub(crate) fn address(&self) -> Option<usize> {
+        self.0.as_ref().map(|entries| Arc::as_ptr(entries) as usize)
+    }
+}
+
+impl std::ops::Deref for CounterList {
+    type Target = [CounterValue];
+
+    fn deref(&self) -> &[CounterValue] {
+        self.as_slice()
+    }
+}
+
+impl HashBits for CounterList {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self.as_slice(), state);
+    }
+}
+
+/// `quotes`: the quotation marks `open-quote` and `close-quote` stand
+/// for, outermost level first.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Quotes {
+    /// `none`: the quote items of `content` produce no text (the nesting
+    /// depth still changes).
+    None,
+    /// Pairs of opening and closing marks, never empty. A nesting level
+    /// beyond the last pair uses the last pair.
+    Pairs(Arc<[(Arc<str>, Arc<str>)]>),
+}
+
+impl Quotes {
+    /// The marks browsers use for English, which is the initial value and
+    /// what `auto` computes to: “ ” outside, ‘ ’ inside.
+    pub fn english() -> Quotes {
+        Quotes::Pairs(Arc::from([
+            (Arc::from("\u{201c}"), Arc::from("\u{201d}")),
+            (Arc::from("\u{2018}"), Arc::from("\u{2019}")),
+        ]))
+    }
+
+    fn pair(&self, depth: usize) -> Option<&(Arc<str>, Arc<str>)> {
+        match self {
+            Quotes::None => None,
+            Quotes::Pairs(pairs) => pairs.get(depth).or(pairs.last()),
+        }
+    }
+
+    /// The opening mark at nesting `depth` (0 for the outermost quote);
+    /// empty for `none`.
+    pub fn open(&self, depth: usize) -> &str {
+        self.pair(depth).map_or("", |pair| &pair.0)
+    }
+
+    /// The closing mark at nesting `depth` (0 for the outermost quote);
+    /// empty for `none`.
+    pub fn close(&self, depth: usize) -> &str {
+        self.pair(depth).map_or("", |pair| &pair.1)
+    }
+}
+
+impl HashBits for Quotes {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self, state);
+    }
+}
+
+keyword_enum! {
+    /// `page-break-before` and `page-break-after`. Parsed and kept;
+    /// nothing paginates yet.
+    PageBreak {
+        Auto = "auto",
+        Always = "always",
+        Avoid = "avoid",
+        Left = "left",
+        Right = "right",
+    }
+}
+
+keyword_enum! {
+    /// `page-break-inside`. Parsed and kept; nothing paginates yet.
+    PageBreakInside {
+        Auto = "auto",
+        Avoid = "avoid",
+    }
+}
+
+/// Makes a float safe to store: finite, and never negative zero.
+pub(crate) fn clean(value: f32) -> f32 {
+    if value.is_finite() {
+        // Adding positive zero turns -0.0 into +0.0.
+        value.clamp(-MAX_LENGTH, MAX_LENGTH) + 0.0
+    } else if value == f32::INFINITY {
+        MAX_LENGTH
+    } else if value == f32::NEG_INFINITY {
+        -MAX_LENGTH
+    } else {
+        0.0
+    }
+}
+
+/// Lengths are clamped to this many pixels, as browsers do, so that layout
+/// arithmetic cannot overflow.
+pub(crate) const MAX_LENGTH: f32 = 33_554_428.0;

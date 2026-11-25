@@ -1,0 +1,15 @@
+[package]
+name = "feather-layout"
+description = "Feather engine: boxes, their positions, and painting them."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+feather-dom = { path = "../dom" }
+feather-gfx = { path = "../gfx" }
+feather-style = { path = "../style" }
+
+[dev-dependencies]
+feather-net = { path = "../net" }
+feather-viewer = { path = "../viewer" }

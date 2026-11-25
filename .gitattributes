@@ -1,0 +1,4 @@
+# Every file is kept byte for byte. Tests compare bytes (encodings, line
+# endings inside test data, pictures, fonts), so git must never convert line
+# endings, whatever core.autocrlf is set to on the machine.
+* -text

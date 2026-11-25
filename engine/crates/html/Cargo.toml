@@ -1,0 +1,15 @@
+[package]
+name = "feather-html"
+description = "Feather engine: HTML tokenizer and tree builder, written from the WHATWG HTML standard"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "feather_html"
+
+[dependencies]
+feather-dom = { path = "../dom" }
+
+[dev-dependencies]
+serde_json = "1"

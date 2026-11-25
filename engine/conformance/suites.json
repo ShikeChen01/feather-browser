@@ -1,0 +1,97 @@
+[
+  {
+    "name": "html5lib-tests",
+    "url": "https://github.com/html5lib/html5lib-tests.git",
+    "commit": "c5495c539ca8a79c3c5107f5f14010bcff9a35d5",
+    "used_by": "crates/html",
+    "what": "HTML tokenizer tests shared by every browser engine (tokenizer/*.test)"
+  },
+  {
+    "name": "html5lib-tests-tree",
+    "url": "https://github.com/html5lib/html5lib-tests.git",
+    "commit": "9329e64694e7835d0dcff9811e22856ef6ad16f9",
+    "used_by": "crates/html",
+    "what": "HTML tree-construction tests (tree-construction/*.dat). Last commit before they moved into web-platform-tests in June 2026; newer cases live in wpt under html/syntax/parsing"
+  },
+  {
+    "name": "css-parsing-tests",
+    "url": "https://github.com/SimonSapin/css-parsing-tests.git",
+    "commit": "203ce36bffd617db7f118c551e32794561fb273d",
+    "used_by": "crates/css",
+    "what": "CSS Syntax Level 3 tokenizer and parser tests"
+  },
+  {
+    "name": "test262-parser-tests",
+    "url": "https://github.com/tc39/test262-parser-tests.git",
+    "commit": "0e808c74fbec780646434cad17bb22dc52461003",
+    "used_by": "crates/js",
+    "what": "JavaScript parser tests: programs that must parse, and programs that must be rejected"
+  },
+  {
+    "name": "wpt-url",
+    "url": "https://github.com/web-platform-tests/wpt.git",
+    "commit": "8c17480ec9035e07b9fd1c758af6b73c4926932f",
+    "paths": [
+      "/url/resources/"
+    ],
+    "used_by": "crates/url",
+    "what": "URL parsing tests from web-platform-tests (url/resources/urltestdata.json and friends); only that folder is downloaded"
+  },
+  {
+    "name": "whatwg-encoding",
+    "url": "https://github.com/whatwg/encoding.git",
+    "commit": "7d2e3e08e11f57ba1b080390b490d53648c6f69c",
+    "used_by": "crates/encoding (table generator)",
+    "what": "The Encoding Standard's own index files, from which the single-byte tables are generated"
+  },
+  {
+    "name": "wpt-encoding",
+    "url": "https://github.com/web-platform-tests/wpt.git",
+    "commit": "8c17480ec9035e07b9fd1c758af6b73c4926932f",
+    "paths": [
+      "/encoding/resources/",
+      "/encoding/single-byte-decoder.window.js"
+    ],
+    "used_by": "crates/encoding",
+    "what": "Encoding labels and single-byte decoder tables from web-platform-tests; only those files are downloaded"
+  },
+  {
+    "name": "xmlconf",
+    "archive": "https://www.w3.org/XML/Test/xmlts20130923.tar.gz",
+    "sha256": "9b61db9f5dbffa545f4b8d78422167083a8568c59bd1129f94138f936cf6fc1f",
+    "used_by": "crates/xml",
+    "what": "W3C XML Conformance Test Suite, 2013-09-23 (2,585 catalogued tests; unpacks to xmlconf/xmlconf)"
+  },
+  {
+    "name": "wpt-css2",
+    "url": "https://github.com/web-platform-tests/wpt.git",
+    "commit": "8c17480ec9035e07b9fd1c758af6b73c4926932f",
+    "paths": [
+      "/css/CSS2/",
+      "/css/reference/",
+      "/css/support/",
+      "/css/fonts/",
+      "/fonts/",
+      "/images/"
+    ],
+    "used_by": "crates/reftest",
+    "what": "CSS 2 reference tests from web-platform-tests (about 13,000 files) with the shared references, fonts and support files they use",
+    "optional": true
+  },
+  {
+    "name": "test262",
+    "url": "https://github.com/tc39/test262.git",
+    "commit": "4db99ac4dc8924279ae07ed3246385924e878519",
+    "used_by": "crates/js (once it can run programs)",
+    "what": "The official JavaScript conformance suite",
+    "optional": true
+  },
+  {
+    "name": "wpt",
+    "url": "https://github.com/web-platform-tests/wpt.git",
+    "commit": "8c17480ec9035e07b9fd1c758af6b73c4926932f",
+    "used_by": "layout and rendering (reference tests), later everything",
+    "what": "web-platform-tests, the cross-browser conformance suite Chromium itself is measured by",
+    "optional": true
+  }
+]

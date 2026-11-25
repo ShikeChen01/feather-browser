@@ -1,0 +1,24 @@
+spec file                                     passed  failed  skipped
+interception.spec.ts                              13       0        1
+page-aria-snapshot.spec.ts                        46       0        0
+page-basic.spec.ts                                17       3        0
+page-click.spec.ts                                88       2        2
+page-dialog.spec.ts                               13       0        0
+page-evaluate.spec.ts                            100       0        0
+page-goto.spec.ts                                 66       1        1
+page-screenshot.spec.ts                           70       0        1
+TOTAL                                            413       6        5
+pass rate of tests that ran: 98.6%
+failures:
+- page-basic.spec.ts: PA-003 should provide access to the opener page
+    Test timeout of 30000ms exceeded.
+- page-basic.spec.ts: PA-011 page.close should work with window.close
+    Test timeout of 30000ms exceeded.
+- page-basic.spec.ts: PA-018 has navigator.webdriver set to true
+    Error: expect(received).toBe(expected) // Object.is equality
+- page-click.spec.ts: CL-002 should click button inside frameset
+    Error: expect(received).toBe(expected) // Object.is equality
+- page-click.spec.ts: CL-003 should issue clicks in parallel in page and popup
+    Test timeout of 30000ms exceeded.
+- page-goto.spec.ts: NA-034 should fail when exceeding browser context timeout
+    TimeoutError: browserContext.waitForEvent: Timeout 2ms exceeded while waiting for event "page"

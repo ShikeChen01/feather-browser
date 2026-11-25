@@ -1,0 +1,211 @@
+//! Feather's style system: selector matching, the cascade and computed
+//! values.
+//!
+//! ```
+//! use feather_style::{compute, Display, SheetRef, Viewport};
+//!
+//! let document = feather_html::parse_document(
+//!     "<!doctype html><p class=note>Hello <b>world</b></p>",
+//! );
+//! let sheet = feather_css::parse_stylesheet(".note { margin: 1em auto; color: #036 }");
+//! let styles = compute(&document, &[SheetRef::new(&sheet)], &Viewport::new(800.0, 600.0));
+//!
+//! let p = feather_style::query_selector(&document, document.root(), "p")
+//!     .unwrap()
+//!     .unwrap();
+//! let style = styles.get(p);
+//! assert_eq!(style.layout.display, Display::Block);
+//! assert_eq!(style.margin.top.resolve(0.0), Some(16.0));
+//! assert!(style.margin.left.is_auto());
+//! assert_eq!(style.color(), feather_style::Rgba::rgb(0, 0x33, 0x66));
+//! ```
+//!
+//! The interface for layout is [`compute`], [`Styles`] and
+//! [`ComputedStyle`] with the value types it is made of. Selector
+//! matching on its own is [`query_selector_all`], [`matches`] and
+//! [`Selector`].
+
+#![forbid(unsafe_code)]
+
+mod apply;
+mod calc;
+mod cascade;
+mod color;
+mod computed;
+mod hints;
+mod media;
+mod options;
+mod parse;
+mod properties;
+mod selector;
+mod sheet;
+mod styles;
+mod values;
+mod var;
+
+use feather_dom::Document;
+
+pub use cascade::SheetRef;
+pub use computed::{
+    Border, BorderSide, ComputedStyle, CornerRadius, DEFAULT_FONT_SIZE,
+    DEFAULT_MONOSPACE_FONT_SIZE, Extra, ExtraValues, Flex, Font, Layout, Margin, Padding, Paint,
+    PaintExtra, Sizing, Text, TextExtra,
+};
+pub use media::Viewport;
+pub use options::{FontMetrics, Options};
+pub use selector::{Selector, SelectorError, matches, query_selector, query_selector_all};
+pub use sheet::{DeclarationCounts, Import, Stats, imports};
+pub use styles::{Memory, Styles};
+pub use values::{
+    AlignContent, AlignItems, AspectRatio, BackgroundAttachment, BackgroundImage,
+    BackgroundPosition, BackgroundRepeat, BorderCollapse, BorderStyle, BoxSizing, CalcNode,
+    CaptionSide, Clear, Clip, ClipRect, Color, Content, ContentItem, CounterList, CounterValue,
+    Cursor, Direction, Display, Edges, EmptyCells, FlexBasis, FlexDirection, FlexWrap, Float,
+    FontFamily, FontStyle, FontVariantCaps, Gap, GenericFamily, JustifyContent, LengthPercentage,
+    LengthPercentageAuto, LineHeight, ListStyleImage, ListStylePosition, ListStyleType, MaxSize,
+    ObjectFit, OutlineStyle, Overflow, OverflowWrap, PageBreak, PageBreakInside, PointerEvents,
+    Position, Quotes, Rgba, Size, TableLayout, TextAlign, TextDecorationLine, TextDecorationStyle,
+    TextOverflow, TextTransform, UnicodeBidi, UserSelect, VerticalAlign, Visibility, WhiteSpace,
+    WordBreak, ZIndex,
+};
+
+/// Computes the style of every element and text node of `document`.
+///
+/// `sheets` are the page's style sheets in document order (`<link>` and
+/// `<style>` elements alike), each with the `media` attribute of its
+/// element. The user-agent style sheet for HTML is built in, and `style`
+/// attributes and presentational attributes (`width`, `bgcolor`, ...)
+/// are read from the document. `@import` rules are not followed: get
+/// their addresses with [`imports`], fetch them, and pass the imported
+/// sheets before the sheet that imports them.
+///
+/// `viewport` decides `@media` rules and the viewport units. Hover,
+/// focus and the like never match: this is the style of a page nobody
+/// touches.
+///
+/// Never panics, whatever the document and sheets contain.
+///
+/// This is [`compute_with`] without font metrics (`ex` and `ch` are half
+/// an em), without a document base address, and with `font-size: medium`
+/// at 16px in every font family, `monospace` included.
+pub fn compute(document: &Document, sheets: &[SheetRef<'_>], viewport: &Viewport) -> Styles {
+    let options = Options {
+        font_metrics: None,
+        document_base: None,
+        monospace_font_size: DEFAULT_FONT_SIZE,
+    };
+    cascade::run(document, sheets, viewport, &options)
+}
+
+/// As [`compute`], with what a browser knows besides the document and its
+/// sheets, in `options`:
+///
+/// - the fonts' metrics ([`Options::font_metrics`]), so that `ex` and
+///   `ch` are the x-height and the advance of "0" of the element's font
+///   (in `font-size`, of its parent's font) rather than half an em;
+/// - the document's base address ([`Options::document_base`]), against
+///   which the `url()` values of `style` attributes, of the `background`
+///   attribute and of sheets without an address of their own are
+///   resolved, the sheets with one ([`SheetRef::with_base`]) using
+///   theirs: `background_image`, `list_style_image` and `content` images
+///   then hold absolute addresses;
+/// - the size of `font-size: medium` in a `monospace` font
+///   ([`Options::monospace_font_size`]), 13px unless changed, which makes
+///   `<pre>`, `<code>`, `<kbd>`, `<samp>` and `<tt>` come out at 13px in
+///   a page that does not set font sizes, as in browsers.
+///
+/// With [`Options::default`] the last point is the one difference from
+/// [`compute`].
+///
+/// ```
+/// use feather_style::{compute_with, Options, SheetRef, Viewport};
+///
+/// let document = feather_html::parse_document("<!doctype html><pre>x</pre><p>y</p>");
+/// let sheet = feather_css::parse_stylesheet("p { background: url(paper.png) }");
+/// let sheets = [SheetRef::new(&sheet).with_base("https://example.org/css/site.css")];
+/// let styles = compute_with(
+///     &document,
+///     &sheets,
+///     &Viewport::new(800.0, 600.0),
+///     &Options::default(),
+/// );
+/// let find = |selector| {
+///     feather_style::query_selector(&document, document.root(), selector)
+///         .unwrap()
+///         .unwrap()
+/// };
+/// assert_eq!(styles.get(find("pre")).font_size(), 13.0);
+/// assert_eq!(
+///     styles.get(find("p")).paint.background_image,
+///     feather_style::BackgroundImage::Url("https://example.org/css/paper.png".into()),
+/// );
+/// ```
+///
+/// Never panics, whatever the document, the sheets and the options
+/// contain and whatever the font metrics provider answers.
+pub fn compute_with(
+    document: &Document,
+    sheets: &[SheetRef<'_>],
+    viewport: &Viewport,
+    options: &Options<'_>,
+) -> Styles {
+    cascade::run(document, sheets, viewport, options)
+}
+
+/// Whether the media query list `query` (a `media` attribute, or the
+/// media of an `@import`: [`Import::media`]) matches a screen with this
+/// viewport. It is the test [`compute`] makes for [`SheetRef::media`],
+/// for a caller that has more conditions on a sheet than the one a
+/// `SheetRef` takes (an `@import ... media` inside a `<link media>`):
+/// check the outer ones with this and pass the sheet's own.
+///
+/// An empty query, or one of white space only, matches. A query that
+/// does not parse is "not all" (Media Queries 4, section 3.2), so a list
+/// in which no query parses does not match.
+///
+/// ```
+/// use feather_style::{media_matches, Viewport};
+///
+/// let viewport = Viewport::new(800.0, 600.0);
+/// assert!(media_matches("", &viewport));
+/// assert!(media_matches("  ", &viewport));
+/// assert!(media_matches("screen and (min-width: 600px)", &viewport));
+/// assert!(!media_matches("print", &viewport));
+/// assert!(media_matches("print, (max-width: 50em)", &viewport));
+/// assert!(!media_matches("(min-width: 801px)", &viewport));
+/// assert!(!media_matches("screen and", &viewport));
+/// assert!(!media_matches("&&&", &viewport));
+/// ```
+pub fn media_matches(query: &str, viewport: &Viewport) -> bool {
+    cascade::media_matches(query, viewport)
+}
+
+/// Counts what became of every declaration in `sheets` (in every block,
+/// whether or not its `@media` or `@supports` condition holds) and, when
+/// a document is given, in its `style` attributes: understood, or dropped
+/// because the property or the value is not supported.
+pub fn census(document: Option<&Document>, sheets: &[SheetRef<'_>]) -> DeclarationCounts {
+    cascade::census(document, sheets)
+}
+
+/// Whether the condition of an `@import ... supports(...)` rule holds
+/// ([`Import::supports`]): a declaration such as `display: grid`, or an
+/// `@supports` condition such as `not (display: grid)`. The loader
+/// should skip the import when it does not.
+pub fn supports(condition: &str) -> bool {
+    media::supports_text(condition)
+}
+
+/// The name of every property the engine implements, sorted: longhands,
+/// shorthands, and the legacy and prefixed spellings it accepts. A
+/// declaration of any other property is dropped (and counted in
+/// [`DeclarationCounts::unknown_property`]). Custom properties (`--*`)
+/// are always accepted.
+pub fn property_names() -> Vec<&'static str> {
+    properties::names()
+}
+
+/// The text of the built-in user-agent style sheet for HTML.
+pub fn user_agent_css() -> &'static str {
+    include_str!("ua.css")
+}

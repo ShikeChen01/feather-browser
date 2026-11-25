@@ -1,0 +1,383 @@
+# The JavaScript interpreter: design
+
+Status: a plan, with measurements where a choice depends on a number. Nothing below is built yet except the parser, the test262 runner and three small experiments. Written 2026-11-24 against ECMA-262 (the living draft) and test262 at commit `4db99ac4`.
+
+## Decisions that need the owner
+
+**1. No JIT compiler, and no `unsafe` in the JavaScript engine.** The design keeps `#![forbid(unsafe_code)]` for the whole engine: values are 8-byte numbers, every object is named by an index, and the interpreter is a `match` in a loop. Measured cost of the safety: 0 to 10% on the interpreter's inner loop (section 2). The price is the speed ceiling. On the four loops measured here the planned interpreter runs at about the speed of V8's own interpreter, and V8 with its compilers is 5 to 12 times faster than either (section 1). Pages that compute heavily (games, codecs in script, large frameworks rendering big lists) will be slower than in Chrome by that kind of factor; ordinary pages spend most of their time in the DOM, layout and network. In return a bug in the engine yields a wrong value or an error, not memory corruption; the process never needs writable-and-executable memory; and a tab's engine state is a handful of vectors that start empty. *Recommendation: accept it. Revisit only if a measurement on real pages, once there is an engine to measure, says the interpreter is what users wait for.*
+
+**2. `Intl` comes from the ICU that ships with Windows; Temporal comes last.** `Intl` (ECMA-402) needs locale data that cannot be written here: collation, number and date patterns, plural rules, segmentation. Windows provides it: `C:\Windows\System32\icu.dll` on this machine is ICU 72.1 with a 31 MB data file and the time-zone database. Using it means a C++ binding in the platform layer (like `gfx` and `net`), results that vary with the Windows build, and tests that fail where Windows' ICU is older than the suite expects. Temporal is 4,629 tests of the main suite plus 2,040 under `intl402` (12.4% of test262) for an API that web pages have barely started to use; it is own code, but a great deal of it. *Recommendation: say yes to Windows' ICU for `Intl`, schedule it after everything in stages 1 to 6 below, and schedule Temporal after that. Until then both are reported as "not attempted", not hidden.*
+
+**3. What "done" means for the interpreter milestone.** The suite has 53,801 tests. 2,809 of them (5.2%) need things this plan does not intend to build: proposals that are not yet stage 4 in the pinned `features.txt` (decorators, `import defer`, source-phase imports, `ShadowRealm`, the Intl era and month-code proposal, a few more) and proper tail calls, which no browser engine ships. Stages 1 to 3 below (the language, the core library, promises, modules) make 35,881 tests (66.7%) runnable; stages 4 to 6 bring that to 44,700 (83.1%). *Recommendation: the milestone is stages 1 to 3 with at least 60% of all test262 tests passing and no crash; the next milestone is stages 4 to 6 with at least 72%. The runner always prints the score over the whole suite, so nothing is excluded from the number, only from the target.*
+
+## Summary of the choices
+
+| Question | Choice | Measured |
+| --- | --- | --- |
+| Execution | Compile each function to register bytecode (32-bit instructions), run by a loop over explicit frames | 2.2 to 2.7 times faster than walking the tree, 1.0 to 1.4 times faster than a stack machine; V8's interpreter is 0.7 to 1.2 times our time |
+| Values | 8 bytes, NaN-boxed, objects by `u32` index; safe Rust | Same speed as a 16-byte enum (between 10% faster and 4% slower); unchecked indexing would gain 0 to 11% |
+| Objects | Fixed 16-byte record per object plus 8-byte slots; shapes (hidden classes) with a transition tree; dense elements with holes; dictionary fallback | Sizes computed, access speed not measured |
+| Strings | UTF-16 semantics; flat storage, one byte per unit when all units are below 256, else two; concatenation ropes; property keys interned | 99.1% of the names and strings in 4.2 MB of real code fit one byte per unit |
+| Collector | Non-moving mark-and-sweep, precise, stop-the-world first and incremental later; no generations at first | Full collection: 3 ms for 4 MB live, 24 to 31 ms for 13 MB live, 120 ms for 41 MB live, on a heap with no locality |
+| Suspension | A generator or async function owns a copy of its frame: a program counter and its registers | Follows from the execution model |
+| Regular expressions | Own backtracking matcher with an explicit stack and a step budget | Not measured; sized in section 7 |
+| Limits | Frame count, register file size, heap cap, instruction budget checked at loops and calls | Not measured |
+| First slice | Stage 1a: the 7,341 tests of `language/`, `annexB/language` and `harness/` that need only the core | Counted from the suite on disk (`tools/stages.py`) |
+
+How to repeat every measurement is in section 12.
+
+## 0. What the parser hands over, and what it must still learn
+
+The parser gives a `Program`: an arena of 24-byte nodes, a function table, interned names (README, "Notes for the interpreter writer"). On 869 files of npm's own code bundled into one 4.24 MB script (`dump --stats`): 523,700 nodes, 14.4 MB of heap, 3.40 bytes per source byte, parsed in 35 ms.
+
+The interpreter needs four additions to the parser, all small:
+
+- `parse_eval(source, context)`: direct `eval` code is parsed with knowledge of where it stands (strict or not, inside a function, a method, a derived constructor, a class field initializer), because `new.target`, `super` and `arguments` are allowed or forbidden by that.
+- `parse_function_parts(parameters, body, kind)`: the `Function` constructor parses its two texts separately (20.2.1.1.1 CreateDynamicFunction).
+- `Interner::lookup(&str) -> Option<Atom>`, to find a name without adding it.
+- Later, for lazy compilation: parsing one function again from its span, and a mode that checks a function body for early errors without building its nodes.
+
+The regular-expression validator (`src/regexp.rs`) recognises the whole pattern grammar and builds nothing. The matcher's compiler will be that code with output added.
+
+## 1. Execution model: register bytecode
+
+**Choice.** A compiler walks the tree once per script, resolves every name, and emits bytecode for a register machine. The tree is then dropped. An interpreter loop runs the bytecode over a stack of explicit frames; a JavaScript call does not recurse in Rust.
+
+**The experiment** (`examples/exec_spike.rs`). Four programs (`harness/spike/*.js`): a counted loop of integer arithmetic, one of floating-point arithmetic, a loop calling a two-argument function, and recursive `fib(32)`. Each runs on three interpreters written for the purpose, all in safe Rust, all over the same value type and the same resolved variables:
+
+- *tree*: a recursive walk over the parser's arena, with variables resolved beforehand into a side table indexed by node. This is tree walking at its best over the existing tree, not a walker that looks names up in maps.
+- *stack*: one-byte opcodes with inline operands, operands on a value stack.
+- *register*: 32-bit instructions, an opcode and three 8-bit register numbers, in the manner of Lua 5.
+
+Neither machine has fused or specialised instructions (compare-and-branch, add-constant); both would gain from them. Nanoseconds per iteration, best of 7 runs, process pinned to one performance core of an Intel Core i5-12600KF at high priority (a second pinned run on another core agreed within 4%):
+
+| Program | tree | stack | register | instructions per iteration, stack / register | V8 interpreter (`node --jitless`) | V8 with compilers |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| integer loop | 45.3 | 21.7 | 17.6 | 17 / 11 | 13.0 | 2.9 |
+| float loop | 48.0 | 24.9 | 18.1 | 17 / 11 | 18.3 | 1.6 |
+| call loop | 49.7 | 24.3 | 21.3 | 19 / 14 | 19.7 | 2.9 |
+| `fib(32)`, per call | 32.4 | 15.0 | 14.5 | 10 / 8.5 | 17.7 | 2.1 |
+
+(8-byte values; the 16-byte columns are in section 2. The Node figures are from the same machine, not pinned, Node 24.15.)
+
+What the numbers say:
+
+- The register machine is 2.2 to 2.7 times faster than walking the tree and 1.03 to 1.38 times faster than the stack machine. It executes about two thirds as many instructions, and dispatch (a bounds-checked fetch and a `match`) is the cost that matters in safe Rust, where threaded dispatch is not available.
+- A plain `match` loop in safe Rust lands between 0.8 and 1.35 times the time of V8's hand-tuned interpreter on these loops. That comparison flatters us in one way: the spike has no interrupt check at loop ends and collects no type feedback. Expect a few percent for the check.
+- The compilers in V8 are 5 to 12 times faster than any interpreter here. That is the ceiling decision 1 is about.
+
+**Reasons beyond speed**, each of which would decide the matter alone:
+
+1. *Suspension.* `yield` and `await` stop a function in the middle of an expression and continue later. With frames as data that is "keep the program counter and the registers" (section 6). A recursive tree walker has its state on the Rust call stack; stopping it needs a thread per generator, or rewriting the walker in continuation-passing form.
+2. *Stack depth.* `function f() { f() }` must end in a `RangeError`, and a 200,000-term `a + b + c + ...` must evaluate. With explicit frames the first is a counter and the second is a loop in the compiler. A tree walker needs the stack-measuring device the parser has, on every call.
+3. *Memory.* The tree costs 3.40 bytes per source byte and a walker must keep it. Bytecode for the four spike programs is a tenth of their tree (76 to 92 bytes against 696 to 936). For the npm bundle an estimate from the tree's shape (instruction counts per node kind, in `examples/dump.rs`) gives 411,000 instructions, 1.64 MB, 0.39 bytes per source byte, an eighth of the tree. This is an estimate, not a measurement.
+4. *Sharing.* Bytecode is immutable data that refers to names through its own table. One compiled copy of a script can serve every tab that loads it, and the test runner can compile `assert.js` once for 100,000 runs.
+
+**Shape of the bytecode.**
+
+- An instruction is a `u32`: opcode in the low byte, then `A`, `B`, `C` of 8 bits each, or `A` and a 16-bit `Bx`. A prefix word widens the next instruction's operand for the rare large constant index or jump.
+- A frame has at most 256 registers: parameters, local variables that no closure captures, temporaries. A function with more locals than fit (large minified scopes exist) keeps the excess in its environment record, which captured variables need anyway. This is a compile-time decision, never an error.
+- Per function: instructions, a constant table (numbers, name ids, nested function ids, literal shapes), an exception-handler table, and a position table mapping instruction ranges to source spans for error messages and stack traces.
+- Property instructions carry the index of an inline-cache slot. Caches live in a per-tab vector beside the code, so the code itself stays immutable and shareable.
+- The loop decrements a budget at backward jumps and at calls; at zero it looks at the limits of section 9.
+
+**First version compiles a whole script eagerly** and frees the tree. Lazy compilation of functions (keep the source text, compile a function when it is first called) is the next memory step: in the npm bundle 74% of the source bytes lie inside nested functions. It needs the parser additions of section 0 and is left out of stage 1 on purpose.
+
+## 2. Values: 8 bytes, NaN-boxed, no `unsafe`
+
+**Choice.** `struct Value(u64)`.
+
+- A bit pattern below `0xFFF8_0000_0000_0000` is a double, stored as itself. Every NaN is stored as the canonical `0x7FF8_0000_0000_0000`, so no arithmetic result collides with the patterns above.
+- The top 16 bits `0xFFF8` and up are tags; the low 48 bits are the payload:
+
+| Tag | Type | Payload |
+| --- | --- | --- |
+| `FFF8` | 32-bit integer (an optimisation of Number, not a separate type) | the integer |
+| `FFF9` | `undefined`, `null`, `true`, `false`, and two internal markers: array hole, uninitialised binding | a small code |
+| `FFFA` | object | 32-bit index into the object records, 16-bit generation |
+| `FFFB` | string | 32-bit index into the string records, 16-bit generation |
+| `FFFC` | symbol | index into the symbol table |
+| `FFFD` | BigInt | index into the BigInt records |
+
+Everything is built with `f64::to_bits` and `f64::from_bits`, which are safe. `typeof` is a comparison of the tag. Small integers take the fast path in arithmetic and fall back to doubles on overflow and for `-0`.
+
+**The experiment** (same spike, register machine, nanoseconds per iteration, second pinned run):
+
+| Program | 16-byte enum | 8-byte NaN box | 8-byte, registers unchecked (`unsafe`) |
+| --- | ---: | ---: | ---: |
+| integer loop | 16.95 | 17.60 | 16.13 |
+| float loop | 20.17 | 18.06 | 18.27 |
+| call loop | 23.47 | 21.26 | 19.77 |
+| `fib(32)` | 14.99 | 14.54 | 12.99 |
+
+The 8-byte form is as fast as a Rust enum (4% slower to 10% faster) and halves every register, every property slot and every array element. Removing the bounds checks on register access gains between nothing and 11%. That is the whole measured price of `#![forbid(unsafe_code)]` in the inner loop, and the engine will pay it.
+
+**What would require `unsafe`, and is therefore not done:** raw pointers inside values instead of indices (saves one checked index per object access); unchecked register and heap access (0 to 11% above); threaded dispatch through computed jumps; a JIT; viewing the bytes of an `ArrayBuffer` as a slice of `f64` or `u32` (the safe form is `from_le_bytes` per element, which typed arrays will use). Calls into Windows (time zones, ICU) need `unsafe` too, and belong in the platform crates, not here.
+
+**Index plus generation.** An object reference is an index into a vector, so a stale reference cannot touch freed memory, but it could name whatever object reuses the slot. Each record therefore carries a 16-bit generation, incremented when the slot is freed, and a reference carries the generation it was made with. A mismatch on access is an internal error, reported, never followed. This is a defence against bugs in the engine's own rooting (section 3), cheap because the record is being read anyway. Its cost is not yet measured.
+
+## 3. The heap and the garbage collector
+
+**Where things live.** One `Heap` per *agent* (a tab's set of same-origin documents; section 8). It is a few vectors:
+
+- `objects: Vec<ObjectRecord>`, 16 bytes each: shape id, index of the slot block, index of the elements block or of the kind-specific payload, and a word of kind, flags and generation.
+- `slots`: one store of 8-byte values in blocks of power-of-two sizes with free lists. An object's named properties are a block; an array's elements are a block. A block has exactly one owner.
+- Typed side tables for what is not a plain value: closures (code id, environment), bound functions, `Map` and `Set` tables, array-buffer bytes, dates, compiled regular expressions, proxies, host-object ids.
+- `strings`, `symbols`, `bigints`: records and their data (section 5).
+- `environments`: scope records for captured variables (section 6).
+- Mark bits: one bit per record, in a separate bitmap.
+
+No per-object allocation from the system allocator, no reference counts, no `Rc`. An object `{x, y}` costs 32 bytes (record plus two slots) and shares its shape with every object built the same way.
+
+**Collector: precise, non-moving mark-and-sweep.**
+
+*The experiment* (`examples/gc_spike.rs`): the layout above (reduced to an 8-byte record and four slots per object) with a random tree of objects, a twentieth of the references cut so that part is garbage. References have no locality, which is the pessimistic case. Best of 5, not pinned:
+
+| Objects | Heap | Live | Mark | Sweep | Per live object |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 25,000 | 1.0 MB | 0.1 MB | 0.03 ms | 0.01 ms | 9 to 10 ns |
+| 250,000 | 9.5 MB | 4.2 MB | 2.8 to 3.0 ms | 0.09 ms | 25 to 27 ns |
+| 1,000,000 | 38.1 MB | 12.7 MB | 24 to 31 ms | 0.4 ms | 72 to 94 ns |
+| 4,000,000 | 152.6 MB | 40.9 MB | 120 to 127 ms | 1.8 to 1.9 ms | 112 to 119 ns |
+
+Marking costs what the processor's caches make of it: 9 ns per object when the heap fits in cache, over 100 ns when it does not. Sweeping is a walk over the bitmap, half a millisecond per million objects.
+
+*What follows.* A tab with a few megabytes of live script data collects fully in about 3 ms, well inside a frame, with the simplest possible collector. At 13 MB live a full stop is 24 to 31 ms, more than a frame; at 40 MB it is a visible pause. So:
+
+1. Start with stop-the-world mark-and-sweep. The marker is an explicit worklist from the first day (objects are visited from a `Vec`, never by recursion), so it can be stopped and continued.
+2. Make marking incremental when a real page shows pauses: slices of about 2 ms between stretches of script, with a write barrier that re-queues an already-marked object when a reference is stored into it. Every store goes through a few functions of the interpreter, so the barrier has few places to live.
+3. Generations are not planned. They need the same barrier plus a remembered set, and they pay off for allocation-heavy programs; the measurements to justify them do not exist yet. Because objects never move, "sticky mark bits" would add generations later without changing the layout.
+
+*Compaction comes cheap in this layout.* Records never move (references are indices to them). A slot block has one owner, so blocks can be slid together and the owners' indices updated without touching any other value. The collector will do that when free space in the slot store exceeds a threshold, and when a tab goes to the background.
+
+*When to collect.* When the bytes allocated since the last collection exceed the larger of 1 MB and the bytes that survived it. The heap stays within about twice its live size. A hidden tab gets one full collection, compaction, and `shrink_to_fit` on its vectors.
+
+**Roots.**
+
+- The register file: every register of every frame is a value, so the stack is scanned precisely.
+- Suspended generators, pending jobs, module records, the realm's intrinsics, the template registry.
+- *Native code.* A built-in written in Rust holds values in Rust variables, which the collector cannot see. Two rules make that sound. First, collection happens only at *safepoints*: the interpreter's budget check, and explicit `vm.safepoint()` calls in long native loops. An allocation never collects; it only raises the request. Second, a native function that keeps a value across anything that can reach a safepoint (a call back into script, mainly) keeps it in its own registers: a native call gets a small window of the register file like any other call. Violations are bugs; the generation check of section 2 turns them into reported errors, and a stress mode that collects at every safepoint will run in the test suite.
+- *The host.* The embedder keeps script values (event listeners, callbacks, wrappers) either in a table of persistent roots it adds to and removes from explicitly, or reports them when asked: the collector calls `Host::trace(tracer)` once per collection, after the engine's own roots.
+
+**Host objects (DOM nodes).** A node lives in the DOM crate's arena. Its script wrapper is an object record of kind *host* with the interface id and the node id as payload. Wrappers are created when a node is first handed to script and found again through a per-realm table. The two heaps reference each other, and the script collector decides for both:
+
+- A wrapper that has been given properties, or whose node carries script state (listeners), is reported by `Host::trace` as long as its node is reachable in the DOM. That handles cycles such as a listener closure that refers to its own element.
+- A wrapper keeps its node alive: the DOM does not free a node while a live wrapper names it.
+- After sweeping, the engine hands the host the list of host ids whose wrappers died. Host code never runs during a collection.
+
+**Finalisation.** Sweeping drops the Rust payloads (buffer bytes, tables). `WeakRef` targets and `WeakMap` keys are processed after marking, ephemerons to a fixpoint; `FinalizationRegistry` callbacks are queued as jobs, as the specification requires.
+
+**Memory first, for many small tabs.**
+
+- The heap is vectors that start empty; there is no reserved young generation or semispace.
+- Built-ins are created on first touch. A realm starts with a global object whose standard properties are *lazy slots*: a marker that the first read replaces with the real constructor or function, built from a static descriptor table that is shared by the whole process as read-only data. A page that uses a twentieth of the library allocates about a twentieth. Target, to be measured when it exists: an idle realm under 100 KB of heap. The same mechanism keeps the test runner fast: 103,360 fresh realms per run.
+- Compiled code is shared between tabs (section 1).
+- Background tabs are collected, compacted and shrunk.
+- A hard cap per agent (section 9).
+
+## 4. The object model
+
+**Shapes.** An object record names a *shape*: a node of a transition tree, per agent. A shape says: parent shape, the property added at this step (key, attributes, slot index), and, at the root of each tree, the prototype. Objects built by the same code share shapes, so `{x, y}` stores two values and nothing else. A shape with more than a handful of properties builds a lookup table on first use; small shapes are searched linearly.
+
+- *Attributes* (writable, enumerable, configurable) are in the shape. An *accessor* property's slot holds a reference to a getter and setter pair and the shape marks it as such.
+- *Changing* an attribute or the prototype moves the object to another branch of the tree. *Deleting* the last-added property steps back to the parent; deleting any other, or growing past a limit (64 properties to begin with), turns the object into *dictionary mode*: its own ordered hash table, no sharing.
+- *Enumeration order* (integer keys ascending, then strings, then symbols, each in insertion order) falls out of the transition chain and the ordered dictionary.
+
+**Elements.** Properties whose key is an array index live apart from named properties.
+
+- *Dense*: a block of values, with a hole marker for missing elements (`[1, , 3]`, `delete a[1]`). Reads of a hole continue to the prototype, as the specification requires.
+- *Sparse*: when an assignment would leave the block mostly holes (`a[1e6] = 1`), the elements become an ordered map from index to value.
+- *Slow*: elements with attributes (a frozen array, a getter at an index) use the map form with attributes.
+- An array's `length` is a field of the object, with the special rules of 10.4.2.
+
+**Prototype chains and inline caches.** A lookup walks own shape, then the prototype's, and so on. The instruction's cache remembers, for one receiver shape, either the slot (own property) or the holder and slot (prototype property). A prototype hit stays valid while a per-agent *prototype epoch* is unchanged; the epoch is bumped whenever an object that serves as a prototype gains, loses or reconfigures a property, or any prototype is replaced. That is coarse and simple. Finer invalidation is a later refinement if method-heavy code turns out to miss caches. None of this is measured yet.
+
+**Exotic objects.** The record's *kind* selects the implementation of the eleven essential internal methods: ordinary, array, string wrapper, arguments, typed array, module namespace, bound function, proxy, host object. All property access in the engine goes through one function per internal method that tests for *ordinary* first and dispatches otherwise. Proxies arrive in stage 2, but this dispatch exists from the first day, so adding them touches one `match` arm per method and not the callers. `document.all` needs one flag on the record ([[IsHTMLDDA]]: `typeof` says `undefined`, it is falsy, it equals `null` loosely).
+
+**Functions.** A closure is an object whose payload is a code id and an environment. A built-in is an object whose payload is an index into the static table of native functions. Both get `length`, `name` and (for constructors) `prototype` lazily.
+
+## 5. Strings
+
+- **Semantics:** a string is a sequence of 16-bit code units; lone surrogates are legal. The parser already keeps them (its atoms are WTF-8).
+- **Storage:** flat and immutable, in one of two widths. If every unit is below 256 the string is stored one byte per unit, otherwise two bytes per unit. Measured on the npm bundle: of 18,021 distinct names and string literals, 98.92% are ASCII and another 0.16% fit Latin-1, so one byte per unit covers 99.1%. Indexing is O(1) in both widths, which UTF-8 storage would not give.
+- **Ropes:** yes, in one form. `a + b` on long operands makes a concatenation record (left, right, length); the first operation that needs the characters flattens it in place, iteratively. Without this, building a page of text with `s += piece` in a loop is quadratic, and pages do that. Short results are copied directly. No substring sharing: `slice` copies, so a small piece never keeps a large parent alive.
+- **Property keys are interned.** A key is a `u32`: a name id in the agent's name table (the parser's `Interner` design: one byte buffer, one offset table), an array index, or a symbol id. Comparing keys is comparing integers; shapes and caches are keyed by them. A string used as a computed key (`o[s]`) is interned at that moment and remembers its name id, so the second use does not hash. Canonical index strings (`"12"`) become integer keys. The name table takes part in collection, so names made only for computed keys do not accumulate.
+- **Small things:** the 256 one-unit Latin-1 strings exist once. A string record caches its hash.
+- Literals in code are name ids in the constant table; the string value is made when first needed.
+
+## 6. Scopes, calls, suspension, errors, jobs
+
+**Resolution.** The compiler's first pass builds the scopes the parser does not export and classifies every identifier:
+
+- *register*: a parameter or variable no closure captures;
+- *environment slot*: captured by an inner function, addressed by (hops, index) known at compile time;
+- *global*: a property of the global object, or a binding of the global lexical scope, through an inline cache;
+- *dynamic*: looked up by name at run time, inside `with` and in functions the parser flags `DIRECT_EVAL` (a sloppy direct `eval` can add variables). Those functions keep all bindings in named environments. They are rare and slow, as in every engine.
+
+The pass also does hoisting, the temporal dead zone (an *uninitialised* marker and a check wherever the compiler cannot prove the declaration ran first), per-iteration copies of `let` loop variables (only when the body captures them), and the Annex B.3.3 rules for functions in blocks.
+
+**Environments** are heap records: a parent and a block of slots. A function that captures nothing allocates none.
+
+**`this` and friends.** `this` is a register, filled at the call according to the function's strictness. An arrow function reads the enclosing `this`, `arguments`, `new.target` and home object as captured variables, which the parser's `USES_THIS` and `USES_ARGUMENTS` flags make cheap to decide. In a derived constructor `this` is uninitialised until `super()` returns. An `arguments` object is made only where it is used; the mapped kind (sloppy functions with simple parameters) aliases the parameters, which then live in the environment.
+
+**Calls.** Frames are records on a `Vec`: code, program counter, base of the register window, environment. Arguments are evaluated into the top of the caller's window, which becomes the bottom of the callee's (the spike does this; nothing is copied). A built-in is called with the same window. When a built-in calls back into script (`map`, `sort`, getters reached from native code) the interpreter loop is entered again on the Rust stack; this is the only place where script nesting consumes native stack, and it is bounded by a counter (section 9).
+
+**Generators and async functions.** A generator object owns a suspended frame: code, program counter, a copy of its registers, its environment, its active handlers. `yield` copies the window out of the register file and pops the frame; `next` pushes a frame and copies it back. A typical window is a few dozen values. `await` is the same suspension with a continuation registered on a promise; async generators add the request queue of 27.6. Nothing here depends on the native stack, which is why section 1 chose as it did.
+
+**Exceptions.** Native code returns `Result<Value, Thrown>`. Bytecode has a handler table per function; a throw looks up the innermost range covering the program counter, unwinding frames until one is found. `finally` blocks are compiled once, entered with a register that says how to leave (fall through, return, rethrow, jump out). An error object records its stack (code id and position per frame) when created. Terminating a script (section 9) is a throw that no handler table catches.
+
+**Jobs.** One queue per agent. Promise reactions, async continuations and registry clean-ups are appended to it. The embedder drains it at HTML's microtask checkpoints (`agent.run_jobs()`), that is, whenever script returns to the host with an empty stack. The test runner drains it after the test's script, until `print` is called or the queue is empty. Timers are the host's.
+
+**Modules.** Module records, linking and evaluation follow 16.2.1.5: cyclic module records, the strongly-connected-component walk, asynchronous evaluation for top-level `await`. Loading is a host hook, `load(referrer, specifier)`, which the runner's `Host` trait already has. This is a large, exacting piece of stage 3.
+
+## 7. Built-ins: order and size
+
+All built-ins are Rust functions with one signature, listed in static tables (name, length, function), materialised lazily (section 3). Counts are the test files in the folders of `built-ins/` named in each row, at the pinned commit (the stage counts of section 11 differ a little, because a test there moves to the latest stage it needs).
+
+| Order | What | Tests | Notes |
+| --- | --- | ---: | --- |
+| 1 | `Object`, `Function`, `Error` and native errors, `Boolean`, `Symbol` | 4,256 | The harness needs these before any test can pass: `assert.js` and `propertyHelper.js` (included by 5,242 tests) use `defineProperty`, `getOwnPropertyDescriptor`, `Function.prototype.call` and `bind`, `Array.prototype.join`. |
+| 2 | `Array` | 3,083 | Large: some forty methods, each with holes, `length` edge cases, species, and later proxies as receivers. |
+| 3 | `String` (without the regular-expression methods), `Number`, `Math`, `JSON`, the global functions | 2,099 | Number-to-string and string-to-number must round exactly; the parser already has the hard part for literals. `Math` uses `f64` methods; the suite tests special values and modest precision. |
+| 4 | Iteration protocol and generator objects, `Map`, `Set`, `WeakMap`, `WeakSet`, `Reflect`, `Proxy`, `Iterator` helpers | 2,101 | `Proxy` is the demanding one: thirteen traps and their invariants, observable from every internal method. |
+| 5 | `Promise`, the async function and generator objects, `AggregateError`, `DisposableStack` and its async twin, `SuppressedError` | 1,116 | Needs the job queue. |
+| 6 | `RegExp` | 1,896, plus 342 under `String` | See below. |
+| 7 | `Date` | 610 | Own arithmetic; own parser for ISO strings and the legacy formats pages rely on; local time from Windows through the platform layer. |
+| 8 | `ArrayBuffer`, typed arrays, `DataView`, `Atomics`, `BigInt` | 3,618 | Bytes in a `Vec<u8>`, elements read with `from_le_bytes`. Eleven element types times about 35 methods, resizable and detached buffers. `BigInt` is own arbitrary-precision arithmetic, about 1,500 lines. `SharedArrayBuffer` stays single-threaded until workers exist. |
+| 9 | `WeakRef`, `FinalizationRegistry` | 76 | Needs collector support (section 3). |
+| 10 | Temporal | 4,616, plus 2,040 under `intl402/Temporal` | Own code and a lot of it: eight types, duration balancing and rounding, ISO calendar arithmetic. Named time zones need the database Windows' ICU carries; other calendars need ICU itself. |
+| 11 | `Intl` | 1,354 in `intl402` outside its `Temporal` folder | See below. |
+
+**The regular-expression engine** is own code: a backtracking matcher, because the language requires backtracking semantics (backreferences, lookaround, the specified order of alternatives).
+
+- *Compiler*: from the pattern grammar the validator already recognises (three modes: Annex B, `u`, `v`) to a small instruction set (character, class, split, save, backreference, assertions, lookaround, counted loops).
+- *Matcher*: a loop with an explicit backtrack stack on the heap, so pattern nesting and input length cannot overflow the native stack. It counts steps against the script's budget (section 9), which makes catastrophic patterns interruptible like any other long loop.
+- *Case-insensitive matching*: the Canonicalize operation, simple case folding with `u` or `v` (a table generated from `CaseFolding.txt`) and upper-casing without.
+- *Unicode properties*: the names are validated today (`src/property_names.rs`, generated from Unicode 18); the code points are still to come: General_Category, Script, Script_Extensions, 53 binary properties and 7 properties of strings, as range tables generated from the Unicode Character Database. Estimated at 150 to 250 KB of read-only data. The 469 generated tests of `built-ins/RegExp/property-escapes` walk every code point of a property, so they also test the interpreter's speed.
+- *Everything else*: named groups, lookbehind (matching backwards), the `d` flag's indices, set operations and string alternatives under `v`, modifiers, `lastIndex` and sticky matching, and the `Symbol.replace`, `match`, `split` and `search` protocols, which are specification-heavy and account for several hundred tests.
+- *Size*: estimated 5,000 to 7,000 lines of Rust plus generated tables. It is the largest single built-in before Temporal.
+
+**`Intl`, plainly.** ECMA-402 is a thin API over a large body of locale data (CLDR): collation, number and date patterns, plural rules, list patterns, display names, segmentation rules, time-zone names. Writing that data, or the code that interprets it, is out of the question as "own code"; it is megabytes of data and a codebase larger than this whole engine. Windows can provide it. Verified on this machine (Windows 11 build 26300): `System32\icu.dll` version 72.1 with `C:\Windows\Globalization\ICU\icudtl.dat` (31 MB) and `zoneinfo64.res`. Its C API covers what `Intl` needs: `ucol_`, `unumf_`, `udat_` and `udatpg_`, `uplrules_`, `ulistfmt_`, `ureldatefmt_`, `ubrk_`, `uldn_`, `uloc_`, `ucal_`. The older Windows NLS functions (`CompareStringEx`, `GetNumberFormatEx`) are not enough: they have no plural rules, no skeletons, no parts. So `Intl` would be a specification layer here (option handling, locale negotiation, `resolvedOptions`, `formatToParts`) over a C++ binding to that DLL in the platform layer. Three cautions: the ICU version is whatever the user's Windows has (72 is Unicode 15 and CLDR 42, older than the suite expects in places); newer parts of ECMA-402 (`DurationFormat`, number-format ranges) need newer ICU or own code; and the pass rate cannot be predicted from here. It needs its own measurement before any promise.
+
+## 8. Embedding
+
+**Agent and realm.** An `Agent` owns a heap, a job queue and the limits. It is single-threaded and owns all its data, so it can move between threads between tasks. A `Realm` is a global object with its intrinsics; one per document, including same-origin frames, which share the agent's heap (objects may cross between them: 203 tests are tagged `cross-realm`). Compiled code is neither: it is shared, immutable data, linked into an agent by mapping its name table.
+
+**Entry points.**
+
+```rust
+let script = feather_js::compile_script(source, options)?;   // early errors here; shareable
+let value = agent.run_script(realm, &script, &mut host)?;    // may be re-entered
+agent.call(function, this, &arguments, &mut host)?;          // listeners, callbacks
+agent.run_jobs(&mut host);                                   // microtask checkpoint
+```
+
+The host state is passed into every entry rather than owned by the engine. A native function receives both the engine and the host, so a DOM binding can touch the document and call back into script without interior mutability or locks.
+
+**Bindings out (script calls the DOM).** The embedder registers *interfaces* as static tables: name, parent interface, attributes (getter and setter functions), operations (name, length, function), constants. A binding function gets the engine, the host, the receiver as an (interface id, object id) pair, and the arguments. Interface objects and prototypes are built per realm on first touch, like every other built-in. The tables are meant to be generated from Web IDL later; the engine does not know Web IDL.
+
+**Bindings in (the DOM calls script).** Listeners and callbacks are values the host holds as persistent roots or reports through `Host::trace` (section 3). Dispatch is `agent.call` followed by `agent.run_jobs` when the script stack is empty. An uncaught exception comes back as a value with message, script, line and column, for `window.onerror` and the console.
+
+**Interleaving with the HTML parser.** The tree builder drives. At the end tag of a parser-blocking script it stops with its tokenizer state intact and calls `run_script`. If the script calls `document.write(text)`, that binding inserts the text at the tokenizer's insertion point and runs the tokenizer over it before returning, as the HTML specification describes; if that text contains another script, `run_script` is entered again inside the first. What this asks of the engine: evaluation is synchronous and re-entrant (it is: nested interpreter loops are what built-in callbacks already use, bounded by the same counter), the engine holds no state locked across a native call (it does not: host and engine are separate arguments), and compiling is separate from running, so deferred, async and module scripts can be compiled when they arrive and run when HTML says so. Compiling off the main thread is possible later for the same reason.
+
+**The test runner** is the first embedder. `harness/test262/engine.rs` defines `Engine` and `Host`; the interpreter's implementation makes an agent and a realm, defines `print` and `$262` (`createRealm`, `evalScript`, `detachArrayBuffer`, `gc`, `global`, `agent`), runs the harness files from a cache of compiled scripts, then the test, then the jobs.
+
+## 9. Security posture
+
+**No JIT, at first and by default** (decision 1). What that buys:
+
+- No memory that is both writable and executable, ever. The browser process can then turn on Windows' Arbitrary Code Guard for its content processes, which forbids creating executable pages at all.
+- None of the bug classes that live in speculative compilers: wrong type assumptions, wrong bounds-check elimination, wrong side-effect modelling. Microsoft's Edge team reported in 2021 that about 45% of the CVEs issued for V8 from 2019 on were in its JIT compilers (their figure, not verified here).
+- A much smaller engine to get right.
+
+**Safe Rust throughout.** A logic error in the interpreter, the collector or a built-in can produce a wrong JavaScript value or an internal error. It cannot read or write outside a vector. The remaining risk is confusion *between script objects* through a stale index, which the generation check (section 2) detects.
+
+**Never panic on input.** The engine rule holds for programs as well as source text: no `unwrap` on anything a script can influence, checked or wrapping arithmetic, heap growth through `try_reserve` so that exhaustion is the script's error, not the process's abort. The runner catches panics and counts them as crashes; the target is zero, as it is for the parser.
+
+**Resource limits**, all per agent, all settable by the embedder. The values are starting points, not measurements:
+
+| Limit | Mechanism | Start value | On exceeding |
+| --- | --- | --- | --- |
+| Script call depth | count of frames | 10,000 | `RangeError`, catchable |
+| Register file | size of the vector | 1,000,000 values (8 MB) | `RangeError` |
+| Native re-entry (script → built-in → script) | counter, plus the stack-bytes check the parser uses | 200 | `RangeError` |
+| Heap | bytes in the heap's vectors, checked before growth | 256 MB | collect; if still over, terminate the script |
+| String length | units | 2^28 | `RangeError` |
+| Time | instruction budget at loop ends and calls; at zero, check a deadline and a stop flag | slices of about 50 ms | the host decides: continue, or terminate |
+| Regular-expression steps, long built-in loops | counted against the same budget | | same |
+| Parser | nesting 2,500, source 1 GiB (existing) | | `SyntaxError` |
+
+*Terminating* a script unwinds every frame without running `catch` or `finally`, so a page cannot refuse to stop. The stop flag is an atomic boolean another thread may set, which is all the cross-thread interaction the engine needs.
+
+`SharedArrayBuffer` and high-resolution timers, the raw material of timing attacks, are the embedder's to expose or withhold; the engine does not need either for itself.
+
+## 10. Where the code goes
+
+In this crate, as modules, until build time says otherwise: `compile/` (scopes, bytecode emitter), `bytecode.rs`, `vm/` (loop, frames, exceptions, suspension), `heap/` (records, slots, strings, collector), `object/` (shapes, internal methods), `builtins/`, `regexp/` (the validator grows into the compiler and matcher), `realm.rs`, `api.rs`. If the interpreter moves to its own crate later, the runner goes with it unchanged: `harness/test262` uses only `std` and this crate's public interface.
+
+Size: other small engines suggest 40,000 to 60,000 lines of Rust for stages 1 to 6 (a recollection of their sizes, not a measurement).
+
+## 11. Staged plan
+
+Every test was assigned to the first stage at which it can run: the latest stage among its directory, its `features` tags, its `includes` and its flags (`async` and `module` need stage 3). `tools/stages.py` does it and prints the counts. The assignment sees only the path and the front matter: a test that uses a regular expression, a typed array or a promise without a tag or an include that says so is counted at the stage of its directory, which is too early. How many such tests there are is not known. 4,680 tests are `negative` with `phase: parse`; they pass on the parser alone and are included in the stage of their directory.
+
+| Stage | Adds | Tests | Cumulative | Expected score after it |
+| --- | --- | ---: | ---: | ---: |
+| 0 | Parser only (today) | | | 8.7% (the 4,680 negative parse tests) |
+| 1 | The language core and `Object`, `Function`, `Array`, `String`, `Number`, `Math`, `JSON`, `Error`, `Symbol`, globals | 16,067 | 29.9% | 32 to 34% |
+| 2 | Iterators, destructuring, generators, classes, `Proxy`, `Reflect`, `Map`, `Set`, iterator helpers | 11,622 | 51.5% | 48 to 51% |
+| 3 | `Promise`, async functions and generators, modules, `using` at run time | 8,192 | 66.7% | 59 to 63% |
+| 4 | `RegExp`, `Date` | 3,260 | 72.8% | 64 to 68% |
+| 5 | `ArrayBuffer`, typed arrays, `DataView`, `Atomics`, `BigInt` | 3,968 | 80.1% | 70 to 75% |
+| 6 | `WeakRef`, `FinalizationRegistry`, `staging/` (1,404 of it SpiderMonkey's own tests) | 1,591 | 83.1% | 72 to 77% |
+| 7 | Temporal | 4,629 | 91.7% | 79 to 85% |
+| 8 | `Intl` through Windows' ICU (492 of these are Temporal's `Intl` tests) | 1,663 | 94.8% | 80 to 87% |
+| not planned | Proposals below stage 4, tail calls (1,548 of these are `intl402/Temporal` tests tagged `Intl.Era-monthcode`) | 2,809 | 100% | |
+
+The expected scores assume that a stage ends with 85 to 92% of its newly runnable tests passing (60 to 75% for `staging/sm`, 50 to 80% for `Intl`), and count the negative parse tests of later stages as passing from the start. That is an assumption about how such work goes, not a measurement: the first four fifths of a directory come quickly and the rest is edge cases. The score is over all 53,801 tests.
+
+**Stage 1 comes first, in two slices.**
+
+*1a, the first slice: the language.* The 7,341 stage-1 tests outside the library: `language/expressions` (2,992), `language/statements` (1,577), `annexB/language` (811), `eval-code` (288), `literals` (237), `function-code` (217), `identifiers` (208), `arguments-object` (126), `types` (110), `asi` (102), `block-scope` (94), `harness` (70) and the small directories. About 1,500 of them are negative parse tests, which pass today. To run a single one of the others the engine needs everything in sections 1 to 6 in its first form, plus enough of `Object`, `Function`, `Error` and `Array` for `assert.js` and `sta.js` to load. The 70 `harness/` tests are the canary: they test the harness files themselves. Expected at the end of 1a: about 6,300 of these passing, and the suite at about 18% (those, plus the negative parse tests of later stages).
+
+*1b: the core library.* The 8,726 stage-1 tests of the library: `Object` (3,271), `Array` (2,722), `String` (838), `Function` (410), `Number` (324), `Math` (285), `JSON` (134), `annexB/built-ins` (128), the rest (614).
+
+**Which parts are large, and why.**
+
+- *Stage 1 is the largest piece of engineering although it is 30% of the tests*: it contains the compiler with all scoping rules (hoisting, the dead zone, `eval`, `with`, `arguments`, the Annex B function rules), the object model, the collector, the native interface and the first 8,600 library tests. Nothing can be measured until most of it exists.
+- *Stage 2 is large by count but generated*: `class` is on 4,916 tests, destructuring on 6,637, generators on 4,129, most of them the same assertion over every syntactic position. Once a feature is right, its tests pass in blocks. Private names and `Proxy` invariants are the careful parts.
+- *Stage 3* has the two most intricate algorithms of the specification outside Temporal: async generators and module evaluation with top-level `await`. 5,624 tests are `async` and need the job queue to pass at all.
+- *The regular-expression engine* (stage 4) is sized in section 7.
+- *Temporal and `Intl`* are each comparable to several earlier stages together, for the reasons in sections 7 and the decisions at the top.
+
+**Speed of the suite.** A run is 103,360 scenarios. With lazy built-ins and cached harness bytecode the target is the whole suite in under two minutes on this machine; the parse-only run takes 1 second with warm files and about 55 seconds the first time, which is reading 54,000 files.
+
+## 12. Repeating the measurements
+
+From `engine/`:
+
+```text
+node conformance/fetch.mjs test262
+cargo run -p feather-js --release --example test262 --target-dir target/js          # parse-phase score
+cargo run -p feather-js --release --example exec_spike --target-dir target/js       # sections 1 and 2
+node --jitless crates/js/harness/spike/run.mjs                                      # V8's interpreter
+node crates/js/harness/spike/run.mjs                                                # V8 with compilers
+cargo run -p feather-js --release --example gc_spike --target-dir target/js         # section 3
+cargo run -p feather-js --release --example dump --target-dir target/js -- <file.js> --stats   # tree shape
+python -I crates/js/tools/stages.py conformance/test262                             # section 11
+python -I crates/js/tools/bundle.py <npm dir> <verdict.exe> <out.js>                # the npm bundle
+```
+
+The spike tables above were taken with the process pinned to one performance core at high priority; unpinned runs on this machine, which has efficiency cores and was busy, vary by 20% and more. The npm figures of sections 0, 1 and 5 are `dump --stats` on the output of `tools/bundle.py`, which wraps each of npm's `.js` files (as shipped with Node 24.15) in a function and keeps the 869 of 973 that parse as scripts that way.
+
+## 13. Not verified
+
+- Property access is not measured: shapes, inline caches and the prototype epoch are standard techniques described, not tried.
+- The bytecode size for real code (0.39 bytes per source byte) is an estimate from node counts, with weights chosen by judgement.
+- The spike covers arithmetic, locals and calls. It has no objects, strings, closures, exceptions, interrupt checks or collection; the real interpreter's instruction mix will differ.
+- The collector experiment measures marking and sweeping of one object size on a synthetic graph. Allocation speed, the cost of the generation check, the write barrier and compaction are not measured.
+- The idle-realm target (under 100 KB) and the two-minute suite target are goals.
+- The expected scores per stage rest on the 85 to 92% assumption.
+- Line counts for the engine and the regular-expression engine, and the size of the Unicode tables, are estimates.
+- The ICU that Windows ships was checked for presence and version on one machine, not for whether its C API suffices for each `Intl` constructor.
+- The figure of 45% for JIT-related V8 vulnerabilities is quoted from memory of Microsoft's 2021 article.

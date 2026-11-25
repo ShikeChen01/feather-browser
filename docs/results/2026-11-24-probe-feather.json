@@ -1,0 +1,410 @@
+{
+  "port": "9811",
+  "checks": {
+    "http /json/version": {
+      "ok": true,
+      "value": "Edg/158.0.4370.33, protocol 1.3"
+    },
+    "http /json/list": {
+      "ok": true,
+      "value": [
+        "page http://127.0.0.1:56488/",
+        "page about:blank",
+        "service_worker chrome-extension://ckffbjgepknmgehnknpjflpljnlpneeb/sw.js"
+      ]
+    },
+    "SECURITY browser interface is not offered as a target": {
+      "ok": false,
+      "value": "EXPOSED about:blank"
+    },
+    "page: evaluate script": {
+      "ok": true,
+      "value": "Probe page | http://127.0.0.1:56488/"
+    },
+    "page: navigate": {
+      "ok": true,
+      "value": "http://127.0.0.1:56488/?cdp-probe | Probe page"
+    },
+    "page: read text": {
+      "ok": true,
+      "value": "Probe page\n\nServed locally for /?cdp-probe"
+    },
+    "page: accessibility tree": {
+      "ok": true,
+      "value": "9 nodes"
+    },
+    "page: DOM snapshot": {
+      "ok": true,
+      "value": "1 documents"
+    },
+    "page: screenshot": {
+      "ok": true,
+      "value": "9 KB png"
+    },
+    "page: click by coordinates": {
+      "ok": true,
+      "value": "1 click received"
+    },
+    "page: type text": {
+      "ok": true,
+      "value": "hello from cdp"
+    },
+    "page: cookies": {
+      "ok": true,
+      "value": "0 cookies"
+    },
+    "page: memory counters": {
+      "ok": true,
+      "value": "1973 KB JS heap"
+    },
+    "browser: list targets": {
+      "ok": true,
+      "value": [
+        "service_worker chrome-extension://ckffbjgepknmgehnknpjflpljnlpnee",
+        "page about:blank",
+        "page http://127.0.0.1:56488/?cdp-probe"
+      ]
+    },
+    "browser: process list": {
+      "ok": true,
+      "value": "browser,renderer,renderer,renderer,GPU,network.mojom.NetworkService,storage.mojom.StorageService"
+    },
+    "content script ran": {
+      "ok": true,
+      "value": "{\"id\":\"ckffbjgepknmgehnknpjflpljnlpneeb\",\"namespaces\":[\"csi\",\"dom\",\"extension\",\"i18n\",\"loadTimes\",\"runtime\",\"storage\"]}"
+    },
+    "content script reached the service worker": {
+      "ok": true,
+      "value": "{\"from\":\"worker\",\"tabId\":1695571796,\"frameId\":0}"
+    }
+  },
+  "extension": {
+    "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0",
+    "namespaces": [
+      "action",
+      "alarms",
+      "bookmarks",
+      "browsingData",
+      "commands",
+      "contentSettings",
+      "contextMenus",
+      "cookies",
+      "csi",
+      "debugger",
+      "declarativeContent",
+      "declarativeNetRequest",
+      "dom",
+      "downloads",
+      "extension",
+      "fontSettings",
+      "history",
+      "i18n",
+      "identity",
+      "idle",
+      "loadTimes",
+      "management",
+      "notifications",
+      "offscreen",
+      "pageCapture",
+      "permissions",
+      "power",
+      "privacy",
+      "proxy",
+      "readingList",
+      "runtime",
+      "scripting",
+      "search",
+      "sessions",
+      "sidePanel",
+      "storage",
+      "system",
+      "tabCapture",
+      "tabGroups",
+      "tabs",
+      "topSites",
+      "tts",
+      "webNavigation",
+      "webRequest",
+      "windows"
+    ],
+    "results": {
+      "runtime.getManifest": {
+        "ok": true,
+        "value": "Feather API probe"
+      },
+      "runtime.getPlatformInfo": {
+        "ok": true,
+        "value": "win"
+      },
+      "runtime.getURL": {
+        "ok": true,
+        "value": "chrome-extension://ckffbjgepknmgehnknpjflpljnlpneeb/popup.html"
+      },
+      "i18n.getUILanguage": {
+        "ok": true,
+        "value": "en-US"
+      },
+      "permissions.getAll": {
+        "ok": true,
+        "value": "43 granted"
+      },
+      "management.getSelf": {
+        "ok": true,
+        "value": "development"
+      },
+      "storage.local": {
+        "ok": true,
+        "value": 42
+      },
+      "storage.session": {
+        "ok": true,
+        "value": 42
+      },
+      "storage.sync": {
+        "ok": true,
+        "value": 42
+      },
+      "tabs.query": {
+        "ok": true,
+        "value": [
+          "#1695571796 w1695571795 active http://127.0.0.1:56488/?cdp-probe"
+        ]
+      },
+      "tabs.get": {
+        "ok": true,
+        "value": "Probe page"
+      },
+      "tabs.sendMessage": {
+        "ok": true,
+        "value": "Probe page"
+      },
+      "tabs.update": {
+        "ok": true,
+        "value": true
+      },
+      "tabs.query active tab of the focused window": {
+        "ok": true,
+        "value": [
+          "http://127.0.0.1:56488/?cdp-probe"
+        ]
+      },
+      "tabs.onUpdated fires on reload": {
+        "ok": true,
+        "value": "loading,complete"
+      },
+      "tabs.update navigates": {
+        "ok": true,
+        "value": "?navigated-by-extension"
+      },
+      "tabs.getZoom": {
+        "ok": true,
+        "value": 1
+      },
+      "tabs.captureVisibleTab": {
+        "ok": true,
+        "value": "data:image/jpeg;base64"
+      },
+      "tabGroups.query": {
+        "ok": true,
+        "value": "0 groups"
+      },
+      "windows.getAll": {
+        "ok": true,
+        "value": [
+          "w1695571795 popup tabs=1"
+        ]
+      },
+      "windows.getCurrent": {
+        "ok": true,
+        "value": 1695571795
+      },
+      "scripting.executeScript": {
+        "ok": true,
+        "value": "Probe page"
+      },
+      "scripting.executeScript MAIN world": {
+        "ok": true,
+        "value": "object"
+      },
+      "scripting.insertCSS": {
+        "ok": true,
+        "value": "ok"
+      },
+      "scripting.registerContentScripts": {
+        "ok": true,
+        "value": "1 registered"
+      },
+      "userScripts.getScripts": {
+        "ok": false,
+        "value": "Cannot read properties of undefined (reading 'getScripts')"
+      },
+      "action.setBadgeText": {
+        "ok": true,
+        "value": "7"
+      },
+      "action.getPopup": {
+        "ok": true,
+        "value": "chrome-extension://ckffbjgepknmgehnknpjflpljnlpneeb/popup.html"
+      },
+      "action.openPopup": {
+        "ok": true,
+        "value": "function"
+      },
+      "commands.getAll": {
+        "ok": true,
+        "value": [
+          "_execute_action=",
+          "probe-command=Ctrl+Shift+9"
+        ]
+      },
+      "contextMenus.create": {
+        "ok": true,
+        "value": "ok"
+      },
+      "sidePanel.getOptions": {
+        "ok": true,
+        "value": "{\"enabled\":true,\"path\":\"popup.html\"}"
+      },
+      "offscreen.createDocument": {
+        "ok": true,
+        "value": "hasDocument=true"
+      },
+      "notifications (present only)": {
+        "ok": true,
+        "value": "function"
+      },
+      "alarms.create": {
+        "ok": true,
+        "value": "1 alarms"
+      },
+      "idle.queryState": {
+        "ok": true,
+        "value": "idle"
+      },
+      "power.requestKeepAwake": {
+        "ok": true,
+        "value": "ok"
+      },
+      "system.memory.getInfo": {
+        "ok": true,
+        "value": "32 GB"
+      },
+      "system.cpu.getInfo": {
+        "ok": true,
+        "value": "16 cpus"
+      },
+      "system.display.getInfo": {
+        "ok": true,
+        "value": "3 displays"
+      },
+      "system.storage.getInfo": {
+        "ok": true,
+        "value": "2 units"
+      },
+      "fontSettings.getFontList": {
+        "ok": true,
+        "value": "193 fonts"
+      },
+      "tts.getVoices": {
+        "ok": true,
+        "value": "0 voices"
+      },
+      "cookies.getAll": {
+        "ok": true,
+        "value": "0 cookies"
+      },
+      "cookies.set": {
+        "ok": true,
+        "value": "1"
+      },
+      "webNavigation.getAllFrames": {
+        "ok": true,
+        "value": "1 frames"
+      },
+      "webRequest.onBeforeRequest": {
+        "ok": true,
+        "value": "1 requests seen"
+      },
+      "declarativeNetRequest.updateDynamicRules": {
+        "ok": true,
+        "value": "1 rule"
+      },
+      "proxy.settings.get": {
+        "ok": true,
+        "value": "controllable_by_this_extension"
+      },
+      "privacy.network": {
+        "ok": true,
+        "value": "2 settings"
+      },
+      "contentSettings.javascript.get": {
+        "ok": true,
+        "value": "allow"
+      },
+      "browsingData.settings": {
+        "ok": true,
+        "value": "12 kinds"
+      },
+      "history.search": {
+        "ok": true,
+        "value": "3 items"
+      },
+      "bookmarks.getTree": {
+        "ok": true,
+        "value": "2 roots"
+      },
+      "bookmarks.create": {
+        "ok": true,
+        "value": "created and removed"
+      },
+      "downloads.search": {
+        "ok": true,
+        "value": "0 items"
+      },
+      "topSites.get": {
+        "ok": true,
+        "value": "1 sites"
+      },
+      "sessions.getRecentlyClosed": {
+        "ok": true,
+        "value": "0 entries"
+      },
+      "readingList.query": {
+        "ok": true,
+        "value": "0 entries"
+      },
+      "pageCapture.saveAsMHTML": {
+        "ok": true,
+        "value": "1281 bytes"
+      },
+      "debugger.getTargets": {
+        "ok": true,
+        "value": "2 targets"
+      },
+      "debugger.attach": {
+        "ok": true,
+        "value": 42
+      },
+      "identity.getRedirectURL": {
+        "ok": true,
+        "value": "https://ckffbjgepknmgehnknpjflpljnlpneeb.chromiumapp.org/"
+      },
+      "identity.getAuthToken (no prompt)": {
+        "ok": false,
+        "value": "This API is not supported on Microsoft Edge. For more details, see extensions API documentation https://go.microsoft.com/fwlink/?linkid=2186907"
+      },
+      "identity.getProfileUserInfo": {
+        "ok": true,
+        "value": "no signed-in profile"
+      },
+      "SECURITY browser interface is out of reach": {
+        "ok": true,
+        "value": "not reachable"
+      },
+      "tabs.create": {
+        "ok": false,
+        "value": "Cannot read properties of undefined (reading 'id')"
+      }
+    }
+  }
+}

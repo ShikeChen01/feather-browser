@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "Feather API probe",
+  "version": "0.1.0",
+  "description": "Reports which chrome.* extension APIs exist and work in the browser it is loaded into.",
+  "permissions": [
+    "activeTab", "alarms", "bookmarks", "browsingData", "contentSettings", "contextMenus",
+    "cookies", "debugger", "declarativeContent", "declarativeNetRequest", "downloads",
+    "favicon", "fontSettings", "history", "identity", "idle", "management", "nativeMessaging",
+    "notifications", "offscreen", "pageCapture", "power", "privacy", "proxy", "readingList",
+    "scripting", "search", "sessions", "sidePanel", "storage", "system.cpu", "system.display",
+    "system.memory", "system.storage", "tabCapture", "tabGroups", "tabs", "topSites", "tts",
+    "unlimitedStorage", "userScripts", "webNavigation", "webRequest"
+  ],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "sw.js" },
+  "content_scripts": [
+    { "matches": ["<all_urls>"], "js": ["content.js"], "run_at": "document_end" }
+  ],
+  "action": { "default_title": "Feather API probe", "default_popup": "popup.html" },
+  "options_page": "popup.html",
+  "side_panel": { "default_path": "popup.html" },
+  "commands": {
+    "probe-command": { "suggested_key": { "default": "Ctrl+Shift+9" }, "description": "Probe command" }
+  }
+}

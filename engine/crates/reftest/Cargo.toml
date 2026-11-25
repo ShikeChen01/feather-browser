@@ -1,0 +1,13 @@
+[package]
+name = "feather-reftest"
+description = "Finds and runs web-platform-tests reference tests against the Feather engine."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+feather-dom = { path = "../dom" }
+feather-viewer = { path = "../viewer" }
+
+feather-gfx = { path = "../gfx" }
+feather-net = { path = "../net" }

@@ -1,0 +1,12 @@
+[package]
+name = "feather-js"
+description = "Feather engine: JavaScript lexer and parser (ECMA-262) producing a compact arena syntax tree"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "feather_js"
+
+[dependencies]
+unicode-id-start = "1"

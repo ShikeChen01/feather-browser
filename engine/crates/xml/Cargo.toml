@@ -1,0 +1,13 @@
+[package]
+name = "feather-xml"
+description = "Feather engine: XML 1.0 parser with namespaces for XHTML pages, written from the W3C recommendations"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "feather_xml"
+
+[dependencies]
+feather-dom = { path = "../dom" }
+feather-html = { path = "../html" }
