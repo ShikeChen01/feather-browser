@@ -1,0 +1,9 @@
+[package]
+name = "feather-bigint"
+description = "Feather engine: arbitrary-precision integers for JavaScript BigInt, written from the specification"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "feather_bigint"

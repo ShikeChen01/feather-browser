@@ -1,0 +1,9 @@
+[package]
+name = "feather-date"
+description = "Feather engine: the date and time algorithms of JavaScript Date, written from the specification"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "feather_date"
