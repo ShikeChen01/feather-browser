@@ -1,6 +1,6 @@
 # The JavaScript interpreter: design
 
-Status: a plan, with measurements where a choice depends on a number. Nothing below is built yet except the parser, the test262 runner and three small experiments. Written 2026-11-24 against ECMA-262 (the living draft) and test262 at commit `4db99ac4`.
+Status: a plan, with measurements where a choice depends on a number. Written 2026-11-24 against ECMA-262 (the living draft) and test262 at commit `4db99ac4`, when only the parser, the test262 runner and three small experiments existed. **Stage 1a has since been built** (2026-11-25). Sections 0 to 13 are the plan as it was written; section 14 says what was built, what the measurements became, and every place where the code departs from the plan, with the reason. Where a paragraph below is no longer true of the code it carries a pointer to section 14.
 
 ## Decisions that need the owner
 
@@ -30,7 +30,7 @@ How to repeat every measurement is in section 12.
 
 The parser gives a `Program`: an arena of 24-byte nodes, a function table, interned names (README, "Notes for the interpreter writer"). On 869 files of npm's own code bundled into one 4.24 MB script (`dump --stats`): 523,700 nodes, 14.4 MB of heap, 3.40 bytes per source byte, parsed in 35 ms.
 
-The interpreter needs four additions to the parser, all small:
+The interpreter needs four additions to the parser, all small (three exist now; section 14):
 
 - `parse_eval(source, context)`: direct `eval` code is parsed with knowledge of where it stands (strict or not, inside a function, a method, a derived constructor, a class field initializer), because `new.target`, `super` and `arguments` are allowed or forbidden by that.
 - `parse_function_parts(parameters, body, kind)`: the `Function` constructor parses its two texts separately (20.2.1.1.1 CreateDynamicFunction).
@@ -75,10 +75,10 @@ What the numbers say:
 
 **Shape of the bytecode.**
 
-- An instruction is a `u32`: opcode in the low byte, then `A`, `B`, `C` of 8 bits each, or `A` and a 16-bit `Bx`. A prefix word widens the next instruction's operand for the rare large constant index or jump.
+- An instruction is a `u32`: opcode in the low byte, then `A`, `B`, `C` of 8 bits each, or `A` and a 16-bit `Bx`. A prefix word widens the next instruction's operand for the rare large constant index or jump. (As built: an extension word follows instead; section 14.)
 - A frame has at most 256 registers: parameters, local variables that no closure captures, temporaries. A function with more locals than fit (large minified scopes exist) keeps the excess in its environment record, which captured variables need anyway. This is a compile-time decision, never an error.
 - Per function: instructions, a constant table (numbers, name ids, nested function ids, literal shapes), an exception-handler table, and a position table mapping instruction ranges to source spans for error messages and stack traces.
-- Property instructions carry the index of an inline-cache slot. Caches live in a per-tab vector beside the code, so the code itself stays immutable and shareable.
+- Property instructions carry the index of an inline-cache slot. Caches live in a per-tab vector beside the code, so the code itself stays immutable and shareable. (As built: the index is there, the property caches are not; global names have a cache of another kind; section 14.)
 - The loop decrements a budget at backward jumps and at calls; at zero it looks at the limits of section 9.
 
 **First version compiles a whole script eagerly** and frees the tree. Lazy compilation of functions (keep the source text, compile a function when it is first called) is the next memory step: in the npm bundle 74% of the source bytes lie inside nested functions. It needs the parser additions of section 0 and is left out of stage 1 on purpose.
@@ -122,9 +122,9 @@ The 8-byte form is as fast as a Rust enum (4% slower to 10% faster) and halves e
 
 - `objects: Vec<ObjectRecord>`, 16 bytes each: shape id, index of the slot block, index of the elements block or of the kind-specific payload, and a word of kind, flags and generation.
 - `slots`: one store of 8-byte values in blocks of power-of-two sizes with free lists. An object's named properties are a block; an array's elements are a block. A block has exactly one owner.
-- Typed side tables for what is not a plain value: closures (code id, environment), bound functions, `Map` and `Set` tables, array-buffer bytes, dates, compiled regular expressions, proxies, host-object ids.
+- Typed side tables for what is not a plain value: closures (code id, environment), bound functions, `Map` and `Set` tables, array-buffer bytes, dates, compiled regular expressions, proxies, host-object ids. (As built: internal slots of the object instead, for everything stage 1a has; section 14.)
 - `strings`, `symbols`, `bigints`: records and their data (section 5).
-- `environments`: scope records for captured variables (section 6).
+- `environments`: scope records for captured variables (section 6). (As built: object records; section 14.)
 - Mark bits: one bit per record, in a separate bitmap.
 
 No per-object allocation from the system allocator, no reference counts, no `Rc`. An object `{x, y}` costs 32 bytes (record plus two slots) and shares its shape with every object built the same way.
@@ -381,3 +381,89 @@ The spike tables above were taken with the process pinned to one performance cor
 - Line counts for the engine and the regular-expression engine, and the size of the Unicode tables, are estimates.
 - The ICU that Windows ships was checked for presence and version on one machine, not for whether its C API suffices for each `Intl` constructor.
 - The figure of 45% for JIT-related V8 vulnerabilities is quoted from memory of Microsoft's 2021 article.
+
+## 14. Stage 1a as built: what changed, and why
+
+Stage 1a exists (2026-11-25): compiler, machine, heap and collector, limits, the native interface and the library the harness needs. Scores and how to run are in the README. This section lists every place where the code departs from sections 0 to 13, which are otherwise left as written, and what the measurements of sections 1 and 3 became.
+
+**Scores against the plan.** Section 11 expected stage 1 as a whole to reach about 18% of the suite. Stage 1a alone, with a small part of the library, passes 20,056 of 53,801 (37.28%): 6,675 of the 7,341 stage 1a tests (90.93%), 13,733 of the 16,067 stage 1 tests, and about 6,300 tests of later stages that need nothing more than what is there (negative syntax tests the parser already rejected, tests of later features that only read a property). The assumption of 85 to 92% per stage held for 1a.
+
+**Speed.** `cargo run -p feather-js --release --example bench --target-dir target/js`, best of five runs each, not pinned, on the development machine while it was in use (readings of separate invocations in brackets):
+
+| Program | Spike, register machine | As built | Ratio |
+| --- | ---: | ---: | ---: |
+| integer loop | 17.6 | 18.3 [18.3 to 19.4] | 1.04 |
+| float loop | 18.1 | 22.7 [22.7 to 23.4] | 1.25 |
+| call loop | 21.3 | 40.9 [40.9 to 41.6] | 1.92 |
+| `fib(32)`, per call | 14.5 | 31.2 [31.2 to 35.0] | 2.15 |
+
+The straight-line loops are where the spike said. Calls cost twice the spike's. The spike's call pushed a three-field frame; the real one checks the callee's kind, finds its code through the agent's script table, binds `this` for sloppy code, fills missing parameters, checks the frame and register limits and the budget, and pushes a 56-byte frame (code, program counter, base, environment, callee, `new.target`, arguments, flags, realm). Three things found while measuring, the first two fixed:
+
+- Global names were 12 to 19 ns each (two hash lookups); with the global-name cache below they are under 3 ns. `fib` has two per call.
+- Reading a frame back as one 56-byte copy right after it was written field by field cannot be forwarded from the store buffer by the processor; reading the fields with the widths they were written with took 5 to 9 ns off every call.
+- What remains is the length of the call path itself. Candidates, none tried: a fast path in the `Call` instruction for a closure of the running script (no table lookup, no out-of-line call), keeping the hot frame fields in locals across calls instead of reloading them, a smaller frame (callee, `new.target` and arguments are rarely read). None needs `unsafe`.
+
+No use of `unsafe` was found necessary, and none is proposed. The measured price of safety in section 2 (0 to 11% for unchecked registers) is small beside the factor of two above, which is ordinary work.
+
+**Memory.** An agent before any realm: 2.7 KB of heap. The first realm adds 4.7 KB (global object, the two root prototypes, lazy markers), a second realm 1.9 KB. After a script that touches `Object`, `Array`, `String`, `JSON`, `Math` and an error: 13.7 KB more. The idle-realm target of section 3 (under 100 KB) holds with a wide margin; it will grow with the library, in proportion to what a page touches. These are the heap's own figures (`Agent::heap_bytes`: its tables, free records included), not the process's.
+
+**The suite's running time.** 11.5 s for all 53,801 tests on this machine with six threads (28 s was measured earlier with all cores while the machine was busy; the target was two minutes). Harness files are compiled once per process and shared by all threads, as section 1 planned; a realm per run is cheap because of the lazy library.
+
+### Changes to section 0 (the parser)
+
+Three of the four additions exist: `parse_eval(source, EvalContext)`, `parse_function_parts(params, body, kind)` with `dynamic_function_source`, and `Interner::lookup`. Parsing one function again from its span (for lazy compilation) does not; the compiler is eager, as section 1 planned for the first version. New open item: direct `eval` inside a class needs the private names in scope and the home object; `EvalContext` has the flags (`in_method`, `in_derived_constructor`, `in_class_field_initializer`) but the interpreter always passes `in_method: false` until classes exist. The text given to `eval` is converted with lone surrogates replaced, which is wrong for a string literal holding one inside the evaluated text; no test depends on it yet.
+
+### Changes to section 1 (bytecode)
+
+- **Extension words, not prefix words.** An instruction that needs a name, a wide slot number or a jump offset is followed by one more `u32` (`has_ext` in `src/bytecode.rs` lists them), instead of being preceded by a prefix that widens it. Decoding stays one fetch for the common instruction and never needs state from the previous one. Conditional jumps always carry a 32-bit offset in that word; `Jump` and `Loop` have a 24-bit offset in the instruction.
+- **Fused instructions exist** where the compiler sees the pattern: compare-and-branch (`JumpIfNotLt` and its three siblings), add or subtract a small constant, increment. The spike had none.
+- **No inline caches for properties yet.** Property instructions carry a site index in their extension word, and the per-function site table exists, but the slots hold only the name. A named property is found by walking the shape chain (at most 32 steps before the object becomes a dictionary) or by one hash lookup. Measured: 7 ns for `o.c` on a three-property object. The one cache that exists is for global names (below).
+- **Global names are cached per name, not per instruction** (new). Each linked script has one word per name it uses: where the name was last found (a slot of the global object, or of the global lexical environment), valid while a heap-wide *epoch* is unchanged. The epoch changes when any property is removed, any property's attributes change, or a binding is added to an environment record; the slot of a property never changes while the property exists, also across the change to dictionary mode. This needed no shape check and no per-instruction state, and took global reads from 12 to 19 ns to under 3 ns.
+- **The position table exists but is not used for messages.** Errors carry no line number and there are no stack traces. `Function.prototype.toString` gives the source text from the function's span.
+- **`call`, `apply` and bound functions are done by the machine**, by rearranging the registers of the call in place, not by native functions that call back in. `f.call(...)` in a loop does not nest and costs no machine stack.
+
+### Changes to section 3 (heap and collector)
+
+- **No typed side tables.** Closures, bound functions, environments, argument lists, getter/setter pairs and iterator state are ordinary object records whose first slots are *internal slots* (the shape's root says how many); the collector traces them like properties and needs no code per kind. Only sparse elements have a side table. The cost is 8 bytes per internal slot where a packed payload might have been smaller; the gain is one tracing path and one allocation path.
+- **Allocation cannot fail in the signature.** `alloc_*` return a reference, never a `Result`. Growth beyond the cap plus a quarter *poisons* the heap: the allocation returns a dummy record, and the next safepoint, the next exception or the return to the host turns the poison into a termination that script cannot catch. A stale reference (a missing root in native code) does the same with an internal-error termination. So a bug or an exhausted heap stops the script, and neither is undefined behaviour nor a panic.
+- **Safepoints are instruction boundaries** of the bytecode loop: backward jumps, calls, and the re-entry of native code into script. Native code needs no explicit safepoint; what it must do is root what it holds across a call into script (the rule in the README). In stress mode the collector runs at the first instruction boundary after every allocation.
+- **Roots as built**: the registers below the top of the running frame, each frame's environment, callee, `new.target` and argument list, the pending exception, a shadow stack for native code (`cx.root`, cut back when the native function returns), persistent handles, the symbol registry, every realm (global object, global environment, intrinsics, cached shapes), the scripts that live closures refer to (their names, environment shapes and template objects), and `Host::trace`.
+- **Not built**: incremental marking, compaction of the slot store, shrinking of the tables, conversion of a sparse array back to dense, host objects, weak references and finalisation. The threshold is as designed (the larger of 1 MB and what survived).
+
+### Changes to section 4 (objects)
+
+- **Dictionary mode at 32 properties**, not 64: lookups walk the chain, so the chain is kept short until inline caches exist.
+- **An array's `length` is not stored**: it is the length of the dense block, or a field of the sparse table. A flag on the record says it is not writable.
+- **Function properties are made on first touch**: a closure has no `length`, `name` or `prototype` slots until something reads, writes or enumerates its properties.
+- **Sloppy functions have own `caller` and `arguments`** (17.1 allows them for these and only these): `arguments` is null; `caller` is the calling function when that is a sloppy function, else null, worked out from the frames when read. Without them old code that reads `f.caller` would get the TypeError of `Function.prototype`'s accessor.
+- **Lazy built-ins are at two levels**: the global object's properties are markers for intrinsic groups, and the methods of a `define_functions` table are markers until read.
+
+### Changes to section 5 (strings)
+
+Property keys are indices of interned strings in the same table as every other string (a record that is marked interned), not ids in a separate name table. `Key` is that index or a symbol's; array indices are a separate `PropKey::Index`.
+
+### Changes to section 6 (scopes and calls)
+
+- **Environments are object records** with a shape that names the bindings, so that `eval` and `with` can look names up in them and a sloppy `eval` can add to them; a function that neither captures nor contains `eval` or `with` still allocates none.
+- **The realm's `[[VarNames]]` list is not kept**: the current specification dropped it; global `var` and function declarations are told apart from other global properties by configurability, as the specification now does.
+- **Top-level lexical declarations of a function body live in its variable environment**, not in a separate record. The one place the specification needs the separate record (a sloppy `eval` declaring a `var` that clashes with a `let` of the function's top level) is checked explicitly.
+- **Frames are 56 bytes** and hold more than the design listed (callee, `new.target`, the argument list for `arguments` and rest parameters, flags, realm).
+- Generators, async functions, jobs and modules are not built; nothing in the frame or handler design is known to be in their way. `finally` is compiled as designed.
+
+### Changes to section 8 (embedding)
+
+The entry points are methods of `Cx`, a pair of `&mut Agent` and `&mut dyn Host` made by `agent.cx(&mut host)`, rather than methods of the agent that take the host as a parameter: native functions receive the same `Cx`, so there is one way to call anything. `compile_script(source)` takes no options yet. `Host` has `as_any` and `trace`; module loading and interface tables are not there.
+
+### Done ahead of the plan
+
+Destructuring (all forms, object rest included), `for-of`, spread, the iteration protocol with array and string iterators, tagged templates, `Symbol` with the well-known symbols and `Reflect` were stage 2 items; each was a small addition once the core existed.
+
+### Missing or unverified in stage 1a
+
+- `super` in methods of object literals (it needs the home object, which comes with classes).
+- Positions in error messages, stack traces.
+- Property inline caches; lazy compilation; compaction.
+- The interpreter was not run on real pages or large real programs, only on test262, its own tests, the parser suites' inputs and the four loops.
+- The memory figures are the heap's own accounting; process memory was not measured.
+- The speed figures were taken on a machine in use, not pinned; the spike's were pinned.
+- Stress mode was run over `language`, `annexB/language`, `harness` and five `built-ins` folders (33,441 tests), not the whole suite.

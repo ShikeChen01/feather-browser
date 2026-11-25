@@ -20,7 +20,7 @@ use crate::bytecode::CodeFlags;
 use crate::heap::shape::{
     ATTR_ACCESSOR, ATTR_CONFIGURABLE, ATTR_DEFAULT, ATTR_ENUMERABLE, ATTR_HIDDEN, ATTR_WRITABLE,
 };
-use crate::heap::{F_K1, F_K2, F_LAZY, F_NONEXT, F_SPARSE, Heap, Key, Kind, PropKey, SparseProp};
+use crate::heap::{F_K1, F_K2, F_LAZY, F_NONEXT, F_SPARSE, Heap, Kind, PropKey, SparseProp};
 use crate::value::{ObjRef, StrRef, Value};
 
 /// An own property as it is.
@@ -96,8 +96,6 @@ const DENSE_GAP: u64 = 4096;
 
 /// The kind of lazy marker that stands for `caller` of a sloppy function.
 const LAZY_CALLER: u32 = 2;
-
-
 
 impl Heap {
     /// `length` of the array record at `i`.
@@ -350,8 +348,8 @@ impl Cx<'_> {
             heap.add_property(i, caller_key, 0, Value::lazy(LAZY_CALLER << 30));
         }
         if flags.has(CodeFlags::CONSTRUCTOR) {
-            let object_proto = self.agent.realms[realm as usize].intrinsics
-                [Intrinsic::ObjectPrototype as usize];
+            let object_proto =
+                self.agent.realms[realm as usize].intrinsics[Intrinsic::ObjectPrototype as usize];
             let heap = &mut self.agent.heap;
             let shape = heap.shapes.root(object_proto, 0);
             let proto = heap.alloc_object(Kind::Ordinary, shape, 0);
@@ -801,9 +799,10 @@ impl Cx<'_> {
     fn store_prop(&mut self, o: ObjRef, key: PropKey, prop: Prop) {
         let (value, attrs) = match prop {
             Prop::Data { value, attrs } => (value, attrs),
-            Prop::Accessor { get, set, attrs } => {
-                (Value::object(self.new_pair(get, set)), attrs | ATTR_ACCESSOR)
-            }
+            Prop::Accessor { get, set, attrs } => (
+                Value::object(self.new_pair(get, set)),
+                attrs | ATTR_ACCESSOR,
+            ),
         };
         let heap = &mut self.agent.heap;
         let i = heap.idx(o);
@@ -1099,8 +1098,8 @@ impl Cx<'_> {
                 .filter(|(k, _, _)| k.is_symbol())
                 .map(|&(k, _, _)| PropKey::Key(k)),
         );
-        for at in first_named..keys.len() {
-            if let PropKey::Key(k) = keys[at] {
+        for key in keys.iter().skip(first_named) {
+            if let PropKey::Key(k) = *key {
                 let value = self.agent.heap.key_value(k);
                 self.agent.roots.push(value);
             }

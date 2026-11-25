@@ -51,6 +51,7 @@ macro_rules! heap_ref {
 
         impl $name {
             #[inline]
+            #[allow(dead_code)] // not every kind of reference is made yet
             pub(crate) const fn new(index: u32, generation: u16) -> $name {
                 $name { index, generation }
             }
@@ -222,12 +223,6 @@ impl Value {
         } else {
             None
         }
-    }
-
-    /// The integer payload; meaningful only after `is_int`.
-    #[inline]
-    pub(crate) const fn int_unchecked(self) -> i32 {
-        self.0 as u32 as i32
     }
 
     /// The double; meaningful only after `is_double`.
@@ -564,7 +559,10 @@ mod tests {
         let o = ObjRef::new(u32::MAX, u16::MAX);
         assert_eq!(Value::object(o).as_object(), Some(o));
         assert!(Value::object(o).as_string().is_none());
-        assert_eq!(Value::code(4_000_000, 3_999_999).as_code(), Some((4_000_000, 3_999_999)));
+        assert_eq!(
+            Value::code(4_000_000, 3_999_999).as_code(),
+            Some((4_000_000, 3_999_999))
+        );
         assert_eq!(Value::mapped(77).as_mapped(), Some(77));
         assert_eq!(Value::lazy(9).as_lazy(), Some(9));
         assert_eq!(Value::raw(u32::MAX).as_raw(), Some(u32::MAX));

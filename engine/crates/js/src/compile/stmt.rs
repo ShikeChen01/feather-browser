@@ -10,7 +10,7 @@
 //! In scripts and eval code a register holds the completion value of the
 //! statements executed so far (the value `eval` returns).
 
-use super::scope::{Analysis, NONE, Res, Storage, VarKind};
+use super::scope::{NONE, Res, Storage, VarKind};
 use super::{BindMode, Compiler, Ctl, Exit};
 use crate::ast::{NodeId, NodeKind, VarKind as DeclKind};
 use crate::atom::Atom;
@@ -722,14 +722,15 @@ impl Compiler<'_> {
         let has_env = scope.is_some_and(|s| self.a.scopes[s as usize].has_env);
         // The declaration, if `left` is one.
         let declaration = match self.p.kind(left) {
-            NodeKind::VarDecl { kind, declarations } => self
-                .p
-                .list(declarations)
-                .first()
-                .and_then(|&d| match self.p.kind(d) {
-                    NodeKind::Declarator { target, init } => Some((kind, target, init)),
-                    _ => None,
-                }),
+            NodeKind::VarDecl { kind, declarations } => {
+                self.p
+                    .list(declarations)
+                    .first()
+                    .and_then(|&d| match self.p.kind(d) {
+                        NodeKind::Declarator { target, init } => Some((kind, target, init)),
+                        _ => None,
+                    })
+            }
             _ => None,
         };
         // The loop's names exist, dead, while the right side is evaluated.
@@ -846,10 +847,5 @@ impl Compiler<'_> {
                 | NodeKind::Index { .. }
                 | NodeKind::New { .. }
         )
-    }
-
-    #[allow(dead_code)]
-    fn unit_of(&self, id: crate::ast::FuncId) -> u32 {
-        Analysis::unit(id)
     }
 }

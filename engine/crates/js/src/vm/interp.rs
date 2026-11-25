@@ -9,12 +9,11 @@
 //! extends at least 256 registers past the base of the newest frame, so an
 //! 8-bit operand can never index outside it.
 
-use super::env::Binding;
 use super::native::{Args, NativeKind};
 use super::object::Descriptor;
 use super::{
-    Cx, FRAME_CONSTRUCT, FRAME_ENTRY, Frame, GLOBAL_IN_ENV, GLOBAL_SLOT, GLOBAL_WRITABLE, GlobalCache,
-    Intrinsic, JsResult, Termination, Thrown,
+    Cx, FRAME_CONSTRUCT, FRAME_ENTRY, Frame, GLOBAL_IN_ENV, GLOBAL_SLOT, GLOBAL_WRITABLE,
+    GlobalCache, Intrinsic, JsResult, Termination, Thrown,
 };
 use crate::bytecode::{
     CodeFlags, FunctionCode, Script, ScriptCode, ins_a, ins_b, ins_bx, ins_c, ins_op, ins_sax,
@@ -29,6 +28,10 @@ use std::sync::atomic::Ordering::Relaxed;
 
 /// Registers kept available past the base of a frame, beyond its own.
 const HEADROOM: usize = 264;
+
+/// The script whose code is running, kept by the loop so that a call
+/// within one script touches no reference count.
+type CachedScript = (u32, Arc<ScriptCode>, Arc<[Key]>, GlobalCache);
 
 /// The parts of the running frame the loop keeps at hand.
 struct HotFrame {
@@ -368,8 +371,16 @@ impl Cx<'_> {
     fn spread_apply(&mut self, abs: usize, argc: usize) -> JsResult<usize> {
         let regs = &mut self.agent.regs;
         let function = regs[abs + 1];
-        let this_arg = if argc > 0 { regs[abs + 2] } else { Value::UNDEFINED };
-        let array = if argc > 1 { regs[abs + 3] } else { Value::UNDEFINED };
+        let this_arg = if argc > 0 {
+            regs[abs + 2]
+        } else {
+            Value::UNDEFINED
+        };
+        let array = if argc > 1 {
+            regs[abs + 3]
+        } else {
+            Value::UNDEFINED
+        };
         if !self.is_callable(function) {
             return Err(self.not_callable(function, false));
         }
@@ -473,7 +484,7 @@ impl Cx<'_> {
     }
 
     fn run_loop<const STRESS: bool>(&mut self) -> JsResult<Value> {
-        let mut cached: Option<(u32, Arc<ScriptCode>, Arc<[Key]>, GlobalCache)> = None;
+        let mut cached: Option<CachedScript> = None;
         'frame: loop {
             let Some(fi) = self.agent.frames.len().checked_sub(1) else {
                 return Err(self.internal("no frame to run"));
@@ -569,7 +580,7 @@ impl Cx<'_> {
                     ($a:expr, $x:expr, $y:expr, |$p:ident, $q:ident| $body:expr) => {{
                         let ($p, $q) = match ($x.as_number(), $y.as_number()) {
                             (Some(p), Some(q)) => (p, q),
-                            _ => tri!(self.to_numbers($x, $y)),
+                            _ => tri!(self.numbers_of($x, $y)),
                         };
                         reg!($a) = Value::number($body);
                     }};
@@ -579,7 +590,7 @@ impl Cx<'_> {
                         let ($p, $q) = match ($x.as_int(), $y.as_int()) {
                             (Some(p), Some(q)) => (p, q),
                             _ => {
-                                let (p, q) = tri!(self.to_numbers($x, $y));
+                                let (p, q) = tri!(self.numbers_of($x, $y));
                                 (to_int32(p), to_int32(q))
                             }
                         };
@@ -910,14 +921,25 @@ impl Cx<'_> {
                             tri!(self.set_prototype_of(o, proto));
                         }
                     }
+                    op::GetTemplate => {
+                        let site = ins_bx(ins) as u32;
+                        reg!(a) = tri!(self.template_object(frame.script, frame.func, site));
+                    }
                     op::CopyDataProps => {
                         let mark = self.roots_mark();
-                        let result = self.copy_data_properties(reg!(a), reg!(b));
+                        // C: one more than the register of the array of keys
+                        // to leave out (an object rest element), or 0.
+                        let excluded = if c == 0 {
+                            Value::UNDEFINED
+                        } else {
+                            reg!(c - 1)
+                        };
+                        let result = self.copy_data_properties(reg!(a), reg!(b), excluded);
                         self.reset_roots(mark);
                         tri!(result);
                     }
                     op::ToPropertyKey => {
-                        reg!(a) = tri!(self.to_property_key_value(reg!(b)));
+                        reg!(a) = tri!(self.property_key_value(reg!(b)));
                     }
                     op::ToNumeric => reg!(a) = tri!(self.to_numeric(reg!(b))),
                     op::ToString => {
@@ -940,12 +962,7 @@ impl Cx<'_> {
                                     heap.dense_set_len(i, len + 1);
                                 }
                             } else {
-                                heap.element_store(
-                                    i,
-                                    len,
-                                    value,
-                                    crate::heap::shape::ATTR_DEFAULT,
-                                );
+                                heap.element_store(i, len, value, crate::heap::shape::ATTR_DEFAULT);
                             }
                         }
                     }
@@ -1066,7 +1083,9 @@ impl Cx<'_> {
                     }
                     op::UShr => {
                         let (x, y) = (reg!(b), reg!(c));
-                        int32!(a, x, y, |p, q| Value::from_u32((p as u32) >> (q as u32 & 31)));
+                        int32!(a, x, y, |p, q| Value::from_u32(
+                            (p as u32) >> (q as u32 & 31)
+                        ));
                     }
                     op::Eq => {
                         let (x, y) = (reg!(b), reg!(c));
@@ -1148,9 +1167,7 @@ impl Cx<'_> {
                                 Some(n) => Value::int(n),
                                 None => Value::double(f64::from(i) + f64::from(step)),
                             },
-                            None => {
-                                Value::number(tri!(self.to_number(x)) + f64::from(step))
-                            }
+                            None => Value::number(tri!(self.to_number(x)) + f64::from(step)),
                         };
                     }
 
@@ -1356,7 +1373,6 @@ impl Cx<'_> {
     // ----- property access for the loop -----
 
     /// `base.key` for a name that is not an array index.
-    #[inline]
     #[inline(never)]
     fn get_field(&mut self, base: Value, key: Key) -> JsResult<Value> {
         if let Some(o) = base.as_object() {
@@ -1387,7 +1403,6 @@ impl Cx<'_> {
     }
 
     /// `base.key = value`.
-    #[inline]
     #[inline(never)]
     fn put_field(&mut self, base: Value, key: Key, value: Value, strict: bool) -> JsResult<()> {
         if let Some(o) = base.as_object() {
@@ -1407,7 +1422,6 @@ impl Cx<'_> {
     }
 
     /// `base[key]`.
-    #[inline]
     #[inline(never)]
     fn get_index(&mut self, base: Value, key: Value) -> JsResult<Value> {
         if let (Some(o), Some(index)) = (base.as_object(), key.as_int())
@@ -1428,7 +1442,6 @@ impl Cx<'_> {
     }
 
     /// `base[key] = value`.
-    #[inline]
     #[inline(never)]
     fn put_index(&mut self, base: Value, key: Value, value: Value, strict: bool) -> JsResult<()> {
         if let (Some(o), Some(index)) = (base.as_object(), key.as_int())
@@ -1509,16 +1522,37 @@ impl Cx<'_> {
     }
 
     /// 7.3.26 CopyDataProperties without exclusions (object spread).
-    fn copy_data_properties(&mut self, target: Value, source: Value) -> JsResult<()> {
+    fn copy_data_properties(
+        &mut self,
+        target: Value,
+        source: Value,
+        excluded: Value,
+    ) -> JsResult<()> {
         let Some(target) = target.as_object() else {
             return Ok(());
         };
         if source.is_nullish() {
             return Ok(());
         }
+        let mut skip = Vec::new();
+        if let Some(list) = excluded.as_object() {
+            let heap = &self.agent.heap;
+            let keys = heap.dense(heap.idx(list)).to_vec();
+            for key in keys {
+                // Strings and symbols: nothing runs. The key is kept
+                // alive while getters of the source run.
+                let key = self.to_property_key(key)?;
+                let value = self.key_value(key);
+                self.root(value);
+                skip.push(key);
+            }
+        }
         let from = self.to_object(source)?;
         self.root(Value::object(from));
         for key in self.own_keys(from)? {
+            if skip.contains(&key) {
+                continue;
+            }
             if let Some(prop) = self.get_own_property(from, key)
                 && prop.enumerable()
             {
@@ -1527,6 +1561,52 @@ impl Cx<'_> {
             }
         }
         Ok(())
+    }
+
+    /// 13.2.8.4 GetTemplateObject: the frozen array of cooked strings with
+    /// its frozen `raw` array, made once for each tagged template.
+    #[inline(never)]
+    fn template_object(&mut self, script: u32, func: u32, site: u32) -> JsResult<Value> {
+        let Some(Some(linked)) = self.agent.scripts.get(script as usize) else {
+            return Err(self.internal("template of an unlinked script"));
+        };
+        if let Some(&made) = linked.templates.get(&(func, site)) {
+            return Ok(made);
+        }
+        let (code, keys) = (Arc::clone(&linked.code), Arc::clone(&linked.keys));
+        let Some(strings) = code
+            .functions
+            .get(func as usize)
+            .and_then(|f| f.templates.get(site as usize))
+        else {
+            return Err(self.internal("template site out of range"));
+        };
+        let value_of = |cx: &Cx<'_>, name: u32| match keys.get(name as usize) {
+            Some(&key) => cx.agent.heap.key_value(key),
+            None => Value::UNDEFINED,
+        };
+        let cooked: Vec<Value> = strings.cooked.iter().map(|&n| value_of(self, n)).collect();
+        let raw: Vec<Value> = strings.raw.iter().map(|&n| value_of(self, n)).collect();
+        let mark = self.roots_mark();
+        let template = self.array_from(&cooked);
+        self.root(Value::object(template));
+        let raw = self.array_from(&raw);
+        self.root(Value::object(raw));
+        let raw_key = self.key("raw");
+        self.define_direct(template, raw_key, Value::object(raw), 0);
+        // Frozen: no element may change, the length neither, and nothing
+        // may be added.
+        for object in [raw, template] {
+            if !crate::builtins::freeze(self, object)? {
+                return Err(self.internal("a template object did not freeze"));
+            }
+        }
+        self.reset_roots(mark);
+        let made = Value::object(template);
+        if let Some(Some(linked)) = self.agent.scripts.get_mut(script as usize) {
+            linked.templates.insert((func, site), made);
+        }
+        Ok(made)
     }
 
     // ----- arguments -----
@@ -1576,7 +1656,12 @@ impl Cx<'_> {
         }
         let names = &self.agent.names;
         let (length_key, callee_key) = (PropKey::Key(names.length), PropKey::Key(names.callee));
-        self.define_direct(object, length_key, Value::from_usize(values.len()), ATTR_HIDDEN);
+        self.define_direct(
+            object,
+            length_key,
+            Value::from_usize(values.len()),
+            ATTR_HIDDEN,
+        );
         let saved = self.agent.realm;
         self.agent.realm = frame.realm;
         let iterator = self.intrinsic(Intrinsic::ArrayProtoValues);
@@ -1882,13 +1967,6 @@ impl Cx<'_> {
         });
         Ok(())
     }
-
-    /// Is this binding still what `resolve_binding` found? (Kept for the
-    /// environment tests.)
-    #[allow(dead_code)]
-    pub(crate) fn binding_exists(&mut self, env: Value, key: Key) -> JsResult<bool> {
-        Ok(!matches!(self.resolve_binding(env, key)?, Binding::None))
-    }
 }
 
 /// `x ** y` (6.1.6.1.3 Number::exponentiate).
@@ -1903,11 +1981,11 @@ pub(crate) fn power(x: f64, y: f64) -> f64 {
 /// ordering?
 #[inline]
 fn holds(relation: u8, order: Option<Ordering>) -> bool {
-    match (relation, order) {
-        (0, Some(Ordering::Less)) => true,
-        (1, Some(Ordering::Less | Ordering::Equal)) => true,
-        (2, Some(Ordering::Greater)) => true,
-        (3, Some(Ordering::Greater | Ordering::Equal)) => true,
-        _ => false,
-    }
+    matches!(
+        (relation, order),
+        (0, Some(Ordering::Less))
+            | (1, Some(Ordering::Less | Ordering::Equal))
+            | (2, Some(Ordering::Greater))
+            | (3, Some(Ordering::Greater | Ordering::Equal))
+    )
 }

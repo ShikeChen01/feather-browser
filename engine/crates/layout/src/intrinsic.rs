@@ -152,9 +152,7 @@ impl Layout<'_> {
         {
             let b = &self.t.boxes[id as usize];
             let indented = !(b.has(flag::ANON) && b.prev != NIL);
-            if indented
-                && let Some(indent) = self.t.style(id).text.text_indent.as_px()
-            {
+            if indented && let Some(indent) = self.t.style(id).text.text_indent.as_px() {
                 run += fin(indent);
                 line += fin(indent);
             }

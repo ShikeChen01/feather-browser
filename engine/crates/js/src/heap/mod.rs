@@ -108,20 +108,6 @@ impl Kind {
     pub(crate) fn is_function(self) -> bool {
         matches!(self, Kind::Closure | Kind::Native | Kind::Bound)
     }
-
-    /// Kinds a script can never hold a reference to.
-    pub(crate) fn is_internal(self) -> bool {
-        matches!(
-            self,
-            Kind::Free
-                | Kind::Env
-                | Kind::WithEnv
-                | Kind::Pair
-                | Kind::ForIn
-                | Kind::List
-                | Kind::IteratorRecord
-        )
-    }
 }
 
 /// [[Extensible]] is false.
@@ -142,7 +128,6 @@ const KIND_BITS: u32 = 6;
 const CLASS_SHIFT: u32 = 6;
 const CLASS_BITS: u32 = 5;
 const FLAG_SHIFT: u32 = 11;
-const FLAG_BITS: u32 = 5;
 const GEN_SHIFT: u32 = 16;
 
 /// One object. 16 bytes.
@@ -171,11 +156,6 @@ impl ObjRec {
         self.meta & ((1 << KIND_BITS) - 1)
     }
 
-    #[inline]
-    pub(crate) fn set_kind(&mut self, kind: Kind) {
-        self.meta = (self.meta & !((1 << KIND_BITS) - 1)) | kind as u32;
-    }
-
     /// Size class of the slot block.
     #[inline]
     pub(crate) fn class(&self) -> u8 {
@@ -186,11 +166,6 @@ impl ObjRec {
     fn set_class(&mut self, class: u8) {
         let mask = ((1 << CLASS_BITS) - 1) << CLASS_SHIFT;
         self.meta = (self.meta & !mask) | (u32::from(class) << CLASS_SHIFT);
-    }
-
-    #[inline]
-    pub(crate) fn flags(&self) -> u32 {
-        (self.meta >> FLAG_SHIFT) & ((1 << FLAG_BITS) - 1)
     }
 
     #[inline]
@@ -612,16 +587,6 @@ impl Heap {
         self.rec(r).kind()
     }
 
-    /// The reference to the live record at `index`.
-    #[inline]
-    pub(crate) fn obj_ref(&self, index: u32) -> ObjRef {
-        let generation = self
-            .objects
-            .get(index as usize)
-            .map_or(0, ObjRec::generation);
-        ObjRef::new(index, generation)
-    }
-
     /// A new object of `kind` with `shape` and room for `nslots` slots, all
     /// undefined.
     pub(crate) fn alloc_object(&mut self, kind: Kind, shape: u32, nslots: usize) -> ObjRef {
@@ -732,9 +697,10 @@ impl Heap {
             return false;
         };
         self.charge(bytes);
-        self.slots
-            .data
-            .copy_within(rec.slots as usize..rec.slots as usize + old_cap, new as usize);
+        self.slots.data.copy_within(
+            rec.slots as usize..rec.slots as usize + old_cap,
+            new as usize,
+        );
         self.slots.free(rec.slots, rec.class());
         let rec = &mut self.objects[i];
         rec.slots = new;
@@ -780,7 +746,10 @@ impl Heap {
         }
         let (len, _) = self.dense_header(rec.elems);
         let start = rec.elems as usize + 1;
-        self.slots.data.get(start..start + len as usize).unwrap_or(&[])
+        self.slots
+            .data
+            .get(start..start + len as usize)
+            .unwrap_or(&[])
     }
 
     #[inline]
@@ -843,7 +812,7 @@ impl Heap {
         } else {
             self.dense_header(old)
         };
-        if old != 0 && capacity as usize + 1 <= class_capacity(old_class) {
+        if old != 0 && (capacity as usize) < class_capacity(old_class) {
             return true;
         }
         let class = class_for(capacity as usize + 1);
@@ -886,7 +855,10 @@ impl Heap {
         let (_, class) = self.dense_header(offset);
         if len < old_len {
             let start = offset as usize + 1;
-            if let Some(dropped) = self.slots.data.get_mut(start + len as usize..start + old_len as usize)
+            if let Some(dropped) = self
+                .slots
+                .data
+                .get_mut(start + len as usize..start + old_len as usize)
             {
                 dropped.fill(Value::HOLE);
             }
@@ -905,16 +877,6 @@ impl Heap {
         let offset = self.objects[i].elems;
         self.slots.set(offset, index as usize + 1, value);
         true
-    }
-
-    /// Appends to the dense block of the record at `i`.
-    #[inline]
-    pub(crate) fn dense_push(&mut self, i: usize, value: Value) -> bool {
-        let len = self.dense_len(i);
-        if len == u32::MAX {
-            return false;
-        }
-        self.dense_set(i, len, value)
     }
 
     // ----- sparse elements -----
@@ -1082,12 +1044,6 @@ impl Heap {
         r
     }
 
-    /// The interned string equal to `s`, as a key.
-    pub(crate) fn intern(&mut self, s: StrRef) -> Key {
-        let index = self.str_ref_ok(s);
-        Key::atom(self.strings.intern(index))
-    }
-
     /// The key for a name given as text.
     pub(crate) fn intern_units(&mut self, units: &[u16]) -> Key {
         let before = self.strings.len();
@@ -1126,7 +1082,7 @@ impl Heap {
     /// The string as text, lone surrogates replaced by U+FFFD.
     pub(crate) fn str_lossy(&mut self, s: StrRef) -> String {
         let index = self.str_ref_ok(s);
-        self.strings.to_string_lossy(index)
+        self.strings.lossy(index)
     }
 
     /// The code units of a string, copied out.
@@ -1196,7 +1152,8 @@ mod tests {
         assert_eq!(heap.dense_len(i), 0);
         assert!(heap.dense_get(i, 0).is_hole());
         for n in 0..100 {
-            assert!(heap.dense_push(i, Value::int(n)));
+            let at = heap.dense_len(i);
+            assert!(heap.dense_set(i, at, Value::int(n)));
         }
         assert_eq!(heap.dense_len(i), 100);
         assert_eq!(heap.dense_get(i, 99), Value::int(99));

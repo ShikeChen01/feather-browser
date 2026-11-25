@@ -89,9 +89,20 @@ pub(crate) fn create(cx: &mut Cx<'_>, id: Intrinsic) {
         Object => object::create_constructor(cx),
         ThrowTypeError => {}
         Function => function::create(cx),
-        Error | ErrorPrototype | TypeError | TypeErrorPrototype | RangeError
-        | RangeErrorPrototype | ReferenceError | ReferenceErrorPrototype | SyntaxError
-        | SyntaxErrorPrototype | EvalError | EvalErrorPrototype | UriError | UriErrorPrototype => {
+        Error
+        | ErrorPrototype
+        | TypeError
+        | TypeErrorPrototype
+        | RangeError
+        | RangeErrorPrototype
+        | ReferenceError
+        | ReferenceErrorPrototype
+        | SyntaxError
+        | SyntaxErrorPrototype
+        | EvalError
+        | EvalErrorPrototype
+        | UriError
+        | UriErrorPrototype => {
             error::create(cx);
         }
         Array | ArrayPrototype | ArrayProtoValues => array::create(cx),
@@ -111,10 +122,9 @@ pub(crate) fn create(cx: &mut Cx<'_>, id: Intrinsic) {
 
 // ----- helpers shared by the built-ins -----
 
-/// A new ordinary object whose prototype is `%Object.prototype%`, as the
-/// prototype object of a constructor.
-pub(crate) fn new_prototype(cx: &mut Cx<'_>) -> ObjRef {
-    cx.new_object()
+/// Freezes `object` as `Object.freeze` does. False: it would not.
+pub(crate) fn freeze(cx: &mut Cx<'_>, object: ObjRef) -> JsResult<bool> {
+    object::set_integrity(cx, object, true)
 }
 
 /// Defines `@@toStringTag` (configurable only).

@@ -35,7 +35,10 @@ fn read(text: &str) -> Vec<BrowserPage> {
                 let name = fields.next().unwrap_or("").to_string();
                 let mut rect = [0.0f32; 4];
                 for slot in &mut rect {
-                    *slot = fields.next().and_then(|text| text.parse().ok()).unwrap_or(0.0);
+                    *slot = fields
+                        .next()
+                        .and_then(|text| text.parse().ok())
+                        .unwrap_or(0.0);
                 }
                 if let Some(page) = pages.last_mut() {
                     page.elements.push((name, rect));
@@ -112,11 +115,16 @@ fn chrome() {
                             continue;
                         }
                         boxed += 1;
-                        let apart = theirs
-                            .iter()
-                            .zip(&ours)
-                            .map(|(a, b)| (a - b).abs())
-                            .fold(0.0f32, |apart, d| if d.is_nan() { f32::INFINITY } else { apart.max(d) });
+                        let apart = theirs.iter().zip(&ours).map(|(a, b)| (a - b).abs()).fold(
+                            0.0f32,
+                            |apart, d| {
+                                if d.is_nan() {
+                                    f32::INFINITY
+                                } else {
+                                    apart.max(d)
+                                }
+                            },
+                        );
                         if apart <= 1.0 {
                             agreeing += 1;
                         } else if report.is_empty() || every {

@@ -29,8 +29,6 @@
 //!   ([`chunked_integer`]), and the fraction digits of `toString(radix)`
 //!   ([`number_to_string_radix`]).
 
-#![allow(dead_code)]
-
 /// The largest digit count of `toFixed` and `toExponential` and the largest
 /// precision of `toPrecision`.
 const MAX_FORMAT_DIGITS: u32 = 100;

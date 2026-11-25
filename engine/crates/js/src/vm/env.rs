@@ -14,10 +14,10 @@
 
 use super::object::{Descriptor, Prop};
 use super::{Cx, GLOBAL_IN_ENV, GLOBAL_SLOT, GLOBAL_WRITABLE, JsResult, Thrown};
-use crate::bytecode::{BIND_LEXICAL, BIND_MUTABLE, BIND_STRICT, BIND_VAR, ScopeDesc, TopDeclarations};
-use crate::heap::shape::{
-    ATTR_ACCESSOR, ATTR_CONFIGURABLE, ATTR_DEFAULT, ATTR_ENUMERABLE, ATTR_WRITABLE,
+use crate::bytecode::{
+    BIND_LEXICAL, BIND_MUTABLE, BIND_STRICT, BIND_VAR, ScopeDesc, TopDeclarations,
 };
+use crate::heap::shape::{ATTR_ACCESSOR, ATTR_DEFAULT, ATTR_ENUMERABLE, ATTR_WRITABLE};
 use crate::heap::{F_K1, F_K2, Key, Kind, PropKey, WellKnown};
 use crate::value::{ObjRef, Value};
 use std::sync::atomic::AtomicU64;
@@ -37,9 +37,16 @@ pub(crate) const ENV_DELETABLE: u8 = 8;
 #[derive(Clone, Copy)]
 pub(crate) enum Binding {
     /// In a declarative record.
-    Slot { env: ObjRef, slot: u32, attrs: u8 },
+    Slot {
+        env: ObjRef,
+        slot: u32,
+        attrs: u8,
+    },
     /// A property of the object of a `with`, or of the global object.
-    Object { object: ObjRef, with: bool },
+    Object {
+        object: ObjRef,
+        with: bool,
+    },
     None,
 }
 
@@ -259,7 +266,13 @@ impl Cx<'_> {
 
     /// Assigns to the name `key` seen from `env`.
     #[inline(never)]
-    pub(crate) fn set_name(&mut self, env: Value, key: Key, value: Value, strict: bool) -> JsResult<()> {
+    pub(crate) fn set_name(
+        &mut self,
+        env: Value,
+        key: Key,
+        value: Value,
+        strict: bool,
+    ) -> JsResult<()> {
         let binding = self.resolve_binding(env, key)?;
         self.binding_assign(binding, key, value, strict)
     }
@@ -320,7 +333,13 @@ impl Cx<'_> {
     }
 
     /// PutValue: assigns to `key` in the base found earlier.
-    pub(crate) fn put_name(&mut self, base: Value, key: Key, value: Value, strict: bool) -> JsResult<()> {
+    pub(crate) fn put_name(
+        &mut self,
+        base: Value,
+        key: Key,
+        value: Value,
+        strict: bool,
+    ) -> JsResult<()> {
         let binding = self.binding_in_base(base, key);
         if let Binding::Object { object, with: true } = binding {
             // 9.1.1.2.5 SetMutableBinding of an object record.
@@ -454,7 +473,8 @@ impl Cx<'_> {
 
     fn has_lexical_declaration(&self, key: Key) -> bool {
         let heap = &self.agent.heap;
-        heap.lookup(heap.idx(self.realm().global_env), key).is_some()
+        heap.lookup(heap.idx(self.realm().global_env), key)
+            .is_some()
     }
 
     /// 9.1.1.4.14 HasRestrictedGlobalProperty.
@@ -561,7 +581,11 @@ impl Cx<'_> {
                 return Err(self.redeclaration(key));
             }
         }
-        for &name in decls.vars.iter().chain(decls.functions.iter().map(|(n, _)| n)) {
+        for &name in decls
+            .vars
+            .iter()
+            .chain(decls.functions.iter().map(|(n, _)| n))
+        {
             let key = key_of(name);
             if self.has_lexical_declaration(key) {
                 return Err(self.redeclaration(key));
@@ -769,9 +793,8 @@ impl Cx<'_> {
                         }
                     }
                     None => {
-                        let attrs = ENV_MUTABLE
-                            | ENV_VARLIKE
-                            | if is_eval { ENV_DELETABLE } else { 0 };
+                        let attrs =
+                            ENV_MUTABLE | ENV_VARLIKE | if is_eval { ENV_DELETABLE } else { 0 };
                         let initial = if mode == 1 { value } else { Value::UNDEFINED };
                         heap.add_property(i, key, attrs, initial);
                     }
@@ -787,18 +810,7 @@ impl Cx<'_> {
             }
         }
     }
-
-    /// Would deleting be refused? Used by tests of the environment.
-    #[allow(dead_code)]
-    pub(crate) fn is_configurable_global(&mut self, key: Key) -> bool {
-        let global = self.global_object();
-        match self.get_own_property(global, PropKey::Key(key)) {
-            Some(prop) => prop.attrs() & ATTR_CONFIGURABLE != 0,
-            None => true,
-        }
-    }
 }
-
 
 /// Records where a global name was found (`vm::GlobalCache`).
 #[inline]
@@ -808,9 +820,6 @@ fn remember(epoch: u32, cache: Option<&AtomicU64>, slot: u32, place: u64, writab
         && u64::from(slot) <= GLOBAL_SLOT
     {
         let flags = place | if writable { GLOBAL_WRITABLE } else { 0 };
-        cache.store(
-            u64::from(epoch) << 32 | flags | u64::from(slot),
-            Relaxed,
-        );
+        cache.store(u64::from(epoch) << 32 | flags | u64::from(slot), Relaxed);
     }
 }

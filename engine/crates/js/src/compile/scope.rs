@@ -141,7 +141,10 @@ pub(crate) struct ScopeData {
 pub(crate) enum Res {
     None,
     /// A variable; `check` asks for a temporal-dead-zone test.
-    Var { id: u32, check: bool },
+    Var {
+        id: u32,
+        check: bool,
+    },
     Global,
     Dynamic,
 }
@@ -841,9 +844,7 @@ impl Walker<'_> {
             NodeKind::FunctionDecl(id) => {
                 let data = p.function(id);
                 let name = data.name.unwrap_or(atoms::STAR_DEFAULT);
-                let plain = !data
-                    .flags
-                    .contains(FunctionFlags::ASYNC)
+                let plain = !data.flags.contains(FunctionFlags::ASYNC)
                     && !data.flags.contains(FunctionFlags::GENERATOR);
                 let scope_kind = self.a.scopes[self.scope as usize].kind;
                 match scope_kind {
@@ -1134,7 +1135,11 @@ impl Walker<'_> {
     /// that is not an arrow, or the top level.
     fn this_unit(&self) -> u32 {
         let mut unit = self.func;
-        while unit != 0 && self.a.funcs[unit as usize].flags.contains(FunctionFlags::ARROW) {
+        while unit != 0
+            && self.a.funcs[unit as usize]
+                .flags
+                .contains(FunctionFlags::ARROW)
+        {
             unit = self.a.funcs[unit as usize].parent;
         }
         unit
@@ -1423,13 +1428,12 @@ impl Walker<'_> {
         let mut register_vars: Vec<u32> = vec![0; self.a.scopes.len()];
         for scope in 0..self.a.scopes.len() {
             let data = &self.a.scopes[scope];
-            let inherited = if data.parent != NONE
-                && self.a.scopes[data.parent as usize].func == data.func
-            {
-                register_vars[data.parent as usize]
-            } else {
-                0
-            };
+            let inherited =
+                if data.parent != NONE && self.a.scopes[data.parent as usize].func == data.func {
+                    register_vars[data.parent as usize]
+                } else {
+                    0
+                };
             let unit = &self.a.funcs[data.func as usize];
             // Mapped `arguments` aliases the parameters: they must live in
             // the environment.
@@ -1451,8 +1455,7 @@ impl Walker<'_> {
             let mut registers = 0;
             for id in vars {
                 let var = &mut self.a.vars[id as usize];
-                let in_env =
-                    force || var.captured || (mapped && var.kind == VarKind::Param);
+                let in_env = force || var.captured || (mapped && var.kind == VarKind::Param);
                 if in_env {
                     var.storage = Storage::Env(slots);
                     slots += 1;

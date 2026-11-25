@@ -121,7 +121,11 @@ fn failed(cx: &mut Cx<'_>, failure: Failure, context: &str) -> Outcome {
 
 impl Engine for Interp {
     fn name(&self) -> &'static str {
-        if self.stress { "interp-stress" } else { "interp" }
+        if self.stress {
+            "interp-stress"
+        } else {
+            "interp"
+        }
     }
 
     fn last_phase(&self) -> Phase {
@@ -136,7 +140,10 @@ impl Engine for Interp {
                 Err(errors) => Outcome::Threw {
                     phase: Phase::Parse,
                     constructor: "SyntaxError".to_string(),
-                    message: errors.first().map(|e| e.message.clone()).unwrap_or_default(),
+                    message: errors
+                        .first()
+                        .map(|e| e.message.clone())
+                        .unwrap_or_default(),
                 },
             };
         }

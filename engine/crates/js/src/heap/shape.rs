@@ -210,15 +210,6 @@ impl ShapeTable {
         None
     }
 
-    /// Number of properties.
-    pub(crate) fn property_count(&self, id: u32) -> u32 {
-        let shape = self.get(id);
-        match &shape.dict {
-            Some(dict) => dict.index.len() as u32,
-            None => shape.count,
-        }
-    }
-
     /// Number of slots an object of this shape uses.
     #[inline]
     pub(crate) fn slot_count(&self, id: u32) -> u32 {
@@ -296,7 +287,7 @@ impl ShapeTable {
     }
 
     /// A dictionary-mode copy of `id`, owned by one object.
-    pub(crate) fn to_dict(&mut self, id: u32) -> u32 {
+    pub(crate) fn make_dict(&mut self, id: u32) -> u32 {
         let mut props = Vec::new();
         self.properties(id, &mut props);
         let source = self.get(id);
@@ -465,7 +456,7 @@ impl Heap {
         let slot = if self.shapes.is_dict(shape) {
             self.shapes.dict_add(shape, key, attrs)
         } else if self.shapes.get(shape).count >= DICT_THRESHOLD {
-            let dict = self.shapes.to_dict(shape);
+            let dict = self.shapes.make_dict(shape);
             self.charge(64 + self.shapes.get(shape).count as usize * 24);
             self.objects[i].shape = dict;
             self.shapes.dict_add(dict, key, attrs)
@@ -488,7 +479,7 @@ impl Heap {
         }
         let shape = self.objects[i].shape;
         if !self.shapes.is_dict(shape) {
-            self.objects[i].shape = self.shapes.to_dict(shape);
+            self.objects[i].shape = self.shapes.make_dict(shape);
             self.charge(64 + self.shapes.get(shape).count as usize * 24);
         }
     }
@@ -610,7 +601,11 @@ mod tests {
         heap.own_properties(ib, &mut props);
         assert_eq!(
             props,
-            vec![(x, 0, ATTR_DEFAULT), (y, 1, ATTR_DEFAULT), (z, 2, ATTR_HIDDEN)]
+            vec![
+                (x, 0, ATTR_DEFAULT),
+                (y, 1, ATTR_DEFAULT),
+                (z, 2, ATTR_HIDDEN)
+            ]
         );
         // Deleting the last property steps back and shares again.
         heap.remove_property(ib, z);
@@ -636,7 +631,9 @@ mod tests {
         let root = heap.shapes.root(Value::NULL, 2);
         let o = heap.alloc_object(Kind::Ordinary, root, 2);
         let i = heap.idx(o);
-        let keys: Vec<Key> = (0..200).map(|n| heap.intern_str(&format!("p{n}"))).collect();
+        let keys: Vec<Key> = (0..200)
+            .map(|n| heap.intern_str(&format!("p{n}")))
+            .collect();
         for (n, key) in keys.iter().enumerate() {
             heap.add_property(i, *key, ATTR_DEFAULT, Value::int(n as i32));
         }
@@ -656,7 +653,8 @@ mod tests {
         assert_eq!(props.len(), 100);
         assert_eq!(props[0].0, keys[1]);
         assert_eq!(props[99].0, keys[199]);
-        assert_eq!(heap.shapes.property_count(heap.objects[i].shape), 100);
+        // The freed slots stay with the object, for the next properties.
+        assert_eq!(heap.shapes.slot_count(heap.objects[i].shape), 202);
     }
 
     #[test]

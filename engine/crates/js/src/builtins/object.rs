@@ -1,8 +1,6 @@
 //! `Object` and `Object.prototype` (20.1).
 
-use crate::heap::shape::{
-    ATTR_CONFIGURABLE, ATTR_DEFAULT, ATTR_ENUMERABLE, ATTR_HIDDEN, ATTR_WRITABLE,
-};
+use crate::heap::shape::{ATTR_DEFAULT, ATTR_HIDDEN, ATTR_WRITABLE};
 use crate::heap::{Kind, PropKey, WellKnown};
 use crate::value::{ObjRef, Value};
 use crate::vm::native::{Args, NativeSpec};
@@ -66,7 +64,9 @@ pub(super) fn create_constructor(cx: &mut Cx<'_>) {
 fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     if args.is_construct() && args.new_target != Value::object(args.callee) {
         let proto = cx.prototype_from_constructor(args.new_target, Intrinsic::ObjectPrototype)?;
-        return Ok(Value::object(cx.new_object_with_proto(Value::object(proto))));
+        return Ok(Value::object(
+            cx.new_object_with_proto(Value::object(proto)),
+        ));
     }
     let value = args.get(cx, 0);
     if value.is_nullish() {
@@ -447,7 +447,7 @@ fn prevent_extensions(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Val
 }
 
 /// 7.3.15 SetIntegrityLevel.
-fn set_integrity(cx: &mut Cx<'_>, object: ObjRef, frozen: bool) -> JsResult<bool> {
+pub(super) fn set_integrity(cx: &mut Cx<'_>, object: ObjRef, frozen: bool) -> JsResult<bool> {
     if !cx.prevent_extensions(object)? {
         return Ok(false);
     }
@@ -563,9 +563,3 @@ fn assign(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
 }
 
 // Attribute sets used by other built-ins.
-#[allow(dead_code)]
-pub(crate) const READ_ONLY: u8 = 0;
-#[allow(dead_code)]
-pub(crate) const ENUMERABLE_ONLY: u8 = ATTR_ENUMERABLE;
-#[allow(dead_code)]
-pub(crate) const CONFIGURABLE_ONLY: u8 = ATTR_CONFIGURABLE;

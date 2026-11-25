@@ -9,10 +9,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use feather_dom::{Document, Namespace, NodeId, NodeKind, QuirksMode, atom};
+use feather_dom::{Document, Namespace, NodeId, NodeKind, atom};
 use feather_style::{
-    BackgroundImage, ComputedStyle, Content, ContentItem, Display, Float, ListStyleImage, ListStylePosition,
-    ListStyleType, Overflow, Position, Styles, TextTransform, WhiteSpace,
+    BackgroundImage, ComputedStyle, Content, ContentItem, Display, Float, ListStyleImage,
+    ListStylePosition, ListStyleType, Overflow, Position, Styles, TextTransform, WhiteSpace,
 };
 
 use crate::fonts::{NO_IMAGE, Resources};
@@ -170,10 +170,10 @@ impl<'a, 'r> Builder<'a, 'r> {
             items: Vec::new(),
             advances: Vec::new(),
             viewport: (clean(viewport.0), clean(viewport.1)),
-            quirks: doc.quirks_mode() == QuirksMode::Quirks,
             max_depth: 0,
             names: vec![Box::from("")],
             box_name: Vec::new(),
+            in_inline: Vec::new(),
         };
         Builder {
             doc,
@@ -443,9 +443,9 @@ impl<'a, 'r> Builder<'a, 'r> {
             Position::Static => {}
         }
         if is_root {
-            // The root element is not floated or positioned out of flow
-            // in any way that matters: it fills the viewport's width.
-            flags &= !(flag::OUT_OF_FLOW);
+            // The root element is not floated; absolutely positioned it
+            // is placed against the initial containing block.
+            flags &= !(flag::FLOAT);
             flags |= flag::ROOT | flag::BFC;
         }
         let node_id = node.get();
@@ -761,12 +761,17 @@ impl<'a, 'r> Builder<'a, 'r> {
         };
         let (box_id, _) = self.make_element_box(0, style_id, style, display, flags, parent, depth);
         let text_style = self.anon_style(style_id, Display::Inline);
+        // Text from several items is one run of text (it is shaped and
+        // measured as one).
+        let mut run = String::new();
         for item in items.iter() {
             match item {
-                ContentItem::Text(text) => self.add_generated_text(box_id, text_style, text, 0),
+                ContentItem::Text(text) => run.push_str(text),
                 ContentItem::Image(address) => {
                     let image = self.res.image(address);
                     if image != NO_IMAGE {
+                        self.add_generated_text(box_id, text_style, &run, 0);
+                        run.clear();
                         let replaced = self.new_box(
                             Kind::Replaced,
                             0,
@@ -779,15 +784,13 @@ impl<'a, 'r> Builder<'a, 'r> {
                 }
                 ContentItem::OpenQuote => {
                     let depth = self.quote_depth.max(0) as usize;
-                    let open = style.quotes().open(depth).to_string();
-                    self.add_generated_text(box_id, text_style, &open, 0);
+                    run.push_str(style.quotes().open(depth));
                     self.quote_depth = self.quote_depth.saturating_add(1);
                 }
                 ContentItem::CloseQuote => {
                     if self.quote_depth > 0 {
                         self.quote_depth -= 1;
-                        let close = style.quotes().close(self.quote_depth as usize).to_string();
-                        self.add_generated_text(box_id, text_style, &close, 0);
+                        run.push_str(style.quotes().close(self.quote_depth as usize));
                     }
                 }
                 ContentItem::NoOpenQuote => {
@@ -800,8 +803,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                 }
                 ContentItem::Counter { name, style: kind } => {
                     let value = self.counter_value(name);
-                    let text = lists::format_counter(value, *kind);
-                    self.add_generated_text(box_id, text_style, &text, 0);
+                    run.push_str(&lists::format_counter(value, *kind));
                 }
                 ContentItem::Counters {
                     name,
@@ -816,10 +818,11 @@ impl<'a, 'r> Builder<'a, 'r> {
                         }
                         text.push_str(&lists::format_counter(*value, *kind));
                     }
-                    self.add_generated_text(box_id, text_style, &text, 0);
+                    run.push_str(&text);
                 }
             }
         }
+        self.add_generated_text(box_id, text_style, &run, 0);
         if self.t.boxes[box_id as usize].has(flag::LIST_ITEM) {
             self.t.boxes[box_id as usize].flags &= !flag::LIST_ITEM;
         }
@@ -920,7 +923,8 @@ impl<'a, 'r> Builder<'a, 'r> {
             chars.next();
             // Marks that combine with the letter stay with it.
             while let Some(&(index, ch)) = chars.peek() {
-                let combining = matches!(ch as u32, 0x300..=0x36F | 0x1AB0..=0x1AFF | 0x20D0..=0x20FF);
+                let combining =
+                    matches!(ch as u32, 0x300..=0x36F | 0x1AB0..=0x1AFF | 0x20D0..=0x20FF);
                 if !combining && !crate::punct::is_punctuation(ch) {
                     break;
                 }
@@ -1636,6 +1640,9 @@ impl<'a, 'r> Builder<'a, 'r> {
             if self.is_block_level(kid) {
                 self.t.unlink(kid);
                 self.t.insert_before(parent, kid, after);
+                if node != 0 {
+                    self.t.in_inline.push((kid, node));
+                }
                 self.t.boxes[current as usize].flags |= flag::NO_END;
                 let piece = self.new_box(Kind::Inline, node, style, keep | flag::NO_START);
                 self.t.box_name[piece as usize] = self.t.box_name[inline as usize];
@@ -1664,7 +1671,7 @@ impl<'a, 'r> Builder<'a, 'r> {
             let b = &self.t.boxes[at as usize];
             if self.is_block_level(at) {
                 has_block = true;
-            } else if !b.out_of_flow() && !(b.kind == Kind::Text && b.has(flag::WS_ONLY)) {
+            } else if !b.out_of_flow() && !self.is_ws_text(at) {
                 has_inline = true;
             }
             at = b.next;
@@ -1694,7 +1701,7 @@ impl<'a, 'r> Builder<'a, 'r> {
             let mut scan = at;
             while scan != NIL && !self.is_block_level(scan) {
                 let b = &self.t.boxes[scan as usize];
-                if !b.out_of_flow() && !(b.kind == Kind::Text && b.has(flag::WS_ONLY)) {
+                if !b.out_of_flow() && !self.is_ws_text(scan) {
                     real = true;
                 }
                 last = scan;
@@ -1904,8 +1911,9 @@ impl<'a, 'r> Builder<'a, 'r> {
     fn inline_edge_takes_space(&self, id: BoxId) -> bool {
         let style = self.t.style(id);
         let nonzero_lp = |value: &feather_style::LengthPercentage| !value.is_zero();
-        let nonzero_margin =
-            |value: &feather_style::LengthPercentageAuto| value.resolve(100.0).unwrap_or(0.0) != 0.0;
+        let nonzero_margin = |value: &feather_style::LengthPercentageAuto| {
+            value.resolve(100.0).unwrap_or(0.0) != 0.0
+        };
         style.border.left.width != 0.0
             || style.border.right.width != 0.0
             || nonzero_lp(&style.padding.left)
@@ -2018,8 +2026,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                     '\r' | '\x0c' => {}
                     _ => {
                         push_transformed(&mut self.t.text, ch, transform, state.after_letter);
-                        state.after_letter =
-                            ch.is_alphanumeric() || ch == '\'' || ch == '\u{2019}';
+                        state.after_letter = ch.is_alphanumeric() || ch == '\'' || ch == '\u{2019}';
                     }
                 }
                 state.after_space = false;

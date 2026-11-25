@@ -8,9 +8,7 @@
 //! ends before it. A line whose first run does not fit beside floats
 //! moves down; one that does not fit at all overflows.
 
-use feather_style::{
-    OverflowWrap, TextAlign, VerticalAlign, WordBreak,
-};
+use feather_style::{OverflowWrap, TextAlign, VerticalAlign, WordBreak};
 
 use crate::breaks;
 use crate::layout::{Bfc, Cb, Flow, Frag, FragKind, Layout, Line, Strut, fin, frag_flag};
@@ -28,7 +26,8 @@ pub(crate) struct Scratch {
     vstack: Vec<VCtx>,
     subs: Vec<Sub>,
     xstack: Vec<XCtx>,
-    deferred: Vec<BoxId>,
+    /// Floats (their items) waiting for the end of the line.
+    deferred: Vec<u32>,
     line_buf: Vec<Line>,
 }
 
@@ -237,6 +236,38 @@ impl Layout<'_> {
     }
 
     /// The size of a float met in inline content (its margin box).
+    /// The width of the text from item `from` up to the first place a
+    /// line could break (a space where lines wrap, a box, a forced
+    /// break). Looks no further than a few thousand characters.
+    fn unbreakable_ahead(&self, from: u32, end: u32) -> f32 {
+        let mut width = 0.0f32;
+        let mut budget = 4000u32;
+        for index in from..end {
+            let item = self.t.items[index as usize];
+            match item.kind {
+                ItemKind::Open | ItemKind::Close | ItemKind::Abs | ItemKind::Float => {}
+                ItemKind::Text => {
+                    let wraps = self.t.style(item.box_id).text.white_space.wraps();
+                    let text = &self.t.text[item.start as usize..(item.start + item.len) as usize];
+                    for (ch_index, ch) in text.chars().enumerate() {
+                        if (wraps && ch == ' ') || ch == '\u{200B}' || budget == 0 {
+                            return width;
+                        }
+                        budget -= 1;
+                        width += self
+                            .t
+                            .advances
+                            .get(item.adv as usize + ch_index)
+                            .copied()
+                            .unwrap_or(0.0);
+                    }
+                }
+                _ => return width,
+            }
+        }
+        width
+    }
+
     fn inline_float_size(&mut self, id: BoxId, cb: &Cb) -> (f32, f32) {
         if self.already_laid_out(id, cb) {
             let b = &self.t.boxes[id as usize];
@@ -250,6 +281,9 @@ impl Layout<'_> {
 
     /// Lays out the inline-level children of a block container as line
     /// boxes.
+    // The running totals of a line are reset together where a run is
+    // settled; not every place that settles one reads all of them after.
+    #[allow(unused_assignments)]
     pub(crate) fn inline_contents(&mut self, id: BoxId, cb: &Cb, bfc: &mut Bfc) -> Flow {
         let (item_start, item_count) = self.t.boxes[id as usize].items;
         let item_end = item_start + item_count;
@@ -320,9 +354,7 @@ impl Layout<'_> {
                 cursor = line_start;
                 pieces.clear();
                 let line_top = top_bfc + y;
-                let (mut left, mut right) =
-                    bfc.floats
-                        .band(line_top, probe, cb.bx, cb.bx + cb.w);
+                let (mut left, mut right) = bfc.floats.band(line_top, probe, cb.bx, cb.bx + cb.w);
                 let mut avail = right - left - line_indent;
                 let narrowed = |left: f32, right: f32| left > cb.bx || right < cb.bx + cb.w;
 
@@ -434,8 +466,12 @@ impl Layout<'_> {
                                 continue 'fill;
                             }
                             floats_seen = at + 1;
-                            // At a break opportunity what is pending can
-                            // be settled first.
+                            let (fw, fh) = self.inline_float_size(item.box_id, cb);
+                            // 9.5.1: on this line if it fits beside what
+                            // the line holds so far, else below it.
+                            let line_empty = !c_has && !p_has;
+                            // Text that cannot be broken off what is
+                            // before the float has to fit as well.
                             let at_opportunity = match last {
                                 Last::Nothing => true,
                                 Last::Char { ch, wraps, .. } => {
@@ -443,30 +479,20 @@ impl Layout<'_> {
                                 }
                                 Last::Object { .. } => false,
                             };
-                            if !at_opportunity {
-                                deferred.push(item.box_id);
-                                continue 'fill;
-                            }
-                            // Opens at the end of the pending run belong
-                            // to what follows.
-                            let mut upto = pieces.len();
-                            while upto > committed && pieces[upto - 1].kind == PieceKind::Open {
-                                upto -= 1;
-                            }
-                            commit!(upto);
-                            let (fw, fh) = self.inline_float_size(item.box_id, cb);
-                            let line_empty = !c_has;
-                            let used = cw + pw;
+                            let ahead = if at_opportunity {
+                                0.0
+                            } else {
+                                self.unbreakable_ahead(cursor.item, item_end)
+                            };
+                            let used = cw + pw + ahead;
                             if line_empty || fw <= avail - used + EPSILON {
                                 self.place_float(item.box_id, cb, bfc, line_top, fw, fh);
-                                let band =
-                                    bfc.floats
-                                        .band(line_top, probe, cb.bx, cb.bx + cb.w);
+                                let band = bfc.floats.band(line_top, probe, cb.bx, cb.bx + cb.w);
                                 left = band.0;
                                 right = band.1;
                                 avail = right - left - line_indent;
                             } else {
-                                deferred.push(item.box_id);
+                                deferred.push(at);
                             }
                         }
                         ItemKind::Break => {
@@ -493,16 +519,16 @@ impl Layout<'_> {
                             break 'fill;
                         }
                         ItemKind::Atomic | ItemKind::Marker | ItemKind::Tab => {
-                            let wraps = self
-                                .t
-                                .style(item.box_id)
-                                .text
-                                .white_space
-                                .wraps();
+                            let wraps = self.t.style(item.box_id).text.white_space.wraps();
                             // Is there a break opportunity before it?
                             let opportunity = match (item.kind, last) {
                                 (_, Last::Nothing) => false,
-                                (ItemKind::Atomic, Last::Char { ch, wraps: before, .. }) => {
+                                (
+                                    ItemKind::Atomic,
+                                    Last::Char {
+                                        ch, wraps: before, ..
+                                    },
+                                ) => {
                                     let class = breaks::class(ch);
                                     if class == breaks::Class::Sp {
                                         before
@@ -513,9 +539,12 @@ impl Layout<'_> {
                                 (ItemKind::Atomic, Last::Object { wraps: before }) => {
                                     before && wraps
                                 }
-                                (_, Last::Char { ch, wraps: before, .. }) => {
-                                    before && breaks::class(ch) == breaks::Class::Sp
-                                }
+                                (
+                                    _,
+                                    Last::Char {
+                                        ch, wraps: before, ..
+                                    },
+                                ) => before && breaks::class(ch) == breaks::Class::Sp,
                                 _ => false,
                             };
                             if opportunity {
@@ -618,11 +647,11 @@ impl Layout<'_> {
                             let item_text_len = text_end - text_start;
                             let mut stop = false;
                             while byte < item_text_len {
-                                let ch = match self.t.text[text_start + byte..text_end].chars().next()
-                                {
-                                    Some(ch) => ch,
-                                    None => break,
-                                };
+                                let ch =
+                                    match self.t.text[text_start + byte..text_end].chars().next() {
+                                        Some(ch) => ch,
+                                        None => break,
+                                    };
                                 let ch_len = ch.len_utf8();
                                 let advance = self
                                     .t
@@ -658,7 +687,9 @@ impl Layout<'_> {
                                             breaks::may_break(earlier, before, ch)
                                         }
                                     }
-                                    Last::Object { wraps: before_wraps } => {
+                                    Last::Object {
+                                        wraps: before_wraps,
+                                    } => {
                                         before_wraps
                                             && wraps
                                             && !is_space
@@ -859,8 +890,14 @@ impl Layout<'_> {
             // Floats that did not fit on the line go below it.
             if !deferred.is_empty() {
                 let below = top_bfc + y;
-                for index in 0..deferred.len() {
-                    let float = deferred[index];
+                for &item in &deferred {
+                    if item >= cursor.item {
+                        // What came before it went to the next line: the
+                        // float is met again there (9.5.1 rule 6).
+                        floats_seen = floats_seen.min(item);
+                        continue;
+                    }
+                    let float = self.t.items[item as usize].box_id;
                     let (fw, fh) = self.inline_float_size(float, cb);
                     self.place_float(float, cb, bfc, below, fw, fh);
                 }
@@ -956,7 +993,22 @@ impl Layout<'_> {
                 PieceKind::Atomic | PieceKind::Marker | PieceKind::Tab | PieceKind::Break => {
                     real = true
                 }
-                PieceKind::Open | PieceKind::Close => real |= piece.w != 0.0,
+                PieceKind::Open | PieceKind::Close => {
+                    // An edge with a margin, border or padding makes a
+                    // line box even when they add up to nothing.
+                    let b = &self.t.boxes[piece.box_id as usize];
+                    let (side, missing) = if piece.kind == PieceKind::Open {
+                        (LEFT, b.has(flag::NO_START))
+                    } else {
+                        (RIGHT, b.has(flag::NO_END))
+                    };
+                    if !missing {
+                        let edges = self.edges(piece.box_id, g.cb.w);
+                        real |= edges.m(side) != 0.0
+                            || edges.bor[side] != 0.0
+                            || edges.pad[side] != 0.0;
+                    }
+                }
                 PieceKind::Abs => {}
             }
         }
@@ -988,8 +1040,8 @@ impl Layout<'_> {
         });
         // Inline boxes that began on an earlier line.
         let continued = open.len();
-        for index in 0..continued {
-            let ctx = self.enter_inline(open[index], &vstack, &mut subs);
+        for &box_id in open {
+            let ctx = self.enter_inline(box_id, &vstack, &mut subs);
             vinfo.push(VInfo {
                 shift: ctx.shift,
                 sub: ctx.sub,
@@ -1035,10 +1087,7 @@ impl Layout<'_> {
                         let sub = &mut subs[0];
                         sub.top = sub.top.min(-metrics.rise);
                     }
-                    vinfo.push(VInfo {
-                        shift: 0.0,
-                        sub: 0,
-                    });
+                    vinfo.push(VInfo { shift: 0.0, sub: 0 });
                 }
                 _ => vinfo.push(VInfo {
                     shift: top.shift,
@@ -1135,8 +1184,7 @@ impl Layout<'_> {
             let (rx, ry) = self.relative_delta(box_id, g.cb.w, g.cb.h, g.cb.rtl);
             dx += rx;
             dy += ry;
-            let frag =
-                self.open_box_frag(box_id, x, line_top, info, &subs, false, dx, dy, g.cb.w);
+            let frag = self.open_box_frag(box_id, x, line_top, info, &subs, false, dx, dy, g.cb.w);
             xstack.push(XCtx {
                 frag,
                 box_id,
@@ -1313,7 +1361,30 @@ impl Layout<'_> {
                     // The static position: here on the line.
                     self.note_abs(piece.box_id, g.block, x + dx, line_top + dy);
                 }
-                PieceKind::Tab | PieceKind::Break => {
+                PieceKind::Tab => {
+                    x += piece.w;
+                }
+                PieceKind::Break => {
+                    // A `br` element has a box: no width, as tall as its
+                    // font, where the line ends.
+                    if self.t.boxes[piece.box_id as usize].node != 0 {
+                        let font = self.t.font(piece.box_id);
+                        let y_base = line_top + sub_baseline + info.shift;
+                        self.frags.push(Frag {
+                            kind: FragKind::Text,
+                            flags: 0,
+                            box_id: piece.box_id,
+                            x: x + dx,
+                            y: y_base - font.ascent + dy,
+                            w: 0.0,
+                            h: font.ascent + font.descent,
+                            baseline: y_base + dy,
+                            start: 0,
+                            len: 0,
+                            adv: 0,
+                            justify: 0.0,
+                        });
+                    }
                     x += piece.w;
                 }
             }
@@ -1327,14 +1398,21 @@ impl Layout<'_> {
         }
         let _ = dy;
         let count = self.frags.len() as u32 - first_frag;
+        if !real {
+            // No line box (9.4.2): the empty inline boxes here are points
+            // at its place.
+            for frag in &mut self.frags[first_frag as usize..] {
+                if frag.kind == FragKind::Box {
+                    frag.y = line_top;
+                    frag.h = 0.0;
+                }
+            }
+        }
         let line = Line {
-            block: g.block,
             first: first_frag,
             count,
             x: line_x,
             y: line_top,
-            w: (x - line_x).max(0.0),
-            h: if real { height } else { 0.0 },
             baseline: line_top + baseline,
             real,
         };

@@ -18,13 +18,27 @@ use crate::bytecode::{self, op};
 /// A reference (6.2.5) whose sub-expressions have been evaluated.
 #[derive(Clone, Copy)]
 pub(super) enum Ref {
-    Var { id: u32, check: bool },
+    Var {
+        id: u32,
+        check: bool,
+    },
     /// A global or unresolvable name, resolved when used.
-    Global { name: u32 },
+    Global {
+        name: u32,
+    },
     /// A name whose environment was looked up into `base`.
-    Named { name: u32, base: u8 },
-    Field { object: u8, name: u32 },
-    Index { object: u8, key: u8 },
+    Named {
+        name: u32,
+        base: u8,
+    },
+    Field {
+        object: u8,
+        name: u32,
+    },
+    Index {
+        object: u8,
+        key: u8,
+    },
     /// Not a reference: a ReferenceError when assigned to.
     Invalid,
 }
@@ -298,10 +312,7 @@ impl Compiler<'_> {
                 }
             }
             NodeKind::Paren { expr } => self.expr(expr, dst),
-            NodeKind::TaggedTemplate { .. } => {
-                self.unsupported("tagged templates");
-                self.emit_abc(op::LoadUndef, dst, 0, 0);
-            }
+            NodeKind::TaggedTemplate { .. } => self.chain(node, dst, false),
             NodeKind::RegExp { .. } => {
                 self.unsupported("regular expressions");
                 self.emit_abc(op::LoadUndef, dst, 0, 0);
@@ -685,10 +696,7 @@ impl Compiler<'_> {
                     self.emit_abc(op::CopyDataProps, dst, r, 0);
                 }
                 NodeKind::Property { key, value, flags } => {
-                    let is_function = matches!(
-                        self.p.kind(value),
-                        NodeKind::Function(_)
-                    );
+                    let is_function = matches!(self.p.kind(value), NodeKind::Function(_));
                     if is_function && (flags.method || flags.kind != PropKind::Init) {
                         // The source text of a method is the whole member.
                         if let NodeKind::Function(id) = self.p.kind(value) {
@@ -866,6 +874,11 @@ impl Compiler<'_> {
                     spine.push(current);
                     current = callee;
                 }
+                // A tagged template calls its tag like a call does.
+                NodeKind::TaggedTemplate { tag, .. } => {
+                    spine.push(current);
+                    current = tag;
+                }
                 _ => break,
             }
         }
@@ -876,7 +889,10 @@ impl Compiler<'_> {
             if remaining == 0 {
                 want_this
             } else {
-                matches!(p.kind(spine[remaining - 1]), NodeKind::Call { .. })
+                matches!(
+                    p.kind(spine[remaining - 1]),
+                    NodeKind::Call { .. } | NodeKind::TaggedTemplate { .. }
+                )
             }
         };
 
@@ -913,7 +929,9 @@ impl Compiler<'_> {
                 let inner = self.strip_parens(base);
                 if matches!(
                     self.p.kind(inner),
-                    NodeKind::Member { .. } | NodeKind::Index { .. } | NodeKind::OptionalChain { .. }
+                    NodeKind::Member { .. }
+                        | NodeKind::Index { .. }
+                        | NodeKind::OptionalChain { .. }
                 ) {
                     self.chain_inner(inner, r);
                     has_this = true;
@@ -976,6 +994,14 @@ impl Compiler<'_> {
                     self.call_arguments(r, arguments, eval);
                     has_this = false;
                 }
+                NodeKind::TaggedTemplate { quasi, .. } => {
+                    if !has_this {
+                        self.emit_abc(op::LoadUndef, this_reg, 0, 0);
+                    }
+                    self.position(step);
+                    self.tagged_arguments(r, quasi);
+                    has_this = false;
+                }
                 _ => {}
             }
             first = false;
@@ -1004,6 +1030,44 @@ impl Compiler<'_> {
             self.chain_steps(node, r, true);
         }
         self.release(mark);
+    }
+
+    /// The call of the tag `R[r]` of a tagged template: the template
+    /// object, then the values of the substitutions.
+    fn tagged_arguments(&mut self, r: u8, quasi: NodeId) {
+        let NodeKind::Template { parts } = self.p.kind(quasi) else {
+            self.unsupported("this template");
+            return;
+        };
+        let parts = self.p.list(parts).to_vec();
+        let mut site = bytecode::TemplateSite::default();
+        let mut substitutions = Vec::new();
+        for part in parts {
+            match self.p.kind(part) {
+                NodeKind::TemplateElement { cooked, raw } => {
+                    let cooked = match cooked {
+                        Some(atom) => self.name(atom),
+                        None => u32::MAX,
+                    };
+                    site.cooked.push(cooked);
+                    let raw = self.name(raw);
+                    site.raw.push(raw);
+                }
+                _ => substitutions.push(part),
+            }
+        }
+        let index = self.s.templates.len();
+        if index > usize::from(u16::MAX) || substitutions.len() > 100 {
+            self.unsupported("this many tagged templates or substitutions in one function");
+            return;
+        }
+        self.s.templates.push(site);
+        let first = self.tmps(1 + substitutions.len() as u32);
+        self.emit(bytecode::abx(op::GetTemplate, first, index as u16));
+        for (i, &substitution) in substitutions.iter().enumerate() {
+            self.expr(substitution, first + 1 + i as u8);
+        }
+        self.emit_abc(op::Call, r, 1 + substitutions.len() as u8, 0);
     }
 
     /// Evaluates the arguments above `r + 1` and emits the call of `R[r]`.
@@ -1480,37 +1544,93 @@ impl Compiler<'_> {
             NodeKind::ObjectPattern { properties } => {
                 self.emit_abc(op::RequireCoercible, src, 0, 0);
                 let properties = self.p.list(properties).to_vec();
+                // With a rest element the keys taken so far are collected:
+                // the rest object gets the others.
+                let has_rest = properties
+                    .iter()
+                    .any(|&p| matches!(self.p.kind(p), NodeKind::Rest { .. }));
+                let taken = if has_rest {
+                    let taken = self.tmp();
+                    self.emit(bytecode::abx(op::NewArray, taken, 0));
+                    Some(taken)
+                } else {
+                    None
+                };
                 for property in properties {
                     let mark = self.mark();
                     match self.p.kind(property) {
                         NodeKind::Property { key, value, flags } => {
                             let t = self.tmp();
+                            if let Some(taken) = taken
+                                && !flags.computed
+                                && let Some(name) = self.key_name(key)
+                            {
+                                let k = self.tmp();
+                                self.load_name(k, name);
+                                self.emit_abc(op::ArrayPush, taken, k, 0);
+                                self.release(u32::from(k));
+                            }
                             if flags.computed {
                                 let k = self.tmp();
                                 self.expr(key, k);
                                 self.emit_abc(op::ToPropertyKey, k, k, 0);
+                                if let Some(taken) = taken {
+                                    self.emit_abc(op::ArrayPush, taken, k, 0);
+                                }
                                 // The target's reference is evaluated before
                                 // the value is fetched.
-                                self.bind_from(value, mode, |c, into| {
-                                    c.emit_abc(op::GetIndex, into, src, k);
-                                }, t);
+                                self.bind_from(
+                                    value,
+                                    mode,
+                                    |c, into| {
+                                        c.emit_abc(op::GetIndex, into, src, k);
+                                    },
+                                    t,
+                                );
                             } else if let Some(name) = self.key_name(key) {
                                 if self.name_is_index(name) {
                                     let k = self.tmp();
                                     self.load_name(k, name);
-                                    self.bind_from(value, mode, |c, into| {
-                                        c.emit_abc(op::GetIndex, into, src, k);
-                                    }, t);
+                                    self.bind_from(
+                                        value,
+                                        mode,
+                                        |c, into| {
+                                            c.emit_abc(op::GetIndex, into, src, k);
+                                        },
+                                        t,
+                                    );
                                 } else {
-                                    self.bind_from(value, mode, |c, into| {
-                                        c.emit_site(op::GetField, into, src, name);
-                                    }, t);
+                                    self.bind_from(
+                                        value,
+                                        mode,
+                                        |c, into| {
+                                            c.emit_site(op::GetField, into, src, name);
+                                        },
+                                        t,
+                                    );
                                 }
                             } else {
                                 self.unsupported("this property key");
                             }
                         }
-                        NodeKind::Rest { .. } => self.unsupported("object rest properties"),
+                        NodeKind::Rest { argument } => match taken {
+                            // (Register 255 cannot be named in the operand.)
+                            Some(taken) if taken < 255 => {
+                                let t = self.tmp();
+                                self.bind_from(
+                                    argument,
+                                    mode,
+                                    |c, into| {
+                                        c.emit_abc(op::NewObject, into, 0, 0);
+                                        c.emit_abc(op::CopyDataProps, into, src, taken + 1);
+                                    },
+                                    t,
+                                );
+                            }
+                            _ => {
+                                self.unsupported("object rest properties in a very large function")
+                            }
+                        },
                         _ => self.unsupported("this pattern"),
                     }
                     self.release(mark);
@@ -1547,7 +1667,9 @@ impl Compiler<'_> {
         };
         let is_pattern = matches!(
             self.p.kind(target),
-            NodeKind::ObjectPattern { .. } | NodeKind::ArrayPattern { .. } | NodeKind::BindingIdent(_)
+            NodeKind::ObjectPattern { .. }
+                | NodeKind::ArrayPattern { .. }
+                | NodeKind::BindingIdent(_)
         );
         // In an assignment pattern the reference of a property or element
         // target is evaluated before the value is read.
@@ -1643,7 +1765,9 @@ impl Compiler<'_> {
     fn early_reference(&mut self, target: NodeId, mode: BindMode) -> Option<Ref> {
         let is_pattern = matches!(
             self.p.kind(target),
-            NodeKind::ObjectPattern { .. } | NodeKind::ArrayPattern { .. } | NodeKind::BindingIdent(_)
+            NodeKind::ObjectPattern { .. }
+                | NodeKind::ArrayPattern { .. }
+                | NodeKind::BindingIdent(_)
         );
         if mode == BindMode::Assign && !is_pattern {
             Some(self.reference(target, true))

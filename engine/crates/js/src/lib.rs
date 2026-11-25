@@ -1,13 +1,24 @@
-//! Feather engine: JavaScript lexer and parser.
+//! Feather engine: JavaScript. A lexer and parser that give a compact
+//! syntax tree, and an interpreter (register bytecode, a garbage-collected
+//! heap, the start of the library) that runs it.
 //!
 //! ```
 //! let program = feather_js::parse_script("let answer = 6 * 7;").unwrap();
 //! assert_eq!(program.body().len(), 1);
 //! assert!(feather_js::parse_script("let let = 1;").is_err());
+//!
+//! use feather_js::{Agent, Limits, NoHost};
+//! let mut agent = Agent::new(Limits::default());
+//! let mut host = NoHost;
+//! let mut cx = agent.cx(&mut host);
+//! let realm = cx.create_realm();
+//! let value = cx.eval_script("var answer = 6 * 7; answer + '!'", realm).ok().unwrap();
+//! assert_eq!(cx.to_rust_string(value).ok().unwrap(), "42!");
 //! ```
 //!
-//! See the crate README for the design, the conformance scores and notes for
-//! consumers of the syntax tree.
+//! See the crate README for what runs, the conformance scores, the
+//! interface built-in functions are written against (also `vm::native`)
+//! and notes for consumers of the syntax tree; `DESIGN.md` for the design.
 
 #![forbid(unsafe_code)]
 

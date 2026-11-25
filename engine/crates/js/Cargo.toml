@@ -1,6 +1,6 @@
 [package]
 name = "feather-js"
-description = "Feather engine: JavaScript lexer and parser (ECMA-262) producing a compact arena syntax tree"
+description = "Feather engine: JavaScript (ECMA-262): lexer, parser, bytecode compiler, interpreter and garbage-collected heap"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true

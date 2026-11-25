@@ -7,9 +7,7 @@ use crate::heap::shape::{ATTR_CONFIGURABLE, ATTR_DEFAULT, ATTR_HIDDEN};
 use crate::heap::{Kind, PropKey, WELL_KNOWN_SYMBOLS, WellKnown};
 use crate::numconv;
 use crate::value::{ObjRef, StrRef, Value};
-use crate::vm::convert::Hint;
 use crate::vm::native::{Args, NativeSpec};
-use crate::vm::object::Descriptor;
 use crate::vm::{Cx, Intrinsic, JsResult};
 
 // ===== String =====
@@ -279,8 +277,20 @@ fn is_cased(c: char) -> bool {
 }
 
 fn is_case_ignorable(c: char) -> bool {
-    matches!(c, '\'' | '.' | ':' | '^' | '`' | '\u{A8}' | '\u{AD}' | '\u{AF}' | '\u{B4}' | '\u{B7}' | '\u{B8}' | '\u{2019}')
-        || ('\u{300}'..='\u{36F}').contains(&c)
+    matches!(
+        c,
+        '\'' | '.'
+            | ':'
+            | '^'
+            | '`'
+            | '\u{A8}'
+            | '\u{AD}'
+            | '\u{AF}'
+            | '\u{B4}'
+            | '\u{B7}'
+            | '\u{B8}'
+            | '\u{2019}'
+    ) || ('\u{300}'..='\u{36F}').contains(&c)
         || ('\u{2B0}'..='\u{2FF}').contains(&c)
 }
 
@@ -353,9 +363,7 @@ fn string_iterator_next(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<V
     {
         end += 1;
     }
-    cx.agent
-        .heap
-        .set_slot(iterator, 1, Value::int(end as i32));
+    cx.agent.heap.set_slot(iterator, 1, Value::int(end as i32));
     let value = cx.string_from_units(&units[position..end]);
     Ok(iter_result(cx, value, false))
 }
@@ -401,9 +409,19 @@ pub(super) fn create_number(cx: &mut Cx<'_>) {
     }
     // The same function objects as the globals.
     let parse_float = cx.intrinsic(Intrinsic::ParseFloat);
-    cx.define_value(constructor, "parseFloat", Value::object(parse_float), ATTR_HIDDEN);
+    cx.define_value(
+        constructor,
+        "parseFloat",
+        Value::object(parse_float),
+        ATTR_HIDDEN,
+    );
     let parse_int = cx.intrinsic(Intrinsic::ParseInt);
-    cx.define_value(constructor, "parseInt", Value::object(parse_int), ATTR_HIDDEN);
+    cx.define_value(
+        constructor,
+        "parseInt",
+        Value::object(parse_int),
+        ATTR_HIDDEN,
+    );
 }
 
 fn number_construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
@@ -726,7 +744,7 @@ math_unary! {
         // Halfway cases go towards positive infinity; -0 for (-0.5, -0].
         if !x.is_finite() || x.trunc() == x {
             x
-        } else if x < 0.0 && x >= -0.5 {
+        } else if (-0.5..0.0).contains(&x) {
             -0.0
         } else {
             (x + 0.5).floor()
@@ -757,7 +775,11 @@ fn math_min_max(cx: &mut Cx<'_>, args: Args, max: bool) -> JsResult<Value> {
     for index in 0..args.len() {
         numbers.push(cx.to_number(args.get(cx, index))?);
     }
-    let mut result = if max { f64::NEG_INFINITY } else { f64::INFINITY };
+    let mut result = if max {
+        f64::NEG_INFINITY
+    } else {
+        f64::INFINITY
+    };
     for n in numbers {
         if n.is_nan() {
             return Ok(Value::NAN);
@@ -1158,7 +1180,11 @@ static REFLECT: &[NativeSpec] = &[
     NativeSpec::function("defineProperty", 3, reflect_define_property),
     NativeSpec::function("deleteProperty", 2, reflect_delete_property),
     NativeSpec::function("get", 2, reflect_get),
-    NativeSpec::function("getOwnPropertyDescriptor", 2, reflect_get_own_property_descriptor),
+    NativeSpec::function(
+        "getOwnPropertyDescriptor",
+        2,
+        reflect_get_own_property_descriptor,
+    ),
     NativeSpec::function("getPrototypeOf", 1, reflect_get_prototype_of),
     NativeSpec::function("has", 2, reflect_has),
     NativeSpec::function("isExtensible", 1, reflect_is_extensible),
@@ -1306,12 +1332,3 @@ fn reflect_set_prototype_of(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResu
 }
 
 // Kept so that the conversions used above stay exercised from here.
-#[allow(dead_code)]
-fn to_primitive_default(cx: &mut Cx<'_>, value: Value) -> JsResult<Value> {
-    cx.to_primitive(value, Hint::Default)
-}
-
-#[allow(dead_code)]
-fn descriptor_of(value: Value) -> Descriptor {
-    Descriptor::data(value, ATTR_DEFAULT)
-}

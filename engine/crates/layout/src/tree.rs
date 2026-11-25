@@ -129,9 +129,6 @@ pub(crate) mod flag {
     pub const ROOT: u32 = 1 << 20;
     /// The `body` element's box of an HTML document.
     pub const BODY: u32 = 1 << 21;
-    /// An inline box that had to be broken around a block (transient,
-    /// while the tree is built).
-    pub const HAS_BLOCK_KID: u32 = 1 << 22;
     /// A table header group / footer group.
     pub const HEADER: u32 = 1 << 23;
     pub const FOOTER: u32 = 1 << 24;
@@ -356,13 +353,16 @@ pub(crate) struct Tree {
     pub items: Vec<Item>,
     pub advances: Vec<f32>,
     pub viewport: (f32, f32),
-    pub quirks: bool,
     /// The deepest nesting of boxes.
     pub max_depth: u32,
     /// Element names, for the dump; entry 0 is empty.
     pub names: Vec<Box<str>>,
     /// For each box, the name of its element (index into `names`).
     pub box_name: Vec<u16>,
+    /// Block-level boxes that were inside an inline box, which was broken
+    /// around them (9.2.1.1), with the node of that inline box: they
+    /// count among the boxes of its element.
+    pub in_inline: Vec<(BoxId, u32)>,
 }
 
 impl Tree {

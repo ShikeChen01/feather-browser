@@ -91,7 +91,8 @@ impl FloatCtx {
         }
         let bottom = top + height.max(0.0);
         let (mut l, mut r) = (left, right);
-        self.left.each_in_band(top, bottom, |float| l = l.max(float.right));
+        self.left
+            .each_in_band(top, bottom, |float| l = l.max(float.right));
         self.right
             .each_in_band(top, bottom, |float| r = r.min(float.left));
         (l, r)
@@ -212,27 +213,39 @@ mod tests {
     fn floats_stack_and_wrap() {
         let mut ctx = FloatCtx::new();
         // Three left floats of 40 in a block 100 wide: two side by side,
-        // the third below the first row.
-        assert_eq!(ctx.place(FloatSide::Left, 40.0, 10.0, 0.0, 0.0, 100.0), (0.0, 0.0));
-        assert_eq!(ctx.place(FloatSide::Left, 40.0, 20.0, 0.0, 0.0, 100.0), (40.0, 0.0));
-        assert_eq!(ctx.place(FloatSide::Left, 40.0, 10.0, 0.0, 0.0, 100.0), (0.0, 10.0));
-        // A right float fits beside the third one, not above it.
+        // the third below both (beside the second there are only 20).
+        assert_eq!(
+            ctx.place(FloatSide::Left, 40.0, 10.0, 0.0, 0.0, 100.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            ctx.place(FloatSide::Left, 40.0, 20.0, 0.0, 0.0, 100.0),
+            (40.0, 0.0)
+        );
+        assert_eq!(
+            ctx.place(FloatSide::Left, 40.0, 10.0, 0.0, 0.0, 100.0),
+            (0.0, 20.0)
+        );
+        // A right float goes beside the third one, not above it.
         assert_eq!(
             ctx.place(FloatSide::Right, 20.0, 10.0, 0.0, 0.0, 100.0),
-            (80.0, 10.0)
+            (80.0, 20.0)
         );
         assert_eq!(ctx.band(0.0, 5.0, 0.0, 100.0), (80.0, 100.0));
-        assert_eq!(ctx.band(12.0, 1.0, 0.0, 100.0), (80.0, 80.0));
-        assert_eq!(ctx.band(25.0, 1.0, 0.0, 100.0), (0.0, 100.0));
-        assert_eq!(ctx.clear_position(true, false), Some(20.0));
-        assert_eq!(ctx.clear_position(false, true), Some(20.0));
+        assert_eq!(ctx.band(12.0, 1.0, 0.0, 100.0), (80.0, 100.0));
+        assert_eq!(ctx.band(25.0, 1.0, 0.0, 100.0), (40.0, 80.0));
+        assert_eq!(ctx.clear_position(true, false), Some(30.0));
+        assert_eq!(ctx.clear_position(false, true), Some(30.0));
         assert_eq!(ctx.next_bottom(0.0, 1.0), Some(10.0));
     }
 
     #[test]
     fn a_float_wider_than_its_block_overflows() {
         let mut ctx = FloatCtx::new();
-        assert_eq!(ctx.place(FloatSide::Left, 150.0, 10.0, 5.0, 0.0, 100.0), (0.0, 5.0));
+        assert_eq!(
+            ctx.place(FloatSide::Left, 150.0, 10.0, 5.0, 0.0, 100.0),
+            (0.0, 5.0)
+        );
         assert_eq!(
             ctx.place(FloatSide::Right, 150.0, 10.0, 0.0, 0.0, 100.0),
             (-50.0, 15.0)

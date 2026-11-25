@@ -178,10 +178,6 @@ impl StringTable {
         self.data_bytes
     }
 
-    pub(crate) fn rec(&self, index: u32) -> &StrRec {
-        &self.recs[index as usize]
-    }
-
     /// Index of the record `s` names; 0 leads to the empty string. A stale
     /// reference poisons the heap.
     #[inline]
@@ -392,33 +388,11 @@ impl StringTable {
         self.flat(index).to_vec()
     }
 
-    pub(crate) fn to_string_lossy(&mut self, index: u32) -> String {
+    pub(crate) fn lossy(&mut self, index: u32) -> String {
         match self.flat(index) {
             StrView::Latin1(b) => b.iter().map(|&u| u as char).collect(),
             StrView::Wide(w) => String::from_utf16_lossy(w),
         }
-    }
-
-    /// The substring `start..end` (in code units) and the bytes to charge.
-    pub(crate) fn substring(&mut self, index: u32, start: usize, end: usize) -> (StrRef, usize) {
-        let len = self.length(index) as usize;
-        let end = end.min(len);
-        let start = start.min(end);
-        if start == 0 && end == len {
-            return (self.atom_ref(index), 0);
-        }
-        if end - start == 1
-            && let Some(unit) = self.flat(index).at(start)
-            && unit < 256
-        {
-            let single = self.single(unit as u8);
-            return (self.atom_ref(single), 0);
-        }
-        let data = match self.flat(index) {
-            StrView::Latin1(b) => StrData::Latin1(b[start..end].into()),
-            StrView::Wide(w) => storage_of_units(&w[start..end]),
-        };
-        self.alloc(data)
     }
 
     pub(crate) fn hash(&mut self, index: u32) -> u32 {
@@ -476,7 +450,7 @@ impl StringTable {
     /// form of an integer from 0 to 2^32 - 2.
     pub(crate) fn array_index(&mut self, index: u32) -> Option<u32> {
         let rec = self.recs.get(index as usize)?;
-        if rec.len == 0 || rec.len > 10 || rec.interned && rec.atom != 0 && rec.len > 10 {
+        if rec.len == 0 || rec.len > 10 {
             return None;
         }
         // A short string is never a rope unless built from pieces below
@@ -601,22 +575,6 @@ impl StringTable {
         self.intern_data(storage_of_units(units))
     }
 
-    /// The interned record for `text` if there is one.
-    pub(crate) fn lookup_str(&self, text: &str) -> Option<u32> {
-        let data = storage_of_str(text);
-        let hash = match &data {
-            StrData::Latin1(b) => hash_latin1(b),
-            StrData::Wide(w) => hash_wide(w),
-            _ => 1,
-        };
-        let (_, found) = self.intern_slot(hash, |rec| match (&rec.data, &data) {
-            (StrData::Latin1(x), StrData::Latin1(y)) => x == y,
-            (StrData::Wide(x), StrData::Wide(y)) => x == y,
-            _ => false,
-        });
-        (found != 0).then_some(found)
-    }
-
     pub(crate) fn set_permanent(&mut self, index: u32) {
         if let Some(rec) = self.recs.get_mut(index as usize) {
             rec.permanent = true;
@@ -723,7 +681,7 @@ mod tests {
         assert!(!t.equals(a.index, c.index));
         let (lone, _) = t.alloc_utf16(&[0xD800, 0x61]);
         assert_eq!(t.units(lone.index), vec![0xD800, 0x61]);
-        assert_eq!(t.to_string_lossy(lone.index), "\u{FFFD}a");
+        assert_eq!(t.lossy(lone.index), "\u{FFFD}a");
         let (empty, _) = t.alloc_str("");
         assert_eq!(empty.index, t.empty);
     }
@@ -737,7 +695,7 @@ mod tests {
             s = t.concat(s, piece.index).0.index;
         }
         assert_eq!(t.length(s), 32 * 50_001);
-        assert!(matches!(t.rec(s).data, StrData::Rope(..)));
+        assert!(matches!(t.recs[s as usize].data, StrData::Rope(..)));
         let view = t.flat(s);
         assert_eq!(view.len(), 32 * 50_001);
         assert_eq!(view.at(32 * 50_000 + 10), Some(u16::from(b'a')));
@@ -754,8 +712,8 @@ mod tests {
         let (x, _) = t.alloc_str("ab");
         let (y, _) = t.alloc_str("cd");
         let xy = t.concat(x.index, y.index).0.index;
-        assert!(matches!(t.rec(xy).data, StrData::Latin1(_)));
-        assert_eq!(t.to_string_lossy(xy), "abcd");
+        assert!(matches!(t.recs[xy as usize].data, StrData::Latin1(_)));
+        assert_eq!(t.lossy(xy), "abcd");
     }
 
     #[test]
@@ -767,9 +725,8 @@ mod tests {
         assert_ne!(copy.index, a);
         assert_eq!(t.intern(copy.index), a);
         // Remembered on the copy.
-        assert_eq!(t.rec(copy.index).atom, a);
-        assert_eq!(t.lookup_str("length"), Some(a));
-        assert_eq!(t.lookup_str("width"), None);
+        assert_eq!(t.recs[copy.index as usize].atom, a);
+        assert_eq!(t.intern_str("length"), a);
         let (fresh, _) = t.alloc_str("brand new");
         assert_eq!(t.intern(fresh.index), fresh.index);
         assert_eq!(t.intern_str("brand new"), fresh.index);
@@ -819,7 +776,6 @@ mod tests {
         assert!(!t.is_live(plain.index as usize));
         assert!(t.is_live(single as usize));
         assert!(t.is_live(t.empty as usize));
-        assert_eq!(t.lookup_str("lose"), None);
         assert_eq!(t.intern_str("keep"), keep);
         // The slot is reused under a new generation.
         let again = t.intern_str("again");

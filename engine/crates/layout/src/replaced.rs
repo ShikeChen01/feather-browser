@@ -39,7 +39,9 @@ impl Layout<'_> {
                 ratio,
             };
         }
-        let ratio = style_ratio.ratio.filter(|ratio| ratio.is_finite() && *ratio > 0.0);
+        let ratio = style_ratio
+            .ratio
+            .filter(|ratio| ratio.is_finite() && *ratio > 0.0);
         if b.b == 1 {
             // An embedded document, video or canvas without a size of
             // its own: 300 by 150 unless the style gives a ratio.
@@ -87,7 +89,9 @@ impl Layout<'_> {
             .unwrap_or(f32::INFINITY)
             .max(min_h);
         let intrinsic = self.intrinsic_size(id);
-        let ratio = intrinsic.ratio.filter(|ratio| ratio.is_finite() && *ratio > 0.0);
+        let ratio = intrinsic
+            .ratio
+            .filter(|ratio| ratio.is_finite() && *ratio > 0.0);
 
         let (w, h) = match (width, height) {
             (Some(w), Some(h)) => (w.clamp(min_w, max_w), h.clamp(min_h, max_h)),

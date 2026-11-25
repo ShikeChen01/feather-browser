@@ -41,7 +41,11 @@ pub(crate) enum Class {
 
 pub(crate) fn class(ch: char) -> Class {
     match ch {
-        ' ' | '\u{1680}' | '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200A}' | '\u{205F}'
+        ' '
+        | '\u{1680}'
+        | '\u{2000}'..='\u{2006}'
+        | '\u{2008}'..='\u{200A}'
+        | '\u{205F}'
         | '\u{3000}' => Class::Sp,
         '\u{200B}' => Class::Zw,
         '\u{A0}' | '\u{202F}' | '\u{2007}' | '\u{2011}' | '\u{2060}' | '\u{FEFF}' | '\u{200D}' => {
@@ -126,7 +130,11 @@ mod tests {
         let chars: Vec<char> = text.chars().collect();
         (1..chars.len())
             .filter(|&index| {
-                let earlier = if index >= 2 { Some(chars[index - 2]) } else { None };
+                let earlier = if index >= 2 {
+                    Some(chars[index - 2])
+                } else {
+                    None
+                };
                 may_break(earlier, chars[index - 1], chars[index])
             })
             .collect()

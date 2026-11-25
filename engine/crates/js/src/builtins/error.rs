@@ -12,8 +12,16 @@ static TO_STRING: &[NativeSpec] = &[NativeSpec::function("toString", 0, to_strin
 /// Name, constructor and prototype of each error type, `Error` first.
 const KINDS: [(&str, Intrinsic, Intrinsic); 7] = [
     ("Error", Intrinsic::Error, Intrinsic::ErrorPrototype),
-    ("TypeError", Intrinsic::TypeError, Intrinsic::TypeErrorPrototype),
-    ("RangeError", Intrinsic::RangeError, Intrinsic::RangeErrorPrototype),
+    (
+        "TypeError",
+        Intrinsic::TypeError,
+        Intrinsic::TypeErrorPrototype,
+    ),
+    (
+        "RangeError",
+        Intrinsic::RangeError,
+        Intrinsic::RangeErrorPrototype,
+    ),
     (
         "ReferenceError",
         Intrinsic::ReferenceError,
@@ -24,8 +32,16 @@ const KINDS: [(&str, Intrinsic, Intrinsic); 7] = [
         Intrinsic::SyntaxError,
         Intrinsic::SyntaxErrorPrototype,
     ),
-    ("EvalError", Intrinsic::EvalError, Intrinsic::EvalErrorPrototype),
-    ("URIError", Intrinsic::UriError, Intrinsic::UriErrorPrototype),
+    (
+        "EvalError",
+        Intrinsic::EvalError,
+        Intrinsic::EvalErrorPrototype,
+    ),
+    (
+        "URIError",
+        Intrinsic::UriError,
+        Intrinsic::UriErrorPrototype,
+    ),
 ];
 
 pub(super) fn create(cx: &mut Cx<'_>) {
@@ -45,7 +61,12 @@ pub(super) fn create(cx: &mut Cx<'_>) {
             heap.set_prototype(i, Value::object(parent));
         }
         cx.define_value(constructor, "prototype", Value::object(proto), 0);
-        cx.define_value(proto, "constructor", Value::object(constructor), ATTR_HIDDEN);
+        cx.define_value(
+            proto,
+            "constructor",
+            Value::object(constructor),
+            ATTR_HIDDEN,
+        );
         let name_value = cx.string(name);
         cx.define_value(proto, "name", name_value, ATTR_HIDDEN);
         let empty = cx.string("");

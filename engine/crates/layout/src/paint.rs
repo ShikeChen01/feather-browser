@@ -8,8 +8,8 @@
 
 use feather_gfx::Color;
 use feather_style::{
-    BackgroundAttachment, BackgroundImage, BorderStyle, EmptyCells, ComputedStyle, ListStyleType, OutlineStyle, Overflow, Rgba,
-    TextDecorationLine, Visibility, ZIndex,
+    BackgroundAttachment, BackgroundImage, BorderStyle, ComputedStyle, EmptyCells, ListStyleType,
+    OutlineStyle, Overflow, Rgba, TextDecorationLine, Visibility, ZIndex,
 };
 
 use crate::fonts::NO_IMAGE;
@@ -114,6 +114,10 @@ pub(crate) fn absolutize(tree: &mut Tree, lines: &mut [Line], frags: &mut [Frag]
     if tree.boxes.is_empty() {
         return;
     }
+    // For each box, the nearest ancestor that is not an inline box (kept
+    // here so that deep nesting of inline boxes is not walked again and
+    // again).
+    let mut offset_parent: Vec<BoxId> = vec![NIL; tree.boxes.len()];
     let mut at: BoxId = 0;
     loop {
         // Visit `at`: its offset parent is already absolute.
@@ -121,8 +125,18 @@ pub(crate) fn absolutize(tree: &mut Tree, lines: &mut [Line], frags: &mut [Frag]
             let b = &tree.boxes[at as usize];
             (b.kind, b.has(flag::PLACED))
         };
+        {
+            let parent = tree.boxes[at as usize].parent;
+            if parent != NIL {
+                offset_parent[at as usize] = if tree.boxes[parent as usize].kind == Kind::Inline {
+                    offset_parent[parent as usize]
+                } else {
+                    parent
+                };
+            }
+        }
         if at != 0 && kind != Kind::Inline && kind != Kind::Text && placed {
-            let parent = tree.offset_parent(at);
+            let parent = offset_parent[at as usize];
             if parent != NIL {
                 let (px, py) = {
                     let p = &tree.boxes[parent as usize];
@@ -517,8 +531,10 @@ impl<'a> Painter<'a> {
     /// The padding box of a box that clips its contents (11.1.1).
     fn overflow_clip(&self, id: BoxId) -> Option<Edge4> {
         let b = &self.t.boxes[id as usize];
-        if !matches!(b.kind, Kind::Block | Kind::Cell | Kind::Caption | Kind::Replaced)
-            || id == self.viewport_overflow_box
+        if !matches!(
+            b.kind,
+            Kind::Block | Kind::Cell | Kind::Caption | Kind::Replaced
+        ) || id == self.viewport_overflow_box
         {
             return None;
         }
@@ -605,6 +621,13 @@ impl<'a> Painter<'a> {
         {
             return;
         }
+        if matches!(
+            b.kind,
+            Kind::Row | Kind::RowGroup | Kind::Col | Kind::ColGroup
+        ) {
+            self.table_part_background(id);
+            return;
+        }
         let mark = self.push_clip(self.css_clip(id));
         let rect = [b.x, b.y, b.w, b.h];
         if id != self.canvas_box {
@@ -615,6 +638,87 @@ impl<'a> Painter<'a> {
             self.box_border(id, rect, true, true);
         }
         self.pop_clip(mark);
+    }
+
+    /// 17.5.1: the background of a row, row group, column or column
+    /// group shows where its cells are, not between them.
+    fn table_part_background(&mut self, id: BoxId) {
+        let color = self.t.style(id).background_color();
+        let image = self.t.background(id).is_some();
+        if color.a == 0 && !image {
+            return;
+        }
+        let b = &self.t.boxes[id as usize];
+        let rect = [b.x, b.y, b.w, b.h];
+        let by_column = matches!(b.kind, Kind::Col | Kind::ColGroup);
+        // The rows whose cells count: the row itself, the rows of the
+        // group, or for a column every row of the table.
+        let mut top = id;
+        if by_column {
+            let mut guard = 3;
+            while top != NIL && self.t.boxes[top as usize].kind != Kind::Table && guard > 0 {
+                top = self.t.boxes[top as usize].parent;
+                guard -= 1;
+            }
+            if top == NIL || self.t.boxes[top as usize].kind != Kind::Table {
+                return;
+            }
+        }
+        let mut cells: Vec<BoxId> = Vec::new();
+        let mut stack = vec![top];
+        while let Some(at) = stack.pop() {
+            let a = &self.t.boxes[at as usize];
+            if a.kind == Kind::Row {
+                let mut cell = a.first_child;
+                while cell != NIL {
+                    let c = &self.t.boxes[cell as usize];
+                    if c.kind == Kind::Cell && c.has(flag::PLACED) {
+                        cells.push(cell);
+                    }
+                    cell = c.next;
+                }
+            } else {
+                let mut child = a.first_child;
+                while child != NIL {
+                    let c = &self.t.boxes[child as usize];
+                    if matches!(c.kind, Kind::Row | Kind::RowGroup) {
+                        stack.push(child);
+                    }
+                    child = c.next;
+                }
+            }
+        }
+        for cell in cells {
+            let c = &self.t.boxes[cell as usize];
+            if c.has(flag::EMPTY_CELL)
+                && !c.has(flag::COLLAPSED)
+                && self.t.style(cell).text.empty_cells == EmptyCells::Hide
+            {
+                continue;
+            }
+            let (mut x0, mut x1) = (c.x, c.x + c.w);
+            if by_column {
+                x0 = x0.max(rect[0]);
+                x1 = x1.min(rect[0] + rect[2]);
+            }
+            if x1 <= x0 || c.h <= 0.0 {
+                continue;
+            }
+            if color.a > 0 {
+                self.list.cmds.push(Cmd::Rect {
+                    x: x0,
+                    y: c.y,
+                    w: x1 - x0,
+                    h: c.h,
+                    color: to_color(color),
+                });
+            }
+            if image {
+                let mark = self.push_clip(Some([x0, c.y, x1, c.y + c.h]));
+                self.background_image(id, rect, [0.0; 4], false);
+                self.pop_clip(mark);
+            }
+        }
     }
 
     fn background(&mut self, id: BoxId, rect: [f32; 4]) {
@@ -887,9 +991,19 @@ impl<'a> Painter<'a> {
             let offset = (index as f32 * (mark + gap)).round();
             let (x, y, w, h) = match side {
                 TOP => (rect[0] + offset, rect[1], mark, thickness),
-                BOTTOM => (rect[0] + offset, rect[1] + rect[3] - thickness, mark, thickness),
+                BOTTOM => (
+                    rect[0] + offset,
+                    rect[1] + rect[3] - thickness,
+                    mark,
+                    thickness,
+                ),
                 LEFT => (rect[0], rect[1] + offset, thickness, mark),
-                _ => (rect[0] + rect[2] - thickness, rect[1] + offset, thickness, mark),
+                _ => (
+                    rect[0] + rect[2] - thickness,
+                    rect[1] + offset,
+                    thickness,
+                    mark,
+                ),
             };
             self.list.cmds.push(if round_dots {
                 Cmd::Ellipse { x, y, w, h, color }
@@ -1006,7 +1120,12 @@ impl<'a> Painter<'a> {
             return;
         };
         for edge in edges {
-            let rect = [b.x + edge.rect[0], b.y + edge.rect[1], edge.rect[2], edge.rect[3]];
+            let rect = [
+                b.x + edge.rect[0],
+                b.y + edge.rect[1],
+                edge.rect[2],
+                edge.rect[3],
+            ];
             let side = usize::from(edge.side);
             let mut widths = [0.0f32; 4];
             widths[side] = if side == TOP { rect[3] } else { rect[2] };

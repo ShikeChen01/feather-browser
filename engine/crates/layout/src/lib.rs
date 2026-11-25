@@ -90,6 +90,20 @@ pub struct Memory {
     pub fragments: usize,
 }
 
+/// How long the steps of [`layout`] took.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Timing {
+    /// Making the box tree, collapsing white space, measuring text.
+    pub build: std::time::Duration,
+    /// Placing the boxes and making the display list.
+    pub layout: std::time::Duration,
+    /// Making the page's own records.
+    pub finish: std::time::Duration,
+    /// Runs of text the drawing layer was asked to measure (words not
+    /// seen before, in each font).
+    pub measured: u32,
+}
+
 /// One box of the page, in document order.
 #[derive(Clone, Copy, Debug)]
 struct Entry {
@@ -129,13 +143,15 @@ mod entry_flag {
 
 /// A laid-out page, ready to be painted any number of times.
 pub struct Page {
-    viewport: (f32, f32),
     size: (f32, f32),
     canvas: Color,
     entries: Vec<Entry>,
     names: Vec<Box<str>>,
     /// The rectangles of inline boxes that are in several pieces.
     pieces: Vec<[f32; 4]>,
+    /// By node: the rectangles of the blocks an inline box of the node was
+    /// broken around.
+    in_inline: Vec<(u32, [f32; 4])>,
     list: DisplayList,
     text: String,
     fonts: Vec<Option<Font>>,
@@ -145,6 +161,7 @@ pub struct Page {
     /// Entries by node, made when first asked for.
     by_node: OnceCell<Vec<(u32, u32)>>,
     stats: Memory,
+    timing: Timing,
 }
 
 /// What the recursive part of layout hands back.
@@ -200,15 +217,17 @@ fn lay_out(tree: &mut Tree) -> Laid {
 /// Lays out the document for the given viewport. Never panics, whatever
 /// the document and styles contain.
 pub fn layout(input: &Input<'_>) -> Page {
+    let started = std::time::Instant::now();
     let mut resources = fonts::Resources::new(input.fonts, input.images);
-    let mut tree = build::Builder::new(
-        input.document,
-        input.styles,
-        &mut resources,
-        input.viewport,
-    )
-    .run();
+    let mut tree =
+        build::Builder::new(input.document, input.styles, &mut resources, input.viewport).run();
     let viewport = tree.viewport;
+    let mut timing = Timing {
+        build: started.elapsed(),
+        measured: resources.measure_calls,
+        ..Timing::default()
+    };
+    let started = std::time::Instant::now();
 
     let laid = if tree.max_depth <= INLINE_DEPTH {
         Some(lay_out(&mut tree))
@@ -227,12 +246,12 @@ pub fn layout(input: &Input<'_>) -> Page {
     let Some(laid) = laid else {
         // No thread to be had for a tree this deep: an empty page.
         return Page {
-            viewport,
             size: viewport,
             canvas: Color::TRANSPARENT,
             entries: Vec::new(),
             names: Vec::new(),
             pieces: Vec::new(),
+            in_inline: Vec::new(),
             list: DisplayList::default(),
             text: String::new(),
             fonts: Vec::new(),
@@ -240,8 +259,11 @@ pub fn layout(input: &Input<'_>) -> Page {
             images: Vec::new(),
             by_node: OnceCell::new(),
             stats: Memory::default(),
+            timing,
         };
     };
+    timing.layout = started.elapsed();
+    let started = std::time::Instant::now();
 
     let layout_bytes = tree.boxes.capacity() * std::mem::size_of::<tree::LBox>()
         + tree.box_name.capacity() * 2
@@ -252,14 +274,37 @@ pub fn layout(input: &Input<'_>) -> Page {
         + laid.frags.capacity() * std::mem::size_of::<Frag>();
     let layout_boxes = tree.boxes.len();
     let (entries, pieces, size) = entries(&tree, &laid);
+    // A block inside an inline box takes the whole width of the block
+    // the inline box is in, as a line of that inline box would.
+    let mut in_inline: Vec<(u32, [f32; 4])> = tree
+        .in_inline
+        .iter()
+        .filter_map(|&(id, node)| {
+            let b = tree.boxes.get(id as usize)?;
+            if !b.has(flag::PLACED) || b.has(flag::DEAD) {
+                return None;
+            }
+            let rect = match tree.boxes.get(b.parent as usize) {
+                Some(parent) if parent.kind != Kind::Inline => [
+                    parent.x + parent.inset(tree::LEFT),
+                    b.y,
+                    parent.content_w(),
+                    b.h,
+                ],
+                _ => [b.x, b.y, b.w, b.h],
+            };
+            Some((node, rect))
+        })
+        .collect();
+    in_inline.sort_by_key(|entry| entry.0);
     let font_sizes = tree.fonts.iter().map(|font| font.size).collect();
     let mut page = Page {
-        viewport,
         size,
         canvas: laid.canvas,
         entries,
         names: std::mem::take(&mut tree.names),
         pieces,
+        in_inline,
         list: laid.list,
         text: std::mem::take(&mut tree.text),
         fonts: std::mem::take(&mut resources.fonts),
@@ -267,8 +312,10 @@ pub fn layout(input: &Input<'_>) -> Page {
         images: std::mem::take(&mut resources.images),
         by_node: OnceCell::new(),
         stats: Memory::default(),
+        timing,
     };
     page.text.shrink_to_fit();
+    page.timing.finish = started.elapsed();
     page.stats = Memory {
         bytes: 0,
         boxes: page.entries.len(),
@@ -407,8 +454,16 @@ fn entries(tree: &Tree, laid: &Laid) -> (Vec<Entry>, Vec<[f32; 4]>, (f32, f32)) 
                 entries.shrink_to_fit();
                 pieces.shrink_to_fit();
                 let size = (
-                    if size.0.is_finite() { size.0 } else { tree.viewport.0 },
-                    if size.1.is_finite() { size.1 } else { tree.viewport.1 },
+                    if size.0.is_finite() {
+                        size.0
+                    } else {
+                        tree.viewport.0
+                    },
+                    if size.1.is_finite() {
+                        size.1
+                    } else {
+                        tree.viewport.1
+                    },
                 );
                 return (entries, pieces, size);
             }
@@ -520,7 +575,7 @@ impl Page {
                 .filter(|(_, entry)| {
                     entry.node != 0
                         && entry.flags & entry_flag::SECONDARY == 0
-                        && entry.kind != Kind::Text
+                        && (entry.kind != Kind::Text || entry.name != 0)
                 })
                 .map(|(index, entry)| (entry.node, index as u32))
                 .collect();
@@ -540,13 +595,27 @@ impl Page {
             .filter_map(|entry| self.entries.get(entry.1 as usize))
     }
 
+    fn in_inline_of(&self, node: NodeId) -> &[(u32, [f32; 4])] {
+        let id = node.get();
+        let first = self.in_inline.partition_point(|entry| entry.0 < id);
+        let count = self.in_inline[first..]
+            .iter()
+            .take_while(|entry| entry.0 == id)
+            .count();
+        &self.in_inline[first..first + count]
+    }
+
     /// The smallest rectangle around all the border boxes of an element,
     /// in page coordinates: what `getBoundingClientRect()` gives when the
     /// page is not scrolled. `None` when the element makes no box.
     pub fn border_box(&self, node: NodeId) -> Option<Rect> {
         let mut bounds: Option<[f32; 4]> = None;
-        for entry in self.entries_of(node) {
-            let (x0, y0, x1, y1) = (entry.x, entry.y, entry.x + entry.w, entry.y + entry.h);
+        let rects = self
+            .entries_of(node)
+            .map(|entry| [entry.x, entry.y, entry.w, entry.h])
+            .chain(self.in_inline_of(node).iter().map(|entry| entry.1));
+        for [x, y, w, h] in rects {
+            let (x0, y0, x1, y1) = (x, y, x + w, y + h);
             bounds = Some(match bounds {
                 None => [x0, y0, x1, y1],
                 Some([a, b, c, d]) => [a.min(x0), b.min(y0), c.max(x1), d.max(y1)],
@@ -571,7 +640,19 @@ impl Page {
             }
             rects.push(Rect::new(entry.x, entry.y, entry.w, entry.h));
         }
+        rects.extend(
+            self.in_inline_of(node)
+                .iter()
+                .map(|&(_, [x, y, w, h])| Rect::new(x, y, w, h)),
+        );
+        // In the order they are on the page.
+        rects.sort_by(|a, b| a.y.total_cmp(&b.y));
         rects
+    }
+
+    /// How long laying out the page took, step by step.
+    pub fn timing(&self) -> Timing {
+        self.timing
     }
 
     /// What the page holds in memory, and what laying it out took.
@@ -580,6 +661,7 @@ impl Page {
             + self.entries.capacity() * std::mem::size_of::<Entry>()
             + self.names.iter().map(|name| name.len() + 16).sum::<usize>()
             + self.pieces.capacity() * 16
+            + self.in_inline.capacity() * 20
             + self.list.cmds.capacity() * std::mem::size_of::<Cmd>()
             + self.list.borders.capacity() * std::mem::size_of::<paint::BorderCmd>()
             + self.list.tiles.capacity() * std::mem::size_of::<paint::TileCmd>()
@@ -783,8 +865,10 @@ impl Page {
                         .unwrap_or(0.0)
                         .max(1.0);
                     let baseline = snap(baseline - sy);
-                    let left = snap(x - sx);
-                    if baseline + 2.0 * size < 0.0 || baseline - 3.0 * size > view.1 || left > view.0
+                    let left = x - sx;
+                    if baseline + 2.0 * size < 0.0
+                        || baseline - 3.0 * size > view.1
+                        || left > view.0
                     {
                         continue;
                     }

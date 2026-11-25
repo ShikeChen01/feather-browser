@@ -181,8 +181,6 @@ names! {
     callee = "callee",
     arguments = "arguments",
     caller = "caller",
-    eval = "eval",
-    index = "index",
     join = "join",
     undefined = "undefined",
     null = "null",
@@ -198,13 +196,6 @@ names! {
     anonymous = "anonymous",
     default = "default",
     proto = "__proto__",
-    nan = "NaN",
-    infinity = "Infinity",
-    neg_infinity = "-Infinity",
-    zero = "0",
-    global_this = "globalThis",
-    raw = "raw",
-    last_index = "lastIndex",
 }
 
 macro_rules! intrinsics {
@@ -298,6 +289,9 @@ pub(crate) struct LinkedScript {
     pub keys: Arc<[Key]>,
     /// One remembered lookup per name, for the global names of the script.
     pub globals: GlobalCache,
+    /// The template objects made so far, by function and site: a tagged
+    /// template gives the same object every time it is evaluated.
+    pub templates: HashMap<(u32, u32), Value>,
     /// Shape of the environment record of each scope of each function
     /// (0: not built yet).
     pub env_shapes: Vec<Vec<u32>>,
@@ -546,6 +540,7 @@ impl Agent {
             realm,
             keys: keys.into(),
             globals,
+            templates: HashMap::new(),
             env_shapes,
         };
         match self.script_free.pop() {
@@ -1026,6 +1021,9 @@ impl Cx<'_> {
                 if let Some(Some(linked)) = a.scripts.get(script as usize) {
                     for key in linked.keys.iter() {
                         a.heap.mark_key(*key);
+                    }
+                    for &template in linked.templates.values() {
+                        a.heap.mark_value(template);
                     }
                     for shapes in &linked.env_shapes {
                         for &shape in shapes {

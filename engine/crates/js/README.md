@@ -1,19 +1,205 @@
 # feather-js
 
-The JavaScript front end of the Feather engine: lexer, parser and early errors, written from ECMA-262 (current edition, clauses 12 to 16 and Annex B). It turns source text into a compact syntax tree for the interpreter that comes next. `std` plus the data-only `unicode-id-start` crate; `#![forbid(unsafe_code)]`.
+The JavaScript engine of the Feather engine, written from ECMA-262 (current edition): a lexer, parser and early errors (clauses 12 to 16 and Annex B) that turn source text into a compact syntax tree, and an interpreter that compiles the tree to register bytecode and runs it on a garbage-collected heap. `std` plus the data-only `unicode-id-start` crate; `#![forbid(unsafe_code)]`.
 
-The interpreter is not written yet. Its design, the measurements behind it and the staged plan are in [`DESIGN.md`](DESIGN.md); the test262 runner it will be scored by is here and runs the parse phase today.
+The interpreter is at stage 1a of the plan in [`DESIGN.md`](DESIGN.md): the core language, the collector, the limits, the interface built-in functions are written against, and the part of the library the test262 harness needs. It passes 20,056 of the 53,801 tests of test262 (37.28%), 6,675 of the 7,341 stage 1a tests, with no crash. Classes, generators, async functions, modules, regular expressions and BigInt come in later stages and stop a script with a "not supported yet" error until then.
 
 ```rust
 let program = feather_js::parse_script("let answer = 6 * 7;")?;
 print!("{}", program.debug_tree());
 ```
 
-## Scores
+## The interpreter (stage 1a)
+
+`src/compile/` turns the tree into register bytecode, `src/vm/` runs it, `src/heap/` holds the objects, strings, shapes and the collector, `src/builtins/` is the part of the library the test262 harness needs. All of it is safe Rust (`#![forbid(unsafe_code)]`), `std` only.
+
+```rust
+use feather_js::{Agent, Failure, Limits, NoHost};
+
+let mut agent = Agent::new(Limits::default());
+let mut host = NoHost;
+let mut cx = agent.cx(&mut host);
+let realm = cx.create_realm();
+match cx.eval_script("[1, 2, 3].map(function (x) { return x * 2; }).join('-')", realm) {
+    Ok(value) => println!("{}", cx.to_rust_string(value).unwrap_or_default()),       // 2-4-6
+    Err(Failure::Thrown(value)) => println!("uncaught {:?}", cx.describe_exception(value)),
+    Err(Failure::Terminated(why)) => println!("stopped: {why}"),                     // a limit
+}
+```
+
+```text
+cargo run -p feather-js --release --example js --target-dir target/js -- [--dump] [--stress] [--stats] [--budget <n>] <file.js | -e code> ...
+cargo run -p feather-js --release --example bench --target-dir target/js
+```
+
+`js` runs files and snippets in one realm (`print` is defined; `--dump` prints the bytecode instead). `bench` times the four loops of `DESIGN.md` and prints what a realm costs.
+
+### test262 (through the runtime phase)
+
+```text
+cd engine
+cargo run -p feather-js --release --example test262 --target-dir target/js -- --engine interp [path ...]
+cargo run -p feather-js --release --example test262 --target-dir target/js -- --engine interp-stress language annexB/language harness
+python -I crates/js/tools/score.py conformance/test262 target/js/test262/interp.status.txt
+python -I crates/js/tools/failures.py target/js/test262/interp.json [--stage1a] [--dir <prefix>] [--list <text>]
+```
+
+`--engine interp` runs every test to completion in a fresh agent and realm: the harness files, then the test, with `print` and `$262` (`createRealm`, `evalScript`, `gc`, `global`, `detachArrayBuffer` as a stub; no `agent`). Results go to `target/js/test262/interp.json` and `interp.status.txt`; `--compare <status file>` lists what changed. `interp-stress` is the same with a collection at every allocation. Each run has a deadline (looked at with the budget, at loops and calls) and a heap cap; running out is a failure, never a hang, and a panic would be counted as a crash. `score.py` adds the per-stage view (the stage of each test comes from `tools/stages.py`), `failures.py` groups failures by reason.
+
+```text
+test262 at 4db99ac4dc89, engine interp (through the runtime phase), 11.5 s
+harness files that parse  43/43
+
+tests       20056/53801   37.28%   (a test passes when all of its runs pass)
+runs        37209/103360  36.00%   (sloppy and strict counted separately)
+skipped         0
+crashes         0
+
+by top-level folder
+  annexB                                          830/1086    76.43%
+  built-ins                                      7742/23885   32.41%
+  harness                                          84/117     71.79%
+  intl402                                           5/3394     0.15%
+  language                                      10841/23832   45.49%
+  staging                                         554/1487    37.26%
+```
+
+The stage 1a tests (the 7,341 tests of `language/`, `annexB/language` and `harness/` that the plan counts as needing only the core):
+
+```text
+  language/expressions                      2800/2992   93.58%
+  language/statements                       1306/1577   82.82%
+  annexB/language                            811/811   100.00%
+  language/eval-code                         191/288    66.32%
+  language/literals                          236/237    99.58%
+  language/function-code                     211/217    97.24%
+  language/identifiers                       208/208   100.00%
+  language/arguments-object                  106/126    84.13%
+  language/types                             110/110   100.00%
+  language/asi                               102/102   100.00%
+  language/block-scope                        94/94    100.00%
+  harness                                     69/70     98.57%
+  language/white-space                        42/67     62.69%
+  language/directive-prologue                 62/62    100.00%
+  language/statementList                      48/60     80.00%
+  language/future-reserved-words              55/55    100.00%
+  language/comments                           51/51    100.00%
+  language/computed-property-names            14/48     29.17%
+  language/line-terminators                   41/41    100.00%
+  language/global-code                        32/38     84.21%
+  language/reserved-words                     26/26    100.00%
+  language/keywords                           25/25    100.00%
+  language/identifier-resolution              13/13    100.00%
+  language/punctuators                        11/11    100.00%
+  language/rest-parameters                    10/11     90.91%
+  language/source-text                         1/1     100.00%
+  all of stage 1a                           6675/7341   90.93%
+```
+
+The 666 that fail, by cause: classes used by tests that do not say so in their tags (494), generator functions likewise (103), regular expression literals (37), library that stage 1b brings (`String.prototype.replace` and `split`, `Array.prototype.sort`, `Date`, `RegExp`, `ArrayBuffer`: 23), async functions (4), `super` in object-literal methods (3), BigInt (2). No stage 1a test fails on the semantics of something stage 1a implements.
+
+With a collection at every allocation, `language`, `annexB/language`, `harness` and `built-ins/{Array,Object,Function,JSON,String}` (33,441 tests, 62,929 runs) give the same verdict for every run as without (18,056 tests pass either way; three runs of tail-call tests fail on the deadline instead of the stack limit).
+
+One test of the suite contradicts another and the standard: `staging/sm/regress/regress-602621.js` expects a function named `arguments` declared in a block to replace the arguments object of the enclosing function. B.3.2.1 with 10.2.11 step 22.f says it does not, and `annexB/language/function-code/block-decl-func-skip-arguments.js` tests that. The engine follows the standard; the staging test fails.
+
+### What runs
+
+- **All of the stage 1a language**: every operator with its abstract operations (ToPrimitive, ToNumber, ToString, ToPropertyKey, abstract and strict equality, relational comparison, `instanceof` with `@@hasInstance`, `in`, `typeof`, `delete`, `void`, comma, conditional, `**`, `??`, logical assignment, optional chaining); template literals; object and array literals with getters, setters, computed keys, `__proto__`, spread; functions and arrow functions with default and rest parameters, `arguments` mapped and unmapped, `new`, `new.target`, `this` in every call form; closures with TDZ and per-iteration `let`; `var`, `let`, `const`; `if`, loops, `for-in`, labels, `switch`, `with`, `try`/`catch`/`finally` with completion values; strict and sloppy code; direct and indirect `eval` with their declaration rules; `Function()`; global declaration instantiation; Annex B function hoisting in blocks.
+- **From later stages, because the core made them cheap**: destructuring in declarations, parameters and assignments, object rest included; `for-of`; spread in calls and array literals; the iteration protocol with array and string iterators; tagged templates; `Symbol` with the well-known symbols; `Reflect`.
+- **Not yet, each stopping the script with "not supported yet: ..." (never a wrong answer)**: classes and `super`, generators, async functions and `await`, modules and `import()`, BigInt, regular expression literals, `using`, functions with more than 96 parameters.
+- **Library**: `Object` (constructor, 21 static methods, the prototype with `__proto__`), `Function` (constructor, `call`, `apply`, `bind`, `toString` with source text, `@@hasInstance`), `Error` and the six native errors with `cause`, `Array` (`isArray`, `of`, and `concat`, `entries`, `every`, `filter`, `forEach`, `includes`, `indexOf`, `join`, `keys`, `lastIndexOf`, `map`, `pop`, `push`, `reduce`, `reverse`, `shift`, `slice`, `some`, `toString`, `unshift`, `values`), `String` (`fromCharCode`, `charAt`, `charCodeAt`, `concat`, `indexOf`, `lastIndexOf`, `slice`, `substring`, `toLowerCase`, `toUpperCase`, `trim`, iterator), `Number` (all of it; conversions in `src/numconv.rs` agree with V8 digit for digit), `Boolean`, `Symbol`, `Math` (constants and 24 functions), `JSON.stringify`, `Reflect`, `eval`, `isNaN`, `isFinite`, `parseInt`, `parseFloat`, `globalThis`. Everything else is stage 1b.
+
+### The native interface
+
+Built-in functions are plain Rust functions written against `Cx`, the context of a running agent. The whole library in `src/builtins/` is written this way, and so are host functions (`examples/js.rs` defines `print`, `harness/test262/interp.rs` defines `$262`). The rules, also at the top of `src/vm/native.rs`:
+
+1. **Signature** `fn(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value>`, described by a `static NativeSpec` (`NativeSpec::function(name, length, f)` or `::constructor(..)`). Arguments are read with `args.get(cx, i)` (undefined when absent), `args.len()`, `args.rest(cx, from)`; in a constructor `args.new_target` is `new.target` and `args.is_construct()` tells a `new` from a call.
+2. **Errors** are returned: `Err(cx.type_error("..."))`, `range_error`, `reference_error`, `syntax_error`, or `Err(cx.throw(value))`; every error of an operation called is passed on with `?`. `JsResult<T>` is `Result<T, Thrown>`; the thrown value is kept by the agent, so `Thrown` is one byte and a termination (budget, memory) travels the same way and cannot be caught by mistake. Never panic.
+3. **Anything that takes `&mut Cx` and returns a `JsResult` may run script**: `cx.call`, `cx.construct`, `cx.get`, `cx.set`, `cx.to_number`, `cx.to_string`, `cx.to_primitive`, `cx.to_property_key`, `cx.define_property_or_throw`, ...
+4. **Garbage is collected only while script runs.** A function that runs no script needs to do nothing. Across a call into script, `this`, the arguments and everything reachable from them stay alive; a value the function made or fetched and still needs afterwards is kept with `cx.root(value)` (released when the function returns) or by storing it into an object that is alive. A missing root cannot corrupt memory: object, string and symbol references carry a generation, a stale one is detected on use and stops the script with an internal error. `--engine interp-stress` and `Agent::set_gc_stress(true)` make a missing root fail on the first run.
+5. **Long loops** that call no script call `cx.tick()?` once per iteration, so that the budget stops them.
+6. **Recursion in Rust** over a structure the script built (nested arrays in `JSON.stringify`, a chain of bound functions) calls `cx.check_stack()?` once per level.
+
+The complete example, `Array.prototype.map` without species:
+
+```rust
+fn array_map(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let object = cx.to_object(this)?;
+    let length = cx.length_of(object)?;
+    let callback = args.get(cx, 0);
+    if !cx.is_callable(callback) {
+        return Err(cx.type_error("callback is not a function"));
+    }
+    let this_arg = args.get(cx, 1);
+    // `result` is not reachable from anything yet: root it, since the
+    // callback runs script. `object` came from `this` (or is a fresh
+    // wrapper, so root it as well).
+    let result = cx.new_array(0);
+    cx.root(Value::object(result));
+    cx.root(Value::object(object));
+    for index in 0..length {
+        let key = cx.index_key(index);
+        if cx.has_property(object, key)? {
+            let value = cx.get_of(object, key)?;
+            // `value` is passed to the call, which keeps it alive.
+            let mapped = cx.call(
+                callback,
+                this_arg,
+                &[value, Value::number(index as f64), Value::object(object)],
+            )?;
+            // Stored at once: no root needed for `mapped`.
+            cx.create_data_property_or_throw(result, key, mapped)?;
+        }
+    }
+    Ok(Value::object(result))
+}
+
+static ARRAY_PROTOTYPE: &[NativeSpec] = &[
+    NativeSpec::function("map", 1, array_map),
+    // ...
+];
+
+// In the function that creates the intrinsic:
+cx.define_functions(array_prototype, ARRAY_PROTOTYPE);
+```
+
+What a library author uses, by file (the library lives in this crate, so the few crate-visible items among these are available to it):
+
+- `src/vm/convert.rs`: `to_boolean`, `to_number`, `to_numeric`, `to_integer_or_infinity`, `to_int32`, `to_uint32`, `to_length`, `to_relative_index`, `to_string`, `to_rust_string`, `to_object`, `to_primitive(value, Hint)`, `to_property_key`, `strict_equals`, `loose_equals`, `same_value`, `same_value_zero`, `compare`, `type_of`, `instance_of`, `get_v`, `get_method`, `invoke`.
+- `src/vm/object.rs`: `new_object`, `new_object_with_proto`, `new_array`, `array_from`, `string`, `string_from_units`, `string_units`, `string_lossy`, `key`, `get`, `get_of`, `get_named`, `set`, `set_or_throw`, `has_property`, `has_own_property`, `get_own_property`, `define_own_property`, `define_property_or_throw`, `create_data_property`, `create_data_property_or_throw`, `delete`, `delete_or_throw`, `own_keys`, `get_prototype_of`, `set_prototype_of`, `is_extensible`, `prevent_extensions`, `is_callable`, `is_constructor`, `is_array`, `length_of`, `prototype_from_constructor`, and the types `Prop` and `Descriptor`.
+- `src/vm/native.rs`: `native_function`, `native_function_with` (a function with captured values, read with `args.captured(cx, i)`), `define_functions`, `define_function`, `define_value`, `define_accessor`, `make_constructor`, `index_key`, `call`, `construct`, `list_from_array_like`.
+- `src/vm/interp.rs`: `iterate(iterable, |cx, value| ...)`, `get_iterator`, `iterator_step`, `iterator_close`.
+- `src/vm/mod.rs`: the errors, `root`, `tick`, `check_stack`, `intrinsic(Intrinsic::..)`, `current_realm`, `global_object`.
+- **Adding a built-in object**: add its intrinsics to the `intrinsics!` list in `src/vm/mod.rs`, its global name to `GLOBALS` in `src/builtins/mod.rs`, and a `create` function called from the `match` there. Intrinsics are made when first used (the global object holds a marker until then), and the functions of a `define_functions` table are made when first read, so a realm starts at 4.7 KB and a library that is not used costs nothing. An object with internal state gets a `Kind` in `src/heap/mod.rs` and keeps its state in internal slots (`cx.new_object_of(kind, proto, slots)`), which the collector traces like properties.
+
+### Limits
+
+Every limit is in `Limits` (per agent); the defaults are for a web page.
+
+| Limit | Default | When it is reached |
+| --- | --- | --- |
+| Script frames | 10,000 | `RangeError: Maximum call stack size exceeded`, catchable |
+| Registers of all frames | 1,000,000 | the same |
+| Nested entries from native code into script | 400, and 640 KiB of machine stack | the same |
+| String length | 2^28 code units | `RangeError: Invalid string length`, catchable |
+| Heap | 256 MiB, checked when the collector runs; a quarter more between collections | the script stops (`Termination::OutOfMemory`); not catchable |
+| Budget: loop iterations plus calls (`Limits::budget`, `Agent::set_budget`) | none | the script stops (`Termination::Budget`); not catchable |
+| Deadline, stop flag (`Agent::set_deadline`, `Agent::stop_flag`), looked at every 8,192 budget units | none; the test262 engine sets a deadline per run | the script stops (`Termination::Budget` / `Stopped`) |
+| Nesting of the source | the parser's 2,500 | `SyntaxError` |
+
+A script calls no Rust recursion for its own calls, so the frame limit costs no machine stack; the machine stack is used by native functions that call back into script, which is what the third row bounds. The host needs about 1 MiB of stack where it enters the engine.
+
+### Own tests
+
+- `tests/interp.rs`: about a hundred programs with their results (the results were checked against Node 24), each also run with a collection at every allocation; 12 allocation-heavy programs under the same stress; host roots and persistent handles; every limit (deep recursion through script, getters, callbacks and `toString`; nested arrays 100,000 deep through `JSON.stringify` and `String`; 20,000 bound functions; long strings; the heap cap; 11 kinds of runaway code against the budget; the stop flag and the deadline); two realms sharing an array; a host function written against the native interface; one compiled script run by four agents on four threads.
+- `tests/interp_robustness.rs`: about 59,000 programs run under tight limits, none may panic, overflow the stack, run on, or end in an internal error: the 5,363 inputs of the parser suites run as scripts (an eighth of them also under stress), six prefixes of each, every prefix of 38 programs that exercise the machine, 19,000 mutations of those programs (pieces replaced, removed, inserted, repeated), and splices of suite files.
+- Unit tests in `src/heap/`, `src/value.rs`, `src/bytecode.rs`, `src/numconv.rs`.
+
+## Parser scores
 
 ### test262 (parse phase)
 
-Measured on `engine/conformance/test262` (commit `4db99ac4`, 53,801 tests). Until there is an interpreter the runner's engine only parses: a test with `negative: phase: parse` must be rejected, every other test must parse, in each mode the test applies to (sloppy and strict, or module, or raw), and every harness file must parse.
+Measured on `engine/conformance/test262` (commit `4db99ac4`, 53,801 tests). The runner's default engine only parses: a test with `negative: phase: parse` must be rejected, every other test must parse, in each mode the test applies to (sloppy and strict, or module, or raw), and every harness file must parse.
 
 ```text
 cd engine
@@ -62,6 +248,7 @@ cargo run -p feather-js --release --example test262 --target-dir target/js -- [o
   --out <file>             where the JSON goes
   --suite <dir>            a test262 checkout elsewhere
   --threads <n>
+  --engine <name>          parse-only (default), interp, interp-stress
 ```
 
 `cargo test` runs the runner's own tests and a slice of the suite (`tests/test262.rs`; skipped with a message when the suite is not on disk). The whole suite as a test: `cargo test -p feather-js --release --target-dir target/js --test test262 -- --ignored`.
@@ -70,7 +257,7 @@ How the runner works (`harness/test262/`):
 
 - `meta.rs` reads the front matter with its own reader for the YAML subset the suite uses (block and flow sequences and mappings, plain and quoted scalars, `|` and `>` block scalars, comments). It never fails: what it cannot read is recorded as a problem of that file. All 53,801 files read without one.
 - `runner.rs` knows the rules of `INTERPRETING.md`: two runs per test (as is, and with `"use strict";` in front) unless `onlyStrict`, `noStrict`, `module` or `raw` says otherwise; `assert.js`, `sta.js`, `doneprintHandle.js` for `async` tests, then the `includes`; `_FIXTURE` files are not tests; the three negative phases; the `Test262:AsyncTestComplete` protocol. It runs tests on all cores and counts a panic of the engine as a crash.
-- `engine.rs` is the interface the interpreter will implement: `trait Engine { name, last_phase, unsupported_features, run(&Scenario, &mut dyn Host) -> Outcome }`. `ParseOnly` is the one implementation today. A negative test for a phase the engine does not reach passes when the engine got that far without an error, so the same runner serves the parser now and the interpreter later.
+- `engine.rs` is the interface an engine implements: `trait Engine { name, last_phase, unsupported_features, run(&Scenario, &mut dyn Host) -> Outcome }`. `ParseOnly` is the default; `interp.rs` has `Interp`, the interpreter (`--engine interp`, `--engine interp-stress`). A negative test for a phase the engine does not reach passes when the engine got that far without an error, so the same runner serves the parser now and the interpreter later.
 - **Line endings.** `conformance/fetch.mjs` clones with git's defaults, and on Windows `core.autocrlf` rewrites the suite's LF as CR LF. The suite has tests that depend on the exact line terminators, so the runner detects this and converts back (all files but the 11 that are CR LF in the repository itself), and says so in its first lines. Cloning with `core.autocrlf=false` would make that unnecessary.
 
 ### test262-parser-tests
@@ -157,6 +344,12 @@ node crates/js/harness/differential.mjs prefix
 pub fn parse_script(source: &str) -> Result<Program, Vec<SyntaxError>>;
 pub fn parse_module(source: &str) -> Result<Program, Vec<SyntaxError>>;
 pub fn parse(source: &str, kind: SourceKind) -> Result<Program, Vec<SyntaxError>>;
+// Code that arrives at run time: `eval` (19.2.1.1) and the Function constructors (20.2.1.1.1).
+pub fn parse_eval(source: &str, context: EvalContext) -> Result<Program, Vec<SyntaxError>>;
+pub fn parse_function_parts(params: &str, body: &str, kind: DynamicFunctionKind) -> Result<Program, Vec<SyntaxError>>;
+pub fn dynamic_function_source(params: &str, body: &str, kind: DynamicFunctionKind) -> String;
+// The interpreter: see "The interpreter" above.
+pub fn compile_script(source: &str) -> Result<Script, CompileError>;   // Script is Send + Sync: compile once, run in many agents
 
 pub struct SyntaxError { pub span: Span, pub message: String }   // Display, Error
 pub const MAX_NESTING_DEPTH: u32 = 2500;
@@ -185,6 +378,7 @@ On 863 files of npm's own JavaScript bundled into one 5.32 MB script: 633,216 no
 ## Notes for the interpreter writer
 
 - **Walk left spines in a loop.** Operator, member and call chains are parsed iteratively and give left-deep trees of any height: `a + b + c + ...` with 200,000 terms is a `Binary` chain 200,000 deep through `left`. The same holds for `Logical.left`, `Member`/`Index`/`PrivateMember.object`, `Call.callee` and `TaggedTemplate.tag`. Everything else nests at most `MAX_NESTING_DEPTH` deep (see below). The printer in `src/debug.rs` shows an explicit-stack walk.
+- (These notes were written for the compiler in `src/compile/`, which follows them; they stay as the description of the tree.)
 - **No scope information is exported.** The parser tracks declarations only to report early errors and then drops them. Resolving bindings, hoisting, TDZ and the Annex B.3.3 function hoisting semantics are the compiler's job. `FunctionFlags` carries what the parser learns cheaply: `STRICT`, `SIMPLE_PARAMS`, `USES_ARGUMENTS` and `USES_THIS` (the latter also for `super` and `new.target`; both are set on arrows on the way out and on the nearest ordinary function), `DIRECT_EVAL` (set on every enclosing function), plus the kind bits (`ASYNC`, `GENERATOR`, `ARROW`, `EXPRESSION_BODY`, `METHOD`, `GETTER`, `SETTER`, `CLASS_CONSTRUCTOR`, `DERIVED_CONSTRUCTOR`). `Program::strict` is the strictness of the top level.
 - **`Paren` nodes are kept.** They matter for semantics: `(a?.b).c` ends the optional chain, `(f) = function () {}` does not name the function, `(' ')` is not a directive. Skip them where they do not matter.
 - **Optional chains.** `OptionalChain { expr }` wraps the whole chain; inside it, `optional: true` on a `Member`, `Index`, `PrivateMember` or `Call` marks each `?.`. A nullish base jumps to the end of the enclosing `OptionalChain`.
@@ -215,10 +409,16 @@ On 863 files of npm's own JavaScript bundled into one 5.32 MB script: 633,216 no
 | `src/regexp.rs`, `src/property_names.rs` | 1,660 | pattern validation; the property names (generated) |
 | `src/parser/` | 4,819 | `mod` (driver, limits), `expr`, `stmt`, `pattern`, `class`, `module`, `scope` (declarations, labels, private names) |
 | `src/ast.rs`, `src/atom.rs` | 1,220 | the tree, the string table |
-| `src/debug.rs`, `src/lib.rs` | 990 | printer, public entry points |
-| `tests/` | 2,909 | parser suite, newer syntax, robustness, the test262 runner and a slice of the suite |
-| `harness/test262/` | 2,143 | the test262 runner: front matter, modes and verdicts, report, the `Engine` trait |
+| `src/debug.rs`, `src/lib.rs` | 1,215 | printer of trees and of bytecode, public entry points |
+| `src/compile/` | 5,386 | `scope` (binding resolution, TDZ, Annex B hoisting, what lives in registers and what in environments), `mod` (functions, declarations), `expr`, `stmt` |
+| `src/bytecode.rs`, `src/value.rs` | 1,203 | the instruction set and compiled code; the 8-byte value |
+| `src/heap/` | 3,051 | `mod` (object records, slots, elements, symbols, accounting), `shape` (shapes, dictionaries), `string` (flat strings, ropes, interning), `gc` (mark and sweep) |
+| `src/vm/` | 6,382 | `mod` (agent, realms, limits, roots), `interp` (the loop, calls, exceptions, iteration, `eval`), `object` (the object model), `convert` (the abstract operations), `env` (environments, global declarations), `native` (the native interface) |
+| `src/builtins/` | 3,249 | the library so far: `object`, `function`, `error`, `array`, `primitives` (String, Number, Boolean, Symbol, Math, JSON, Reflect), `global` |
+| `src/numconv.rs` | 3,378 | number to string and back: `toString(radix)`, `toFixed`, `toExponential`, `toPrecision`, `parseInt`, `parseFloat`, StringToNumber; 2,500 lines of it are tests against V8's output |
+| `tests/` | 6,114 | parser suite, newer syntax, parser robustness, dynamic code entry points, the interpreter's programs and limits, the interpreter's robustness, the test262 runner and a slice of the suite |
+| `harness/test262/` | 2,352 | the test262 runner: front matter, modes and verdicts, report, the `Engine` trait, the interpreter as an engine |
 | `harness/suite.rs`, `harness/differential.mjs` | 522 | runner of the parser suite; differential script |
-| `examples/` | 789 | `test262`, `conformance`, `dump`, `nesting`, `verdict` |
+| `examples/` | 1,078 | `test262`, `conformance`, `dump`, `nesting`, `verdict`, `js` (runs scripts), `bench` (the loops of `DESIGN.md`) |
 | `examples/exec_spike.rs`, `examples/gc_spike.rs`, `harness/spike/` | 1,867 | the experiments of `DESIGN.md`: three throwaway interpreters and a mark-and-sweep heap. `exec_spike.rs` has the crate's only `unsafe` code, two unchecked register accesses that measure what bounds checks cost; it is an example, and the library forbids `unsafe` |
-| `tools/` | 355 | Python scripts: generator of `property_names.rs`, the stage counts of `DESIGN.md`, the npm bundle for `dump --stats` |
+| `tools/` | 526 | Python scripts: generator of `property_names.rs`, the stage counts of `DESIGN.md`, the npm bundle for `dump --stats`, `score.py` (a test262 run by stage), `failures.py` (failures by reason) |

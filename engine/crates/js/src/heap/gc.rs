@@ -226,11 +226,6 @@ impl Heap {
         }
     }
 
-    /// Is the object marked? Meaningful between `trace` and the sweep.
-    pub(crate) fn object_is_marked(&self, index: u32) -> bool {
-        test(&self.marks.objects, index as usize)
-    }
-
     /// Frees everything unmarked and sets the next collection's trigger.
     pub(crate) fn sweep(&mut self) -> GcStats {
         let mut stats = GcStats::default();
@@ -299,7 +294,7 @@ mod tests {
             heap.idx(x),
             heap.idx(y),
         );
-        heap.dense_push(ia, Value::object(b));
+        heap.dense_set(ia, 0, Value::object(b));
         heap.add_property(ib, key, ATTR_DEFAULT, Value::object(c));
         heap.add_property(ic, name, ATTR_DEFAULT, Value::string(text));
         heap.add_property(ix, key, ATTR_DEFAULT, Value::object(y));
@@ -370,7 +365,10 @@ mod tests {
         heap.add_property(i, k1, ATTR_DEFAULT, Value::int(1));
         heap.add_property(i, key, ATTR_DEFAULT, Value::int(2));
         assert_eq!(heap.shapes.len(), shapes_before);
-        assert_eq!(heap.objects[i].shape != heap.objects[ik].shape, true);
-        assert_eq!(heap.shapes.get(heap.objects[i].shape).parent, heap.objects[ik].shape);
+        assert_ne!(heap.objects[i].shape, heap.objects[ik].shape);
+        assert_eq!(
+            heap.shapes.get(heap.objects[i].shape).parent,
+            heap.objects[ik].shape
+        );
     }
 }

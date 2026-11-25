@@ -8,7 +8,7 @@
 
 use super::{define_tag, iter_result};
 use crate::heap::shape::ATTR_HIDDEN;
-use crate::heap::{F_SPARSE, Kind, PropKey, WellKnown};
+use crate::heap::{Kind, PropKey, WellKnown};
 use crate::value::{ObjRef, Value};
 use crate::vm::native::{Args, NativeSpec};
 use crate::vm::{Cx, Intrinsic, JsResult};
@@ -161,22 +161,6 @@ fn of(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 fn set_length(cx: &mut Cx<'_>, object: ObjRef, length: u64) -> JsResult<()> {
     let key = PropKey::Key(cx.agent.names.length);
     cx.set_or_throw(object, key, Value::number(length as f64))
-}
-
-/// The elements of `object` if it is an array whose elements can be read
-/// without anyone noticing: dense, no holes.
-fn plain_elements(cx: &Cx<'_>, object: ObjRef) -> Option<Vec<Value>> {
-    let heap = &cx.agent.heap;
-    let i = heap.idx(object);
-    let rec = heap.objects[i];
-    if rec.kind() != Kind::Array || rec.has(F_SPARSE) {
-        return None;
-    }
-    let elements = heap.dense(i);
-    if elements.iter().any(|v| v.is_hole()) {
-        return None;
-    }
-    Some(elements.to_vec())
 }
 
 /// 10.4.2.2 ArrayCreate with a length check.
@@ -584,7 +568,7 @@ fn last_index_of(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 /// What the callback-taking methods do with each result.
 #[derive(Clone, Copy, PartialEq)]
 enum Each {
-    ForEach,
+    Visit,
     Map,
     Filter,
     Some,
@@ -653,7 +637,7 @@ fn each(cx: &mut Cx<'_>, this: Value, args: Args, mode: Each) -> JsResult<Value>
 }
 
 fn for_each(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    each(cx, this, args, Each::ForEach)
+    each(cx, this, args, Each::Visit)
 }
 
 fn map(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
@@ -781,10 +765,4 @@ fn iterator_next(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
     }
     let pair = cx.array_from(&[index_value, element]);
     Ok(iter_result(cx, Value::object(pair), false))
-}
-
-/// Used by the tests of the element shortcut.
-#[allow(dead_code)]
-pub(crate) fn is_plain_array(cx: &Cx<'_>, object: ObjRef) -> bool {
-    plain_elements(cx, object).is_some()
 }

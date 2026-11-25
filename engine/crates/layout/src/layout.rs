@@ -28,14 +28,10 @@ use crate::tree::{BOTTOM, BoxId, Kind, LEFT, NIL, RIGHT, TOP, Tree, flag};
 /// A line box.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Line {
-    /// The block container the line belongs to.
-    pub block: BoxId,
     pub first: u32,
     pub count: u32,
     pub x: f32,
     pub y: f32,
-    pub w: f32,
-    pub h: f32,
     /// The y coordinate of the baseline (same origin as `y`).
     pub baseline: f32,
     /// False for a line with nothing on it that makes a line box
@@ -211,7 +207,7 @@ impl Edges {
 /// A used border width: whole device pixels, and at least one for any
 /// border that is there (as browsers snap them).
 pub(crate) fn snap_border(width: f32) -> f32 {
-    if !(width > 0.0) {
+    if width.is_nan() || width <= 0.0 {
         0.0
     } else if width < 1.0 {
         1.0
@@ -291,7 +287,11 @@ impl<'t> Layout<'t> {
         let mut child = self.t.boxes[0].first_child;
         while child != NIL {
             let next = self.t.boxes[child as usize].next;
-            self.block_level(child, &cb, &mut bfc);
+            if self.t.boxes[child as usize].has(flag::ABS | flag::FIXED) {
+                self.note_abs(child, 0, 0.0, 0.0);
+            } else {
+                self.block_level(child, &cb, &mut bfc);
+            }
             child = next;
         }
         self.drain_abs(0, 0);
@@ -367,12 +367,7 @@ impl<'t> Layout<'t> {
         let b = &mut self.t.boxes[id as usize];
         b.pad = edges.pad;
         b.bor = edges.bor;
-        b.margin = [
-            edges.m(TOP),
-            edges.m(RIGHT),
-            edges.m(BOTTOM),
-            edges.m(LEFT),
-        ];
+        b.margin = [edges.m(TOP), edges.m(RIGHT), edges.m(BOTTOM), edges.m(LEFT)];
     }
 
     /// A `width`/`height` value as a content-box size; `None` for `auto`
@@ -461,13 +456,6 @@ impl<'t> Layout<'t> {
 
     fn is_rtl(&self, id: BoxId) -> bool {
         self.t.style(id).text.direction == Direction::Rtl
-    }
-
-    /// True for a box that lays its children out in its parent's block
-    /// formatting context: a block that does not start a new one.
-    fn is_plain_block(&self, id: BoxId) -> bool {
-        let b = &self.t.boxes[id as usize];
-        b.kind == Kind::Block && !b.has(flag::BFC)
     }
 
     // ----- 10.3.3: block-level, non-replaced, in normal flow -----
@@ -572,7 +560,9 @@ impl<'t> Layout<'t> {
     pub(crate) fn block_level(&mut self, id: BoxId, cb: &Cb, bfc: &mut Bfc) -> bool {
         let kind = self.t.boxes[id as usize].kind;
         match kind {
-            Kind::Block if !self.t.boxes[id as usize].has(flag::BFC) => self.plain_block(id, cb, bfc),
+            Kind::Block if !self.t.boxes[id as usize].has(flag::BFC) => {
+                self.plain_block(id, cb, bfc)
+            }
             Kind::Block | Kind::Replaced | Kind::TableWrapper | Kind::Cell | Kind::Caption => {
                 self.independent_block(id, cb, bfc);
                 false
@@ -587,13 +577,7 @@ impl<'t> Layout<'t> {
     /// through its children: see the module comment. Returns the margins
     /// and whether they reach all the way through the children (every
     /// child in flow is empty).
-    fn chain(
-        &mut self,
-        id: BoxId,
-        content_w: f32,
-        bfc: &Bfc,
-        base: &Strut,
-    ) -> (Strut, bool, bool) {
+    fn chain(&mut self, id: BoxId, content_w: f32, bfc: &Bfc, base: &Strut) -> (Strut, bool, bool) {
         let memo = self.chain[id as usize];
         if memo.valid && memo.width == content_w {
             return (memo.strut, memo.passes, true);
@@ -788,11 +772,8 @@ impl<'t> Layout<'t> {
         let auto_height = auto_height.max(0.0);
         let used = Self::clamp(height.unwrap_or(auto_height), min_height, max_height);
         let clamped = height.is_none() && used != auto_height;
-        let collapsed_through = top_open
-            && bottom_open
-            && flow.all_collapsed
-            && used == 0.0
-            && min_height == 0.0;
+        let collapsed_through =
+            top_open && bottom_open && flow.all_collapsed && used == 0.0 && min_height == 0.0;
         self.finish_block(id, used + edges.v_inset());
         self.drain_abs(id, mark);
         if collapsed_through {
@@ -894,7 +875,12 @@ impl<'t> Layout<'t> {
     /// Lays out the contents of a box that starts a new block formatting
     /// context. Returns the height of the contents (10.6.7: floats
     /// count).
-    pub(crate) fn bfc_contents(&mut self, id: BoxId, content_w: f32, content_h: Option<f32>) -> f32 {
+    pub(crate) fn bfc_contents(
+        &mut self,
+        id: BoxId,
+        content_w: f32,
+        content_h: Option<f32>,
+    ) -> f32 {
         let (px, py) = {
             let b = &self.t.boxes[id as usize];
             (b.inset(LEFT), b.inset(TOP))
@@ -1125,7 +1111,13 @@ impl<'t> Layout<'t> {
     /// Sizes and lays out a box that shrinks to fit (a float, an
     /// inline-block, an inline table or replaced element). Returns the
     /// border-box size.
-    pub(crate) fn outer_layout(&mut self, id: BoxId, kind: Kind, edges: &Edges, cb: &Cb) -> (f32, f32) {
+    pub(crate) fn outer_layout(
+        &mut self,
+        id: BoxId,
+        kind: Kind,
+        edges: &Edges,
+        cb: &Cb,
+    ) -> (f32, f32) {
         match kind {
             Kind::Replaced => {
                 let (w, h) = self.replaced_size(id, edges, Some(cb.w), cb.h);
@@ -1188,7 +1180,13 @@ impl<'t> Layout<'t> {
     // ----- relative positioning (9.4.3) -----
 
     /// The offset `position: relative` moves a box by.
-    pub(crate) fn relative_delta(&self, id: BoxId, cb_w: f32, cb_h: Option<f32>, rtl: bool) -> (f32, f32) {
+    pub(crate) fn relative_delta(
+        &self,
+        id: BoxId,
+        cb_w: f32,
+        cb_h: Option<f32>,
+        rtl: bool,
+    ) -> (f32, f32) {
         if !self.t.boxes[id as usize].has(flag::REL) {
             return (0.0, 0.0);
         }
@@ -1491,9 +1489,9 @@ impl<'t> Layout<'t> {
         // A height fixed by `top` and `bottom` is known before the
         // contents are laid out (percentages inside refer to it).
         let stretched = match (top, height, bottom) {
-            (Some(top), None, Some(bottom)) if kind != Kind::TableWrapper => Some(
-                (ch - top - bottom - edges.m(TOP) - edges.m(BOTTOM) - v_inset).max(0.0),
-            ),
+            (Some(top), None, Some(bottom)) if kind != Kind::TableWrapper => {
+                Some((ch - top - bottom - edges.m(TOP) - edges.m(BOTTOM) - v_inset).max(0.0))
+            }
             _ => None,
         };
         let auto_h = match kind {
@@ -1507,9 +1505,7 @@ impl<'t> Layout<'t> {
                     let b = &mut self.t.boxes[id as usize];
                     b.w = content_w + inset;
                 }
-                let definite = height
-                    .or(stretched)
-                    .map(|h| Self::clamp(h, min_h, max_h));
+                let definite = height.or(stretched).map(|h| Self::clamp(h, min_h, max_h));
                 self.bfc_contents(id, content_w, definite)
             }
         };

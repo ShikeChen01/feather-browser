@@ -266,6 +266,7 @@ struct FnState {
     scopes: Vec<ScopeDesc>,
     scope_index: HashMap<u32, u32>,
     sites: Vec<u32>,
+    templates: Vec<bytecode::TemplateSite>,
     positions: Vec<(u32, u32)>,
     next_reg: u32,
     max_reg: u32,
@@ -281,8 +282,6 @@ struct FnState {
     pending_labels: Vec<Atom>,
     /// The function needs more registers than a frame has.
     failed: Option<&'static str>,
-    /// Top-level code (script or eval), not a function.
-    is_top: bool,
 }
 
 pub(crate) struct Compiler<'p> {
@@ -455,7 +454,11 @@ impl Compiler<'_> {
             self.emit(bytecode::asbx(op::LoadInt, dst, i));
             return;
         }
-        let bits = if n.is_nan() { f64::NAN.to_bits() } else { n.to_bits() };
+        let bits = if n.is_nan() {
+            f64::NAN.to_bits()
+        } else {
+            n.to_bits()
+        };
         let index = match self.s.number_index.get(&bits) {
             Some(&index) => index,
             None => {
@@ -734,6 +737,7 @@ impl Compiler<'_> {
             code.numbers = Vec::new();
             code.scopes = Vec::new();
             code.sites = Vec::new();
+            code.templates = Vec::new();
             code.positions = Vec::new();
         } else {
             code.code = state.code;
@@ -741,6 +745,7 @@ impl Compiler<'_> {
             code.handlers = state.handlers;
             code.scopes = state.scopes;
             code.sites = state.sites;
+            code.templates = state.templates;
             code.positions = state.positions;
             code.nregs = state.max_reg.max(1);
         }
@@ -781,7 +786,6 @@ impl Compiler<'_> {
             unit: 0,
             scope,
             strict: self.p.strict,
-            is_top: true,
             ..FnState::default()
         };
         let completion = self.tmp();
@@ -926,7 +930,7 @@ impl Compiler<'_> {
     }
 
     fn compile_function(&mut self, unit: u32) {
-        let id = FuncId((unit - 1) as u32);
+        let id = FuncId(unit - 1);
         let data = *self.p.function(id);
         let info = self.a.funcs[unit as usize].clone();
         let flags = data.flags;

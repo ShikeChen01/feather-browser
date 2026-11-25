@@ -86,10 +86,10 @@ impl Cx<'_> {
         if let Some(n) = value.as_number() {
             return Ok(n);
         }
-        self.to_number_slow(value)
+        self.number_slow(value)
     }
 
-    fn to_number_slow(&mut self, value: Value) -> JsResult<f64> {
+    fn number_slow(&mut self, value: Value) -> JsResult<f64> {
         if value.is_undefined() {
             return Ok(f64::NAN);
         }
@@ -143,7 +143,7 @@ impl Cx<'_> {
         if value.is_number() {
             return Ok(value);
         }
-        Ok(Value::number(self.to_number_slow(value)?))
+        Ok(Value::number(self.number_slow(value)?))
     }
 
     /// 7.1.5 ToIntegerOrInfinity.
@@ -241,14 +241,14 @@ impl Cx<'_> {
         if let Some(s) = value.as_string() {
             return Ok(s);
         }
-        let result = self.to_string_value(value)?;
+        let result = self.string_value(value)?;
         match result.as_string() {
             Some(s) => Ok(s),
             None => Err(self.type_error("Cannot convert value to a string")),
         }
     }
 
-    fn to_string_value(&mut self, value: Value) -> JsResult<Value> {
+    fn string_value(&mut self, value: Value) -> JsResult<Value> {
         if value.is_string() {
             return Ok(value);
         }
@@ -266,7 +266,7 @@ impl Cx<'_> {
             return Err(self.type_error("Cannot convert a Symbol value to a string"));
         } else if value.is_object() {
             let primitive = self.to_primitive(value, Hint::String)?;
-            return self.to_string_value(primitive);
+            return self.string_value(primitive);
         } else {
             return Err(self.unsupported("BigInt"));
         };
@@ -344,7 +344,7 @@ impl Cx<'_> {
 
     /// ToPropertyKey as a value: a non-negative integer, a string or a
     /// symbol.
-    pub(crate) fn to_property_key_value(&mut self, value: Value) -> JsResult<Value> {
+    pub(crate) fn property_key_value(&mut self, value: Value) -> JsResult<Value> {
         if value.is_string() || value.as_symbol().is_some() {
             return Ok(value);
         }
@@ -531,7 +531,7 @@ impl Cx<'_> {
 
     /// Both operands of an arithmetic operator as numbers, converted in
     /// order.
-    pub(crate) fn to_numbers(&mut self, left: Value, right: Value) -> JsResult<(f64, f64)> {
+    pub(crate) fn numbers_of(&mut self, left: Value, right: Value) -> JsResult<(f64, f64)> {
         let x = self.to_number(left)?;
         let y = self.to_number(right)?;
         Ok((x, y))

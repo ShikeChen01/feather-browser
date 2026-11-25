@@ -517,10 +517,16 @@ impl Layout<'_> {
                 }
                 let mut bd = NO_BORDER;
                 if left != 0 {
-                    bd = better(bd, self.side_border(g.cells[left as usize - 1].id, RIGHT, 6));
+                    bd = better(
+                        bd,
+                        self.side_border(g.cells[left as usize - 1].id, RIGHT, 6),
+                    );
                 }
                 if right != 0 {
-                    bd = better(bd, self.side_border(g.cells[right as usize - 1].id, LEFT, 6));
+                    bd = better(
+                        bd,
+                        self.side_border(g.cells[right as usize - 1].id, LEFT, 6),
+                    );
                 }
                 if boundary > 0 {
                     bd = better(bd, self.side_border(col_box[boundary - 1], RIGHT, 3));
@@ -562,7 +568,10 @@ impl Layout<'_> {
                 }
                 let mut bd = NO_BORDER;
                 if above != 0 {
-                    bd = better(bd, self.side_border(g.cells[above as usize - 1].id, BOTTOM, 6));
+                    bd = better(
+                        bd,
+                        self.side_border(g.cells[above as usize - 1].id, BOTTOM, 6),
+                    );
                 }
                 if below != 0 {
                     bd = better(bd, self.side_border(g.cells[below as usize - 1].id, TOP, 6));
@@ -646,6 +655,12 @@ impl Layout<'_> {
                 Size::Percent(percent) => (None, fin(*percent).max(0.0)),
                 _ => (None, 0.0),
             };
+            // A minimum width on a column is a width it has at least.
+            let px = match (&self.t.style(id).size.min_width, px) {
+                (Size::Px(least), Some(px)) => Some(px.max(fin(*least))),
+                (Size::Px(least), None) if *least > 0.0 => Some(fin(*least)),
+                (_, px) => px,
+            };
             let is_group = self.t.boxes[id as usize].kind == Kind::ColGroup;
             for col in first..(first + span).min(g.cols.len() as u32) {
                 let column = &mut g.cols[col as usize];
@@ -724,7 +739,6 @@ impl Layout<'_> {
             let gaps = g.spacing.0 * (range.len() as f32 - 1.0).max(0.0);
             let columns = &mut g.cols[range];
             let have_min: f32 = columns.iter().map(|column| column.min).sum();
-            let have_max: f32 = columns.iter().map(|column| column.max).sum();
             // What is lacking goes to the columns without a width of their
             // own when there are any, in proportion to what they have.
             let any_auto = columns.iter().any(|column| !column.fixed);
@@ -914,6 +928,11 @@ impl Layout<'_> {
                 Size::Percent(percent) => Some(fin(*percent).max(0.0) / 100.0 * total),
                 _ => None,
             };
+            let width = match (&self.t.style(entry.id).size.min_width, width) {
+                (Size::Px(least), Some(width)) => Some(width.max(fin(*least))),
+                (Size::Px(least), None) if *least > 0.0 => Some(fin(*least)),
+                (_, width) => width,
+            };
             if let Some(width) = width {
                 for col in entry.first..(entry.first + entry.span).min(ncols as u32) {
                     given[col as usize] = Some(width);
@@ -934,7 +953,10 @@ impl Layout<'_> {
             let width = match &style.size.width {
                 Size::Px(px) if border_box => Some(fin(*px).max(inset)),
                 Size::Px(px) => Some(fin(*px).max(0.0) + inset),
-                Size::Percent(percent) => Some(fin(*percent).max(0.0) / 100.0 * total),
+                Size::Percent(percent) if border_box => {
+                    Some((fin(*percent).max(0.0) / 100.0 * total).max(inset))
+                }
+                Size::Percent(percent) => Some(fin(*percent).max(0.0) / 100.0 * total + inset),
                 _ => None,
             };
             if let Some(width) = width {
@@ -1061,7 +1083,10 @@ impl Layout<'_> {
                 (cell.id, cell.col as usize, cell.colspan as usize)
             };
             let last = (col + colspan - 1).min(g.ncols() - 1);
-            let cell_w: f32 = g.cols[col..=last].iter().map(|column| column.width).sum::<f32>()
+            let cell_w: f32 = g.cols[col..=last]
+                .iter()
+                .map(|column| column.width)
+                .sum::<f32>()
                 + g.spacing.0 * (last - col) as f32;
             let edges = self.cell_edges(&g, index, content_w);
             let inner_w = (cell_w - edges.h_inset()).max(0.0);
@@ -1075,8 +1100,8 @@ impl Layout<'_> {
                 if g.collapse {
                     b.flags |= flag::COLLAPSED;
                 }
-                let empty = b.first_child == NIL
-                    || (b.has(flag::INLINE_KIDS) && b.has(flag::IFC_EMPTY));
+                let empty =
+                    b.first_child == NIL || (b.has(flag::INLINE_KIDS) && b.has(flag::IFC_EMPTY));
                 if empty {
                     b.flags |= flag::EMPTY_CELL;
                 }
@@ -1108,14 +1133,21 @@ impl Layout<'_> {
         for index in 0..g.cells.len() {
             let (id, row, rowspan, natural, baseline) = {
                 let cell = &g.cells[index];
-                (cell.id, cell.row as usize, cell.rowspan, cell.natural, cell.baseline)
+                (
+                    cell.id,
+                    cell.row as usize,
+                    cell.rowspan,
+                    cell.natural,
+                    cell.baseline,
+                )
             };
             let style = self.t.style(id);
             let aligned = !matches!(
                 style.layout.vertical_align,
                 VerticalAlign::Top | VerticalAlign::Middle | VerticalAlign::Bottom
             );
-            let inset = self.t.boxes[id as usize].inset(TOP) + self.t.boxes[id as usize].inset(BOTTOM);
+            let inset =
+                self.t.boxes[id as usize].inset(TOP) + self.t.boxes[id as usize].inset(BOTTOM);
             let border_box = style.size.box_sizing == BoxSizing::BorderBox;
             let asked = match &style.size.height {
                 Size::Px(px) if border_box => fin(*px).max(0.0),
@@ -1150,13 +1182,19 @@ impl Layout<'_> {
         for index in 0..g.cells.len() {
             let (id, row, rowspan, natural) = {
                 let cell = &g.cells[index];
-                (cell.id, cell.row as usize, cell.rowspan as usize, cell.natural)
+                (
+                    cell.id,
+                    cell.row as usize,
+                    cell.rowspan as usize,
+                    cell.natural,
+                )
             };
             if rowspan <= 1 {
                 continue;
             }
             let style = self.t.style(id);
-            let inset = self.t.boxes[id as usize].inset(TOP) + self.t.boxes[id as usize].inset(BOTTOM);
+            let inset =
+                self.t.boxes[id as usize].inset(TOP) + self.t.boxes[id as usize].inset(BOTTOM);
             let asked = match &style.size.height {
                 Size::Px(px) => fin(*px).max(0.0) + inset,
                 _ => 0.0,
@@ -1416,7 +1454,8 @@ impl Layout<'_> {
             let corner = |row_boundary: usize, col_boundary: usize| -> f32 {
                 let mut width = 0.0f32;
                 if row_boundary > 0 {
-                    width = width.max(g.vedge[(row_boundary - 1) * (ncols + 1) + col_boundary].width);
+                    width =
+                        width.max(g.vedge[(row_boundary - 1) * (ncols + 1) + col_boundary].width);
                 }
                 if row_boundary < nrows {
                     width = width.max(g.vedge[row_boundary * (ncols + 1) + col_boundary].width);
@@ -1665,24 +1704,49 @@ mod tests {
             origin,
         };
         // Wider beats narrower.
-        assert_eq!(better(bd(1.0, BorderStyle::Solid, 6), bd(3.0, BorderStyle::Dotted, 1)).width, 3.0);
+        assert_eq!(
+            better(
+                bd(1.0, BorderStyle::Solid, 6),
+                bd(3.0, BorderStyle::Dotted, 1)
+            )
+            .width,
+            3.0
+        );
         // Hidden beats everything.
         assert_eq!(
-            better(bd(5.0, BorderStyle::Solid, 6), bd(0.0, BorderStyle::Hidden, 1)).style,
+            better(
+                bd(5.0, BorderStyle::Solid, 6),
+                bd(0.0, BorderStyle::Hidden, 1)
+            )
+            .style,
             BorderStyle::Hidden
         );
         // Same width: double over solid.
         assert_eq!(
-            better(bd(3.0, BorderStyle::Solid, 6), bd(3.0, BorderStyle::Double, 1)).style,
+            better(
+                bd(3.0, BorderStyle::Solid, 6),
+                bd(3.0, BorderStyle::Double, 1)
+            )
+            .style,
             BorderStyle::Double
         );
         // Same width and style: the cell over the row; the first of two
         // cells.
-        assert_eq!(better(bd(3.0, BorderStyle::Solid, 5), bd(3.0, BorderStyle::Solid, 6)).origin, 6);
+        assert_eq!(
+            better(
+                bd(3.0, BorderStyle::Solid, 5),
+                bd(3.0, BorderStyle::Solid, 6)
+            )
+            .origin,
+            6
+        );
         let first = Bd {
             color: Rgba::new(1, 2, 3, 255),
             ..bd(3.0, BorderStyle::Solid, 6)
         };
-        assert_eq!(better(first, bd(3.0, BorderStyle::Solid, 6)).color, first.color);
+        assert_eq!(
+            better(first, bd(3.0, BorderStyle::Solid, 6)).color,
+            first.color
+        );
     }
 }

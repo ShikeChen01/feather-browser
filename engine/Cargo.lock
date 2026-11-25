@@ -13,11 +13,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "feather-bigint"
+version = "0.1.0"
+
+[[package]]
 name = "feather-css"
 version = "0.1.0"
 dependencies = [
  "serde_json",
 ]
+
+[[package]]
+name = "feather-date"
+version = "0.1.0"
 
 [[package]]
 name = "feather-dom"

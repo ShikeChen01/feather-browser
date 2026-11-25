@@ -155,6 +155,9 @@ opcodes! {
     NewClosure = "new_closure",
     /// As `NewClosure` with the function in `x`. `+x`
     NewClosureX = "new_closure_x",
+    /// `R[A] =` the template object of the tagged template `Bx` of the
+    /// function (13.2.8.4 GetTemplateObject).
+    GetTemplate = "get_template",
 
     // `R[A] = R[B] op R[C]`
     Add = "add",
@@ -436,9 +439,19 @@ pub(crate) struct TopDeclarations {
     pub annex_functions: Vec<u32>,
 }
 
+/// The strings of one tagged template: name indices, `u32::MAX` for a
+/// cooked string that does not exist (an invalid escape).
+#[derive(Debug, Default)]
+pub(crate) struct TemplateSite {
+    pub cooked: Vec<u32>,
+    pub raw: Vec<u32>,
+}
+
 /// One compiled function (or the top-level code of a script or eval).
 #[derive(Debug, Default)]
 pub(crate) struct FunctionCode {
+    /// The tagged templates in the function.
+    pub templates: Vec<TemplateSite>,
     pub code: Vec<u32>,
     pub numbers: Vec<f64>,
     pub handlers: Vec<Handler>,

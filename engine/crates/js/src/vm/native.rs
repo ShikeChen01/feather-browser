@@ -27,6 +27,9 @@
 //!    root fail on the first run.
 //! 5. **Long loops** that call no script call `cx.tick()?` once per
 //!    iteration so that the budget still stops them.
+//! 6. **Recursion in Rust** over a structure the script built (nested
+//!    arrays, a chain of bound functions) calls `cx.check_stack()?` once
+//!    per level.
 //!
 //! A complete example, `Array.prototype.map` without species:
 //!
@@ -170,7 +173,9 @@ impl Args {
 
     /// The arguments from `start` on, copied.
     pub fn rest(&self, cx: &Cx<'_>, start: usize) -> Vec<Value> {
-        (start..self.len as usize).map(|i| self.get(cx, i)).collect()
+        (start..self.len as usize)
+            .map(|i| self.get(cx, i))
+            .collect()
     }
 
     /// A value captured when the function object was made
@@ -345,12 +350,7 @@ impl Cx<'_> {
 
     /// Calls the function set up at `abs` in the register file and runs it
     /// to completion.
-    fn run_call(
-        &mut self,
-        abs: usize,
-        argc: usize,
-        new_target: Option<Value>,
-    ) -> JsResult<Value> {
+    fn run_call(&mut self, abs: usize, argc: usize, new_target: Option<Value>) -> JsResult<Value> {
         self.agent.budget -= 1;
         if self.agent.budget <= 0 || self.agent.heap.gc_pending {
             self.safepoint()?;
