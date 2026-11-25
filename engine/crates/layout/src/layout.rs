@@ -58,6 +58,12 @@ pub(crate) mod frag_flag {
     pub const START: u8 = 1;
     /// The piece has the inline box's end edge.
     pub const END: u8 = 2;
+    /// What is left of an inline box before or after a block it was
+    /// broken around, on a line without a line box: not a box.
+    pub const PHANTOM: u8 = 4;
+    /// Draw this text fragment one character at a time so the shaping engine
+    /// does not apply its own implicit bidi reordering over a CSS override.
+    pub const CHAR_BY_CHAR: u8 = 8;
 }
 
 /// A piece of inline content placed on a line.
@@ -120,6 +126,13 @@ pub(crate) struct Bfc {
     pub floats: FloatCtx,
     pub y: f32,
     pub margin: Strut,
+    /// Lowest bottom of adjoining floats placed while the current margin
+    /// strut is still open at the top of a plain block (9.5.2).
+    pub adj_left: Option<f32>,
+    pub adj_right: Option<f32>,
+    /// True while inside a plain block whose top margin edge is open to
+    /// adjoining margins (before any border, padding, clearance, or solid box).
+    pub open_top: bool,
 }
 
 impl Bfc {
@@ -128,6 +141,9 @@ impl Bfc {
             floats: FloatCtx::new(),
             y: 0.0,
             margin: Strut::default(),
+            adj_left: None,
+            adj_right: None,
+            open_top: false,
         }
     }
 }
@@ -157,6 +173,25 @@ pub(crate) struct Flow {
     /// The bottom border edge of the last in-flow box that has one, in
     /// the formatting context.
     pub last_bottom: f32,
+    /// The trailing pending margin belongs to a self-collapsing cleared
+    /// child (or empty siblings after it) and must not collapse with the
+    /// parent's bottom margin (8.3.1).
+    pub cleared_margin: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BlockFlow {
+    Collapsed,
+    ClearedCollapsed,
+    Solid,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PendingFloats {
+    left: bool,
+    right: bool,
+    left_w: f32,
+    right_w: f32,
 }
 
 /// An absolutely positioned box waiting for its containing block.
@@ -172,6 +207,9 @@ pub(crate) struct PendingAbs {
     pub from: BoxId,
     pub sx: f32,
     pub sy: f32,
+    /// `from` is right-to-left: `sx` is where the right edge would be
+    /// (10.3.7).
+    pub rtl: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -289,6 +327,8 @@ impl<'t> Layout<'t> {
             let next = self.t.boxes[child as usize].next;
             if self.t.boxes[child as usize].has(flag::ABS | flag::FIXED) {
                 self.note_abs(child, 0, 0.0, 0.0);
+            } else if self.t.boxes[child as usize].has(flag::FLOAT) {
+                self.float_box(child, &cb, &mut bfc, 0.0);
             } else {
                 self.block_level(child, &cb, &mut bfc);
             }
@@ -555,9 +595,10 @@ impl<'t> Layout<'t> {
 
     // ----- block-level boxes in flow -----
 
-    /// Lays out one in-flow block-level box. Returns true if margins
-    /// collapse through it (it has no height and nothing in it has).
-    pub(crate) fn block_level(&mut self, id: BoxId, cb: &Cb, bfc: &mut Bfc) -> bool {
+    /// Lays out one in-flow block-level box. Returns whether margins
+    /// collapse through it (and whether clearance blocked collapsing with
+    /// the parent's bottom margin).
+    pub(crate) fn block_level(&mut self, id: BoxId, cb: &Cb, bfc: &mut Bfc) -> BlockFlow {
         let kind = self.t.boxes[id as usize].kind;
         match kind {
             Kind::Block if !self.t.boxes[id as usize].has(flag::BFC) => {
@@ -565,82 +606,228 @@ impl<'t> Layout<'t> {
             }
             Kind::Block | Kind::Replaced | Kind::TableWrapper | Kind::Cell | Kind::Caption => {
                 self.independent_block(id, cb, bfc);
-                false
+                BlockFlow::Solid
             }
             // Table parts outside a table do not happen (the tree builder
             // wraps them); anything else has no box of its own.
-            _ => true,
+            _ => BlockFlow::Collapsed,
         }
     }
 
     /// The margins that will collapse with the top margin of a box
-    /// through its children: see the module comment. Returns the margins
-    /// and whether they reach all the way through the children (every
-    /// child in flow is empty).
-    fn chain(&mut self, id: BoxId, content_w: f32, bfc: &Bfc, base: &Strut) -> (Strut, bool, bool) {
+    /// through its children: see the module comment. Returns the margins,
+    /// whether they reach all the way through the children, whether the
+    /// result is cacheable, and any pending floats met before stopping.
+    fn chain(
+        &mut self,
+        id: BoxId,
+        content_w: f32,
+        cb_bx: f32,
+        bfc: &Bfc,
+        base: &Strut,
+        mut floats_before: PendingFloats,
+    ) -> (Strut, bool, bool, PendingFloats) {
+        let has_in_floats = floats_before.left
+            || floats_before.right
+            || bfc.adj_left.is_some()
+            || bfc.adj_right.is_some();
         let memo = self.chain[id as usize];
-        if memo.valid && memo.width == content_w {
-            return (memo.strut, memo.passes, true);
+        if !has_in_floats && memo.valid && memo.width == content_w {
+            return (memo.strut, memo.passes, true, PendingFloats::default());
         }
         let b = &self.t.boxes[id as usize];
         if b.has(flag::INLINE_KIDS) {
-            return (Strut::default(), b.has(flag::IFC_EMPTY), true);
+            let empty = b.has(flag::IFC_EMPTY);
+            let mut cacheable = !has_in_floats;
+            if empty {
+                let (start, count) = b.items;
+                for idx in start..start + count {
+                    let item = self.t.items[idx as usize];
+                    if item.kind == crate::tree::ItemKind::Float {
+                        cacheable = false;
+                        let f_id = item.box_id;
+                        let (f_flags, f_kind, f_first_child) = {
+                            let f = &self.t.boxes[f_id as usize];
+                            (f.flags, f.kind, f.first_child)
+                        };
+                        let f_edges = self.edges(f_id, content_w);
+                        let empty_zero_h = f_kind == Kind::Block
+                            && f_first_child == NIL
+                            && f_edges.v_inset() == 0.0
+                            && {
+                                let (h, min_h, _) = self.heights(f_id, None, 0.0);
+                                h.is_none_or(|v| v == 0.0) && min_h == 0.0
+                            };
+                        if !empty_zero_h {
+                            let fw = match f_kind {
+                                Kind::Replaced => {
+                                    let (w, _) =
+                                        self.replaced_size(f_id, &f_edges, Some(content_w), None);
+                                    w + f_edges.h_inset() + f_edges.m(LEFT) + f_edges.m(RIGHT)
+                                }
+                                Kind::TableWrapper => {
+                                    let avail =
+                                        (content_w - f_edges.m(LEFT) - f_edges.m(RIGHT)).max(0.0);
+                                    self.table_width(f_id, avail, content_w)
+                                        + f_edges.m(LEFT)
+                                        + f_edges.m(RIGHT)
+                                }
+                                _ => {
+                                    self.shrink_width(f_id, &f_edges, content_w)
+                                        + f_edges.h_inset()
+                                        + f_edges.m(LEFT)
+                                        + f_edges.m(RIGHT)
+                                }
+                            };
+                            if f_flags & flag::FLOAT_LEFT != 0 {
+                                floats_before.left = true;
+                                floats_before.left_w =
+                                    (floats_before.left_w + fw.max(0.0)).min(content_w);
+                            } else {
+                                floats_before.right = true;
+                                floats_before.right_w =
+                                    (floats_before.right_w + fw.max(0.0)).min(content_w);
+                            }
+                        }
+                    }
+                }
+            }
+            return (Strut::default(), empty, cacheable, floats_before);
         }
         let rtl = self.is_rtl(id);
         let mut strut = Strut::default();
         let mut passes = true;
-        let mut cacheable = true;
-        let mut floats_before = (false, false);
+        let mut cacheable = !has_in_floats;
         let mut child = b.first_child;
         while child != NIL {
-            let c = &self.t.boxes[child as usize];
-            let next = c.next;
-            if c.has(flag::ABS | flag::FIXED) || matches!(c.kind, Kind::Col | Kind::ColGroup) {
+            let (next, c_flags, c_kind, c_first_child) = {
+                let c = &self.t.boxes[child as usize];
+                (c.next, c.flags, c.kind, c.first_child)
+            };
+            if c_flags & (flag::ABS | flag::FIXED) != 0 || matches!(c_kind, Kind::Col | Kind::ColGroup)
+            {
                 child = next;
                 continue;
             }
-            if c.has(flag::FLOAT) {
-                if c.has(flag::FLOAT_LEFT) {
-                    floats_before.0 = true;
-                } else {
-                    floats_before.1 = true;
+            if c_flags & flag::FLOAT != 0 {
+                cacheable = false;
+                let f_edges = self.edges(child, content_w);
+                let empty_zero_h = c_kind == Kind::Block
+                    && c_first_child == NIL
+                    && f_edges.v_inset() == 0.0
+                    && {
+                        let (h, min_h, _) = self.heights(child, None, 0.0);
+                        h.is_none_or(|v| v == 0.0) && min_h == 0.0
+                    };
+                if !empty_zero_h {
+                    let fw = match c_kind {
+                        Kind::Replaced => {
+                            let (w, _) =
+                                self.replaced_size(child, &f_edges, Some(content_w), None);
+                            w + f_edges.h_inset() + f_edges.m(LEFT) + f_edges.m(RIGHT)
+                        }
+                        Kind::TableWrapper => {
+                            let avail = (content_w - f_edges.m(LEFT) - f_edges.m(RIGHT)).max(0.0);
+                            self.table_width(child, avail, content_w)
+                                + f_edges.m(LEFT)
+                                + f_edges.m(RIGHT)
+                        }
+                        _ => {
+                            self.shrink_width(child, &f_edges, content_w)
+                                + f_edges.h_inset()
+                                + f_edges.m(LEFT)
+                                + f_edges.m(RIGHT)
+                        }
+                    };
+                    if c_flags & flag::FLOAT_LEFT != 0 {
+                        floats_before.left = true;
+                        floats_before.left_w = (floats_before.left_w + fw.max(0.0)).min(content_w);
+                    } else {
+                        floats_before.right = true;
+                        floats_before.right_w =
+                            (floats_before.right_w + fw.max(0.0)).min(content_w);
+                    }
                 }
                 child = next;
                 continue;
             }
-            let plain = c.kind == Kind::Block && !c.has(flag::BFC);
+            let plain = c_kind == Kind::Block && c_flags & flag::BFC == 0;
             let clear = self.t.style(child).layout.clear;
             let edges = self.edges(child, content_w);
             let mut own = Strut::of(edges.m(TOP));
             let mut through = false;
             let top_open = plain && edges.pad[TOP] + edges.bor[TOP] == 0.0;
+            if clear != Clear::None {
+                cacheable = false;
+                let (left, right) = clear_sides(clear);
+                let pending = (left && floats_before.left) || (right && floats_before.right);
+                let adj = (left && bfc.adj_left.is_some()) || (right && bfc.adj_right.is_some());
+                if pending || adj {
+                    passes = false;
+                    break;
+                }
+            }
+            if !plain {
+                let any_adj = floats_before.left
+                    || floats_before.right
+                    || bfc.adj_left.is_some()
+                    || bfc.adj_right.is_some();
+                if any_adj {
+                    cacheable = false;
+                    let (mut fl, mut fr) =
+                        bfc.floats.float_edges(bfc.y + bfc.margin.sum(), 1.0);
+                    if floats_before.left && floats_before.left_w > 0.0 {
+                        let edge = cb_bx + floats_before.left_w;
+                        fl = Some(fl.map_or(edge, |v| v.max(edge)));
+                    }
+                    if floats_before.right && floats_before.right_w > 0.0 {
+                        let edge = cb_bx + content_w - floats_before.right_w;
+                        fr = Some(fr.map_or(edge, |v| v.min(edge)));
+                    }
+                    let temp_cb = Cb {
+                        w: content_w,
+                        h: None,
+                        bx: cb_bx,
+                        by: 0.0,
+                        px: 0.0,
+                        py: 0.0,
+                        rtl,
+                    };
+                    let (_, _, fits) =
+                        self.independent_place_in_band(child, c_kind, &edges, &temp_cb, fl, fr);
+                    if !fits {
+                        passes = false;
+                        break;
+                    }
+                }
+            }
             if top_open {
-                let inner_w = self.block_width(child, &edges, content_w, rtl).2;
+                let (ml, _, inner_w) = self.block_width(child, &edges, content_w, rtl);
+                let inner_bx = cb_bx + ml + edges.bor[LEFT] + edges.pad[LEFT];
                 let mut inner_base = *base;
                 inner_base.merge(strut);
                 inner_base.merge(own);
-                let (inner, inner_passes, inner_cacheable) =
-                    self.chain(child, inner_w, bfc, &inner_base);
+                let (inner, inner_passes, inner_cacheable, inner_floats) =
+                    self.chain(child, inner_w, inner_bx, bfc, &inner_base, floats_before);
                 own.merge(inner);
                 through = inner_passes;
                 cacheable &= inner_cacheable;
+                floats_before = inner_floats;
             }
             if clear != Clear::None {
                 // Whether clearance appears depends on the floats placed
                 // so far: the answer cannot be kept.
                 cacheable = false;
                 let (left, right) = clear_sides(clear);
-                let pending = (left && floats_before.0) || (right && floats_before.1);
                 let mut total = *base;
                 total.merge(bfc.margin);
                 total.merge(strut);
                 total.merge(own);
                 let hypothetical = bfc.y + total.sum();
-                let needs = pending
-                    || bfc
-                        .floats
-                        .clear_position(left, right)
-                        .is_some_and(|position| position > hypothetical);
+                let needs = bfc
+                    .floats
+                    .clear_position(left, right)
+                    .is_some_and(|position| position > hypothetical);
                 if needs {
                     passes = false;
                     break;
@@ -664,7 +851,7 @@ impl<'t> Layout<'t> {
             strut.add(edges.m(BOTTOM));
             child = next;
         }
-        if cacheable {
+        if cacheable && !floats_before.left && !floats_before.right {
             self.chain[id as usize] = ChainMemo {
                 width: content_w,
                 strut,
@@ -672,7 +859,7 @@ impl<'t> Layout<'t> {
                 valid: true,
             };
         }
-        (strut, passes, cacheable)
+        (strut, passes, cacheable, floats_before)
     }
 
     /// The clearance of 9.5.2 for a box with `clear` whose top margins
@@ -686,38 +873,57 @@ impl<'t> Layout<'t> {
         let mut collapsed = bfc.margin;
         collapsed.merge(*start);
         let hypothetical = bfc.y + collapsed.sum();
-        if hypothetical >= position {
+        // If an adjoining float on a cleared side exists, collapsing `start`
+        // into `bfc.margin` would shift that float down by `delta`, so at the
+        // hypothetical position the float would still extend below the element.
+        let adj_bottom = match (
+            if left { bfc.adj_left } else { None },
+            if right { bfc.adj_right } else { None },
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let delta = collapsed.sum() - bfc.margin.sum();
+        let needs =
+            hypothetical < position || adj_bottom.is_some_and(|bottom| hypothetical < bottom + delta);
+        if !needs {
             return None;
         }
         // With clearance the margins before it and the box's own no
         // longer collapse: the border edge would be here without any.
         let separate = bfc.y + bfc.margin.sum() + start.sum();
-        // The greater of what puts the border edge below the floats and
-        // what puts it at its hypothetical position.
-        Some((position - separate).max(hypothetical - separate))
+        Some(position - separate)
     }
 
     /// A block box that takes part in its parent's block formatting
     /// context (10.3.3, 10.6.3, 8.3.1).
-    fn plain_block(&mut self, id: BoxId, cb: &Cb, bfc: &mut Bfc) -> bool {
+    fn plain_block(&mut self, id: BoxId, cb: &Cb, bfc: &mut Bfc) -> BlockFlow {
         let edges = self.edges(id, cb.w);
         let (ml, mr, width) = self.block_width(id, &edges, cb.w, cb.rtl);
         let top_inset = edges.pad[TOP] + edges.bor[TOP];
         let bottom_inset = edges.pad[BOTTOM] + edges.bor[BOTTOM];
         let top_open = top_inset == 0.0;
+        let content_x = cb.bx + ml + edges.bor[LEFT] + edges.pad[LEFT];
+        let prev_open = bfc.open_top;
 
         // The margins at the top: the box's own and, when nothing
         // separates them, those of what it starts with.
         let mut start = Strut::of(edges.m(TOP));
         if top_open {
-            let (inner, _, _) = self.chain(id, width, bfc, &start);
+            let (inner, _, _, _) =
+                self.chain(id, width, content_x, bfc, &start, PendingFloats::default());
             start.merge(inner);
         }
         let clear = self.style(id).layout.clear;
-        if let Some(clearance) = self.clearance(clear, bfc, &start) {
+        let had_clearance = if let Some(clearance) = self.clearance(clear, bfc, &start) {
             bfc.y += bfc.margin.sum() + clearance;
             bfc.margin = Strut::default();
-        }
+            bfc.adj_left = None;
+            bfc.adj_right = None;
+            true
+        } else {
+            false
+        };
         bfc.margin.merge(start);
         let top = bfc.y + bfc.margin.sum();
         if !top_open {
@@ -725,9 +931,11 @@ impl<'t> Layout<'t> {
             // contents start below it.
             bfc.y = top + top_inset;
             bfc.margin = Strut::default();
+            bfc.adj_left = None;
+            bfc.adj_right = None;
         }
+        bfc.open_top = top_open;
 
-        let content_x = cb.bx + ml + edges.bor[LEFT] + edges.pad[LEFT];
         {
             let b = &mut self.t.boxes[id as usize];
             b.x = cb.px + ml;
@@ -741,10 +949,17 @@ impl<'t> Layout<'t> {
         self.relative_offset(id, cb);
 
         let (height, min_height, max_height) = self.heights(id, cb.h, edges.v_inset());
+        let inner_h = if let Some(h) = height {
+            Some(Self::clamp(h, min_height, max_height))
+        } else if self.t.boxes[id as usize].has(flag::ANON) {
+            cb.h
+        } else {
+            None
+        };
         let content_top = top + top_inset;
         let inner = Cb {
             w: width,
-            h: height.map(|h| Self::clamp(h, min_height, max_height)),
+            h: inner_h,
             bx: content_x,
             by: content_top,
             px: edges.bor[LEFT] + edges.pad[LEFT],
@@ -754,7 +969,7 @@ impl<'t> Layout<'t> {
         let mark = self.pending_abs.len();
         let flow = self.block_contents(id, &inner, bfc);
 
-        let bottom_open = height.is_none() && bottom_inset == 0.0;
+        let bottom_open = height.is_none() && bottom_inset == 0.0 && !flow.cleared_margin;
         // Pending margins that belong to the top of this box (everything
         // in it collapsed through) are above it, not inside it.
         let pending_is_top = top_open && flow.all_collapsed;
@@ -772,22 +987,36 @@ impl<'t> Layout<'t> {
         let auto_height = auto_height.max(0.0);
         let used = Self::clamp(height.unwrap_or(auto_height), min_height, max_height);
         let clamped = height.is_none() && used != auto_height;
-        let collapsed_through =
-            top_open && bottom_open && flow.all_collapsed && used == 0.0 && min_height == 0.0;
+        // 8.3.1: a box's own margins collapse when its height is `auto` or
+        // zero and nothing in it has a height.
+        let collapsed_through = top_open
+            && bottom_inset == 0.0
+            && (height.is_none_or(|height| height == 0.0) || max_height == Some(0.0))
+            && flow.all_collapsed
+            && used == 0.0
+            && min_height == 0.0;
         self.finish_block(id, used + edges.v_inset());
         self.drain_abs(id, mark);
         if collapsed_through {
             bfc.margin.add(edges.m(BOTTOM));
-            return true;
+            if had_clearance {
+                bfc.open_top = false;
+                return BlockFlow::ClearedCollapsed;
+            }
+            bfc.open_top = prev_open;
+            return BlockFlow::Collapsed;
         }
         let bottom = content_top + used + bottom_inset;
         bfc.y = bottom;
+        bfc.adj_left = None;
+        bfc.adj_right = None;
+        bfc.open_top = false;
         if bottom_open && !clamped && !pending_is_top {
             bfc.margin.add(edges.m(BOTTOM));
         } else {
             bfc.margin = Strut::of(edges.m(BOTTOM));
         }
-        false
+        BlockFlow::Solid
     }
 
     /// Sets the height of a block container and finds its baselines.
@@ -820,7 +1049,18 @@ impl<'t> Layout<'t> {
             let c = &self.t.boxes[child as usize];
             if !c.out_of_flow() && c.has(flag::PLACED) {
                 let (cf, cl) = match c.kind {
-                    Kind::Block | Kind::Cell | Kind::Caption | Kind::TableWrapper | Kind::Table => {
+                    Kind::Block => {
+                        let style = self.t.style(child);
+                        let clips = style.layout.overflow_x != feather_style::Overflow::Visible
+                            || style.layout.overflow_y != feather_style::Overflow::Visible;
+                        if clips {
+                            let edge = c.h + c.margin[BOTTOM];
+                            (edge, edge)
+                        } else {
+                            (c.first_baseline, c.last_baseline)
+                        }
+                    }
+                    Kind::Cell | Kind::Caption | Kind::TableWrapper | Kind::Table => {
                         (c.first_baseline, c.last_baseline)
                     }
                     _ => (f32::NAN, f32::NAN),
@@ -846,6 +1086,7 @@ impl<'t> Layout<'t> {
         let mut flow = Flow {
             all_collapsed: true,
             last_bottom: cb.by,
+            cleared_margin: false,
         };
         let mut child = self.t.boxes[id as usize].first_child;
         while child != NIL {
@@ -857,15 +1098,27 @@ impl<'t> Layout<'t> {
                 // The static position: where the box would be as a
                 // block here.
                 let y = bfc.y + bfc.margin.sum();
-                self.note_abs(child, id, cb.px, cb.py + (y - cb.by));
+                let x = if cb.rtl { cb.px + cb.w } else { cb.px };
+                self.note_abs(child, id, x, cb.py + (y - cb.by));
             } else if flags & flag::FLOAT != 0 {
                 let top = bfc.y + bfc.margin.sum();
                 self.float_box(child, cb, bfc, top);
             } else if matches!(kind, Kind::Col | Kind::ColGroup) {
                 // No box.
-            } else if !self.block_level(child, cb, bfc) {
-                flow.all_collapsed = false;
-                flow.last_bottom = bfc.y;
+            } else {
+                match self.block_level(child, cb, bfc) {
+                    BlockFlow::Collapsed => {}
+                    BlockFlow::ClearedCollapsed => {
+                        flow.all_collapsed = false;
+                        flow.last_bottom = bfc.y + bfc.margin.sum();
+                        flow.cleared_margin = true;
+                    }
+                    BlockFlow::Solid => {
+                        flow.all_collapsed = false;
+                        flow.last_bottom = bfc.y;
+                        flow.cleared_margin = false;
+                    }
+                }
             }
             child = next;
         }
@@ -903,23 +1156,113 @@ impl<'t> Layout<'t> {
         fin(height)
     }
 
+    /// Computes `(x, border_w, fits)` for an independent block in a band
+    /// where left floats reach `fl` and right floats reach `fr`.
+    fn independent_place_in_band(
+        &mut self,
+        id: BoxId,
+        kind: Kind,
+        edges: &Edges,
+        cb: &Cb,
+        fl: Option<f32>,
+        fr: Option<f32>,
+    ) -> (f32, f32, bool) {
+        if fl.is_none() && fr.is_none() {
+            let (ml, _, w) = self.independent_width(id, kind, edges, cb.w, cb.w, cb.rtl);
+            return (cb.bx + ml, w, true);
+        }
+        let cb_left = cb.bx + edges.m(LEFT);
+        let cb_right = cb.bx + cb.w - edges.m(RIGHT);
+        let low = match fl {
+            Some(fl_r) => fl_r.max(cb_left),
+            None => cb_left,
+        };
+        let high = match fr {
+            Some(fr_l) => fr_l.min(cb_right),
+            None => cb_right,
+        };
+        let room = (high - low).max(0.0);
+        // Margins that are not `auto` are already in `low` and `high`;
+        // `auto` ones share what is left of the room.
+        let mut inside = *edges;
+        for side in [LEFT, RIGHT] {
+            if inside.margin[side].is_some() {
+                inside.margin[side] = Some(0.0);
+            }
+        }
+        let (ml, _, w) = self.independent_width(id, kind, &inside, room, cb.w, cb.rtl);
+        let definite_w = match kind {
+            Kind::Replaced | Kind::TableWrapper => true,
+            _ => self.widths(id, cb.w, edges.h_inset()).0.is_some(),
+        };
+        if !definite_w {
+            let fits = high >= low - 0.005 && w <= room + 0.005;
+            (low + ml.max(0.0), w, fits)
+        } else if !cb.rtl {
+            // Over-constrained end margin (`margin-right` in LTR) does not
+            // push a definite-width BFC below floats (9.5 / 10.3.3).
+            let right_edge = (cb.bx + cb.w).max(cb_right);
+            let right_bound = match fr {
+                Some(fr_l) => fr_l.min(right_edge),
+                None => right_edge,
+            };
+            let x = low + ml.max(0.0);
+            let fits = low <= right_bound + 0.005 && x + w <= right_bound + 0.005;
+            (x, w, fits)
+        } else {
+            let left_edge = cb.bx.min(cb_left);
+            let left_bound = match fl {
+                Some(fl_r) => fl_r.max(left_edge),
+                None => left_edge,
+            };
+            let x = if edges.margin[LEFT].is_none() || edges.margin[RIGHT].is_none() {
+                low + ml.max(0.0)
+            } else {
+                high - w
+            };
+            let fits = high >= left_bound - 0.005 && x >= left_bound - 0.005;
+            (x, w, fits)
+        }
+    }
+
     /// A block-level box that is laid out on its own: a block that
     /// starts a formatting context, a table, a replaced element. Its
     /// border box does not overlap floats (9.5).
     fn independent_block(&mut self, id: BoxId, cb: &Cb, bfc: &mut Bfc) {
         let edges = self.edges(id, cb.w);
         let start = Strut::of(edges.m(TOP));
-        let clear = self.style(id).layout.clear;
-        if let Some(clearance) = self.clearance(clear, bfc, &start) {
-            bfc.y += bfc.margin.sum() + clearance;
-            bfc.margin = Strut::default();
-        }
-        bfc.margin.merge(start);
-        let mut top = bfc.y + bfc.margin.sum();
-        bfc.margin = Strut::default();
         let kind = self.t.boxes[id as usize].kind;
         self.t.boxes[id as usize].pad = edges.pad;
         self.t.boxes[id as usize].bor = edges.bor;
+        let clear = self.style(id).layout.clear;
+        let had_clearance = if let Some(clearance) = self.clearance(clear, bfc, &start) {
+            bfc.y += bfc.margin.sum() + clearance;
+            bfc.margin = Strut::default();
+            bfc.adj_left = None;
+            bfc.adj_right = None;
+            true
+        } else {
+            false
+        };
+        let mut top = if !had_clearance && (bfc.adj_left.is_some() || bfc.adj_right.is_some()) {
+            let top_adj = bfc.y + bfc.margin.sum();
+            let (fl, fr) = bfc.floats.float_edges(top_adj, 1.0);
+            let (_, _, fits) = self.independent_place_in_band(id, kind, &edges, cb, fl, fr);
+            if !fits {
+                // Separate from adjoining floats just like clearance (9.5).
+                top_adj
+            } else {
+                bfc.margin.merge(start);
+                bfc.y + bfc.margin.sum()
+            }
+        } else {
+            bfc.margin.merge(start);
+            bfc.y + bfc.margin.sum()
+        };
+        bfc.margin = Strut::default();
+        bfc.adj_left = None;
+        bfc.adj_right = None;
+        bfc.open_top = false;
         let mark = self.pending_abs.len();
 
         // Find a place beside or below the floats, and the width there.
@@ -930,40 +1273,24 @@ impl<'t> Layout<'t> {
         let (x, border_w, border_h) = loop {
             tries += 1;
             let probe = band_height.max(1.0);
-            let touches = bfc.floats.touches(top, probe);
-            let (x, border_w) = if !touches {
-                let (ml, _, w) = self.independent_width(id, kind, &edges, cb.w, cb.w, cb.rtl);
-                (cb.bx + ml, w)
-            } else {
-                let band = bfc.floats.band(top, probe, cb.bx, cb.bx + cb.w);
-                let low = band.0.max(cb.bx + edges.m(LEFT));
-                let high = band.1.min(cb.bx + cb.w - edges.m(RIGHT));
-                let room = (high - low).max(0.0);
-                // Margins that are not `auto` are already in `low` and
-                // `high`; `auto` ones share what is left of the room.
-                let mut inside = edges;
-                for side in [LEFT, RIGHT] {
-                    if inside.margin[side].is_some() {
-                        inside.margin[side] = Some(0.0);
-                    }
-                }
-                let (ml, _, w) = self.independent_width(id, kind, &inside, room, cb.w, cb.rtl);
-                if w > room + 0.005
-                    && let Some(next) = bfc.floats.next_bottom(top, probe)
-                    && next > top
-                    && tries < 10_000
-                {
-                    top = next;
-                    continue;
-                }
-                (low + ml.max(0.0), w)
-            };
+            let (fl, fr) = bfc.floats.float_edges(top, probe);
+            let (x, border_w, fits) = self.independent_place_in_band(id, kind, &edges, cb, fl, fr);
+            if !fits
+                && let Some(next) = bfc.floats.next_bottom(top, probe)
+                && next > top
+                && tries < 10_000
+            {
+                top = next;
+                continue;
+            }
             let border_h = self.independent_layout(id, kind, &edges, border_w, cb);
             // Taller than the band it was fitted to: make sure no float
             // further down is in the way.
             if !bfc.floats.is_empty() && border_h > probe && tries < 3 {
-                let band = bfc.floats.band(top, border_h, cb.bx, cb.bx + cb.w);
-                if band.0 > x + 0.005 || band.1 < x + border_w - 0.005 {
+                let (fl2, fr2) = bfc.floats.float_edges(top, border_h);
+                if fl2.is_some_and(|l| l > x + 0.005)
+                    || fr2.is_some_and(|r| r < x + border_w - 0.005)
+                {
                     band_height = border_h;
                     continue;
                 }
@@ -1162,12 +1489,23 @@ impl<'t> Layout<'t> {
         }
         let (x, y) = bfc.floats.place(
             side,
-            margin_w.max(0.0),
+            margin_w,
             margin_h.max(0.0),
             min_top,
             cb.bx,
             cb.bx + cb.w,
         );
+        if bfc.open_top && margin_h > 0.0 {
+            let bottom = y + margin_h;
+            match side {
+                FloatSide::Left => {
+                    bfc.adj_left = Some(bfc.adj_left.map_or(bottom, |old| old.max(bottom)));
+                }
+                FloatSide::Right => {
+                    bfc.adj_right = Some(bfc.adj_right.map_or(bottom, |old| old.max(bottom)));
+                }
+            }
+        }
         {
             let b = &mut self.t.boxes[id as usize];
             b.x = cb.px + (x - cb.bx) + b.margin[LEFT];
@@ -1257,6 +1595,7 @@ impl<'t> Layout<'t> {
         } else {
             cb
         };
+        let rtl = from != 0 && self.is_rtl(from);
         self.pending_abs.push(PendingAbs {
             box_id: id,
             cb,
@@ -1264,6 +1603,7 @@ impl<'t> Layout<'t> {
             from,
             sx,
             sy,
+            rtl,
         });
     }
 
@@ -1403,9 +1743,15 @@ impl<'t> Layout<'t> {
             match (left, width, right) {
                 (None, None, None) => {
                     let (ml, mr) = (ml.unwrap_or(0.0), mr.unwrap_or(0.0));
-                    let available = cw - static_x - ml - mr - inset;
-                    let w = this.abs_fit(id, kind, available, cw);
-                    (static_x, ml, w, mr)
+                    if pending.rtl {
+                        let available = static_x - ml - mr - inset;
+                        let w = this.abs_fit(id, kind, available, cw);
+                        (static_x - mr - inset - w - ml, ml, w, mr)
+                    } else {
+                        let available = cw - static_x - ml - mr - inset;
+                        let w = this.abs_fit(id, kind, available, cw);
+                        (static_x, ml, w, mr)
+                    }
                 }
                 (Some(left), Some(w), Some(right)) => {
                     let free = cw - left - right - inset - w;
@@ -1440,6 +1786,9 @@ impl<'t> Layout<'t> {
                             let available = cw - right - ml - mr - inset;
                             let w = this.abs_fit(id, kind, available, cw);
                             (cw - right - mr - inset - w - ml, ml, w, mr)
+                        }
+                        (None, Some(w), None) if pending.rtl => {
+                            (static_x - mr - inset - w - ml, ml, w, mr)
                         }
                         (None, Some(w), None) => (static_x, ml, w, mr),
                         (Some(left), None, None) => {

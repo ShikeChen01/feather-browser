@@ -127,9 +127,9 @@ impl<'a> Resources<'a> {
             Some(font) => {
                 let metrics = font.metrics();
                 let clean = |value: f32| if value.is_finite() { value } else { 0.0 };
-                let ascent = clean(metrics.ascent).round().max(0.0);
-                let descent = clean(metrics.descent).round().max(0.0);
-                let gap = clean(metrics.line_gap).round().max(0.0);
+                let ascent = clean(metrics.ascent).max(0.0).round();
+                let descent = clean(metrics.descent).max(0.0).round();
+                let gap = clean(metrics.line_gap).max(0.0).round();
                 self.measure_calls += 1;
                 let space = font.width(" ").map(clean).unwrap_or(0.0);
                 FontInfo {

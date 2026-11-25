@@ -77,6 +77,8 @@ pub(crate) struct Builder<'a, 'r> {
     /// The name of the element whose boxes are being made.
     node_name: u16,
     name_ids: HashMap<feather_dom::Atom, u16>,
+    /// `(block_box, fl_style_id)` collected for elements matching `::first-line`.
+    raw_first_lines: Vec<(BoxId, u32)>,
 }
 
 fn style_key(style: &ComputedStyle) -> [usize; 9] {
@@ -174,6 +176,8 @@ impl<'a, 'r> Builder<'a, 'r> {
             names: vec![Box::from("")],
             box_name: Vec::new(),
             in_inline: Vec::new(),
+            first_line_boxes: Vec::new(),
+            first_line_text: Vec::new(),
         };
         Builder {
             doc,
@@ -193,6 +197,7 @@ impl<'a, 'r> Builder<'a, 'r> {
             root_seen: false,
             node_name: 0,
             name_ids: HashMap::new(),
+            raw_first_lines: Vec::new(),
         }
     }
 
@@ -283,6 +288,109 @@ impl<'a, 'r> Builder<'a, 'r> {
         self.doc.is_html_element(node, name)
     }
 
+    /// Whether an absolutely/fixed positioned element would have been
+    /// block-level in static flow (CSS 2.1 §10.3.7 / §10.6.4). The style
+    /// crate blockifies `display` before layout sees it, so we inspect any
+    /// inline `style` attribute `display` declaration and fall back to the
+    /// element's HTML UA display type.
+    fn is_static_block_level(&self, node: NodeId, display: Display) -> bool {
+        if let Some(inline_style) = self.doc.attribute(node, atom::STYLE) {
+            let mut explicit: Option<bool> = None;
+            for decl in inline_style.split(';') {
+                let Some((prop, val)) = decl.split_once(':') else {
+                    continue;
+                };
+                if prop.trim().eq_ignore_ascii_case("display") {
+                    let val = val
+                        .split('!')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    explicit = match val.as_str() {
+                        "inline" | "inline-block" | "inline-table" | "inline-flex"
+                        | "inline-grid" => Some(false),
+                        "block" | "list-item" | "table" | "flow-root" | "flex" | "grid" => {
+                            Some(true)
+                        }
+                        _ => explicit,
+                    };
+                }
+            }
+            if let Some(is_block) = explicit {
+                return is_block;
+            }
+        }
+        if matches!(
+            display,
+            Display::Table | Display::FlowRoot | Display::Flex | Display::Grid | Display::ListItem
+        ) {
+            return true;
+        }
+        if self.doc.known_namespace(node) != Some(Namespace::Html) {
+            return false;
+        }
+        let Some(name) = self.doc.element_name(node) else {
+            return false;
+        };
+        matches!(
+            self.doc.atom_str(name.local),
+            "html"
+                | "body"
+                | "div"
+                | "p"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "address"
+                | "article"
+                | "aside"
+                | "blockquote"
+                | "center"
+                | "dd"
+                | "details"
+                | "dialog"
+                | "dir"
+                | "dl"
+                | "dt"
+                | "fieldset"
+                | "figcaption"
+                | "figure"
+                | "footer"
+                | "form"
+                | "header"
+                | "hgroup"
+                | "hr"
+                | "legend"
+                | "li"
+                | "listing"
+                | "main"
+                | "menu"
+                | "nav"
+                | "ol"
+                | "plaintext"
+                | "pre"
+                | "search"
+                | "section"
+                | "summary"
+                | "ul"
+                | "xmp"
+                | "table"
+                | "caption"
+                | "colgroup"
+                | "col"
+                | "thead"
+                | "tbody"
+                | "tfoot"
+                | "tr"
+                | "td"
+                | "th"
+        )
+    }
+
     fn owned_text(&mut self, text: &str) -> u32 {
         let start = self.owned.len() as u32;
         self.owned.push_str(text);
@@ -333,6 +441,9 @@ impl<'a, 'r> Builder<'a, 'r> {
                 }
                 None => self.close_frame(),
             }
+        }
+        if !self.raw_first_lines.is_empty() {
+            self.resolve_first_lines();
         }
         self.prepare_inline_contents();
         self.t.fonts = self.res.infos.clone();
@@ -389,6 +500,9 @@ impl<'a, 'r> Builder<'a, 'r> {
         if is_ws_only(text, white_space) {
             flags |= flag::WS_ONLY;
         }
+        if text.chars().all(is_collapsible_space) {
+            flags |= flag::SPACES;
+        }
         let source = self.text_src.len() as u32;
         self.text_src.push(TextSrc::Node(node));
         let id = self.new_box(Kind::Text, node.get(), style, flags);
@@ -442,10 +556,12 @@ impl<'a, 'r> Builder<'a, 'r> {
             Position::Relative | Position::Sticky => flags |= flag::REL,
             Position::Static => {}
         }
+        if flags & flag::POSITIONED_OUT != 0 && self.is_static_block_level(node, display) {
+            flags |= flag::WAS_BLOCK;
+        }
         if is_root {
-            // The root element is not floated; absolutely positioned it
-            // is placed against the initial containing block.
-            flags &= !(flag::FLOAT);
+            // The root element establishes a BFC; it may still float or be
+            // positioned against the initial containing block.
             flags |= flag::ROOT | flag::BFC;
         }
         let node_id = node.get();
@@ -462,7 +578,19 @@ impl<'a, 'r> Builder<'a, 'r> {
             return;
         }
         if let Some(replaced) = self.replaced_element(node) {
-            let inline_level = display.is_inline_level();
+            // Internal table display types (other than columns, which remain
+            // block-level replaced) on a replaced element fall back to
+            // inline-level (CSS Display 3).
+            let inline_level = display.is_inline_level()
+                || matches!(
+                    display,
+                    Display::TableRowGroup
+                        | Display::TableHeaderGroup
+                        | Display::TableFooterGroup
+                        | Display::TableRow
+                        | Display::TableCell
+                        | Display::TableCaption
+                );
             match replaced {
                 Replaced::Image(image) => {
                     let mut flags = flags;
@@ -517,10 +645,12 @@ impl<'a, 'r> Builder<'a, 'r> {
             parent_box,
             parent_depth,
         );
-        if self.html(node, atom::BODY)
-            && self.t.boxes[parent_box as usize].has(flag::ROOT)
-            && box_id != NIL
-        {
+        let parent_is_root = self.t.boxes[parent_box as usize].has(flag::ROOT)
+            || (self.t.boxes[parent_box as usize].kind == Kind::Table
+                && self.t.boxes[parent_box as usize].parent != NIL
+                && self.t.boxes[self.t.boxes[parent_box as usize].parent as usize]
+                    .has(flag::ROOT));
+        if self.html(node, atom::BODY) && parent_is_root && box_id != NIL {
             self.t.boxes[box_id as usize].flags |= flag::BODY;
         }
         if self.t.boxes[box_id as usize].kind == Kind::Cell {
@@ -547,6 +677,14 @@ impl<'a, 'r> Builder<'a, 'r> {
         });
         if self.t.boxes[box_id as usize].has(flag::LIST_ITEM) {
             self.add_marker(box_id, style_id, style);
+        }
+        if matches!(
+            self.t.boxes[box_id as usize].kind,
+            Kind::Block | Kind::Cell | Kind::Caption
+        ) && let Some(fl) = styles.first_line(node)
+        {
+            let fl_style = self.extra_style(fl);
+            self.raw_first_lines.push((box_id, fl_style));
         }
         self.add_pseudo(node, box_id, false);
     }
@@ -916,9 +1054,11 @@ impl<'a, 'r> Builder<'a, 'r> {
             end = index + ch.len_utf8();
             chars.next();
         }
+        let mut had_letter = false;
         if let Some(&(index, ch)) = chars.peek()
             && !ch.is_whitespace()
         {
+            had_letter = true;
             end = index + ch.len_utf8();
             chars.next();
             // Marks that combine with the letter stay with it.
@@ -939,7 +1079,21 @@ impl<'a, 'r> Builder<'a, 'r> {
         if parent == NIL {
             return;
         }
-        let letter_style = self.extra_style(style);
+        // When the first letter lies inside an inline child (such as `::before`)
+        // that overrides `color`, preserve that color if `::first-letter` only
+        // inherited the block's color.
+        let letter_style = if parent != block
+            && style.color() == self.t.style(block).color()
+            && self.t.style(parent).color() != self.t.style(block).color()
+        {
+            let mut merged = style.clone();
+            Arc::make_mut(&mut merged.text).color = self.t.style(parent).text.color;
+            let sid = self.t.styles.len() as u32;
+            self.t.styles.push(merged);
+            sid
+        } else {
+            self.extra_style(style)
+        };
         let text_style = self.anon_style(letter_style, Display::Inline);
         let floated = style.layout.float != Float::None;
         let holder = if floated {
@@ -978,6 +1132,133 @@ impl<'a, 'r> Builder<'a, 'r> {
         // What is left of the text.
         let rest = &text[end..];
         if rest.is_empty() {
+            let next_after = if !had_letter {
+                self.next_in_first_line(target, block)
+            } else {
+                NIL
+            };
+            self.kill(target);
+            // If `target` held only leading punctuation (e.g. `open-quote` in
+            // `::before`), continue into the following text box for the letter.
+            if !had_letter && next_after != NIL {
+                self.first_letter_continue(next_after, block, letter_style, text_style);
+            }
+        } else {
+            let white_space = self.t.style(target).text.white_space;
+            let ws_only = is_ws_only(rest, white_space);
+            let rest = self.owned_text(rest);
+            let b = &mut self.t.boxes[target as usize];
+            b.a = rest;
+            if ws_only {
+                b.flags |= flag::WS_ONLY;
+            }
+        }
+    }
+
+    /// Continues `::first-letter` into the next text box when the first text
+    /// box held only leading punctuation (such as a `::before` opening quote).
+    fn first_letter_continue(
+        &mut self,
+        start: BoxId,
+        block: BoxId,
+        letter_style: u32,
+        text_style: u32,
+    ) {
+        let mut at = start;
+        let mut steps = 0u32;
+        let target = loop {
+            steps += 1;
+            if at == NIL || steps > 100_000 {
+                return;
+            }
+            let b = &self.t.boxes[at as usize];
+            if b.out_of_flow() || b.kind == Kind::Marker {
+                at = self.next_in_first_line(at, block);
+                continue;
+            }
+            match b.kind {
+                Kind::Text => {
+                    if b.has(flag::BREAK | flag::FIRST_LETTER) {
+                        return;
+                    }
+                    if b.has(flag::WS_ONLY) {
+                        at = self.next_in_first_line(at, block);
+                        continue;
+                    }
+                    break at;
+                }
+                Kind::Inline => {
+                    if b.has(flag::FIRST_LETTER) {
+                        return;
+                    }
+                    at = if b.first_child != NIL {
+                        b.first_child
+                    } else {
+                        self.next_in_first_line(at, block)
+                    };
+                }
+                _ => return,
+            }
+        };
+        let source = self.t.boxes[target as usize].a;
+        let text: String = match self.text_src.get(source as usize) {
+            Some(&TextSrc::Node(node)) => self.doc.text(node).unwrap_or("").to_string(),
+            Some(&TextSrc::Owned(start, len)) => self
+                .owned
+                .get(start as usize..(start + len) as usize)
+                .unwrap_or("")
+                .to_string(),
+            None => return,
+        };
+        let mut end = 0usize;
+        let mut chars = text.char_indices().peekable();
+        while let Some(&(index, ch)) = chars.peek() {
+            if !crate::punct::is_punctuation(ch) {
+                break;
+            }
+            end = index + ch.len_utf8();
+            chars.next();
+        }
+        if let Some(&(index, ch)) = chars.peek()
+            && !ch.is_whitespace()
+        {
+            end = index + ch.len_utf8();
+            chars.next();
+            while let Some(&(index, ch)) = chars.peek() {
+                let combining =
+                    matches!(ch as u32, 0x300..=0x36F | 0x1AB0..=0x1AFF | 0x20D0..=0x20FF);
+                if !combining && !crate::punct::is_punctuation(ch) {
+                    break;
+                }
+                end = index + ch.len_utf8();
+                chars.next();
+            }
+        }
+        if end == 0 {
+            return;
+        }
+        let parent = self.t.boxes[target as usize].parent;
+        if parent == NIL {
+            return;
+        }
+        let holder = self.new_box(
+            Kind::Inline,
+            0,
+            letter_style,
+            flag::ANON | flag::FIRST_LETTER,
+        );
+        self.t.insert_before(parent, holder, target);
+        let first = self.owned_text(&text[..end]);
+        let letter = self.new_box(
+            Kind::Text,
+            0,
+            text_style,
+            flag::GENERATED | flag::ANON | flag::FIRST_LETTER,
+        );
+        self.t.boxes[letter as usize].a = first;
+        self.t.append(holder, letter);
+        let rest = &text[end..];
+        if rest.is_empty() {
             self.kill(target);
         } else {
             let white_space = self.t.style(target).text.white_space;
@@ -989,6 +1270,242 @@ impl<'a, 'r> Builder<'a, 'r> {
                 b.flags |= flag::WS_ONLY;
             }
         }
+    }
+
+    // ----- ::first-line (5.12.1) -----
+
+    fn resolve_first_lines(&mut self) {
+        let raw = std::mem::take(&mut self.raw_first_lines);
+        // `(target_ifc, owner_block, fl_box)` in outer-to-inner order.
+        let mut entries: Vec<(BoxId, BoxId, BoxId)> = Vec::new();
+        for (owner, fl_style) in raw {
+            if self.t.boxes[owner as usize].has(flag::DEAD) {
+                continue;
+            }
+            if let Some(target) = self.find_first_line_ifc(owner, 0) {
+                let fl_box = self.new_box(Kind::Inline, 0, fl_style, flag::ANON);
+                self.t.boxes[fl_box as usize].parent = target;
+                self.t.first_line_boxes.push((target, fl_box));
+                entries.push((target, owner, fl_box));
+            }
+        }
+        if entries.is_empty() {
+            return;
+        }
+        // Group unique targets while preserving outer-to-inner order.
+        let mut targets: Vec<BoxId> = Vec::new();
+        for &(target, _, _) in &entries {
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        for target in targets {
+            let target_base = self.t.style(target).clone();
+            let mut merged_fl = target_base.clone();
+            let mut changed_color = false;
+            let mut changed_lh = false;
+            for &(t, owner, fl_box) in &entries {
+                if t != target {
+                    continue;
+                }
+                let base = self.t.style(owner);
+                let fl = self.t.style(fl_box);
+                if fl.text.color != base.text.color {
+                    Arc::make_mut(&mut merged_fl.text).color = fl.text.color;
+                    changed_color = true;
+                }
+                if fl.font.line_height != base.font.line_height {
+                    Arc::make_mut(&mut merged_fl.font).line_height = fl.font.line_height;
+                    changed_lh = true;
+                }
+            }
+            if !changed_color && !changed_lh {
+                continue;
+            }
+            let target_color = target_base.color();
+            let fl_color = merged_fl.color();
+            // Walk inline descendants of `target` to create first-line text
+            // box overrides (and propagate into floats nested inside in-flow
+            // inline boxes, per `first-line-floats-002`).
+            let mut stack: Vec<(BoxId, bool)> = Vec::new();
+            let mut child = self.t.boxes[target as usize].first_child;
+            while child != NIL {
+                stack.push((child, false));
+                child = self.t.boxes[child as usize].next;
+            }
+            while let Some((at, in_inline)) = stack.pop() {
+                let (kind, flags, parent, first_child) = {
+                    let b = &self.t.boxes[at as usize];
+                    (b.kind, b.flags, b.parent, b.first_child)
+                };
+                if flags & flag::DEAD != 0 {
+                    continue;
+                }
+                if flags & flag::FLOAT != 0 {
+                    if in_inline && changed_color {
+                        self.recolor_subtree(at, target_color, fl_color);
+                    }
+                    continue;
+                }
+                if flags & (flag::ABS | flag::FIXED | flag::INLINE_LEVEL) != 0 {
+                    continue;
+                }
+                match kind {
+                    Kind::Inline => {
+                        let mut c = first_child;
+                        while c != NIL {
+                            stack.push((c, true));
+                            c = self.t.boxes[c as usize].next;
+                        }
+                    }
+                    Kind::Text => {
+                        if flags & (flag::BREAK | flag::FIRST_LETTER) != 0 {
+                            continue;
+                        }
+                        let cur = self.t.style(at);
+                        let mut next_style = cur.clone();
+                        let mut any_diff = false;
+                        if changed_color && cur.color() == target_color {
+                            Arc::make_mut(&mut next_style.text).color = merged_fl.text.color;
+                            any_diff = true;
+                        }
+                        if changed_lh && cur.font.line_height == target_base.font.line_height {
+                            Arc::make_mut(&mut next_style.font).line_height =
+                                merged_fl.font.line_height;
+                            any_diff = true;
+                        }
+                        if any_diff {
+                            let sid = self.t.styles.len() as u32;
+                            self.t.styles.push(next_style);
+                            let fl_tb = self.new_box(
+                                Kind::Text,
+                                0,
+                                sid,
+                                flag::ANON | flag::GENERATED,
+                            );
+                            self.t.boxes[fl_tb as usize].parent = parent;
+                            self.t.first_line_text.push((at, fl_tb));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.t.first_line_text.sort_unstable_by_key(|&(orig, _)| orig);
+    }
+
+    fn recolor_subtree(
+        &mut self,
+        root: BoxId,
+        from_color: feather_style::Rgba,
+        to_color: feather_style::Rgba,
+    ) {
+        let mut stack = vec![root];
+        let mut guard = 0usize;
+        while let Some(at) = stack.pop() {
+            guard += 1;
+            if guard > 100_000 {
+                break;
+            }
+            let (kind, flags, first_child) = {
+                let b = &self.t.boxes[at as usize];
+                (b.kind, b.flags, b.first_child)
+            };
+            if flags & flag::DEAD != 0 {
+                continue;
+            }
+            if kind == Kind::Text && self.t.style(at).color() == from_color {
+                let mut s = self.t.style(at).clone();
+                Arc::make_mut(&mut s.text).color = to_color;
+                let sid = self.t.styles.len() as u32;
+                self.t.styles.push(s);
+                self.ensure_font(sid);
+                self.t.boxes[at as usize].style = sid;
+            }
+            let mut c = first_child;
+            while c != NIL {
+                stack.push(c);
+                c = self.t.boxes[c as usize].next;
+            }
+        }
+    }
+
+    fn ifc_has_first_line_content(&self, block: BoxId) -> bool {
+        let mut stack = Vec::new();
+        let mut c = self.t.boxes[block as usize].first_child;
+        while c != NIL {
+            stack.push((c, false));
+            c = self.t.boxes[c as usize].next;
+        }
+        let mut steps = 0u32;
+        while let Some((at, in_inline)) = stack.pop() {
+            steps += 1;
+            if steps > 100_000 {
+                return false;
+            }
+            let b = &self.t.boxes[at as usize];
+            if b.has(flag::DEAD) {
+                continue;
+            }
+            if b.has(flag::FLOAT) {
+                if in_inline {
+                    return true;
+                }
+                continue;
+            }
+            if b.has(flag::ABS | flag::FIXED) {
+                continue;
+            }
+            match b.kind {
+                Kind::Text => {
+                    if b.has(flag::BREAK) || !b.has(flag::WS_ONLY) {
+                        return true;
+                    }
+                }
+                Kind::Inline => {
+                    if self.inline_edge_takes_space(at) {
+                        return true;
+                    }
+                    let mut kid = b.first_child;
+                    while kid != NIL {
+                        stack.push((kid, true));
+                        kid = self.t.boxes[kid as usize].next;
+                    }
+                }
+                Kind::Marker | Kind::Replaced | Kind::Block | Kind::TableWrapper => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn find_first_line_ifc(&self, block: BoxId, depth: u32) -> Option<BoxId> {
+        if depth > MAX_BOX_DEPTH {
+            return None;
+        }
+        let b = &self.t.boxes[block as usize];
+        if b.has(flag::INLINE_KIDS) {
+            return self.ifc_has_first_line_content(block).then_some(block);
+        }
+        let mut child = b.first_child;
+        while child != NIL {
+            let c = &self.t.boxes[child as usize];
+            if c.has(flag::DEAD | flag::OUT_OF_FLOW)
+                || matches!(c.kind, Kind::Col | Kind::ColGroup)
+            {
+                child = c.next;
+                continue;
+            }
+            if c.kind == Kind::Block && !c.has(flag::BFC | flag::INLINE_LEVEL) {
+                if let Some(found) = self.find_first_line_ifc(child, depth + 1) {
+                    return Some(found);
+                }
+                child = c.next;
+                continue;
+            }
+            return None;
+        }
+        None
     }
 
     /// The box after `at` in document order without going into it, inside
@@ -1140,10 +1657,15 @@ impl<'a, 'r> Builder<'a, 'r> {
             }
         }
         self.apply_counters(style);
-        let is_list = self.html(node, atom::OL)
-            || self.html(node, atom::UL)
-            || self.html(node, atom::MENU)
-            || self.html(node, atom::DIR);
+        let resets_list_item = style
+            .counter_reset()
+            .iter()
+            .any(|entry| &*entry.name == "list-item");
+        let is_list = !resets_list_item
+            && (self.html(node, atom::OL)
+                || self.html(node, atom::UL)
+                || self.html(node, atom::MENU)
+                || self.html(node, atom::DIR));
         if is_list {
             // The list's own counter is scoped by the list element: make
             // it once the element's frame exists. The frame is pushed
@@ -1251,7 +1773,11 @@ impl<'a, 'r> Builder<'a, 'r> {
                 child = self.t.boxes[child as usize].next;
             }
             if child == NIL {
-                return;
+                // An empty block child can still hold the outside marker on
+                // its first line so the marker does not create an anonymous
+                // line box pushing the block down.
+                self.t.boxes[target as usize].flags |= flag::INLINE_KIDS;
+                break;
             }
             target = child;
         }
@@ -1345,7 +1871,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                 let b = &self.t.boxes[scan as usize];
                 if wanted(b) {
                     last = scan;
-                } else if !(b.kind == Kind::Text && b.has(flag::WS_ONLY)) {
+                } else if !(b.kind == Kind::Text && b.has(flag::WS_ONLY | flag::SPACES)) {
                     break;
                 }
                 scan = b.next;
@@ -1382,71 +1908,11 @@ impl<'a, 'r> Builder<'a, 'r> {
         }
         let parent_style = self.t.boxes[parent as usize].style;
 
-        // Missing parents, 17.2.1 stage 3: cells get a row.
-        if parent_kind != Kind::Row {
-            self.wrap_runs(
-                parent,
-                |b| b.kind == Kind::Cell,
-                |this| {
-                    let style = this.anon_style(parent_style, Display::TableRow);
-                    this.new_box(Kind::Row, 0, style, flag::ANON)
-                },
-                work,
-            );
-        }
-        // ... and rows, row groups, columns and captions get a table.
-        if parent_kind != Kind::Table {
-            let inline_parent = parent_kind == Kind::Inline;
-            let mut at = self.t.boxes[parent as usize].first_child;
-            let misparented = |kind: Kind| match kind {
-                Kind::Row => parent_kind != Kind::RowGroup,
-                Kind::RowGroup | Kind::ColGroup | Kind::Caption => true,
-                Kind::Col => parent_kind != Kind::ColGroup,
-                _ => false,
-            };
-            while at != NIL {
-                if !misparented(self.t.boxes[at as usize].kind) {
-                    at = self.t.boxes[at as usize].next;
-                    continue;
-                }
-                let first = at;
-                let mut last = at;
-                let mut scan = self.t.boxes[at as usize].next;
-                while scan != NIL {
-                    let b = &self.t.boxes[scan as usize];
-                    if misparented(b.kind) {
-                        last = scan;
-                    } else if !(b.kind == Kind::Text && b.has(flag::WS_ONLY)) {
-                        break;
-                    }
-                    scan = b.next;
-                }
-                let resume = self.t.boxes[last as usize].next;
-                let display = if inline_parent {
-                    Display::InlineTable
-                } else {
-                    Display::Table
-                };
-                let style = self.anon_style(parent_style, display);
-                let mut wrapper_flags = flag::ANON | flag::BFC;
-                if inline_parent {
-                    wrapper_flags |= flag::INLINE_LEVEL;
-                }
-                let wrapper = self.new_box(Kind::TableWrapper, 0, style, wrapper_flags);
-                let grid = self.new_box(Kind::Table, 0, style, flag::ANON | flag::BFC);
-                self.wrap_range(parent, first, last, grid);
-                // `wrap_range` put the grid where the run was; the
-                // wrapper goes there and takes the grid.
-                let after = self.t.boxes[grid as usize].next;
-                self.t.unlink(grid);
-                self.t.append(wrapper, grid);
-                self.t.insert_before(parent, wrapper, after);
-                work.push(grid);
-                at = resume;
-            }
-        }
-
-        // Missing children, stage 2, and the white space of stage 1.
+        // Stage 1 (irrelevant white space) and Stage 2 (missing child
+        // wrappers) of 17.2.1 run before Stage 3 (missing parents), so that
+        // mixed children inside a table or row-group (such as cells and
+        // blocks) are wrapped into one anonymous row rather than separate
+        // rows.
         match parent_kind {
             Kind::Table => {
                 self.wrap_improper(
@@ -1471,6 +1937,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                     },
                     work,
                 );
+                return;
             }
             Kind::RowGroup => {
                 self.wrap_improper(
@@ -1480,6 +1947,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                     Display::TableRow,
                     work,
                 );
+                return;
             }
             Kind::Row => {
                 self.wrap_improper(
@@ -1489,6 +1957,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                     Display::TableCell,
                     work,
                 );
+                return;
             }
             Kind::ColGroup => {
                 let mut at = self.t.boxes[parent as usize].first_child;
@@ -1499,6 +1968,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                     }
                     at = next;
                 }
+                return;
             }
             Kind::Col => {
                 let mut at = self.t.boxes[parent as usize].first_child;
@@ -1507,8 +1977,69 @@ impl<'a, 'r> Builder<'a, 'r> {
                     self.kill(at);
                     at = next;
                 }
+                return;
             }
             _ => {}
+        }
+
+        // Missing parents, 17.2.1 stage 3: cells get a row.
+        self.wrap_runs(
+            parent,
+            |b| b.kind == Kind::Cell,
+            |this| {
+                let style = this.anon_style(parent_style, Display::TableRow);
+                this.new_box(Kind::Row, 0, style, flag::ANON)
+            },
+            work,
+        );
+        // ... and rows, row groups, columns and captions get a table.
+        let inline_parent = parent_kind == Kind::Inline;
+        let mut at = self.t.boxes[parent as usize].first_child;
+        let misparented = |kind: Kind| {
+            matches!(
+                kind,
+                Kind::Row | Kind::RowGroup | Kind::ColGroup | Kind::Caption | Kind::Col
+            )
+        };
+        while at != NIL {
+            if !misparented(self.t.boxes[at as usize].kind) {
+                at = self.t.boxes[at as usize].next;
+                continue;
+            }
+            let first = at;
+            let mut last = at;
+            let mut scan = self.t.boxes[at as usize].next;
+            while scan != NIL {
+                let b = &self.t.boxes[scan as usize];
+                if misparented(b.kind) {
+                    last = scan;
+                } else if !(b.kind == Kind::Text && b.has(flag::WS_ONLY | flag::SPACES)) {
+                    break;
+                }
+                scan = b.next;
+            }
+            let resume = self.t.boxes[last as usize].next;
+            let display = if inline_parent {
+                Display::InlineTable
+            } else {
+                Display::Table
+            };
+            let style = self.anon_style(parent_style, display);
+            let mut wrapper_flags = flag::ANON | flag::BFC;
+            if inline_parent {
+                wrapper_flags |= flag::INLINE_LEVEL;
+            }
+            let wrapper = self.new_box(Kind::TableWrapper, 0, style, wrapper_flags);
+            let grid = self.new_box(Kind::Table, 0, style, flag::ANON | flag::BFC);
+            self.wrap_range(parent, first, last, grid);
+            // `wrap_range` put the grid where the run was; the
+            // wrapper goes there and takes the grid.
+            let after = self.t.boxes[grid as usize].next;
+            self.t.unlink(grid);
+            self.t.append(wrapper, grid);
+            self.t.insert_before(parent, wrapper, after);
+            work.push(grid);
+            at = resume;
         }
     }
 
@@ -1539,7 +2070,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                 if proper(b.kind) {
                     break;
                 }
-                if !(b.kind == Kind::Text && b.has(flag::WS_ONLY)) {
+                if !(b.kind == Kind::Text && b.has(flag::WS_ONLY | flag::SPACES)) {
                     only_space = false;
                 }
                 last = scan;
@@ -1636,10 +2167,40 @@ impl<'a, 'r> Builder<'a, 'r> {
         // (when it was made by a fix-up).
         let after = self.t.boxes[inline as usize].next;
         let mut started = false;
+        let rel_style = if keep & flag::REL != 0 {
+            let mut s = ComputedStyle::inherit_from(&self.t.styles[style as usize]);
+            let src = &self.t.styles[style as usize].layout;
+            let (top, right, bottom, left, z_index) = (
+                src.top.clone(),
+                src.right.clone(),
+                src.bottom.clone(),
+                src.left.clone(),
+                src.z_index,
+            );
+            let dst = Arc::make_mut(&mut s.layout);
+            dst.display = Display::Block;
+            dst.position = feather_style::Position::Relative;
+            dst.top = top;
+            dst.right = right;
+            dst.bottom = bottom;
+            dst.left = left;
+            dst.z_index = z_index;
+            let sid = self.t.styles.len() as u32;
+            self.t.styles.push(s);
+            Some(sid)
+        } else {
+            None
+        };
         for kid in kids {
             if self.is_block_level(kid) {
                 self.t.unlink(kid);
-                self.t.insert_before(parent, kid, after);
+                if let Some(sid) = rel_style {
+                    let wrap = self.new_box(Kind::Block, 0, sid, flag::ANON | flag::REL);
+                    self.t.append(wrap, kid);
+                    self.t.insert_before(parent, wrap, after);
+                } else {
+                    self.t.insert_before(parent, kid, after);
+                }
                 if node != 0 {
                     self.t.in_inline.push((kid, node));
                 }
@@ -1909,17 +2470,31 @@ impl<'a, 'r> Builder<'a, 'r> {
     /// True if an inline box has a margin, border or padding at its start
     /// or end, which makes its line box real even when it holds no text.
     fn inline_edge_takes_space(&self, id: BoxId) -> bool {
+        let b = &self.t.boxes[id as usize];
         let style = self.t.style(id);
+        let is_rtl = style.text.direction == feather_style::Direction::Rtl;
+        let has_left = if is_rtl {
+            !b.has(flag::NO_END)
+        } else {
+            !b.has(flag::NO_START)
+        };
+        let has_right = if is_rtl {
+            !b.has(flag::NO_START)
+        } else {
+            !b.has(flag::NO_END)
+        };
         let nonzero_lp = |value: &feather_style::LengthPercentage| !value.is_zero();
         let nonzero_margin = |value: &feather_style::LengthPercentageAuto| {
             value.resolve(100.0).unwrap_or(0.0) != 0.0
         };
-        style.border.left.width != 0.0
-            || style.border.right.width != 0.0
-            || nonzero_lp(&style.padding.left)
-            || nonzero_lp(&style.padding.right)
-            || nonzero_margin(&style.margin.left)
-            || nonzero_margin(&style.margin.right)
+        (has_left
+            && (style.border.left.width != 0.0
+                || nonzero_lp(&style.padding.left)
+                || nonzero_margin(&style.margin.left)))
+            || (has_right
+                && (style.border.right.width != 0.0
+                    || nonzero_lp(&style.padding.right)
+                    || nonzero_margin(&style.margin.right)))
     }
 
     fn marker_item(&mut self, id: BoxId) {
@@ -1980,6 +2555,27 @@ impl<'a, 'r> Builder<'a, 'r> {
         let letter_spacing = style.text.letter_spacing;
         let word_spacing = style.text.word_spacing;
         let font = self.t.font_id(id);
+        let rtl_override = {
+            let mut ov = false;
+            let mut p = self.t.boxes[id as usize].parent;
+            while p != NIL {
+                let b = &self.t.boxes[p as usize];
+                let s = self.t.style(p);
+                if matches!(
+                    s.layout.unicode_bidi,
+                    feather_style::UnicodeBidi::BidiOverride
+                        | feather_style::UnicodeBidi::IsolateOverride
+                ) {
+                    ov = s.text.direction == feather_style::Direction::Rtl;
+                    break;
+                }
+                if b.kind != Kind::Inline {
+                    break;
+                }
+                p = b.parent;
+            }
+            ov
+        };
 
         let mut real = false;
         let mut run_start = self.t.text.len();
@@ -1988,10 +2584,11 @@ impl<'a, 'r> Builder<'a, 'r> {
             letter_spacing,
             word_spacing,
             box_id: id,
+            rtl_override,
         };
         for ch in raw.chars() {
             if collapse {
-                if ch == '\n' && keep_newlines {
+                if (ch == '\n' || ch == '\u{2029}') && keep_newlines {
                     // Spaces before a preserved line feed go; the ones
                     // after it are dropped by `after_space`.
                     if self.t.text.len() > run_start && self.t.text.ends_with(' ') {
@@ -2001,12 +2598,22 @@ impl<'a, 'r> Builder<'a, 'r> {
                     state.after_space = true;
                     state.after_letter = false;
                     real = true;
+                } else if ch == '\u{2028}' && keep_newlines {
+                    if self.t.text.len() > run_start && self.t.text.ends_with(' ') {
+                        self.t.text.pop();
+                    }
+                    emitter.flush_ls(&mut self.t, self.res, &mut run_start);
+                    state.after_space = true;
+                    state.after_letter = false;
+                    real = true;
                 } else if is_collapsible_space(ch) {
                     if !state.after_space {
                         self.t.text.push(' ');
                         state.after_space = true;
                     }
                     state.after_letter = false;
+                } else if crate::bidi::is_control(ch) {
+                    self.t.text.push(ch);
                 } else {
                     push_transformed(&mut self.t.text, ch, transform, state.after_letter);
                     state.after_space = false;
@@ -2015,22 +2622,38 @@ impl<'a, 'r> Builder<'a, 'r> {
                 }
             } else {
                 match ch {
-                    '\n' => {
+                    '\n' | '\u{2029}' => {
                         emitter.flush(&mut self.t, self.res, &mut run_start, ItemKind::Break);
                         state.after_letter = false;
+                        state.after_space = false;
+                        real = true;
+                    }
+                    '\u{2028}' => {
+                        emitter.flush_ls(&mut self.t, self.res, &mut run_start);
+                        state.after_letter = false;
+                        state.after_space = false;
+                        real = true;
                     }
                     '\t' => {
                         emitter.flush(&mut self.t, self.res, &mut run_start, ItemKind::Tab);
                         state.after_letter = false;
+                        state.after_space = false;
+                        real = true;
                     }
-                    '\r' | '\x0c' => {}
+                    '\r' | '\x0c' => {
+                        state.after_space = false;
+                        real = true;
+                    }
+                    ch if crate::bidi::is_control(ch) => {
+                        self.t.text.push(ch);
+                    }
                     _ => {
                         push_transformed(&mut self.t.text, ch, transform, state.after_letter);
                         state.after_letter = ch.is_alphanumeric() || ch == '\'' || ch == '\u{2019}';
+                        state.after_space = false;
+                        real = true;
                     }
                 }
-                state.after_space = false;
-                real = true;
             }
         }
         emitter.flush_text(&mut self.t, self.res, &mut run_start);
@@ -2058,6 +2681,7 @@ struct Emitter {
     letter_spacing: f32,
     word_spacing: f32,
     box_id: BoxId,
+    rtl_override: bool,
 }
 
 impl Emitter {
@@ -2067,14 +2691,33 @@ impl Emitter {
         if end > *run_start {
             let adv = tree.advances.len();
             // The text is measured where it lies; the advances are
-            // appended to the tree's.
+            // appended to the tree's. For an RTL bidi-override run of
+            // non-RTL text, measure in visual (reversed + mirrored) order
+            // so kerning matches what DirectWrite draws.
             let mut advances = std::mem::take(&mut tree.advances);
-            res.measure(self.font, &tree.text[*run_start..end], &mut advances);
-            if self.letter_spacing != 0.0 || self.word_spacing != 0.0 {
+            let slice = &tree.text[*run_start..end];
+            let measure_reversed = self.rtl_override
+                && !slice
+                    .chars()
+                    .any(|ch| crate::bidi::is_control(ch) || crate::bidi::is_rtl_script_char(ch));
+            if measure_reversed {
+                let visual: String = slice.chars().rev().map(crate::bidi::mirrored).collect();
+                let mut rev_adv = Vec::new();
+                res.measure(self.font, &visual, &mut rev_adv);
+                advances.extend(rev_adv.into_iter().rev());
+            } else {
+                res.measure(self.font, slice, &mut advances);
+            }
+            let has_non_ascii = slice.bytes().any(|b| b >= 0x80);
+            if self.letter_spacing != 0.0 || self.word_spacing != 0.0 || has_non_ascii {
                 for (advance, ch) in advances[adv..]
                     .iter_mut()
                     .zip(tree.text[*run_start..end].chars())
                 {
+                    if crate::bidi::is_control(ch) {
+                        *advance = 0.0;
+                        continue;
+                    }
                     *advance += self.letter_spacing;
                     if ch == ' ' || ch == '\u{A0}' {
                         *advance += self.word_spacing;
@@ -2106,6 +2749,19 @@ impl Emitter {
             kind,
             box_id: self.box_id,
             start: 0,
+            len: 0,
+            adv: 0,
+        });
+    }
+
+    /// Ends the current run and adds a Unicode Line Separator (U+2028) break
+    /// item (`start = 1`: breaks the line without ending the bidi paragraph).
+    fn flush_ls(&mut self, tree: &mut Tree, res: &mut Resources<'_>, run_start: &mut usize) {
+        self.flush_text(tree, res, run_start);
+        tree.items.push(Item {
+            kind: ItemKind::Break,
+            box_id: self.box_id,
+            start: 1,
             len: 0,
             adv: 0,
         });

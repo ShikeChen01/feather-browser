@@ -17,7 +17,8 @@
 //! moved down as a whole when the row turns out taller.
 
 use feather_style::{
-    BorderCollapse, BorderStyle, BoxSizing, Direction, Rgba, Size, TableLayout, VerticalAlign,
+    BorderCollapse, BorderStyle, BoxSizing, Direction, MaxSize, Rgba, Size, TableLayout,
+    VerticalAlign, Visibility,
 };
 
 use crate::layout::{Edges, Layout, fin, snap_border};
@@ -40,6 +41,9 @@ pub(crate) struct TableScratch {
     /// The collapsed borders of every table laid out, each table's in one
     /// run (the grid box's `items` say where).
     pub edges: Vec<CollapsedEdge>,
+    /// For a table with collapsed columns: `(wrapper, uncollapsed_width)`
+    /// recorded by `table_width` for the immediately following `table_layout`.
+    pub last_uncollapsed: Option<(BoxId, f32)>,
 }
 
 struct TCell {
@@ -64,6 +68,7 @@ struct TRow {
     /// aligned on it.
     ascent: f32,
     y: f32,
+    collapsed: bool,
 }
 
 struct TGroup {
@@ -90,7 +95,11 @@ struct TCol {
     /// A width in pixels was asked for.
     fixed: bool,
     width: f32,
+    /// Pre-collapse width (for laying out cells in collapsed columns so
+    /// row heights stay unaffected per 17.5.5).
+    orig_width: f32,
     x: f32,
+    collapsed: bool,
 }
 
 /// A candidate for a collapsed border.
@@ -343,12 +352,15 @@ impl Layout<'_> {
                     continue;
                 }
                 let row_index = g.rows.len() as u32;
+                let row_collapsed = self.t.style(row).text.visibility == Visibility::Collapse
+                    || self.t.style(group).text.visibility == Visibility::Collapse;
                 g.rows.push(TRow {
                     id: row,
                     group: group_index,
                     height: 0.0,
                     ascent: 0.0,
                     y: 0.0,
+                    collapsed: row_collapsed,
                 });
                 let mut col = 0u32;
                 let mut cell = r.first_child;
@@ -407,6 +419,24 @@ impl Layout<'_> {
         }
         ncols = ncols.max(columns_from_boxes.min(100_000));
         g.cols = vec![TCol::default(); ncols as usize];
+        // Mark columns whose `col` or `colgroup` has `visibility: collapse`.
+        // Groups first, then `col` boxes override their group.
+        for inside_group in [false, true] {
+            for entry in &g.col_boxes {
+                let is_col = self.t.boxes[entry.id as usize].kind == Kind::Col;
+                if is_col != inside_group {
+                    continue;
+                }
+                let collapsed = self.t.style(entry.id).text.visibility == Visibility::Collapse;
+                for col in entry.first..(entry.first + entry.span).min(ncols) {
+                    if is_col {
+                        g.cols[col as usize].collapsed = collapsed;
+                    } else if collapsed {
+                        g.cols[col as usize].collapsed = true;
+                    }
+                }
+            }
+        }
 
         if g.collapse {
             // Keep the work bounded for absurd grids.
@@ -618,15 +648,33 @@ impl Layout<'_> {
             }
             cell.bor = [near(top), far(right), far(bottom), near(left)];
         }
-        // The table has the outer halves.
+        // The table has the outer halves of its visible edges.
         let (mut top, mut right, mut bottom, mut left) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let first_vis_row = g.rows.iter().position(|r| !r.collapsed).unwrap_or(0);
+        let last_vis_row = g
+            .rows
+            .iter()
+            .rposition(|r| !r.collapsed)
+            .unwrap_or(nrows - 1);
+        let first_vis_col = g.cols.iter().position(|c| !c.collapsed).unwrap_or(0);
+        let last_vis_col = g
+            .cols
+            .iter()
+            .rposition(|c| !c.collapsed)
+            .unwrap_or(ncols - 1);
         for row in 0..nrows {
-            left = left.max(vedge[row * (ncols + 1)].width);
-            right = right.max(vedge[row * (ncols + 1) + ncols].width);
+            if g.rows[row].collapsed && g.rows.iter().any(|r| !r.collapsed) {
+                continue;
+            }
+            left = left.max(vedge[row * (ncols + 1) + first_vis_col].width);
+            right = right.max(vedge[row * (ncols + 1) + last_vis_col + 1].width);
         }
         for col in 0..ncols {
-            top = top.max(hedge[col].width);
-            bottom = bottom.max(hedge[nrows * ncols + col].width);
+            if g.cols[col].collapsed && g.cols.iter().any(|c| !c.collapsed) {
+                continue;
+            }
+            top = top.max(hedge[first_vis_row * ncols + col].width);
+            bottom = bottom.max(hedge[(last_vis_row + 1) * ncols + col].width);
         }
         g.bor = [far(top), near(right), near(bottom), far(left)];
         g.vedge = vedge;
@@ -703,10 +751,24 @@ impl Layout<'_> {
                 Size::Px(px) => adjust(*px),
                 _ => 0.0,
             };
+            let max_width = match &style.size.max_width {
+                MaxSize::Px(px) => Some(adjust(*px)),
+                _ => None,
+            };
+            let specified = specified.map(|w| match max_width {
+                Some(limit) => w.min(limit),
+                None => w,
+            });
             let min = content_min.max(min_width) + inset;
             let max = match specified {
                 Some(width) => width.max(content_min).max(min_width) + inset,
-                None => content_max.max(min_width) + inset,
+                None => {
+                    let capped = match max_width {
+                        Some(limit) => content_max.min(limit),
+                        None => content_max,
+                    };
+                    capped.max(content_min).max(min_width) + inset
+                }
             };
             if colspan == 1 {
                 let column = &mut g.cols[col as usize];
@@ -751,13 +813,26 @@ impl Layout<'_> {
                     column.max
                 }
             };
-            let short_min = min - gaps - have_min;
+            let mut short_min = min - gaps - have_min;
             if short_min > 0.0 {
-                let all_zero = columns.iter().map(|c| weight(c, false)).sum::<f32>() <= 0.0;
-                let total: f32 = columns.iter().map(|c| weight(c, all_zero)).sum();
-                for column in columns.iter_mut() {
-                    column.min += short_min * weight(column, all_zero) / total;
-                    column.max = column.max.max(column.min);
+                // First fill existing `max - min` headroom before widening any
+                // column past its preferred width.
+                let slack: f32 = columns.iter().map(|c| (c.max - c.min).max(0.0)).sum();
+                if slack > 0.0 {
+                    let take = short_min.min(slack);
+                    for column in columns.iter_mut() {
+                        let room = (column.max - column.min).max(0.0);
+                        column.min += take * room / slack;
+                    }
+                    short_min -= take;
+                }
+                if short_min > 0.0 {
+                    let all_zero = columns.iter().map(|c| weight(c, false)).sum::<f32>() <= 0.0;
+                    let total: f32 = columns.iter().map(|c| weight(c, all_zero)).sum();
+                    for column in columns.iter_mut() {
+                        column.min += short_min * weight(column, all_zero) / total;
+                        column.max = column.max.max(column.min);
+                    }
                 }
             }
             let have_max: f32 = columns.iter().map(|column| column.max).sum();
@@ -859,7 +934,84 @@ impl Layout<'_> {
         }
         let mut g = self.build_grid(grid, cb_w);
         self.measure_columns(&mut g);
-        self.used_table_width(&g, wrapper, available, cb_w)
+        let uncollapsed = self.used_table_width(&g, wrapper, available, cb_w);
+        if g.cols.iter().any(|c| c.collapsed) {
+            self.tables.last_uncollapsed = Some((wrapper, uncollapsed));
+            self.distribute_columns(&mut g, uncollapsed);
+            let vis_cols = g.cols.iter().filter(|c| !c.collapsed).count();
+            let vis_w: f32 = g.cols.iter().map(|c| c.width).sum();
+            let vis_gaps = if vis_cols == 0 {
+                0.0
+            } else {
+                g.spacing.0 * (vis_cols as f32 + 1.0)
+            };
+            return fin(vis_w + vis_gaps + g.h_inset()).max(0.0);
+        }
+        uncollapsed
+    }
+
+    /// Minimum width implied by explicit column/first-row cell widths in
+    /// fixed table layout (17.5.2.1): the sum of specified pixel column
+    /// widths plus border spacing and table horizontal border/padding.
+    fn fixed_layout_min_width(&self, g: &Grid) -> f32 {
+        let ncols = g.ncols();
+        if ncols == 0 {
+            return g.h_inset();
+        }
+        let mut given: Vec<Option<f32>> = vec![None; ncols];
+        for entry in &g.col_boxes {
+            let is_group = self.t.boxes[entry.id as usize].kind == Kind::ColGroup;
+            let width = match &self.t.style(entry.id).size.width {
+                Size::Px(px) => Some(fin(*px).max(0.0)),
+                _ => None,
+            };
+            let width = match (&self.t.style(entry.id).size.min_width, width) {
+                (Size::Px(least), Some(width)) => Some(width.max(fin(*least))),
+                (Size::Px(least), None) if *least > 0.0 => Some(fin(*least)),
+                (_, width) => width,
+            };
+            if let Some(width) = width {
+                for col in entry.first..(entry.first + entry.span).min(ncols as u32) {
+                    if !is_group || given[col as usize].is_none() {
+                        given[col as usize] = Some(width);
+                    }
+                }
+            }
+        }
+        for index in 0..g.cells.len() {
+            let cell = &g.cells[index];
+            if cell.row != 0 {
+                break;
+            }
+            let inset = self.cell_edges(g, index, 0.0).h_inset();
+            let style = self.t.style(cell.id);
+            let border_box = style.size.box_sizing == BoxSizing::BorderBox;
+            let width = match &style.size.width {
+                Size::Px(px) if border_box => Some(fin(*px).max(inset)),
+                Size::Px(px) => Some(fin(*px).max(0.0) + inset),
+                _ => None,
+            };
+            let max_width = match &style.size.max_width {
+                MaxSize::Px(px) if border_box => Some(fin(*px).max(inset)),
+                MaxSize::Px(px) => Some(fin(*px).max(0.0) + inset),
+                _ => None,
+            };
+            let width = width.map(|w| match max_width {
+                Some(limit) => w.min(limit),
+                None => w,
+            });
+            if let Some(width) = width {
+                let span = cell.colspan.max(1) as f32;
+                let each = (width - g.spacing.0 * (span - 1.0)).max(0.0) / span;
+                for col in cell.col..(cell.col + cell.colspan).min(ncols as u32) {
+                    if given[col as usize].is_none() {
+                        given[col as usize] = Some(each);
+                    }
+                }
+            }
+        }
+        let sum: f32 = given.iter().flatten().sum();
+        sum + g.h_gaps() + g.h_inset()
     }
 
     fn used_table_width(&mut self, g: &Grid, wrapper: BoxId, available: f32, cb_w: f32) -> f32 {
@@ -867,7 +1019,7 @@ impl Layout<'_> {
         let captions = self.caption_min(wrapper);
         let fixed_layout = self.t.style(g.grid).layout.table_layout == TableLayout::Fixed;
         let width = match self.specified_table_width(g, Some(cb_w)) {
-            Some(width) if fixed_layout => width,
+            Some(width) if fixed_layout => width.max(self.fixed_layout_min_width(g)),
             Some(width) => width.max(min),
             None => max.min(available.max(0.0)).max(min),
         };
@@ -898,16 +1050,36 @@ impl Layout<'_> {
         } else {
             auto_columns(&mut g.cols, total);
         }
-        let mut x = g.bor[LEFT] + g.pad[LEFT] + g.spacing.0;
+        let any_collapsed = g.cols.iter().any(|c| c.collapsed);
+        let mut x = g.bor[LEFT] + g.pad[LEFT];
+        let mut vis_cols = 0usize;
         for column in &mut g.cols {
-            column.width = fin(column.width).max(0.0);
-            column.x = x;
-            x += column.width + g.spacing.0;
+            let w = fin(column.width).max(0.0);
+            column.orig_width = w;
+            if column.collapsed {
+                column.width = 0.0;
+                column.x = x;
+            } else {
+                x += g.spacing.0;
+                column.width = w;
+                column.x = x;
+                x += w;
+                vis_cols += 1;
+            }
         }
+        let final_width = if any_collapsed {
+            if vis_cols == 0 {
+                g.h_inset()
+            } else {
+                x + g.spacing.0 + g.bor[RIGHT] + g.pad[RIGHT]
+            }
+        } else {
+            width
+        };
         if g.rtl {
             // Columns run from the right.
             let inner_left = g.bor[LEFT] + g.pad[LEFT];
-            let inner_right = width - g.bor[RIGHT] - g.pad[RIGHT];
+            let inner_right = final_width - g.bor[RIGHT] - g.pad[RIGHT];
             for column in &mut g.cols {
                 column.x = inner_right - (column.x - inner_left) - column.width;
             }
@@ -920,9 +1092,7 @@ impl Layout<'_> {
         let ncols = g.ncols();
         let mut given: Vec<Option<f32>> = vec![None; ncols];
         for entry in &g.col_boxes {
-            if self.t.boxes[entry.id as usize].kind != Kind::Col {
-                continue;
-            }
+            let is_group = self.t.boxes[entry.id as usize].kind == Kind::ColGroup;
             let width = match &self.t.style(entry.id).size.width {
                 Size::Px(px) => Some(fin(*px).max(0.0)),
                 Size::Percent(percent) => Some(fin(*percent).max(0.0) / 100.0 * total),
@@ -935,7 +1105,9 @@ impl Layout<'_> {
             };
             if let Some(width) = width {
                 for col in entry.first..(entry.first + entry.span).min(ncols as u32) {
-                    given[col as usize] = Some(width);
+                    if !is_group || given[col as usize].is_none() {
+                        given[col as usize] = Some(width);
+                    }
                 }
             }
         }
@@ -959,6 +1131,15 @@ impl Layout<'_> {
                 Size::Percent(percent) => Some(fin(*percent).max(0.0) / 100.0 * total + inset),
                 _ => None,
             };
+            let max_width = match &style.size.max_width {
+                MaxSize::Px(px) if border_box => Some(fin(*px).max(inset)),
+                MaxSize::Px(px) => Some(fin(*px).max(0.0) + inset),
+                _ => None,
+            };
+            let width = width.map(|w| match max_width {
+                Some(limit) => w.min(limit),
+                None => w,
+            });
             if let Some(width) = width {
                 let span = colspan.max(1) as f32;
                 let each = (width - g.spacing.0 * (span - 1.0)).max(0.0) / span;
@@ -1061,8 +1242,16 @@ impl Layout<'_> {
     ) -> f32 {
         let mut g = self.build_grid(grid, cb_w);
         self.measure_columns(&mut g);
-        self.distribute_columns(&mut g, width);
-        let _ = wrapper;
+        let any_collapsed_col = g.cols.iter().any(|c| c.collapsed);
+        let dist_width = if any_collapsed_col {
+            match self.tables.last_uncollapsed {
+                Some((w, u)) if w == wrapper => u,
+                _ => self.used_table_width(&g, wrapper, cb_w, cb_w),
+            }
+        } else {
+            width
+        };
+        self.distribute_columns(&mut g, dist_width);
         {
             let b = &mut self.t.boxes[grid as usize];
             b.w = width;
@@ -1075,6 +1264,22 @@ impl Layout<'_> {
         let table_mark = self.pending_abs.len();
         let nrows = g.rows.len();
         let content_w = (width - g.h_inset()).max(0.0);
+        let table_height = {
+            let style = self.t.style(grid);
+            let border_box = style.size.box_sizing == BoxSizing::BorderBox;
+            let inset = g.v_inset();
+            let mut h = self
+                .size_value(&style.size.height, cb_h, border_box, inset)
+                .map(|height| height + inset);
+            if let Some(limit) = self.max_value(&style.size.max_height, cb_h, border_box, inset) {
+                h = h.map(|height| height.min(limit + inset));
+            }
+            if let Some(least) = self.size_value(&style.size.min_height, cb_h, border_box, inset) {
+                let least = least + inset;
+                h = Some(h.map_or(least, |height| height.max(least)));
+            }
+            h
+        };
 
         // The contents of every cell at its width.
         for index in 0..g.cells.len() {
@@ -1083,13 +1288,34 @@ impl Layout<'_> {
                 (cell.id, cell.col as usize, cell.colspan as usize)
             };
             let last = (col + colspan - 1).min(g.ncols() - 1);
-            let cell_w: f32 = g.cols[col..=last]
-                .iter()
-                .map(|column| column.width)
-                .sum::<f32>()
-                + g.spacing.0 * (last - col) as f32;
+            let first_vis = (col..=last).find(|&c| !g.cols[c].collapsed);
+            let last_vis = (col..=last).rfind(|&c| !g.cols[c].collapsed);
+            let some_cols_collapsed = (col..=last).any(|c| g.cols[c].collapsed);
+            let uncollapsed_w = || {
+                g.cols[col..=last]
+                    .iter()
+                    .map(|column| column.orig_width)
+                    .sum::<f32>()
+                    + g.spacing.0 * (last - col) as f32
+            };
+            let (all_cols_collapsed, cell_w, layout_w) = match (first_vis, last_vis) {
+                (Some(fv), Some(lv)) => {
+                    let vis_w = if g.rtl {
+                        (g.cols[fv].x + g.cols[fv].width - g.cols[lv].x).max(0.0)
+                    } else {
+                        (g.cols[lv].x + g.cols[lv].width - g.cols[fv].x).max(0.0)
+                    };
+                    let layout_w = if some_cols_collapsed {
+                        uncollapsed_w()
+                    } else {
+                        vis_w
+                    };
+                    (false, vis_w, layout_w)
+                }
+                _ => (true, 0.0, uncollapsed_w()),
+            };
             let edges = self.cell_edges(&g, index, content_w);
-            let inner_w = (cell_w - edges.h_inset()).max(0.0);
+            let inner_w = (layout_w - edges.h_inset()).max(0.0);
             {
                 let b = &mut self.t.boxes[id as usize];
                 b.pad = edges.pad;
@@ -1097,6 +1323,11 @@ impl Layout<'_> {
                 b.margin = [0.0; 4];
                 b.w = cell_w;
                 b.flags |= flag::PLACED;
+                if all_cols_collapsed {
+                    b.a = NIL;
+                } else if some_cols_collapsed {
+                    b.b = NIL;
+                }
                 if g.collapse {
                     b.flags |= flag::COLLAPSED;
                 }
@@ -1106,7 +1337,14 @@ impl Layout<'_> {
                     b.flags |= flag::EMPTY_CELL;
                 }
             }
-            let content_h = self.bfc_contents(id, inner_w, None);
+            let cell_h = {
+                let style = self.t.style(id);
+                let border_box = style.size.box_sizing == BoxSizing::BorderBox;
+                let inset = edges.v_inset();
+                let basis = table_height.map(|h| (h - g.v_inset()).max(0.0));
+                self.size_value(&style.size.height, basis, border_box, inset)
+            };
+            let content_h = self.bfc_contents(id, inner_w, cell_h);
             let natural = content_h + edges.v_inset();
             self.finish_block(id, natural);
             let first = self.t.boxes[id as usize].first_baseline;
@@ -1122,13 +1360,6 @@ impl Layout<'_> {
 
         // Row heights (17.5.3): what the cells in one row need, then what
         // the row and the cells ask for.
-        let table_height = {
-            let style = self.t.style(grid);
-            let border_box = style.size.box_sizing == BoxSizing::BorderBox;
-            let inset = g.v_inset();
-            self.size_value(&style.size.height, cb_h, border_box, inset)
-                .map(|height| height + inset)
-        };
         let mut descents = vec![0.0f32; nrows];
         for index in 0..g.cells.len() {
             let (id, row, rowspan, natural, baseline) = {
@@ -1233,17 +1464,42 @@ impl Layout<'_> {
             }
             height = asked;
         }
-        let mut y = g.bor[TOP] + g.pad[TOP] + g.spacing.1;
-        for r in &mut g.rows {
-            r.height = fin(r.height).max(0.0);
-            r.y = y;
-            y += r.height + g.spacing.1;
+        let any_collapsed_row = g.rows.iter().any(|r| r.collapsed);
+        let mut y = g.bor[TOP] + g.pad[TOP];
+        let mut vis_rows = 0usize;
+        if any_collapsed_row {
+            for r in &mut g.rows {
+                if r.collapsed {
+                    r.height = 0.0;
+                    r.y = y;
+                } else {
+                    y += g.spacing.1;
+                    r.height = fin(r.height).max(0.0);
+                    r.y = y;
+                    y += r.height;
+                    vis_rows += 1;
+                }
+            }
+            height = if vis_rows == 0 {
+                g.v_inset()
+            } else {
+                y + g.spacing.1 + g.bor[BOTTOM] + g.pad[BOTTOM]
+            };
+        } else {
+            y += g.spacing.1;
+            for r in &mut g.rows {
+                r.height = fin(r.height).max(0.0);
+                r.y = y;
+                y += r.height + g.spacing.1;
+            }
         }
 
         // Place the row groups, rows and cells. Positions are kept
         // against the parent box, all of them measured from the grid box
         // here.
-        let (left, right) = match (g.cols.first(), g.cols.last()) {
+        let first_vis_col = g.cols.iter().find(|c| !c.collapsed);
+        let last_vis_col = g.cols.iter().rfind(|c| !c.collapsed);
+        let (left, right) = match (first_vis_col, last_vis_col) {
             (Some(first), Some(last)) if g.rtl => (last.x, first.x + first.width),
             (Some(first), Some(last)) => (first.x, last.x + last.width),
             _ => (g.bor[LEFT] + g.pad[LEFT], g.bor[LEFT] + g.pad[LEFT]),
@@ -1257,9 +1513,17 @@ impl Layout<'_> {
                     .map_or(y - g.spacing.1, |r| r.y);
                 (at, at)
             } else {
-                let first = &g.rows[group.first as usize];
-                let last = &g.rows[(group.first + group.count - 1) as usize];
-                (first.y, last.y + last.height)
+                let start = group.first as usize;
+                let end = (group.first + group.count) as usize;
+                let first_vis = g.rows[start..end].iter().find(|r| !r.collapsed);
+                let last_vis = g.rows[start..end].iter().rfind(|r| !r.collapsed);
+                match (first_vis, last_vis) {
+                    (Some(first), Some(last)) => (first.y, last.y + last.height),
+                    _ => {
+                        let at = g.rows[start].y;
+                        (at, at)
+                    }
+                }
             };
             group_rects.push((top, bottom));
             let b = &mut self.t.boxes[group.id as usize];
@@ -1294,8 +1558,21 @@ impl Layout<'_> {
             };
             let last_row = (row + rowspan - 1).min(nrows - 1);
             let last_col = (col + colspan - 1).min(g.ncols() - 1);
-            let cell_h = g.rows[last_row].y + g.rows[last_row].height - g.rows[row].y;
-            let x = g.cols[col].x.min(g.cols[last_col].x);
+            let first_vis_r = (row..=last_row).find(|&r| !g.rows[r].collapsed);
+            let last_vis_r = (row..=last_row).rfind(|&r| !g.rows[r].collapsed);
+            let (all_rows_collapsed, cell_h) = match (first_vis_r, last_vis_r) {
+                (Some(fr), Some(lr)) => (
+                    false,
+                    (g.rows[lr].y + g.rows[lr].height - g.rows[fr].y).max(0.0),
+                ),
+                _ => (true, 0.0),
+            };
+            let first_vis_c = (col..=last_col).find(|&c| !g.cols[c].collapsed);
+            let last_vis_c = (col..=last_col).rfind(|&c| !g.cols[c].collapsed);
+            let x = match (first_vis_c, last_vis_c) {
+                (Some(fc), Some(lc)) => g.cols[fc].x.min(g.cols[lc].x),
+                _ => g.cols[col].x,
+            };
             let dy = match &self.t.style(id).layout.vertical_align {
                 VerticalAlign::Top => 0.0,
                 VerticalAlign::Bottom => cell_h - natural,
@@ -1306,15 +1583,39 @@ impl Layout<'_> {
             {
                 let b = &mut self.t.boxes[id as usize];
                 b.x = x - left;
-                b.y = 0.0;
+                b.y = match first_vis_r {
+                    Some(fr) if fr != row => g.rows[fr].y - g.rows[row].y,
+                    _ => 0.0,
+                };
                 b.h = cell_h;
+                if all_rows_collapsed {
+                    b.a = NIL;
+                }
                 if !b.first_baseline.is_nan() {
                     b.first_baseline += dy;
                     b.last_baseline += dy;
                 }
             }
-            if dy != 0.0 {
-                self.shift_contents(id, dy, table_mark);
+            let dx = match (first_vis_c, last_vis_c) {
+                (Some(fc), Some(lc)) => {
+                    if g.rtl {
+                        -g.cols[lc + 1..=last_col]
+                            .iter()
+                            .filter(|c| c.collapsed)
+                            .map(|c| c.orig_width)
+                            .sum::<f32>()
+                    } else {
+                        -g.cols[col..fc]
+                            .iter()
+                            .filter(|c| c.collapsed)
+                            .map(|c| c.orig_width)
+                            .sum::<f32>()
+                    }
+                }
+                _ => 0.0,
+            };
+            if dx != 0.0 || dy != 0.0 {
+                self.shift_contents(id, dx, dy, table_mark);
             }
             // Boxes positioned against the cell, now that it has its
             // height.
@@ -1323,7 +1624,9 @@ impl Layout<'_> {
 
         // Columns and column groups: boxes for what is asked about them
         // and for their backgrounds.
-        let (rows_top, rows_bottom) = match (g.rows.first(), g.rows.last()) {
+        let first_vis_row = g.rows.iter().find(|r| !r.collapsed);
+        let last_vis_row = g.rows.iter().rfind(|r| !r.collapsed);
+        let (rows_top, rows_bottom) = match (first_vis_row, last_vis_row) {
             (Some(first), Some(last)) => (first.y, last.y + last.height),
             _ => (g.bor[TOP] + g.pad[TOP], g.bor[TOP] + g.pad[TOP]),
         };
@@ -1336,24 +1639,34 @@ impl Layout<'_> {
                 }
                 let first = entry.first as usize;
                 let last = ((entry.first + entry.span) as usize).min(g.ncols());
-                let (x0, x1) = if first < last {
-                    let a = &g.cols[first];
-                    let b = &g.cols[last - 1];
-                    (a.x.min(b.x), (a.x + a.width).max(b.x + b.width))
-                } else {
-                    (left, left)
-                };
                 let (parent_x, parent_y) = if inside_group {
                     let p = &self.t.boxes[entry.group as usize];
                     (p.x, p.y)
                 } else {
                     (0.0, 0.0)
                 };
+                let first_vis = (first..last).find(|&c| !g.cols[c].collapsed);
+                let last_vis = (first..last).rfind(|&c| !g.cols[c].collapsed);
                 let b = &mut self.t.boxes[entry.id as usize];
-                b.x = x0 - parent_x;
-                b.y = rows_top - parent_y;
-                b.w = x1 - x0;
-                b.h = rows_bottom - rows_top;
+                match (first_vis, last_vis) {
+                    (Some(fc), Some(lc)) => {
+                        let a = &g.cols[fc];
+                        let c = &g.cols[lc];
+                        let x0 = a.x.min(c.x);
+                        let x1 = (a.x + a.width).max(c.x + c.width);
+                        b.x = x0 - parent_x;
+                        b.y = rows_top - parent_y;
+                        b.w = x1 - x0;
+                        b.h = if x1 > x0 { rows_bottom - rows_top } else { 0.0 };
+                    }
+                    _ => {
+                        let x0 = if first < last { g.cols[first].x } else { left };
+                        b.x = x0 - parent_x;
+                        b.y = 0.0;
+                        b.w = 0.0;
+                        b.h = 0.0;
+                    }
+                }
                 b.flags |= flag::PLACED;
             }
         }
@@ -1364,28 +1677,54 @@ impl Layout<'_> {
         let b = &mut self.t.boxes[grid as usize];
         b.h = fin(height).max(0.0);
         // 17.5.3: the baseline of a table is that of its first row.
-        let baseline = g.rows.first().map_or(f32::NAN, |r| {
-            if g.cells.iter().any(|cell| cell.row == 0) {
-                r.y + r.ascent
+        // Without a line in any of its cells that is the bottom of their
+        // content boxes, at the height the row gave them.
+        let mut any_cell = false;
+        let mut any_aligned_line = false;
+        let mut fallback_baseline = f32::NAN;
+        let mut content_bottom = 0.0f32;
+        for cell in g.cells.iter().filter(|cell| cell.row == 0) {
+            any_cell = true;
+            let c = &self.t.boxes[cell.id as usize];
+            let aligned = !matches!(
+                self.t.style(cell.id).layout.vertical_align,
+                VerticalAlign::Top | VerticalAlign::Middle | VerticalAlign::Bottom
+            );
+            if c.first_baseline.is_nan() {
+                content_bottom = content_bottom.max(c.h - c.pad[BOTTOM] - c.bor[BOTTOM]);
             } else {
-                f32::NAN
+                if aligned {
+                    any_aligned_line = true;
+                }
+                if fallback_baseline.is_nan() {
+                    fallback_baseline = c.first_baseline;
+                }
             }
-        });
+        }
+        let baseline = match g.rows.first() {
+            Some(r) if any_aligned_line => r.y + r.ascent,
+            Some(r) if !fallback_baseline.is_nan() => r.y + fallback_baseline,
+            Some(r) if any_cell => r.y + content_bottom,
+            _ => f32::NAN,
+        };
+        let b = &mut self.t.boxes[grid as usize];
         b.first_baseline = baseline;
         b.last_baseline = baseline;
         b.h
     }
 
-    /// Moves everything inside a cell down by `dy`.
-    fn shift_contents(&mut self, cell: BoxId, dy: f32, mark: usize) {
+    /// Moves everything inside a cell by `(dx, dy)`.
+    fn shift_contents(&mut self, cell: BoxId, dx: f32, dy: f32, mark: usize) {
         // Lines and what is on them.
         if self.t.boxes[cell as usize].has(flag::INLINE_KIDS) {
             let (start, count) = self.t.boxes[cell as usize].lines;
             for line in &mut self.lines[start as usize..(start + count) as usize] {
+                line.x += dx;
                 line.y += dy;
                 line.baseline += dy;
                 for frag in &mut self.frags[line.first as usize..(line.first + line.count) as usize]
                 {
+                    frag.x += dx;
                     frag.y += dy;
                     frag.baseline += dy;
                 }
@@ -1403,6 +1742,7 @@ impl Layout<'_> {
                         stack.push(b.first_child);
                     }
                 } else if b.has(flag::PLACED) {
+                    b.x += dx;
                     b.y += dy;
                 }
                 at = next;
@@ -1410,6 +1750,7 @@ impl Layout<'_> {
         }
         for pending in self.pending_abs.iter_mut().skip(mark) {
             if pending.from == cell {
+                pending.sx += dx;
                 pending.sy += dy;
             }
         }
@@ -1462,14 +1803,31 @@ impl Layout<'_> {
                 }
                 width
             };
+            // Whether `a` beats (or ties with) `b` per 17.6.2.1.
+            let beats = |a: Bd, b: Bd| -> bool {
+                let w = better(a, b);
+                w.width == a.width
+                    && w.style == a.style
+                    && w.origin == a.origin
+                    && w.color == a.color
+            };
             for boundary in 0..=nrows {
+                let adj_vis = (boundary > 0 && !g.rows[boundary - 1].collapsed)
+                    || (boundary < nrows && !g.rows[boundary].collapsed);
+                if !adj_vis {
+                    continue;
+                }
                 let y = boundary_y(boundary);
                 let mut col = 0;
                 while col < ncols {
+                    if g.cols[col].collapsed {
+                        col += 1;
+                        continue;
+                    }
                     let bd = g.hedge[boundary * ncols + col];
                     // Pieces alike side by side are drawn as one.
                     let mut end = col + 1;
-                    while end < ncols {
+                    while end < ncols && !g.cols[end].collapsed {
                         let next = g.hedge[boundary * ncols + end];
                         if next.width != bd.width
                             || next.style != bd.style
@@ -1482,31 +1840,68 @@ impl Layout<'_> {
                     if visible(&bd) {
                         let (mut x0, mut x1) = (boundary_x(col), boundary_x(end));
                         let (c0, c1) = (corner(boundary, col), corner(boundary, end));
+                        let prev_col = (0..col).rfind(|&c| !g.cols[c].collapsed);
+                        let next_col = (end..ncols).find(|&c| !g.cols[c].collapsed);
+                        let prev_wins = prev_col.is_some_and(|p| {
+                            let pbd = g.hedge[boundary * ncols + p];
+                            visible(&pbd) && beats(pbd, bd)
+                        });
+                        let next_wins = next_col.is_some_and(|n| {
+                            let nbd = g.hedge[boundary * ncols + n];
+                            visible(&nbd) && !beats(bd, nbd)
+                        });
                         if g.rtl {
                             std::mem::swap(&mut x0, &mut x1);
-                            x0 -= (c1 / 2.0).floor();
-                            x1 += (c0 / 2.0).ceil();
+                            if next_wins {
+                                x0 += (c1 / 2.0).ceil();
+                            } else {
+                                x0 -= (c1 / 2.0).floor();
+                            }
+                            if prev_wins {
+                                x1 -= (c0 / 2.0).floor();
+                            } else {
+                                x1 += (c0 / 2.0).ceil();
+                            }
                         } else {
-                            x0 -= (c0 / 2.0).floor();
-                            x1 += (c1 / 2.0).ceil();
+                            if prev_wins {
+                                x0 += (c0 / 2.0).ceil();
+                            } else {
+                                x0 -= (c0 / 2.0).floor();
+                            }
+                            if next_wins {
+                                x1 -= (c1 / 2.0).floor();
+                            } else {
+                                x1 += (c1 / 2.0).ceil();
+                            }
                         }
-                        self.tables.edges.push(CollapsedEdge {
-                            rect: [x0, y - (bd.width / 2.0).floor(), x1 - x0, bd.width],
-                            color: bd.color,
-                            style: bd.style,
-                            side: TOP as u8,
-                        });
+                        if x1 > x0 {
+                            self.tables.edges.push(CollapsedEdge {
+                                rect: [x0, (y - bd.width / 2.0).ceil(), x1 - x0, bd.width],
+                                color: bd.color,
+                                style: bd.style,
+                                side: TOP as u8,
+                            });
+                        }
                     }
                     col = end;
                 }
             }
             for boundary in 0..=ncols {
+                let adj_vis = (boundary > 0 && !g.cols[boundary - 1].collapsed)
+                    || (boundary < ncols && !g.cols[boundary].collapsed);
+                if !adj_vis {
+                    continue;
+                }
                 let x = boundary_x(boundary);
                 let mut row = 0;
                 while row < nrows {
+                    if g.rows[row].collapsed {
+                        row += 1;
+                        continue;
+                    }
                     let bd = g.vedge[row * (ncols + 1) + boundary];
                     let mut end = row + 1;
-                    while end < nrows {
+                    while end < nrows && !g.rows[end].collapsed {
                         let next = g.vedge[end * (ncols + 1) + boundary];
                         if next.width != bd.width
                             || next.style != bd.style
@@ -1517,13 +1912,34 @@ impl Layout<'_> {
                         end += 1;
                     }
                     if visible(&bd) {
-                        let (y0, y1) = (boundary_y(row), boundary_y(end));
-                        self.tables.edges.push(CollapsedEdge {
-                            rect: [x - (bd.width / 2.0).floor(), y0, bd.width, y1 - y0],
-                            color: bd.color,
-                            style: bd.style,
-                            side: LEFT as u8,
-                        });
+                        let h_corner = |row_boundary: usize, col_boundary: usize| -> Bd {
+                            let mut best = NO_BORDER;
+                            if col_boundary > 0 && !g.cols[col_boundary - 1].collapsed {
+                                best =
+                                    better(best, g.hedge[row_boundary * ncols + col_boundary - 1]);
+                            }
+                            if col_boundary < ncols && !g.cols[col_boundary].collapsed {
+                                best = better(best, g.hedge[row_boundary * ncols + col_boundary]);
+                            }
+                            best
+                        };
+                        let (mut y0, mut y1) = (boundary_y(row), boundary_y(end));
+                        let h_top = h_corner(row, boundary);
+                        if visible(&h_top) && beats(h_top, bd) {
+                            y0 = (y0 - h_top.width / 2.0).ceil() + h_top.width;
+                        }
+                        let h_bot = h_corner(end, boundary);
+                        if visible(&h_bot) && beats(h_bot, bd) {
+                            y1 = (y1 - h_bot.width / 2.0).ceil();
+                        }
+                        if y1 > y0 {
+                            self.tables.edges.push(CollapsedEdge {
+                                rect: [(x - bd.width / 2.0).ceil(), y0, bd.width, y1 - y0],
+                                color: bd.color,
+                                style: bd.style,
+                                side: LEFT as u8,
+                            });
+                        }
                     }
                     row = end;
                 }

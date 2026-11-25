@@ -21,6 +21,7 @@
 
 #![forbid(unsafe_code)]
 
+mod bidi;
 mod breaks;
 mod build;
 mod floats;
@@ -275,7 +276,10 @@ pub fn layout(input: &Input<'_>) -> Page {
     let layout_boxes = tree.boxes.len();
     let (entries, pieces, size) = entries(&tree, &laid);
     // A block inside an inline box takes the whole width of the block
-    // the inline box is in, as a line of that inline box would.
+    // the inline box is in, as a line of that inline box would. Zero-height
+    // blocks collapse to a point (so they do not widen a span that already
+    // has real inline pieces); relative positioning on the block itself does
+    // not shift the enclosing static inline's geometry.
     let mut in_inline: Vec<(u32, [f32; 4])> = tree
         .in_inline
         .iter()
@@ -284,14 +288,71 @@ pub fn layout(input: &Input<'_>) -> Page {
             if !b.has(flag::PLACED) || b.has(flag::DEAD) {
                 return None;
             }
-            let rect = match tree.boxes.get(b.parent as usize) {
-                Some(parent) if parent.kind != Kind::Inline => [
-                    parent.x + parent.inset(tree::LEFT),
-                    b.y,
-                    parent.content_w(),
-                    b.h,
-                ],
-                _ => [b.x, b.y, b.w, b.h],
+            let (mut bx, mut by) = (b.x, b.y);
+            if b.has(flag::REL) && !b.has(flag::ANON) {
+                // Subtract the child block's own relative offset (it shifts
+                // the block itself, not the enclosing anonymous inline box).
+                let (cb_w, cb_h, rtl) = match tree.boxes.get(b.parent as usize) {
+                    Some(p) => {
+                        let pstyle = tree.style(b.parent);
+                        let ph = match &pstyle.size.height {
+                            feather_style::Size::Px(px) => Some(*px),
+                            _ => None,
+                        };
+                        (
+                            p.content_w(),
+                            ph,
+                            pstyle.text.direction == feather_style::Direction::Rtl,
+                        )
+                    }
+                    None => (tree.viewport.0, Some(tree.viewport.1), false),
+                };
+                let style = tree.style(id);
+                let left = style.layout.left.resolve(cb_w);
+                let right = style.layout.right.resolve(cb_w);
+                let resolve_v = |value: &feather_style::LengthPercentageAuto| match value {
+                    feather_style::LengthPercentageAuto::Auto => None,
+                    feather_style::LengthPercentageAuto::Px(px) => Some(*px),
+                    other => cb_h.and_then(|h| other.resolve(h)),
+                };
+                let top = resolve_v(&style.layout.top);
+                let bottom = resolve_v(&style.layout.bottom);
+                let dx = match (left, right) {
+                    (Some(l), Some(r)) => {
+                        if rtl {
+                            -r
+                        } else {
+                            l
+                        }
+                    }
+                    (Some(l), None) => l,
+                    (None, Some(r)) => -r,
+                    (None, None) => 0.0,
+                };
+                let dy = match (top, bottom) {
+                    (Some(t), _) => t,
+                    (None, Some(bt)) => -bt,
+                    (None, None) => 0.0,
+                };
+                if dx.is_finite() {
+                    bx -= dx;
+                }
+                if dy.is_finite() {
+                    by -= dy;
+                }
+            }
+            let rect = if b.h == 0.0 {
+                [bx, by, 0.0, 0.0]
+            } else {
+                match tree.boxes.get(b.parent as usize) {
+                    Some(parent) if parent.kind != Kind::Inline => [
+                        parent.x + parent.inset(tree::LEFT),
+                        by,
+                        parent.content_w(),
+                        b.h,
+                    ],
+                    _ => [bx, by, b.w, b.h],
+                }
             };
             Some((node, rect))
         })
@@ -340,6 +401,7 @@ fn entries(tree: &Tree, laid: &Laid) -> (Vec<Entry>, Vec<[f32; 4]>, (f32, f32)) 
     let mut broken: Vec<(u32, u32)> = Vec::new();
     for (index, frag) in laid.frags.iter().enumerate() {
         if frag.kind == FragKind::Box
+            && frag.flags & layout::frag_flag::PHANTOM == 0
             && tree
                 .boxes
                 .get(frag.box_id as usize)
@@ -610,10 +672,16 @@ impl Page {
     /// page is not scrolled. `None` when the element makes no box.
     pub fn border_box(&self, node: NodeId) -> Option<Rect> {
         let mut bounds: Option<[f32; 4]> = None;
+        let has_entries = self.entries_of(node).next().is_some();
         let rects = self
             .entries_of(node)
             .map(|entry| [entry.x, entry.y, entry.w, entry.h])
-            .chain(self.in_inline_of(node).iter().map(|entry| entry.1));
+            .chain(
+                self.in_inline_of(node)
+                    .iter()
+                    .filter(|entry| !has_entries || entry.1[2] > 0.0 || entry.1[3] > 0.0)
+                    .map(|entry| entry.1),
+            );
         for [x, y, w, h] in rects {
             let (x0, y0, x1, y1) = (x, y, x + w, y + h);
             bounds = Some(match bounds {

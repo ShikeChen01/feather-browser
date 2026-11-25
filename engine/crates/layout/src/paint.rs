@@ -196,9 +196,19 @@ pub(crate) fn absolutize(tree: &mut Tree, lines: &mut [Line], frags: &mut [Frag]
 /// their fragments are brought in line with them.
 fn finish_inline_boxes(tree: &mut Tree, frags: &mut [Frag]) {
     let mut seen = vec![false; tree.boxes.len()];
+    for frag in frags.iter() {
+        if frag.kind == FragKind::Box
+            && frag.flags & frag_flag::PHANTOM != 0
+            && let Some(b) = tree.boxes.get_mut(frag.box_id as usize)
+        {
+            // Placed again below if it has a piece on a real line.
+            b.flags &= !flag::PLACED;
+        }
+    }
     for frag in frags.iter_mut() {
         let index = frag.box_id as usize;
         match frag.kind {
+            FragKind::Box if frag.flags & frag_flag::PHANTOM != 0 => {}
             FragKind::Box | FragKind::Text => {
                 let b = &mut tree.boxes[index];
                 if !seen[index] {
@@ -308,13 +318,23 @@ impl<'a> Painter<'a> {
 
     /// The `body` box of an HTML document.
     fn body(&self, root: BoxId) -> BoxId {
-        let mut child = self.t.boxes[root as usize].first_child;
-        while child != NIL {
-            let b = &self.t.boxes[child as usize];
-            if b.has(flag::BODY) {
-                return child;
+        let mut stack = vec![self.t.boxes[root as usize].first_child];
+        while let Some(mut child) = stack.pop() {
+            while child != NIL {
+                let b = &self.t.boxes[child as usize];
+                if b.has(flag::BODY) {
+                    return child;
+                }
+                if b.first_child != NIL
+                    && (b.kind == Kind::TableWrapper
+                        || b.kind == Kind::Table
+                        || (b.has(flag::ANON)
+                            && matches!(b.kind, Kind::RowGroup | Kind::Row | Kind::Cell)))
+                {
+                    stack.push(b.first_child);
+                }
+                child = b.next;
             }
-            child = b.next;
         }
         NIL
     }
@@ -382,7 +402,13 @@ impl<'a> Painter<'a> {
             return None;
         }
         match self.t.style(id).layout.z_index {
-            ZIndex::Auto => None,
+            ZIndex::Auto => {
+                if self.t.boxes[id as usize].has(flag::FIXED) {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
             ZIndex::Index(index) => Some(index),
         }
     }
@@ -533,13 +559,31 @@ impl<'a> Painter<'a> {
         let b = &self.t.boxes[id as usize];
         if !matches!(
             b.kind,
-            Kind::Block | Kind::Cell | Kind::Caption | Kind::Replaced
+            Kind::Block | Kind::Cell | Kind::Caption | Kind::Replaced | Kind::Table
         ) || id == self.viewport_overflow_box
         {
             return None;
         }
+        if b.kind == Kind::Cell && b.b == NIL {
+            // 17.5.5: a spanning cell that intersects a collapsed column
+            // clips its contents to its visible area.
+            return Some([
+                b.x + b.bor[LEFT],
+                b.y + b.bor[TOP],
+                b.x + b.w - b.bor[RIGHT],
+                b.y + b.h - b.bor[BOTTOM],
+            ]);
+        }
         let style = self.t.style(id);
-        if style.layout.overflow_x == Overflow::Visible
+        if b.kind == Kind::Table {
+            // CSS 2.1 errata 11.1.1b: `overflow` applies to table boxes only
+            // for `hidden`/`clip` (not `scroll`/`auto`, which behave as visible).
+            if !matches!(style.layout.overflow_x, Overflow::Hidden | Overflow::Clip)
+                && !matches!(style.layout.overflow_y, Overflow::Hidden | Overflow::Clip)
+            {
+                return None;
+            }
+        } else if style.layout.overflow_x == Overflow::Visible
             && style.layout.overflow_y == Overflow::Visible
         {
             return None;
@@ -595,8 +639,13 @@ impl<'a> Painter<'a> {
 
     // ----- one box -----
 
+    fn collapsed_cell(&self, id: BoxId) -> bool {
+        let b = &self.t.boxes[id as usize];
+        b.kind == Kind::Cell && b.a == NIL
+    }
+
     fn visible(&self, id: BoxId) -> bool {
-        self.t.style(id).text.visibility == Visibility::Visible
+        !self.collapsed_cell(id) && self.t.style(id).text.visibility == Visibility::Visible
     }
 
     /// Background and borders of a box that is not an inline box.
@@ -672,7 +721,7 @@ impl<'a> Painter<'a> {
                 let mut cell = a.first_child;
                 while cell != NIL {
                     let c = &self.t.boxes[cell as usize];
-                    if c.kind == Kind::Cell && c.has(flag::PLACED) {
+                    if c.kind == Kind::Cell && c.has(flag::PLACED) && c.a != NIL {
                         cells.push(cell);
                     }
                     cell = c.next;
@@ -1064,8 +1113,11 @@ impl<'a> Painter<'a> {
         self.block_backgrounds(id);
         self.floats(id);
         self.inline_layer(id);
+        self.block_outlines(id);
         self.pop_clip(inner);
-        if self.visible(id) && b.kind != Kind::TableWrapper {
+        if self.visible(id)
+            && !matches!(b.kind, Kind::TableWrapper | Kind::Col | Kind::ColGroup)
+        {
             self.outline(id, [b.x, b.y, b.w, b.h]);
         }
         self.pop_clip(mark);
@@ -1094,6 +1146,7 @@ impl<'a> Painter<'a> {
             if c.has(flag::PLACED)
                 && !c.has(flag::DEAD | flag::FLOAT)
                 && !self.positioned(child)
+                && !self.collapsed_cell(child)
                 && c.kind != Kind::Inline
                 && c.kind != Kind::Text
             {
@@ -1146,6 +1199,7 @@ impl<'a> Painter<'a> {
                     self.floats(child);
                 } else if c.has(flag::PLACED)
                     && !c.has(flag::INLINE_LEVEL)
+                    && !self.collapsed_cell(child)
                     && c.kind != Kind::Text
                     && c.kind != Kind::Marker
                     && c.first_child != NIL
@@ -1177,13 +1231,42 @@ impl<'a> Painter<'a> {
             if c.has(flag::PLACED)
                 && !c.has(flag::DEAD | flag::FLOAT)
                 && !self.positioned(child)
+                && !self.collapsed_cell(child)
                 && c.kind != Kind::Inline
                 && c.kind != Kind::Text
             {
                 let mark = self.push_clip(self.overflow_clip(child));
                 self.inline_layer(child);
                 self.pop_clip(mark);
-                if self.visible(child) && c.kind != Kind::TableWrapper {
+            }
+            child = next;
+        }
+    }
+
+    /// Outlines of in-flow block-level descendants, painted after Layer 7
+    /// inline content (Appendix E).
+    fn block_outlines(&mut self, id: BoxId) {
+        let b = &self.t.boxes[id as usize];
+        if b.kind == Kind::Replaced || b.has(flag::INLINE_KIDS) {
+            return;
+        }
+        let mut child = b.first_child;
+        while child != NIL {
+            let c = &self.t.boxes[child as usize];
+            let next = c.next;
+            if c.has(flag::PLACED)
+                && !c.has(flag::DEAD | flag::FLOAT)
+                && !self.positioned(child)
+                && !self.collapsed_cell(child)
+                && c.kind != Kind::Inline
+                && c.kind != Kind::Text
+            {
+                let mark = self.push_clip(self.overflow_clip(child));
+                self.block_outlines(child);
+                self.pop_clip(mark);
+                if self.visible(child)
+                    && !matches!(c.kind, Kind::TableWrapper | Kind::Col | Kind::ColGroup)
+                {
                     self.outline(child, [c.x, c.y, c.w, c.h]);
                 }
             }
@@ -1245,6 +1328,7 @@ impl<'a> Painter<'a> {
 
     /// A positioned inline box: its fragments and what is in them.
     fn inline_entry(&mut self, id: BoxId) {
+        self.floats(id);
         let block = self.t.offset_parent(id);
         if block == NIL || !self.t.boxes[block as usize].has(flag::INLINE_KIDS) {
             return;
@@ -1287,7 +1371,7 @@ impl<'a> Painter<'a> {
             let b = &self.t.boxes[at as usize];
             let style = self.t.style(at);
             let lines: TextDecorationLine = style.paint.text_decoration_line;
-            if !lines.is_none() && !b.has(flag::ANON) {
+            if !lines.is_none() && (!b.has(flag::ANON) || self.t.is_first_line_box(at)) {
                 let color = style.text_decoration_color();
                 // The nearest decorating box wins for each kind of line.
                 if lines.underline() && !result[0].0 {
@@ -1340,7 +1424,8 @@ impl<'a> Painter<'a> {
                 color: to_color(decorations[1].1),
             });
         }
-        let spaced = style.text.letter_spacing != 0.0;
+        let spaced =
+            style.text.letter_spacing != 0.0 || frag.flags & frag_flag::CHAR_BY_CHAR != 0;
         let stretched = frag.justify != 0.0 || style.text.word_spacing != 0.0;
         if color.a > 0 {
             if !spaced && !stretched {

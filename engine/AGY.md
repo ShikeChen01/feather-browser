@@ -17,9 +17,10 @@ them. Read `engine/README.md` too: it has the rules and the crate table.
   overflow the native stack, never hang, on any input.
 - Conformance suites under `engine/conformance/` are read-only.
 - **The machine is short of memory.** Every cargo command from `engine/`,
-  one at a time, always `-j 4` and a crate's own target folder:
-  `cargo <cmd> -p <package> --target-dir target/<crate> -j 4`. Test runners at
-  most 6 threads. Never scan the whole tree (no recursive `du`, `find` or
+  one at a time, always `-j 2` and a crate's own target folder:
+  `cargo <cmd> -p <package> --target-dir target/<crate> -j 2`. Test runners at
+  most 4 threads. (Lowered from -j 4 on 2026-11-25: the session was killed
+  twice for low memory.) Never scan the whole tree (no recursive `du`, `find` or
   `Get-ChildItem -Recurse` over `engine/` or `target/`; use `git ls-files`).
   Stop every helper process you start.
 - Every folder under `engine/crates/` is a workspace member: a new crate needs

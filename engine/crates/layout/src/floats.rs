@@ -35,18 +35,33 @@ impl Side {
 
     /// Calls `each` for every float that overlaps the band `top..bottom`
     /// vertically (a band of no height still touches floats it lies in).
-    fn each_in_band(&self, top: f32, bottom: f32, mut each: impl FnMut(&Placed)) {
+    fn each_in_band(
+        &self,
+        top: f32,
+        bottom: f32,
+        include_zero_width: bool,
+        mut each: impl FnMut(&Placed),
+    ) {
         for index in (0..self.floats.len()).rev() {
             if self.max_bottom[index] <= top {
                 break;
             }
             let float = &self.floats[index];
-            // A float of no height takes no room; a band of no height
-            // still lies in the floats around it.
-            if float.bottom > float.top
-                && float.bottom > top
-                && (float.top < bottom || float.top <= top)
-            {
+            // A float of no width takes no room for lines/floats, but a
+            // zero-width float with positive height still bounds an adjoining
+            // BFC with negative margins. A zero-height float only intrudes into
+            // bands that strictly straddle its y coordinate.
+            let hits = if float.bottom > float.top {
+                float.bottom > top && (float.top < bottom || float.top <= top)
+            } else {
+                float.top > top && float.top < bottom
+            };
+            let has_width = if include_zero_width && float.bottom > float.top {
+                float.right >= float.left
+            } else {
+                float.right > float.left
+            };
+            if has_width && hits {
                 each(float);
             }
         }
@@ -92,24 +107,38 @@ impl FloatCtx {
         let bottom = top + height.max(0.0);
         let (mut l, mut r) = (left, right);
         self.left
-            .each_in_band(top, bottom, |float| l = l.max(float.right));
+            .each_in_band(top, bottom, false, |float| l = l.max(float.right));
         self.right
-            .each_in_band(top, bottom, |float| r = r.min(float.left));
+            .each_in_band(top, bottom, false, |float| r = r.min(float.left));
         (l, r)
     }
 
-    /// True if a float overlaps the band at all.
-    pub(crate) fn touches(&self, top: f32, height: f32) -> bool {
+    /// The rightmost right-edge of left floats and leftmost left-edge of right
+    /// floats overlapping `top..top + height`. `None` on a side with no float.
+    pub(crate) fn float_edges(&self, top: f32, height: f32) -> (Option<f32>, Option<f32>) {
         if !self.any {
-            return false;
+            return (None, None);
         }
         let bottom = top + height.max(0.0);
-        let mut found = false;
-        self.left.each_in_band(top, bottom, |_| found = true);
-        if !found {
-            self.right.each_in_band(top, bottom, |_| found = true);
+        let mut l: Option<f32> = None;
+        let mut r: Option<f32> = None;
+        let mut any_nonzero = false;
+        self.left.each_in_band(top, bottom, true, |float| {
+            if float.right > float.left {
+                any_nonzero = true;
+            }
+            l = Some(l.map_or(float.right, |cur| cur.max(float.right)));
+        });
+        self.right.each_in_band(top, bottom, true, |float| {
+            if float.right > float.left {
+                any_nonzero = true;
+            }
+            r = Some(r.map_or(float.left, |cur| cur.min(float.left)));
+        });
+        if !any_nonzero {
+            return (None, None);
         }
-        found
+        (l, r)
     }
 
     /// The nearest float bottom below `y`, among floats that overlap the
@@ -126,8 +155,8 @@ impl FloatCtx {
                 next = Some(next.map_or(float.bottom, |value| value.min(float.bottom)));
             }
         };
-        self.left.each_in_band(y, bottom, &mut see);
-        self.right.each_in_band(y, bottom, &mut see);
+        self.left.each_in_band(y, bottom, false, &mut see);
+        self.right.each_in_band(y, bottom, false, &mut see);
         next
     }
 
@@ -167,13 +196,56 @@ impl FloatCtx {
         // Each step moves below at least one float, so the loop ends.
         let mut steps = self.left.floats.len() + self.right.floats.len() + 1;
         loop {
-            let (l, r) = self.band(y, height, left, right);
+            let bottom = y + height.max(0.0);
+            let (mut l, mut r) = (left, right);
+            let mut has_left = false;
+            let mut has_right = false;
+            if self.any {
+                self.left.each_in_band(y, bottom, false, |float| {
+                    has_left = true;
+                    l = l.max(float.right);
+                });
+                self.right.each_in_band(y, bottom, false, |float| {
+                    has_right = true;
+                    r = r.min(float.left);
+                });
+            }
             let at = match side {
                 FloatSide::Left => l,
                 // A right float that does not fit sticks out on the left.
                 FloatSide::Right => r - width,
             };
-            if width <= r - l + 0.005 {
+            // CSS 2.1 9.5.1 rules 3 & 7:
+            // - A float of non-positive width takes no room and fits anywhere.
+            // - If it fits between l and r (both CB edges and opposite floats), it fits.
+            // - Otherwise, if there are no same-side floats in the band AND it does
+            //   not overlap/cross an opposite-side float (rule 3), it stays here even
+            //   if it overflows the containing block edge (rule 7 exception).
+            let mut fits = width <= 0.0 || width <= r - l + 0.005;
+            if !fits && self.any {
+                match side {
+                    FloatSide::Left if !has_left => {
+                        let mut right_edge = f32::INFINITY;
+                        self.right.each_in_band(y, bottom, false, |float| {
+                            if float.right > at + 0.005 {
+                                right_edge = right_edge.min(float.left);
+                            }
+                        });
+                        fits = at + width <= right_edge + 0.005;
+                    }
+                    FloatSide::Right if !has_right => {
+                        let mut left_edge = f32::NEG_INFINITY;
+                        self.left.each_in_band(y, bottom, false, |float| {
+                            if float.left < r - 0.005 {
+                                left_edge = left_edge.max(float.right);
+                            }
+                        });
+                        fits = at >= left_edge - 0.005;
+                    }
+                    _ => {}
+                }
+            }
+            if fits {
                 x = at;
                 break;
             }

@@ -130,6 +130,9 @@ pub(crate) mod flag {
     /// The `body` element's box of an HTML document.
     pub const BODY: u32 = 1 << 21;
     /// A table header group / footer group.
+    /// Text of nothing but white space, whatever `white-space` makes of
+    /// it: it makes no box between table boxes (17.2.1).
+    pub const SPACES: u32 = 1 << 22;
     pub const HEADER: u32 = 1 << 23;
     pub const FOOTER: u32 = 1 << 24;
     /// Layout gave this box a position (boxes that never got one are not
@@ -148,6 +151,9 @@ pub(crate) mod flag {
     pub const COLLAPSED: u32 = 1 << 29;
     /// A cell with nothing in it (`empty-cells`).
     pub const EMPTY_CELL: u32 = 1 << 30;
+    /// An absolutely or fixed positioned element whose hypothetical static
+    /// box (before blockification) would be block-level (10.3.7, 10.6.4).
+    pub const WAS_BLOCK: u32 = 1 << 31;
 
     pub const FLOAT: u32 = FLOAT_LEFT | FLOAT_RIGHT;
     pub const OUT_OF_FLOW: u32 = FLOAT | ABS | FIXED;
@@ -363,9 +369,42 @@ pub(crate) struct Tree {
     /// around them (9.2.1.1), with the node of that inline box: they
     /// count among the boxes of its element.
     pub in_inline: Vec<(BoxId, u32)>,
+    /// `(ifc_block, fl_inline_box)` pairs for blocks whose first formatted
+    /// line is matched by one or more `::first-line` rules (outer-to-inner).
+    pub first_line_boxes: Vec<(BoxId, BoxId)>,
+    /// `(orig_text_box, styled_text_box)` sorted by `orig_text_box`, giving
+    /// the `::first-line`-inherited replacement box for text on line 0.
+    pub first_line_text: Vec<(BoxId, BoxId)>,
 }
 
 impl Tree {
+    pub(crate) fn first_line_boxes_of(&self, block: BoxId) -> Vec<BoxId> {
+        if self.first_line_boxes.is_empty() {
+            return Vec::new();
+        }
+        self.first_line_boxes
+            .iter()
+            .filter(|&&(b, _)| b == block)
+            .map(|&(_, fl)| fl)
+            .collect()
+    }
+
+    #[inline]
+    pub(crate) fn is_first_line_box(&self, id: BoxId) -> bool {
+        !self.first_line_boxes.is_empty()
+            && self.first_line_boxes.iter().any(|&(_, fl)| fl == id)
+    }
+
+    #[inline]
+    pub(crate) fn first_line_text_of(&self, id: BoxId) -> Option<BoxId> {
+        if self.first_line_text.is_empty() {
+            return None;
+        }
+        self.first_line_text
+            .binary_search_by_key(&id, |&(orig, _)| orig)
+            .ok()
+            .map(|idx| self.first_line_text[idx].1)
+    }
     #[inline]
     pub(crate) fn style(&self, id: BoxId) -> &ComputedStyle {
         let index = self.boxes[id as usize].style as usize;

@@ -34,7 +34,8 @@ impl Layout<'_> {
         let result = match kind {
             Kind::Replaced => {
                 let edges = self.edges(id, 0.0);
-                let (w, _) = self.replaced_size(id, &edges, None, None);
+                let cb_h = self.definite_ancestor_height(id);
+                let (w, _) = self.replaced_size(id, &edges, None, cb_h);
                 [w, w]
             }
             Kind::TableWrapper => self.table_intrinsic(id),
@@ -222,7 +223,12 @@ impl Layout<'_> {
                 }
                 ItemKind::Tab => {
                     let font = self.t.font(item.box_id);
-                    let width = fin(self.t.style(item.box_id).text.tab_size).max(0.0) * font.space;
+                    let stop = fin(self.t.style(item.box_id).text.tab_size).max(0.0) * font.space;
+                    let width = if stop > 0.0 {
+                        ((line / stop + 1.0e-4).floor() * stop + stop - line).max(0.0)
+                    } else {
+                        0.0
+                    };
                     run += width;
                     line += width;
                     trail = 0.0;
@@ -302,5 +308,49 @@ impl Layout<'_> {
         max = max.max(line - trail);
         min = min.max(run);
         [min, max]
+    }
+
+    /// Definite pixel content height of the nearest non-anonymous block
+    /// container ancestor, used when a replaced child has a percentage
+    /// height and an aspect ratio.
+    fn definite_ancestor_height(&self, id: BoxId) -> Option<f32> {
+        if self.t.boxes[id as usize].has(flag::ABS | flag::FIXED) {
+            return None;
+        }
+        let mut p = self.t.boxes[id as usize].parent;
+        while p != NIL {
+            let b = &self.t.boxes[p as usize];
+            if b.kind == Kind::Inline || b.has(flag::ANON) {
+                p = b.parent;
+                continue;
+            }
+            if !matches!(b.kind, Kind::Block | Kind::Cell | Kind::Caption) {
+                return None;
+            }
+            let style = self.t.style(p);
+            let Size::Px(px) = style.size.height else {
+                return None;
+            };
+            let edges = self.edges(p, 0.0);
+            let inset = edges.v_inset();
+            let border_box = style.size.box_sizing == BoxSizing::BorderBox;
+            let adjust = |value: f32| {
+                let v = fin(value);
+                if border_box {
+                    (v - inset).max(0.0)
+                } else {
+                    v.max(0.0)
+                }
+            };
+            let mut h = adjust(px);
+            if let MaxSize::Px(max) = style.size.max_height {
+                h = h.min(adjust(max));
+            }
+            if let Size::Px(min) = style.size.min_height {
+                h = h.max(adjust(min));
+            }
+            return Some(h);
+        }
+        None
     }
 }
