@@ -1,5 +1,7 @@
 # `feather-bigint`
 
+Implements arbitrary-precision signed integer arithmetic, infinite two's-complement bitwise operations, and string/IEEE 754 conversions matching JavaScript `BigInt` semantics. In the engine architecture ([`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md)), it is one of the three zero-dependency helper crates underneath `crates/js`, providing the math behind `BigInt` values and `BigInt` built-in methods.
+
 Immutable arbitrary-precision signed integer library implementing JavaScript
 `BigInt` semantics for the Feather browser engine, written from scratch in safe
 Rust (`#![forbid(unsafe_code)]`) with zero third-party dependencies, following

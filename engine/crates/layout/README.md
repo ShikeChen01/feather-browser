@@ -1,5 +1,19 @@
 # feather-layout
 
+Turns a styled document into positioned CSS boxes and a flat list of drawing commands that can be painted at any scroll offset. In the engine pipeline ([`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md)), it takes the document (`crates/dom`), computed styles (`crates/style`), and fonts and images (`crates/gfx`), and hands the finished `Page` to `crates/viewer` to paint onto a `Surface`.
+
+This diagram shows how `crates/layout` turns a document and computed styles into a reusable `Page` with a flat display list.
+
+```mermaid
+flowchart TD
+    in["Document and styles<br/>crates/dom and crates/style"] --> build["Build box tree and measure text<br/>src/build.rs and crates/gfx"]
+    build --> place["Place blocks, floats, and tables<br/>src/layout.rs and src/table.rs"]
+    place <--> inline["Break lines and reorder bidi<br/>src/inline.rs and src/bidi.rs"]
+    place --> list["Emit Appendix E display list<br/>src/paint.rs"]
+    list --> page["Reusable laid-out Page<br/>drops box tree"]
+    page --> draw["Snap edges and paint on scroll<br/>crates/gfx Surface"]
+```
+
 Boxes, their positions, and painting them: CSS 2.1 layout for the Feather
 engine. A document and its computed styles go in, a `Page` comes out that
 can be painted any number of times and asked where every element is.

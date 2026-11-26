@@ -1,5 +1,7 @@
 # feather-viewer
 
+Orchestrates the full page pipeline from URL to rendered pixels, driving fetching, decoding, HTML/XML parsing, stylesheet and font loading, style calculation, image decoding, layout, and painting to a PNG or a scrolling Win32 window. In the engine architecture ([`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md)), it sits on top of all ten page-pipeline library crates and is also the engine entry point driven by `crates/reftest` (JavaScript in `crates/js` is not wired in yet).
+
 Loads a page and draws it with the engine: address in, picture or window out.
 This is where the other crates meet.
 

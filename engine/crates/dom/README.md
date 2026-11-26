@@ -1,5 +1,7 @@
 # feather-dom
 
+Stores a parsed web page as a compact, arena-backed tree of elements, attributes, text, comments, doctypes, and processing instructions. In the engine pipeline ([`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md)), both `crates/html` and `crates/xml` build a `Document` here, and `crates/viewer`, `crates/style`, and `crates/layout` read it.
+
 The document tree of the Feather engine: one arena per document, nodes
 addressed by 32-bit ids, interned names. `std` only, `#![forbid(unsafe_code)]`.
 

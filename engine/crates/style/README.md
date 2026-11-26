@@ -1,5 +1,20 @@
 # feather-style
 
+Computes the final CSS property values for every element, pseudo-element, and text node in a document. In the engine pipeline ([`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md)), it sits between the document tree (`crates/dom`) plus parsed stylesheets (`crates/css`) on the input side and CSS box layout (`crates/layout`) on the output side.
+
+This diagram shows how `crates/style` combines the user-agent sheet, HTML presentational hints, author stylesheets, and inline styles into shared computed styles for layout.
+
+```mermaid
+flowchart TD
+    ua["User-agent CSS and quirks<br/>src/ua.css"] --> cascade["Match selectors and cascade<br/>src/selector.rs and src/cascade.rs"]
+    hints["HTML presentational hints<br/>src/hints.rs"] --> cascade
+    author["Parsed author stylesheets<br/>crates/css"] --> cascade
+    dom["Document tree<br/>crates/dom"] --> cascade
+    cascade --> resolve["Expand var, calc, and units<br/>src/var.rs and src/apply.rs"]
+    resolve --> intern["Intern style groups<br/>src/styles.rs"]
+    intern --> out["Shared ComputedStyle table<br/>to crates/layout"]
+```
+
 Selector matching, the cascade and computed values for the Feather engine.
 Own code throughout; the only dependencies are `feather-css` (tokens, rules,
 selector grammar), `feather-dom` (the tree) and `feather-url` (resolving

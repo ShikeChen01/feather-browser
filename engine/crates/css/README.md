@@ -1,5 +1,7 @@
 # `feather-css`
 
+Tokenizes and parses stylesheets, selectors, `An+B` expressions, and CSS colors into compact arena-backed structures without touching a DOM. In the engine pipeline ([`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md)), `crates/viewer` feeds inline, linked, and imported stylesheet text here, and `crates/style` consumes the resulting `Stylesheet` and selector ASTs during the cascade.
+
 CSS frontend crate for the Feather browser engine, written from the W3C specifications in safe Rust (`#![forbid(unsafe_code)]`, `std`-only runtime).
 
 ## What is implemented

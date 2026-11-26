@@ -1,5 +1,25 @@
 # feather-gfx
 
+Provides Windows text shaping, web-font loading, image decoding, and 2D drawing through a safe Rust API over DirectWrite, Direct2D, WIC, and GDI. In the engine pipeline ([`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md)), `crates/style` and `crates/layout` call it to measure fonts and text, and `crates/viewer` uses it to decode images, paint display lists to a `Surface`, and present to a window or PNG.
+
+This diagram shows the split between the safe Rust wrapper, the 35-function C ABI, and the C++ layer over Windows graphics and imaging APIs.
+
+```mermaid
+flowchart TD
+    classDef win fill:#fde8e8,stroke:#c53030,color:#1a202c
+
+    callers["Layout and viewer<br/>crates/layout and crates/viewer"] --> rust["Safe Rust wrappers<br/>src/text.rs, surface.rs, image.rs, library.rs"]
+    rust --> abi["C ABI boundary<br/>src/ffi.rs and native/feather_gfx.h"]
+    abi --> dwrite["Fonts and text shaping<br/>native/text.cpp and fonts.cpp - DirectWrite"]
+    abi --> d2d["Surfaces and 2D drawing<br/>native/surface.cpp - Direct2D and GDI"]
+    abi --> wic["Image decode and PNG save<br/>native/image.cpp - WIC"]
+    dwrite --> ctx["Per-thread COM factories<br/>native/context.cpp"]
+    d2d --> ctx
+    wic --> ctx
+
+    class dwrite,d2d,wic,ctx win
+```
+
 The Feather engine's platform graphics layer: text measurement and drawing on Windows.
 
 Shaping, rasterisation, fonts and image codecs all come from Windows. DirectWrite lays out and measures text and reads font files, Direct2D draws, and the Windows Imaging Component (WIC) decodes and encodes images. The calls are C++ (`native/`, about 2,100 lines with the headers) behind a C ABI of 33 functions (`native/feather_gfx.h`). The Rust crate (about 1,800 lines) is the safe wrapper over it and has no dependencies besides the `cc` build dependency.

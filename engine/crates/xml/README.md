@@ -1,5 +1,7 @@
 # feather-xml
 
+Parses XML and XHTML documents into the same `feather_dom::Document` tree that the HTML parser builds, rejecting any well-formedness error. In the engine pipeline ([`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md)), `crates/viewer` routes responses with XML media types (such as `application/xhtml+xml` and `.xht` test pages) here instead of `crates/html`, right after `crates/encoding` decodes the bytes.
+
 The XML parser of the Feather engine: XML 1.0 (Fifth Edition) with Namespaces
 in XML 1.0 (Third Edition), non-validating, written from the two
 recommendations and producing a `feather_dom::Document`. It is what the

@@ -1,5 +1,7 @@
 # `feather-date`
 
+Implements JavaScript `Date` calendar arithmetic, setters, ISO 8601 and legacy date parsing, and string formatting as pure functions parameterized by a caller-supplied `TimeZone` trait. In the engine architecture ([`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md)), it is one of the three zero-dependency helper crates underneath `crates/js`, which wires in the system clock and host timezone hooks to expose JavaScript `Date`.
+
 Pure-function implementation of JavaScript `Date` time-value arithmetic,
 calendar algorithms, setters, parsing, and formatting for the Feather browser
 engine, written from scratch in safe Rust (`#![forbid(unsafe_code)]`) with zero

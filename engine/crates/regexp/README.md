@@ -1,5 +1,7 @@
 # `feather-regexp`
 
+Compiles ECMAScript regular-expression patterns into bytecode and matches them over UTF-16 slices with an explicit-stack, step-budgeted backtracking virtual machine. In the engine architecture ([`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md)), it is one of the three pure-Rust helper crates underneath `crates/js` (which wraps it to implement JavaScript `RegExp` and `String` regex methods) and is not yet wired into web page loading.
+
 JavaScript regular-expression compiler and bounded backtracking matcher for the
 Feather browser engine, written from scratch in safe Rust (`#![forbid(unsafe_code)]`)
 with zero third-party dependencies, following ECMA-262 clause 22.2 and Annex B.1.2.

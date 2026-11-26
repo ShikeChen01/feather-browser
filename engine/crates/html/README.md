@@ -1,5 +1,19 @@
 # feather-html
 
+Turns decoded HTML text into a document tree by implementing the WHATWG HTML tokenizer and tree builder. In the engine pipeline ([`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md)), it sits directly after `crates/encoding` (which decodes network bytes to UTF-8) and produces a `feather_dom::Document` consumed by `crates/viewer`, `crates/style`, and `crates/layout`.
+
+This diagram shows how decoded HTML text moves through the tokenizer, insertion modes, and helper stacks to produce a `feather-dom` document tree.
+
+```mermaid
+flowchart TD
+    input["Decoded HTML text<br/>from crates/encoding"] --> tok["Tokenizer states and entities<br/>src/tokenizer.rs"]
+    tok --> tb["Tree builder insertion modes<br/>src/tree_builder.rs and modes.rs"]
+    tb <--> open["Stack of open elements<br/>NodeId vector"]
+    tb <--> fmt["Active formatting elements<br/>adoption agency"]
+    tb --> sel["Selectedcontent mirroring<br/>src/tree_builder/select.rs"]
+    tb --> dom["Document tree<br/>crates/dom"]
+```
+
 The HTML parser of the Feather engine: the tokenizer and the tree construction
 stage of the WHATWG HTML standard, section 13.2, written from the standard's
 text (as fetched on 2026-11-24) and producing a `feather_dom::Document`.

@@ -1,5 +1,21 @@
 # feather-net
 
+Downloads web pages, stylesheets, fonts, and images over `http:` and `https:` using Windows WinHTTP. It sits at the very start of the engine pipeline ([`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md)), called by `crates/viewer` (and `crates/reftest`) to fetch raw response bytes and headers before encoding detection and parsing.
+
+This diagram shows how `crates/net` passes blocking HTTP and HTTPS requests from safe Rust across its C interface into Windows WinHTTP.
+
+```mermaid
+flowchart LR
+    classDef win fill:#fde8e8,stroke:#c53030,color:#1a202c
+
+    caller["Page loader<br/>crates/viewer"] --> rust["Safe Rust Client<br/>src/lib.rs"]
+    rust --> abi["4-function C ABI<br/>native/feather_net.h"]
+    abi --> cpp["Blocking GET driver<br/>native/winhttp_fetch.cpp"]
+    cpp --> os["WinHTTP stack<br/>TLS, HTTP/2, proxy, gzip"]
+
+    class cpp,os win
+```
+
 Fetches `http:` and `https:` URLs for the Feather engine through WinHTTP. The engine has no network stack of its own: the proxy settings, the certificate store, TLS, HTTP/2, redirects and gzip/deflate are Windows'.
 
 ```rust

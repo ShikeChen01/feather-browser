@@ -1,5 +1,7 @@
 # `feather-url`
 
+Parses, normalizes, and resolves web addresses (including internationalized domain names via UTS #46, Punycode, and IPv4/IPv6 hosts) into a compact 48-byte `Url`. In the engine pipeline ([`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md)), `crates/viewer` uses it to resolve page, stylesheet, font, and image addresses before fetching, and `crates/style` uses it to resolve CSS `url()` references against each stylesheet's base URL.
+
 URLs for the Feather engine: the WHATWG URL Standard (<https://url.spec.whatwg.org/>) written from the specification in safe Rust (`#![forbid(unsafe_code)]`, `std` only; `serde_json` is a dev-dependency for the test files).
 
 ```rust

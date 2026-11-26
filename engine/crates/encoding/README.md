@@ -1,5 +1,7 @@
 # feather-encoding
 
+Detects a web page's character encoding from byte-order marks, HTTP headers, `<meta>` tags, or XML declarations and decodes raw bytes into UTF-8 text. In the engine pipeline ([`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md)), it sits between `crates/net` (raw response bytes) and `crates/html`, `crates/xml`, and `crates/css` (which all take decoded `&str` text), using Windows code pages for the seven CJK multi-byte encodings.
+
 Finds out which character encoding a page is in and turns its bytes into text. `feather-net` returns bytes and `feather-html` takes `&str`; this crate sits between them.
 
 ```rust

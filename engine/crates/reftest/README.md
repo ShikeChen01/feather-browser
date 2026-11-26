@@ -1,5 +1,7 @@
 # feather-reftest
 
+Measures how faithfully the engine renders web-platform-tests CSS 2 reference tests and compares the engine's element trees and layout bounding boxes directly against headless Chrome. In the engine architecture ([`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md)), it sits above `crates/viewer`, serving the local conformance suite over HTTP and driving the full fetch-to-pixel pipeline on every test page.
+
 Scores the engine on the browser makers' reference tests for CSS 2
 (`conformance/wpt-css2`, fetched with `node conformance/fetch.mjs wpt-css2`),
 and checks it against a real browser.
