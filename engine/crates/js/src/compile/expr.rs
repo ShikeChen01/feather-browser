@@ -313,13 +313,20 @@ impl Compiler<'_> {
             }
             NodeKind::Paren { expr } => self.expr(expr, dst),
             NodeKind::TaggedTemplate { .. } => self.chain(node, dst, false),
-            NodeKind::RegExp { .. } => {
-                self.unsupported("regular expressions");
-                self.emit_abc(op::LoadUndef, dst, 0, 0);
+            NodeKind::RegExp { pattern, flags } => {
+                let pat = self.name(pattern);
+                let flg = self.name(flags);
+                let index = self.s.regexps.len();
+                self.s.regexps.push((pat, flg));
+                if index <= usize::from(u16::MAX) {
+                    self.emit(bytecode::abx(op::NewRegExp, dst, index as u16));
+                } else {
+                    self.emit_x(op::NewRegExpX, dst, 0, 0, index as u32);
+                }
             }
-            NodeKind::BigInt(_) => {
-                self.unsupported("BigInt");
-                self.emit_abc(op::LoadUndef, dst, 0, 0);
+            NodeKind::BigInt(atom) => {
+                let name = self.name(atom);
+                self.emit_x(op::LoadBigInt, dst, 0, 0, name);
             }
             NodeKind::Class { .. } => {
                 self.unsupported("classes");
@@ -356,7 +363,9 @@ impl Compiler<'_> {
 
     pub(super) fn set_span(&mut self, unit: u32, node: NodeId) {
         let span = self.p.span(node);
-        if let Some(slot) = self.spans.get_mut(unit as usize) {
+        if let Some(slot) = self.spans.get_mut(unit as usize)
+            && *slot == (0, 0)
+        {
             *slot = (span.start, span.end);
         }
     }
@@ -664,6 +673,11 @@ impl Compiler<'_> {
             NodeKind::Number(n) => {
                 let text = crate::number_to_string(n);
                 Some(self.names.text(&text))
+            }
+            NodeKind::BigInt(atom) => {
+                let text = std::str::from_utf8(self.p.atoms().bytes(atom)).ok()?;
+                let bi = feather_bigint::BigInt::parse_str(text).ok()?;
+                Some(self.names.text(&bi.to_decimal_string()))
             }
             _ => None,
         }
@@ -1195,6 +1209,7 @@ impl Compiler<'_> {
         matches!(
             self.p.kind(self.strip_parens(node)),
             NodeKind::Number(_)
+                | NodeKind::BigInt(_)
                 | NodeKind::String(_)
                 | NodeKind::Bool(_)
                 | NodeKind::Null
@@ -1375,6 +1390,7 @@ impl Compiler<'_> {
         matches!(
             self.p.kind(node),
             NodeKind::Number(_)
+                | NodeKind::BigInt(_)
                 | NodeKind::String(_)
                 | NodeKind::Bool(_)
                 | NodeKind::Null

@@ -35,6 +35,7 @@ mod parser;
 mod property_names;
 mod regexp;
 mod token;
+mod unicode_norm;
 mod value;
 pub mod vm;
 

@@ -324,13 +324,148 @@ const PROGRAMS: &[(&str, &str)] = &[
     ("throw new Error('boom')", "!Error: boom"),
     ("throw 42", "!: 42"),
     ("var x = ;", "!SyntaxError: Unexpected token ;"),
+    // The stage 1b library: Array, Object, Error.
+    // sort: stable
+    (
+        "var a = []; for (var i = 0; i < 300; i++) a.push({ k: i % 7, i: i }); a.sort(function (x, y) { return x.k - y.k; }); var ok = true; for (var i = 1; i < a.length; i++) if (a[i - 1].k > a[i].k || (a[i - 1].k === a[i].k && a[i - 1].i > a[i].i)) ok = false; ok + ' ' + a[0].i + ' ' + a[299].i",
+        "true 0 293",
+    ),
+    // sort: the comparator changes the array; the collected values are what is sorted
+    (
+        "var c = [5, 1, 4, 2, 3]; c.sort(function (x, y) { c.length = 0; c.push('x', 'y'); c[9] = 'z'; return x - y; }); c.join() + ' ' + c.length",
+        "1,2,3,4,5,,,,,z 10",
+    ),
+    // sort: comparators that are inconsistent, throw, or answer NaN
+    (
+        "var r = [3, 1, 2].sort(function () { return 1; }).length; var t; try { [3, 2, 1].sort(function () { throw new RangeError('stop'); }); } catch (e) { t = e.message; } var n = [1, 2, 3, 4, 5, 6, 7, 8, 9].sort(function () { return NaN; }).join(''); var u; try { [1, 2].sort(null); } catch (e) { u = e instanceof TypeError; } r + t + n + u",
+        "3stop123456789true",
+    ),
+    // sort: by strings; undefined last, then the holes
+    (
+        "var s = [10, 9, 1, 'b', undefined, 'a', , null, true].sort(); s.join() + ' ' + s.length + ' ' + (7 in s) + ' ' + (8 in s) + ' ' + [{ toString() { return 'b'; } }, 'c', { toString() { return 'a'; } }].sort().join('')",
+        "1,10,9,a,b,,true,, 9 true false abc",
+    ),
+    // sort: an array-like object with a hole
+    (
+        "var o = { length: 4, 0: 'd', 2: 'a', 3: 'c' }; Array.prototype.sort.call(o); JSON.stringify(o)",
+        "{\"0\":\"a\",\"1\":\"c\",\"2\":\"d\",\"length\":4}",
+    ),
+    // sort: many elements, both orders, with the garbage of the comparator
+    (
+        "var a = []; for (var i = 0; i < 2000; i++) a.push((i * 7919) % 2003); a.sort(function (x, y) { return [x - y][0]; }); var up = true; for (var i = 1; i < a.length; i++) if (a[i - 1] > a[i]) up = false; a.sort(function (x, y) { return y - x; }); up + ' ' + a[0] + ' ' + a[1999] + ' ' + [3, 20, 100].sort().join()",
+        "true 2002 0 100,20,3",
+    ),
+    // toSorted reads holes as undefined and leaves the source alone
+    (
+        "var a = [3, , 1]; var b = a.toSorted(); b.join() + ' ' + b.length + ' ' + (2 in b) + ' ' + a.join() + ' ' + [2, 1, 3].toSorted(function (x, y) { return y - x; }).join('')",
+        "1,3, 3 true 3,,1 321",
+    ),
+    // splice
+    (
+        "var a = [1, 2, 3, 4, 5]; var r = a.splice(1, 2, 'a', 'b', 'c'); var b = [1, 2, 3]; var r2 = b.splice(-1); var c = [1, 2, 3]; c.splice(1, 0, 9); var d = [1, 2, 3]; var r4 = d.splice(1); var o = { length: 3, 0: 'x', 2: 'z' }; var r3 = Array.prototype.splice.call(o, 0, 1); [a.join(), r.join(), b.join(), r2.join(), c.join(), d.join(), r4.join(), JSON.stringify(o), r3.join(), [1, 2].splice().length].join('|')",
+        "1,a,b,c,4,5|2,3|1,2|3|1,9,2,3|1|2,3|{\"1\":\"z\",\"length\":2}|x|0",
+    ),
+    // splice near 2^53 - 1: keys that are not array indices
+    (
+        "var o = { length: 2 ** 53 - 1, '9007199254740989': 'p' }; var r = Array.prototype.splice.call(o, 2 ** 53 - 3, 2, 'a'); var t; try { Array.prototype.splice.call({ length: 2 ** 53 - 1 }, 0, 0, 1); } catch (e) { t = e instanceof TypeError; } r.length + ' ' + r[0] + ' ' + o.length + ' ' + o['9007199254740989'] + ' ' + t",
+        "2 p 9007199254740990 a true",
+    ),
+    // flat and flatMap
+    (
+        "[1, [2, [3, [4, [5]]]], , 6].flat().length + ' ' + [1, [2, [3, [4, [5]]]]].flat(Infinity).join() + ' ' + [1, 2, 3].flatMap(function (x, i) { return i ? [x, [x * 2]] : x; }).length + ' ' + [[1], [2]].flat(-1).length",
+        "4 1,2,3,4,5 5 2",
+    ),
+    (
+        "var r = []; r[0] = r; try { r.flat(Infinity); } catch (e) { e instanceof RangeError }",
+        "true",
+    ),
+    // Array.from: iterables (closed when the mapper throws), strings, array-likes, constructors
+    (
+        "var closed = 0; var it = { [Symbol.iterator]() { var i = 0; return { next() { return { value: i++, done: i > 5 }; }, return() { closed++; return {}; } }; } }; var a = Array.from(it, function (v, k) { return v * 10 + k; }); try { Array.from(it, function (v) { if (v === 2) throw new Error('x'); return v; }); } catch (e) {} a.join() + ' ' + closed + ' ' + Array.from('a\\u{1F600}b').length + ' ' + Array.from({ length: 2, 0: 'x' }).join() + ' ' + Array.from.call(function (n) { this.n = arguments.length ? n : 'none'; }, { length: 1, 0: 'q' }).n",
+        "0,11,22,33,44 1 3 x, 1",
+    ),
+    // the smaller methods
+    (
+        "[[1, 2, 3, 4, 5].copyWithin(1, 0, 3).join(''), [1, 2, 3, 4, 5].copyWithin(0, 2).join(''), [1, 2, 3].fill(0, -2).join(''), [5, 6, 7].find(function (x) { return x > 5; }), [5, 6, 7].findIndex(function (x) { return x > 7; }), [5, 6, 7].findLast(function (x) { return x < 7; }), [5, 6, 7].findLastIndex(function (x) { return x < 7; }), [1, 2, 3].at(-1), [1, 2, 3].with(-1, 9).join(''), [1, 2, 3, 4].toSpliced(1, 2, 'x').join(''), [1, , 3].toReversed().join('-'), ['a', 'b', 'c'].reduceRight(function (acc, x) { return acc + x; }), [1, null, 'x', undefined].toLocaleString(), Object.keys(Array.prototype[Symbol.unscopables]).length].join(' ')",
+        "11235 34545 100 6 -1 6 1 3 129 1x4 3--1 cba 1,,x, 16",
+    ),
+    (
+        "var t = []; try { [1].with(1, 0); } catch (e) { t.push(e instanceof RangeError); } try { [].reduceRight(function () {}); } catch (e) { t.push(e instanceof TypeError); } try { Array.prototype.toReversed.call({ length: 2 ** 32 }); } catch (e) { t.push(e instanceof RangeError); } with ([]) { t.push(typeof flat, typeof concat); } t.join()",
+        "true,true,true,undefined,function",
+    ),
+    // Object.fromEntries, Object.groupBy, the legacy accessor methods, Error.isError
+    (
+        "var o = Object.fromEntries([['a', 1], ['b', 2]]); var g = Object.groupBy([1, 2, 3, 4, 5], function (x) { return x % 2 ? 'odd' : 'even'; }); JSON.stringify(o) + JSON.stringify(g) + Object.getPrototypeOf(g)",
+        "{\"a\":1,\"b\":2}{\"odd\":[1,3,5],\"even\":[2,4]}null",
+    ),
+    (
+        "var o = {}; o.__defineGetter__('x', function () { return 7; }); o.__defineSetter__('x', function (v) { this.y = v; }); o.x = 3; o.x + ' ' + o.y + ' ' + typeof o.__lookupGetter__('x') + ' ' + typeof Object.create(o).__lookupSetter__('x') + ' ' + o.__lookupGetter__('y') + ' ' + Error.isError(new TypeError('x')) + ' ' + Error.isError({ __proto__: Error.prototype })",
+        "7 3 function function undefined true false",
+    ),
+    // a native error made for another constructor without a prototype
+    (
+        "function F() {} F.prototype = null; Object.getPrototypeOf(Reflect.construct(RangeError, ['m'], F)) === RangeError.prototype",
+        "true",
+    ),
+    // a mapped argument made read-only takes the value first
+    (
+        "(function (a) { Object.defineProperty(arguments, '0', { value: 20, writable: false }); var r = a; a = 30; return r + ' ' + arguments[0]; })(1)",
+        "20 20",
+    ),
+    // Stage 1b: JSON, Math, String, global URI/escape functions.
+    (
+        "var o = JSON.parse('{\"a\":1,\"b\":[true,null,\"x\"]}', function (k, v) { return k === 'a' ? v * 10 : v; }); var raw = JSON.rawJSON('9007199254740993'); var src; JSON.parse('1.50', function (k, v, ctx) { src = ctx.source; return v; }); JSON.stringify({ o: o, r: raw }) + ' ' + JSON.isRawJSON(raw) + ' ' + JSON.isRawJSON({}) + ' ' + src",
+        "{\"o\":{\"a\":10,\"b\":[true,null,\"x\"]},\"r\":9007199254740993} true false 1.50",
+    ),
+    (
+        "[Math.sumPrecise([1e20, 1, -1e20]), 1 / Math.sumPrecise([]), Math.f16round(1.337), Math.hypot(3, 4), Math.hypot(NaN, Infinity), Math.round(0.5 - Number.EPSILON / 4), Math.clz32(1), Math.imul(0xffffffff, 5)].join(' ')",
+        "1 -Infinity 1.3369140625 5 Infinity 0 31 -5",
+    ),
+    (
+        "['e\\u0301'.normalize('NFC').length, '\\u00e9'.normalize('NFD').length, 'abc'.padStart(6, '01'), 'ab'.repeat(3), 'hello'.startsWith('he'), 'hello'.endsWith('lo'), 'hello'.includes('ell'), 'a\\u{1F600}b'.at(-1), 'a\\u{1F600}'.codePointAt(1), String.fromCodePoint(0x1f600) === '\\u{1F600}', String.raw`a\\n${1}`, '\\ud800'.isWellFormed(), '\\ud800'.toWellFormed() === '\\ufffd', 'ΟΔΥΣΣΕΥΣ'.toLowerCase(), String.prototype.trimStart === String.prototype.trimLeft, 'abc'.substr(-2, 1), 'x'.link('a\"b')].join('|')",
+        "1|2|010abc|ababab|true|true|true|b|128512|true|a\\n1|false|true|οδυσσευς|true|b|<a href=\"a&quot;b\">x</a>",
+    ),
+    (
+        "[encodeURI('https://a.test/x y?z=1'), decodeURI('https://a.test/x%20y?z=1'), encodeURIComponent('a&b=c/d'), decodeURIComponent('a%26b%3Dc%2Fd'), escape('a b+c'), unescape('a%20b%2Bc')].join('|')",
+        "https://a.test/x%20y?z=1|https://a.test/x y?z=1|a%26b%3Dc%2Fd|a&b=c/d|a%20b+c|a b+c",
+    ),
+    // RegExp and String RegExp protocol.
+    (
+        "var r = /(?<w>[a-z]+)(\\d+)/dg; var m = r.exec('foo12 bar34'); var m2 = r.exec('foo12 bar34'); [m[0], m.groups.w, m[2], m.indices[0].join('-'), m.indices.groups.w.join('-'), m2[0], r.flags, r.hasIndices, r.global, RegExp.lastMatch, RegExp.$1].join('|')",
+        "foo12|foo|12|0-5|0-3|bar34|dg|true|true|bar34|bar",
+    ),
+    (
+        "[RegExp.escape('a.b+c?'), 'a1b2c3'.match(/\\d/g).join(','), Array.from('a1b2'.matchAll(/(\\d)/g), function (m) { return m[1] + '@' + m.index; }).join(','), 'a1b2'.replace(/(\\d)/g, '[$1:$`]'), 'a1b1c'.replaceAll('1', 'X'), 'abc123'.search(/\\d+/), 'a1b2c'.split(/(\\d)/).join('/')].join('|')",
+        "\\x61\\.b\\+c\\?|1,2,3|1@1,2@3|a[1:a]b[2:a1b]|aXbXc|3|a/1/b/2/c",
+    ),
+    // BigInt: literals, property keys, operators, comparisons, built-in methods.
+    (
+        "var o = { 0xffn: 'hex', 1_000n: 'k' }; var x = 10n; x++; var y = ++x; [typeof 0n, o[255], o['1000'], 2n ** 100n, (-7n) / 2n, (-7n) % 2n, ~0n, (1n << 64n) >> 60n, (0xf0n & 0x3cn) | 1n, 5n ^ 3n, x, y, Boolean(0n), Boolean(1n)].join('|')",
+        "bigint|hex|k|1267650600228229401496703205376|-3|-1|-1|16|49|6|12|12|false|true",
+    ),
+    (
+        "[9007199254740993n > 9007199254740992, 0n == -0, 0n === -0, ' 0x10 ' == 16n, Number(42n), BigInt('0xff'), BigInt.asIntN(4, 15n), BigInt.asUintN(4, -1n), (-255n).toString(16), Object(7n).valueOf()].join('|')",
+        "true|true|false|true|42|255|-1|15|-ff|7",
+    ),
+    (
+        "var errs = []; for (var fn of [function () { return 1n + 1; }, function () { return +1n; }, function () { return 1n >>> 1n; }, function () { return 1n / 0n; }, function () { return 2n ** -1n; }, function () { return new BigInt(1); }, function () { return JSON.stringify(1n); }, function () { return JSON.stringify(Object(1n)); }]) { try { fn(); errs.push('ok'); } catch (e) { errs.push(e.name); } } errs.join(',')",
+        "TypeError,TypeError,TypeError,RangeError,RangeError,TypeError,TypeError,TypeError",
+    ),
+    // Date: UTC, parse, setters, formatting, Symbol.toPrimitive, Annex B.
+    (
+        "var d = new Date(Date.UTC(2025, 2, 15, 10, 20, 30, 456)); var d2 = new Date(d); d2.setUTCFullYear(2026, 0, 2); d2.setUTCHours(3, 4, 5, 6); [d.toISOString(), d.toUTCString(), Date.prototype.toGMTString === Date.prototype.toUTCString, Date.parse('2025-03-15T10:20:30.456Z') === d.getTime(), d2.toISOString(), d2.toJSON(), String(new Date(NaN).toJSON()), d[Symbol.toPrimitive]('number') === d.getTime(), typeof d[Symbol.toPrimitive]('default'), Object.prototype.toString.call(d)].join('|')",
+        "2025-03-15T10:20:30.456Z|Sat, 15 Mar 2025 10:20:30 GMT|true|true|2026-01-02T03:04:05.006Z|2026-01-02T03:04:05.006Z|null|true|string|[object Date]",
+    ),
+    (
+        "var inv = new Date(NaN); var r = inv.setUTCDate({ valueOf() { inv.setTime(0); return 5; } }); var isoErr; try { new Date(NaN).toISOString(); } catch (e) { isoErr = e.name; } String(r) + '|' + inv.getTime() + '|' + isoErr",
+        "NaN|0|RangeError",
+    ),
     // Later stages stop cleanly.
     ("class C {} 1", "!!not supported yet: classes"),
     (
         "function* g() {} g(); 1",
         "!!not supported yet: generator functions",
     ),
-    ("function later() { return 10n; } 1", "1"),
 ];
 
 #[test]
@@ -417,6 +552,10 @@ const CHURN: &[(&str, &str)] = &[
     (
         "function f() { return arguments; } var all = []; for (var i = 0; i < 100; i++) all.push(f(i, 'x' + i, {})); var s = 0; for (var i = 0; i < 100; i++) s += all[i][0] + all[i][1].length + all[i].length; s",
         "5540",
+    ),
+    (
+        "var acc = 0n; var dates = []; for (var i = 0; i < 120; i++) { var b = BigInt(i) * (1n << 70n) + 1n; acc += b & 0xffn; var m = /(?<n>\\d+)/d.exec('item' + i); acc += BigInt(m.groups.n); dates.push(new Date(Date.UTC(2025, 0, 1) + i * 1000)); } acc.toString() + '|' + dates[119].getUTCSeconds()",
+        "7260|59",
     ),
 ];
 
@@ -667,7 +806,7 @@ fn the_heap_cap_stops_the_script() {
     assert_eq!(got, "some text 199999");
     // One enormous request.
     let got = run_with(
-        "var a = new Array(4294967295); a.fill === undefined && a.length",
+        "var a = new Array(4294967295); a.length",
         limits.clone(),
         false,
     );
@@ -694,6 +833,8 @@ fn the_budget_stops_runaway_code() {
         "new Array(4294967295).reverse()",
         "for (;;) eval('1')",
         "var f = function () { return f.call(null) + f.apply(null, []); }; for (;;) { try { f(); } catch (e) {} }",
+        "/(a+)+b/.exec('a'.repeat(30) + 'c')",
+        "var r = { flags: '', exec() { return { 0: 'a', length: 2 ** 31 }; } }; RegExp.prototype[Symbol.replace].call(r, 'a', 'b')",
     ];
     for source in cases {
         assert_eq!(
@@ -861,4 +1002,49 @@ fn compiled_scripts_are_shared_between_agents() {
     for worker in workers {
         assert_eq!(worker.join().ok().as_deref(), Some("3"));
     }
+}
+
+#[test]
+fn date_uses_host_clock_and_timezone() {
+    struct FixedClockHost {
+        now: f64,
+        offset_ms: f64,
+        name: &'static str,
+    }
+    impl Host for FixedClockHost {
+        fn as_any(&mut self) -> &mut dyn Any {
+            self
+        }
+        fn now_ms(&self) -> f64 {
+            self.now
+        }
+        fn timezone_offset_ms(&self, _utc_ms: f64) -> f64 {
+            self.offset_ms
+        }
+        fn timezone_name(&self, _utc_ms: f64) -> Option<String> {
+            Some(self.name.to_string())
+        }
+    }
+
+    // 2025-03-15T10:20:30.000Z in UTC+05:30 -> 15:50:30 local.
+    let mut host = FixedClockHost {
+        now: 1_742_034_030_000.0,
+        offset_ms: 5.5 * 3_600_000.0,
+        name: "India Standard Time",
+    };
+    let mut agent = Agent::new(Limits::default());
+    let mut cx = agent.cx(&mut host);
+    let realm = cx.create_realm();
+    let src = "var d = new Date(); var l = new Date(2025, 2, 15, 15, 50, 30); [Date.now(), d.getTimezoneOffset(), d.getHours(), d.getMinutes(), d.toString(), Date() === d.toString(), l.getTime() === d.getTime()].join('|')";
+    let got = cx
+        .eval_script(src, realm)
+        .ok()
+        .map(|v| cx.to_rust_string(v));
+    assert_eq!(
+        got,
+        Some(Ok(
+            "1742034030000|-330|15|50|Sat Mar 15 2025 15:50:30 GMT+0530 (India Standard Time)|true|true"
+                .to_string()
+        ))
+    );
 }

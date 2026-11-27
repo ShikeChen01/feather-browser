@@ -833,6 +833,7 @@ impl Compiler<'_> {
         matches!(
             self.p.kind(node),
             NodeKind::Number(_)
+                | NodeKind::BigInt(_)
                 | NodeKind::String(_)
                 | NodeKind::Bool(_)
                 | NodeKind::Null

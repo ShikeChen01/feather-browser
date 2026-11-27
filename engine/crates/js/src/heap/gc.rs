@@ -24,6 +24,7 @@ pub(crate) struct Marks {
     objects: Vec<u64>,
     strings: Vec<u64>,
     symbols: Vec<u64>,
+    bigints: Vec<u64>,
     shapes: Vec<u64>,
     scripts: Vec<u64>,
     work: Vec<u32>,
@@ -71,6 +72,7 @@ impl Heap {
         reset(&mut marks.objects, self.objects.len());
         reset(&mut marks.strings, self.strings.len());
         reset(&mut marks.symbols, self.symbols.len());
+        reset(&mut marks.bigints, self.bigints.len());
         reset(&mut marks.shapes, self.shapes.len());
         marks.scripts.clear();
         marks.work.clear();
@@ -107,6 +109,14 @@ impl Heap {
                 .is_some_and(|rec| rec.live && rec.generation == s.generation)
             {
                 self.mark_symbol(s.index);
+            }
+        } else if let Some(b) = value.as_bigint() {
+            if self
+                .bigints
+                .get(b.index as usize)
+                .is_some_and(|rec| rec.live && rec.generation == b.generation)
+            {
+                test_and_set(&mut self.marks.bigints, b.index as usize);
             }
         } else if let Some((script, _)) = value.as_code() {
             self.mark_script(script);
@@ -253,13 +263,30 @@ impl Heap {
                 self.sym_free.push(index as u32);
             }
         }
+        let mut live_bigint_bytes = 0usize;
+        for index in 1..self.bigints.len() {
+            let rec = &mut self.bigints[index];
+            if !rec.live {
+                continue;
+            }
+            if test(&self.marks.bigints, index) {
+                live_bigint_bytes += super::bigint_rec_bytes(&rec.value);
+            } else {
+                rec.live = false;
+                rec.value = feather_bigint::BigInt::zero();
+                rec.generation = rec.generation.wrapping_add(1);
+                self.bigint_free.push(index as u32);
+            }
+        }
+        self.bigint_bytes = live_bigint_bytes;
         let marks = &self.marks.shapes;
         stats.shapes_freed = self.shapes.sweep(|index| test(marks, index));
 
         stats.live_bytes = live_objects * super::OBJECT_BYTES
             + (self.slots.data.len().saturating_sub(self.slots.free_slots)) * 8
             + self.strings.bytes()
-            + (self.strings.len().saturating_sub(stats.strings_freed)) * super::STRING_BYTES;
+            + (self.strings.len().saturating_sub(stats.strings_freed)) * super::STRING_BYTES
+            + live_bigint_bytes;
         self.since_gc = 0;
         self.threshold = stats.live_bytes.max(1 << 20);
         self.gc_pending = false;

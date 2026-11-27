@@ -8,6 +8,10 @@ use crate::vm::object::{Descriptor, Prop};
 use crate::vm::{Cx, Intrinsic, JsResult};
 
 static PROTOTYPE: &[NativeSpec] = &[
+    NativeSpec::function("__defineGetter__", 2, define_getter),
+    NativeSpec::function("__defineSetter__", 2, define_setter),
+    NativeSpec::function("__lookupGetter__", 1, lookup_getter),
+    NativeSpec::function("__lookupSetter__", 1, lookup_setter),
     NativeSpec::function("hasOwnProperty", 1, has_own_property),
     NativeSpec::function("isPrototypeOf", 1, is_prototype_of),
     NativeSpec::function("propertyIsEnumerable", 1, property_is_enumerable),
@@ -28,11 +32,13 @@ static STATICS: &[NativeSpec] = &[
     NativeSpec::function("defineProperty", 3, define_property),
     NativeSpec::function("entries", 1, entries),
     NativeSpec::function("freeze", 1, freeze),
+    NativeSpec::function("fromEntries", 1, from_entries),
     NativeSpec::function("getOwnPropertyDescriptor", 2, get_own_property_descriptor),
     NativeSpec::function("getOwnPropertyDescriptors", 1, get_own_property_descriptors),
     NativeSpec::function("getOwnPropertyNames", 1, get_own_property_names),
     NativeSpec::function("getOwnPropertySymbols", 1, get_own_property_symbols),
     NativeSpec::function("getPrototypeOf", 1, get_prototype_of),
+    NativeSpec::function("groupBy", 2, group_by),
     NativeSpec::function("hasOwn", 2, has_own),
     NativeSpec::function("is", 2, is),
     NativeSpec::function("isExtensible", 1, is_extensible),
@@ -124,6 +130,8 @@ pub(super) fn to_string(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<V
         Kind::BooleanObj => "Boolean",
         Kind::NumberObj => "Number",
         Kind::StringObj => "String",
+        Kind::RegExp => "RegExp",
+        Kind::Date => "Date",
         _ => "Object",
     };
     let tag = cx.get(object, WellKnown::ToStringTag.key(), Value::object(object))?;
@@ -168,6 +176,70 @@ fn proto_set(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
         return Err(cx.type_error("Cannot set the prototype of this object"));
     }
     Ok(Value::UNDEFINED)
+}
+
+/// B.2.2.2 Object.prototype.__defineGetter__ and B.2.2.3
+/// Object.prototype.__defineSetter__.
+fn define_accessor(cx: &mut Cx<'_>, this: Value, args: Args, setter: bool) -> JsResult<Value> {
+    let object = cx.to_object(this)?;
+    cx.root(Value::object(object));
+    let function = args.get(cx, 1);
+    if !cx.is_callable(function) {
+        return Err(cx.type_error(if setter {
+            "Object.prototype.__defineSetter__: Expecting function"
+        } else {
+            "Object.prototype.__defineGetter__: Expecting function"
+        }));
+    }
+    let mut desc = Descriptor {
+        enumerable: Some(true),
+        configurable: Some(true),
+        ..Descriptor::default()
+    };
+    if setter {
+        desc.set = Some(function);
+    } else {
+        desc.get = Some(function);
+    }
+    let key = cx.to_property_key(args.get(cx, 0))?;
+    cx.define_property_or_throw(object, key, &desc)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn define_getter(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    define_accessor(cx, this, args, false)
+}
+
+fn define_setter(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    define_accessor(cx, this, args, true)
+}
+
+/// B.2.2.4 Object.prototype.__lookupGetter__ and B.2.2.5
+/// Object.prototype.__lookupSetter__.
+fn lookup_accessor(cx: &mut Cx<'_>, this: Value, args: Args, setter: bool) -> JsResult<Value> {
+    let mut object = cx.to_object(this)?;
+    cx.root(Value::object(object));
+    let key = cx.to_property_key(args.get(cx, 0))?;
+    loop {
+        cx.tick()?;
+        match cx.get_own_property(object, key) {
+            Some(Prop::Accessor { get, set, .. }) => return Ok(if setter { set } else { get }),
+            Some(Prop::Data { .. }) => return Ok(Value::UNDEFINED),
+            None => {}
+        }
+        match cx.get_prototype_of(object)?.as_object() {
+            Some(proto) => object = proto,
+            None => return Ok(Value::UNDEFINED),
+        }
+    }
+}
+
+fn lookup_getter(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    lookup_accessor(cx, this, args, false)
+}
+
+fn lookup_setter(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    lookup_accessor(cx, this, args, true)
 }
 
 // ----- descriptors -----
@@ -404,6 +476,73 @@ fn values(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
 
 fn entries(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     enumerable_own(cx, args.get(cx, 0), 2)
+}
+
+/// 20.1.2.7 Object.fromEntries ( iterable ), with 24.1.1.2
+/// AddEntriesFromIterable.
+fn from_entries(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    let iterable = args.get(cx, 0);
+    if iterable.is_nullish() {
+        return Err(cx.type_error("Object.fromEntries called on null or undefined"));
+    }
+    let object = cx.new_object();
+    cx.root(Value::object(object));
+    cx.iterate(iterable, &mut |cx, entry| {
+        let Some(pair) = entry.as_object() else {
+            return Err(cx.type_error("Iterator value is not an entry object"));
+        };
+        let key = cx.get(pair, PropKey::Index(0), entry)?;
+        cx.root(key);
+        let value = cx.get(pair, PropKey::Index(1), entry)?;
+        cx.root(value);
+        let key = cx.to_property_key(key)?;
+        cx.create_data_property_or_throw(object, key, value)
+    })?;
+    Ok(Value::object(object))
+}
+
+/// 20.1.2.14 Object.groupBy ( items, callback ), with 7.3.35 GroupBy.
+/// The groups are collected in the result itself, which nothing can see
+/// before it is returned.
+fn group_by(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    let items = args.get(cx, 0);
+    if items.is_nullish() {
+        return Err(cx.type_error("Object.groupBy called on null or undefined"));
+    }
+    let callback = args.get(cx, 1);
+    if !cx.is_callable(callback) {
+        return Err(cx.type_error("Object.groupBy: callback is not a function"));
+    }
+    let result = cx.new_object_with_proto(Value::NULL);
+    cx.root(Value::object(result));
+    let mut k = 0u64;
+    cx.iterate(items, &mut |cx, value| {
+        if k >= 9_007_199_254_740_991 {
+            return Err(cx.type_error("Too many items"));
+        }
+        let key = cx.call(
+            callback,
+            Value::UNDEFINED,
+            &[value, Value::number(k as f64)],
+        )?;
+        let key = cx.to_property_key(key)?;
+        match cx.get_own_property(result, key) {
+            Some(Prop::Data { value: group, .. }) => {
+                if let Some(group) = group.as_object() {
+                    let length = cx.length_of(group)?;
+                    let index = cx.index_key(length);
+                    cx.create_data_property_or_throw(group, index, value)?;
+                }
+            }
+            _ => {
+                let group = cx.array_from(&[value]);
+                cx.create_data_property_or_throw(result, key, Value::object(group))?;
+            }
+        }
+        k += 1;
+        Ok(())
+    })?;
+    Ok(Value::object(result))
 }
 
 fn get_prototype_of(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {

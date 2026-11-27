@@ -8,6 +8,9 @@ use crate::vm::{Cx, Intrinsic, JsResult};
 
 static CONSTRUCTOR: NativeSpec = NativeSpec::constructor("Error", 1, construct);
 static TO_STRING: &[NativeSpec] = &[NativeSpec::function("toString", 0, to_string)];
+static STATICS: &[NativeSpec] = &[NativeSpec::function("isError", 1, is_error)];
+static STACK_GET: NativeSpec = NativeSpec::function("stack", 0, stack_get);
+static STACK_SET: NativeSpec = NativeSpec::function("stack", 1, stack_set);
 
 /// Name, constructor and prototype of each error type, `Error` first.
 const KINDS: [(&str, Intrinsic, Intrinsic); 7] = [
@@ -73,6 +76,9 @@ pub(super) fn create(cx: &mut Cx<'_>) {
         cx.define_value(proto, "message", empty, ATTR_HIDDEN);
         if index == 0 {
             cx.define_functions(proto, TO_STRING);
+            cx.define_functions(constructor, STATICS);
+            let stack = cx.key("stack");
+            cx.define_accessor(proto, stack, Some(&STACK_GET), Some(&STACK_SET));
             error_constructor = Some(constructor);
             error_prototype = Some(proto);
         }
@@ -110,6 +116,42 @@ fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
         }
     }
     Ok(result)
+}
+
+/// 20.5.2.1 Error.isError ( arg ).
+fn is_error(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    let value = args.get(cx, 0);
+    Ok(Value::boolean(cx.kind_of(value) == Some(Kind::Error)))
+}
+
+/// `get Error.prototype.stack` of the error stack accessor proposal: a
+/// string for an error object, undefined for any other object. The engine
+/// records no stack trace yet, so the string is empty.
+fn stack_get(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
+    if !this.is_object() {
+        return Err(cx.type_error("Error.prototype.stack getter called on a non-object"));
+    }
+    if cx.kind_of(this) == Some(Kind::Error) {
+        return Ok(cx.string(""));
+    }
+    Ok(Value::UNDEFINED)
+}
+
+/// `set Error.prototype.stack` of the same proposal: an own data
+/// property `stack` of the receiver, which must not be `%Error.prototype%`
+/// itself.
+fn stack_set(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    if !this.is_object() {
+        return Err(cx.type_error("Error.prototype.stack setter called on a non-object"));
+    }
+    let value = args.get(cx, 0);
+    if !value.is_string() {
+        return Err(cx.type_error("The stack of an error must be a string"));
+    }
+    let home = cx.intrinsic(Intrinsic::ErrorPrototype);
+    let key = cx.key("stack");
+    super::setter_that_ignores_prototype_properties(cx, this, home, key, value)?;
+    Ok(Value::UNDEFINED)
 }
 
 /// 20.5.3.4 Error.prototype.toString.

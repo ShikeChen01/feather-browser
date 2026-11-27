@@ -24,10 +24,12 @@ pub(crate) mod gc;
 pub(crate) mod shape;
 pub(crate) mod string;
 
-use crate::value::{ObjRef, StrRef, SymRef, Value};
+use crate::value::{BigRef, ObjRef, StrRef, SymRef, Value};
+use feather_bigint::BigInt;
 use shape::ShapeTable;
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use string::StringTable;
 
 /// What an object record is. Decides its internal slots and which exotic
@@ -55,6 +57,7 @@ pub(crate) enum Kind {
     NumberObj,
     StringObj,
     SymbolObj,
+    BigIntObj,
     /// Arguments exotic object. Slot: the environment its mapped elements
     /// alias, or undefined.
     Arguments,
@@ -74,11 +77,19 @@ pub(crate) enum Kind {
     StringIterator,
     /// Iterator record held by bytecode. Slots: iterator, next method, done.
     IteratorRecord,
+    /// `JSON.rawJSON` object ([[IsRawJSON]]).
+    RawJson,
+    /// `RegExp` object. Slots: regex id (raw), original source, original flags.
+    RegExp,
+    /// `RegExp` string iterator (`matchAll`). Slots: matcher, string, flags bits, done.
+    RegExpStringIterator,
+    /// `Date` object. Slot 0: `[[DateValue]]` as `Value::double(f64)`.
+    Date,
 }
 
 impl Kind {
     fn from_bits(bits: u32) -> Kind {
-        const ALL: [Kind; 20] = [
+        const ALL: [Kind; 25] = [
             Kind::Free,
             Kind::Ordinary,
             Kind::Array,
@@ -90,6 +101,7 @@ impl Kind {
             Kind::NumberObj,
             Kind::StringObj,
             Kind::SymbolObj,
+            Kind::BigIntObj,
             Kind::Arguments,
             Kind::Env,
             Kind::WithEnv,
@@ -99,6 +111,10 @@ impl Kind {
             Kind::ArrayIterator,
             Kind::StringIterator,
             Kind::IteratorRecord,
+            Kind::RawJson,
+            Kind::RegExp,
+            Kind::RegExpStringIterator,
+            Kind::Date,
         ];
         ALL.get(bits as usize).copied().unwrap_or(Kind::Free)
     }
@@ -316,6 +332,16 @@ pub(crate) struct SymRec {
     pub live: bool,
 }
 
+pub(crate) struct BigRec {
+    pub value: BigInt,
+    pub generation: u16,
+    pub live: bool,
+}
+
+pub(crate) fn bigint_rec_bytes(value: &BigInt) -> usize {
+    32 + value.bit_len().div_ceil(64) * 8
+}
+
 /// The well-known symbols, at fixed indices in every agent.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u32)]
@@ -333,9 +359,11 @@ pub enum WellKnown {
     ToPrimitive,
     ToStringTag,
     Unscopables,
+    Dispose,
+    AsyncDispose,
 }
 
-pub(crate) const WELL_KNOWN_SYMBOLS: [(WellKnown, &str); 13] = [
+pub(crate) const WELL_KNOWN_SYMBOLS: [(WellKnown, &str); 15] = [
     (WellKnown::Iterator, "Symbol.iterator"),
     (WellKnown::AsyncIterator, "Symbol.asyncIterator"),
     (WellKnown::HasInstance, "Symbol.hasInstance"),
@@ -349,6 +377,8 @@ pub(crate) const WELL_KNOWN_SYMBOLS: [(WellKnown, &str); 13] = [
     (WellKnown::ToPrimitive, "Symbol.toPrimitive"),
     (WellKnown::ToStringTag, "Symbol.toStringTag"),
     (WellKnown::Unscopables, "Symbol.unscopables"),
+    (WellKnown::Dispose, "Symbol.dispose"),
+    (WellKnown::AsyncDispose, "Symbol.asyncDispose"),
 ];
 
 impl WellKnown {
@@ -415,9 +445,14 @@ pub(crate) struct Heap {
     pub(crate) slots: SlotStore,
     pub(crate) sparse: Vec<SparseElems>,
     sparse_free: Vec<u32>,
+    pub(crate) regexps: Vec<Option<Arc<feather_regexp::Regex>>>,
+    regexps_free: Vec<u32>,
     pub(crate) strings: StringTable,
     pub(crate) symbols: Vec<SymRec>,
     sym_free: Vec<u32>,
+    pub(crate) bigints: Vec<BigRec>,
+    pub(crate) bigint_free: Vec<u32>,
+    pub(crate) bigint_bytes: usize,
     pub(crate) shapes: ShapeTable,
 
     /// Bytes allocated since the last collection.
@@ -455,9 +490,18 @@ impl Heap {
             slots: SlotStore::new(),
             sparse: Vec::new(),
             sparse_free: Vec::new(),
+            regexps: Vec::new(),
+            regexps_free: Vec::new(),
             strings: StringTable::new(),
             symbols: Vec::new(),
             sym_free: Vec::new(),
+            bigints: vec![BigRec {
+                value: BigInt::zero(),
+                generation: 0,
+                live: false,
+            }],
+            bigint_free: Vec::new(),
+            bigint_bytes: 0,
             shapes: ShapeTable::new(),
             since_gc: 0,
             threshold: 1 << 20,
@@ -525,6 +569,8 @@ impl Heap {
             + self.strings.len() * STRING_BYTES
             + self.shapes.len() * SHAPE_BYTES
             + self.sparse.len() * 48
+            + self.regexps.len() * 64
+            + self.bigint_bytes
     }
 
     /// Bytes of the heap's own free lists (reusable without growing).
@@ -549,6 +595,12 @@ impl Heap {
             return false;
         }
         true
+    }
+
+    /// Has the heap grown past what it may reach between two collections?
+    pub(crate) fn past_hard_limit(&self) -> bool {
+        let hard = self.limit.saturating_add(self.limit / 4);
+        self.bytes() > hard.saturating_add(self.free_bytes())
     }
 
     // ----- object records -----
@@ -631,6 +683,14 @@ impl Heap {
     /// Frees the record at `index` and everything it owns. Collector only.
     pub(crate) fn free_object(&mut self, index: usize) {
         let rec = self.objects[index];
+        if rec.kind() == Kind::RegExp
+            && let Some(id) = self.slots.get(rec.slots, 0).as_raw()
+            && let Some(slot) = self.regexps.get_mut(id as usize)
+            && slot.is_some()
+        {
+            *slot = None;
+            self.regexps_free.push(id);
+        }
         self.slots.free(rec.slots, rec.class());
         if rec.has(F_SPARSE) {
             if let Some(table) = self.sparse.get_mut(rec.elems as usize) {
@@ -647,6 +707,29 @@ impl Heap {
         rec.slots = 0;
         rec.elems = 0;
         self.obj_free = index as u32;
+    }
+
+    /// Stores a compiled regex in the heap table and returns its id.
+    pub(crate) fn alloc_regexp(&mut self, regex: Arc<feather_regexp::Regex>) -> u32 {
+        self.charge(64);
+        if let Some(id) = self.regexps_free.pop() {
+            self.regexps[id as usize] = Some(regex);
+            id
+        } else {
+            let id = self.regexps.len() as u32;
+            self.regexps.push(Some(regex));
+            id
+        }
+    }
+
+    pub(crate) fn get_regexp(&self, id: u32) -> Option<Arc<feather_regexp::Regex>> {
+        self.regexps.get(id as usize).and_then(|r| r.clone())
+    }
+
+    pub(crate) fn set_regexp(&mut self, id: u32, regex: Arc<feather_regexp::Regex>) {
+        if let Some(slot) = self.regexps.get_mut(id as usize) {
+            *slot = Some(regex);
+        }
     }
 
     // ----- slots -----
@@ -1003,6 +1086,40 @@ impl Heap {
             Value::symbol(self.key_symbol(key))
         } else {
             Value::string(self.strings.atom_ref(key.index()))
+        }
+    }
+
+    // ----- bigints -----
+
+    pub(crate) fn alloc_bigint(&mut self, value: BigInt) -> BigRef {
+        let bytes = bigint_rec_bytes(&value);
+        self.charge(bytes);
+        self.bigint_bytes += bytes;
+        if let Some(index) = self.bigint_free.pop() {
+            let rec = &mut self.bigints[index as usize];
+            rec.value = value;
+            rec.live = true;
+            return BigRef::new(index, rec.generation);
+        }
+        if self.bigints.len() >= (1 << 31) - 1 {
+            self.set_poison("out of memory");
+            return BigRef::new(0, 0);
+        }
+        self.bigints.push(BigRec {
+            value,
+            generation: 0,
+            live: true,
+        });
+        BigRef::new((self.bigints.len() - 1) as u32, 0)
+    }
+
+    pub(crate) fn bigint(&self, r: BigRef) -> &BigInt {
+        match self.bigints.get(r.index as usize) {
+            Some(rec) if rec.live && rec.generation == r.generation => &rec.value,
+            _ => {
+                self.set_poison("internal error: stale bigint reference");
+                &self.bigints[0].value
+            }
         }
     }
 

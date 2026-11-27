@@ -267,6 +267,7 @@ struct FnState {
     scope_index: HashMap<u32, u32>,
     sites: Vec<u32>,
     templates: Vec<bytecode::TemplateSite>,
+    regexps: Vec<(u32, u32)>,
     positions: Vec<(u32, u32)>,
     next_reg: u32,
     max_reg: u32,
@@ -738,6 +739,7 @@ impl Compiler<'_> {
             code.scopes = Vec::new();
             code.sites = Vec::new();
             code.templates = Vec::new();
+            code.regexps = Vec::new();
             code.positions = Vec::new();
         } else {
             code.code = state.code;
@@ -746,6 +748,7 @@ impl Compiler<'_> {
             code.scopes = state.scopes;
             code.sites = state.sites;
             code.templates = state.templates;
+            code.regexps = state.regexps;
             code.positions = state.positions;
             code.nregs = state.max_reg.max(1);
         }

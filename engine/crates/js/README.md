@@ -1,17 +1,17 @@
 # feather-js
 
-The JavaScript engine of the Feather engine, written from ECMA-262 (current edition): a lexer, parser and early errors (clauses 12 to 16 and Annex B) that turn source text into a compact syntax tree, and an interpreter that compiles the tree to register bytecode and runs it on a garbage-collected heap. `std` plus the data-only `unicode-id-start` crate; `#![forbid(unsafe_code)]`.
+The JavaScript engine of the Feather engine, written from ECMA-262 (current edition): a lexer, parser and early errors (clauses 12 to 16 and Annex B) that turn source text into a compact syntax tree, and an interpreter that compiles the tree to register bytecode and runs it on a garbage-collected heap. `std` plus our own `feather-regexp`, `feather-bigint` and `feather-date` crates and the data-only `unicode-id-start` crate; `#![forbid(unsafe_code)]`.
 
-The interpreter is at stage 1a of the plan in [`DESIGN.md`](DESIGN.md): the core language, the collector, the limits, the interface built-in functions are written against, and the part of the library the test262 harness needs. It passes 20,056 of the 53,801 tests of test262 (37.28%), 6,675 of the 7,341 stage 1a tests, with no crash. Classes, generators, async functions, modules, regular expressions and BigInt come in later stages and stop a script with a "not supported yet" error until then.
+The interpreter implements stage 1 (1a language core + 1b core library) plus `RegExp`, `BigInt`, and `Date` of the plan in [`DESIGN.md`](DESIGN.md). It passes **25,212 of the 53,801** tests of test262 (**46.86%**): **15,428 of 16,067** stage 1 tests (**96.02%** — stage 1a **6,736/7,341 = 91.76%**, stage 1b **8,692/8,726 = 99.61%**) and **3,192 of 3,260** stage 4 tests (**97.91%**), with **0 crashes**. Classes, generators, async functions, modules, `Proxy`, `Map`/`Set`, `Promise`, typed arrays, `Temporal` and `Intl` come in later stages and stop a script with an error (never a wrong answer).
 
 ```rust
 let program = feather_js::parse_script("let answer = 6 * 7;")?;
 print!("{}", program.debug_tree());
 ```
 
-## The interpreter (stage 1a)
+## The interpreter (stage 1 + RegExp, BigInt, Date)
 
-`src/compile/` turns the tree into register bytecode, `src/vm/` runs it, `src/heap/` holds the objects, strings, shapes and the collector, `src/builtins/` is the part of the library the test262 harness needs. All of it is safe Rust (`#![forbid(unsafe_code)]`), `std` only.
+`src/compile/` turns the tree into register bytecode, `src/vm/` runs it, `src/heap/` holds the objects, strings, BigInts, shapes and the collector, `src/builtins/` holds the standard library (wiring `feather-regexp`, `feather-bigint` and `feather-date`), and `src/unicode_norm.rs` holds generated Unicode normalization tables for `String.prototype.normalize`. All of it is safe Rust (`#![forbid(unsafe_code)]`).
 
 ```rust
 use feather_js::{Agent, Failure, Limits, NoHost};
@@ -47,67 +47,102 @@ python -I crates/js/tools/failures.py target/js/test262/interp.json [--stage1a] 
 `--engine interp` runs every test to completion in a fresh agent and realm: the harness files, then the test, with `print` and `$262` (`createRealm`, `evalScript`, `gc`, `global`, `detachArrayBuffer` as a stub; no `agent`). Results go to `target/js/test262/interp.json` and `interp.status.txt`; `--compare <status file>` lists what changed. `interp-stress` is the same with a collection at every allocation. Each run has a deadline (looked at with the budget, at loops and calls) and a heap cap; running out is a failure, never a hang, and a panic would be counted as a crash. `score.py` adds the per-stage view (the stage of each test comes from `tools/stages.py`), `failures.py` groups failures by reason.
 
 ```text
-test262 at 4db99ac4dc89, engine interp (through the runtime phase), 11.5 s
+test262 at 4db99ac4dc89, engine interp (through the runtime phase), 132.2 s (--threads 4)
 harness files that parse  43/43
 
-tests       20056/53801   37.28%   (a test passes when all of its runs pass)
-runs        37209/103360  36.00%   (sloppy and strict counted separately)
+tests       25212/53801   46.86%   (a test passes when all of its runs pass; up from 20056, +5156 net)
+runs        47479/103360  45.94%   (sloppy and strict counted separately)
 skipped         0
 crashes         0
 
 by top-level folder
-  annexB                                          830/1086    76.43%
-  built-ins                                      7742/23885   32.41%
-  harness                                          84/117     71.79%
-  intl402                                           5/3394     0.15%
-  language                                      10841/23832   45.49%
-  staging                                         554/1487    37.26%
+  annexB                                         1050/1086    96.69%
+  built-ins                                     12165/23885   50.93%
+  harness                                          89/117     76.07%
+  intl402                                          24/3394     0.71%
+  language                                      11096/23832   46.56%
+  staging                                         788/1487    52.99%
 ```
 
-The stage 1a tests (the 7,341 tests of `language/`, `annexB/language` and `harness/` that the plan counts as needing only the core):
+By stage (`python -I crates/js/tools/score.py conformance/test262 target/js/test262/interp.status.txt`):
 
 ```text
-  language/expressions                      2800/2992   93.58%
-  language/statements                       1306/1577   82.82%
-  annexB/language                            811/811   100.00%
-  language/eval-code                         191/288    66.32%
-  language/literals                          236/237    99.58%
-  language/function-code                     211/217    97.24%
-  language/identifiers                       208/208   100.00%
-  language/arguments-object                  106/126    84.13%
-  language/types                             110/110   100.00%
-  language/asi                               102/102   100.00%
-  language/block-scope                        94/94    100.00%
-  harness                                     69/70     98.57%
-  language/white-space                        42/67     62.69%
-  language/directive-prologue                 62/62    100.00%
-  language/statementList                      48/60     80.00%
-  language/future-reserved-words              55/55    100.00%
-  language/comments                           51/51    100.00%
-  language/computed-property-names            14/48     29.17%
-  language/line-terminators                   41/41    100.00%
-  language/global-code                        32/38     84.21%
-  language/reserved-words                     26/26    100.00%
-  language/keywords                           25/25    100.00%
-  language/identifier-resolution              13/13    100.00%
-  language/punctuators                        11/11    100.00%
-  language/rest-parameters                    10/11     90.91%
-  language/source-text                         1/1     100.00%
-  all of stage 1a                           6675/7341   90.93%
+  stage 1 (1a + 1b)                            15428/16067   96.02%   (1a: 6736/7341 = 91.76%; 1b: 8692/8726 = 99.61%)
+  stage 2 (classes, generators, Proxy, Map/Set) 3898/11622   33.54%
+  stage 3 (Promise, async, modules, using)      1278/8192    15.60%
+  stage 4 (RegExp, Date)                        3192/3260    97.91%
+  stage 5 (TypedArray, ArrayBuffer, BigInt)      321/3968     8.09%
+  stage 6 (WeakRef, FinalizationRegistry, sm)    794/1591    49.91%
+  stage 7 (Temporal)                               0/4629     0.00%
+  stage 8 (Intl)                                  25/1663     1.50%
+  stage 9 (not planned)                          276/2809     9.83%
 ```
 
-The 666 that fail, by cause: classes used by tests that do not say so in their tags (494), generator functions likewise (103), regular expression literals (37), library that stage 1b brings (`String.prototype.replace` and `split`, `Array.prototype.sort`, `Date`, `RegExp`, `ArrayBuffer`: 23), async functions (4), `super` in object-literal methods (3), BigInt (2). No stage 1a test fails on the semantics of something stage 1a implements.
+Per-directory scores for the core library, `RegExp`, `BigInt`, and `Date` (compared to the stage 1a baseline at `b3f6c70`):
 
-With a collection at every allocation, `language`, `annexB/language`, `harness` and `built-ins/{Array,Object,Function,JSON,String}` (33,441 tests, 62,929 runs) give the same verdict for every run as without (18,056 tests pass either way; three runs of tail-call tests fail on the deadline instead of the stack limit).
+```text
+  Directory                                    Before        After     Pct
+  built-ins/Object                          3021/3411    3319/3411   97.30%
+  built-ins/Function                         438/509      456/509    89.59%
+  built-ins/Array                           2176/3083    2867/3083   92.99%
+  built-ins/String                           596/1223    1221/1223   99.84%
+  built-ins/Number                           336/340      340/340   100.00%
+  built-ins/Boolean                           48/51        51/51    100.00%
+  built-ins/Symbol                            90/98        95/98     96.94%
+  built-ins/Math                             242/327      326/327    99.69%
+  built-ins/JSON                              55/166      147/166    88.55%
+  built-ins/Error                             46/93        85/93     91.40%
+  built-ins/NativeErrors                      88/94        94/94    100.00%
+  built-ins/Reflect                          141/153      143/153    93.46%
+  built-ins/global                            22/29        29/29    100.00%
+  built-ins/{eval,isFinite,isNaN,Infinity,NaN,undefined,ThrowTypeError,parseFloat,parseInt}  177/177  100.00%
+  built-ins/{decodeURI,decodeURIComponent,encodeURI,encodeURIComponent}   4/173 -> 173/173  100.00%
+  built-ins/RegExp                           192/1879    1875/1879   99.79%
+  built-ins/RegExpStringIteratorPrototype      0/17        17/17    100.00%
+  built-ins/StringIteratorPrototype            7/7          7/7     100.00%
+  built-ins/ArrayIteratorPrototype            17/27        17/27     62.96%  (all 10 remaining need TypedArray)
+  built-ins/BigInt                             0/77        77/77    100.00%
+  built-ins/Date                               0/610      602/610    98.69%  (all 8 remaining are toTemporalInstant)
+  annexB/built-ins                             9/241      221/241    91.70%
+  language/literals/bigint                    39/59        59/59    100.00%
+  language/literals/regexp                   207/240      236/240    98.33%  (4 remaining: lone surrogates in eval)
+```
+
+Why the remaining tests in those stages fail:
+
+- **Stage 1a (605 failing of 7,341):** classes used by untagged tests, generator functions, async functions, `super` in object-literal methods (3), and 4 `eval("/.../")` regexp literal tests with lone surrogates.
+- **Stage 1b (34 failing of 8,726):** all 34 use later-stage features — `ArrayBuffer`/`TypedArray`/`DataView` (16), `Proxy` (12), `Map`/`Set`/`WeakMap`/`WeakSet` (4), `Promise` (1), `class` (1). Zero stage 1b tests fail on stage 1b semantics.
+- **Stage 4 (68 failing of 3,260):** `class` (43), `Proxy` (12), lone surrogates passed to `eval` (6), generators / async functions (5), `Map` (2).
+- **Regressions vs stage 1a baseline (`b3f6c70`):** 1 regression (`annexB/built-ins/Array/from/iterator-method-emulates-undefined.js`) against 5,157 progressions. It previously passed accidentally because `Array.from` did not exist and threw `TypeError`; now `Array.from` is implemented while stage-6 `$262.IsHTMLDDA` is still `undefined`.
+
+With a collection at every allocation (`--engine interp-stress --threads 4`), all touched core-library, `RegExp` (outside the 613 generated `property-escapes` loops), `BigInt`, `Date`, `annexB/built-ins`, and `language/literals/{bigint,regexp}` directories (12,584 tests, 24,948 runs) produce 0 crashes and 0 rooting/internal errors; 12,582 of 12,584 match normal mode identically, and the only 2 differences (`built-ins/decodeURI/S15.1.3.1_A2.5_T1.js` and `built-ins/decodeURIComponent/S15.1.3.2_A2.5_T1.js`) hit the per-test deadline in stress mode while iterating over all 1,048,576 astral UTF-8 sequences.
 
 One test of the suite contradicts another and the standard: `staging/sm/regress/regress-602621.js` expects a function named `arguments` declared in a block to replace the arguments object of the enclosing function. B.3.2.1 with 10.2.11 step 22.f says it does not, and `annexB/language/function-code/block-decl-func-skip-arguments.js` tests that. The engine follows the standard; the staging test fails.
 
 ### What runs
 
-- **All of the stage 1a language**: every operator with its abstract operations (ToPrimitive, ToNumber, ToString, ToPropertyKey, abstract and strict equality, relational comparison, `instanceof` with `@@hasInstance`, `in`, `typeof`, `delete`, `void`, comma, conditional, `**`, `??`, logical assignment, optional chaining); template literals; object and array literals with getters, setters, computed keys, `__proto__`, spread; functions and arrow functions with default and rest parameters, `arguments` mapped and unmapped, `new`, `new.target`, `this` in every call form; closures with TDZ and per-iteration `let`; `var`, `let`, `const`; `if`, loops, `for-in`, labels, `switch`, `with`, `try`/`catch`/`finally` with completion values; strict and sloppy code; direct and indirect `eval` with their declaration rules; `Function()`; global declaration instantiation; Annex B function hoisting in blocks.
-- **From later stages, because the core made them cheap**: destructuring in declarations, parameters and assignments, object rest included; `for-of`; spread in calls and array literals; the iteration protocol with array and string iterators; tagged templates; `Symbol` with the well-known symbols; `Reflect`.
-- **Not yet, each stopping the script with "not supported yet: ..." (never a wrong answer)**: classes and `super`, generators, async functions and `await`, modules and `import()`, BigInt, regular expression literals, `using`, functions with more than 96 parameters.
-- **Library**: `Object` (constructor, 21 static methods, the prototype with `__proto__`), `Function` (constructor, `call`, `apply`, `bind`, `toString` with source text, `@@hasInstance`), `Error` and the six native errors with `cause`, `Array` (`isArray`, `of`, and `concat`, `entries`, `every`, `filter`, `forEach`, `includes`, `indexOf`, `join`, `keys`, `lastIndexOf`, `map`, `pop`, `push`, `reduce`, `reverse`, `shift`, `slice`, `some`, `toString`, `unshift`, `values`), `String` (`fromCharCode`, `charAt`, `charCodeAt`, `concat`, `indexOf`, `lastIndexOf`, `slice`, `substring`, `toLowerCase`, `toUpperCase`, `trim`, iterator), `Number` (all of it; conversions in `src/numconv.rs` agree with V8 digit for digit), `Boolean`, `Symbol`, `Math` (constants and 24 functions), `JSON.stringify`, `Reflect`, `eval`, `isNaN`, `isFinite`, `parseInt`, `parseFloat`, `globalThis`. Everything else is stage 1b.
+- **All of the stage 1a language**: every operator with its abstract operations (ToPrimitive, ToNumber, ToNumeric, ToBigInt, ToString, ToPropertyKey, abstract and strict equality, relational comparison, `instanceof` with `@@hasInstance`, `in`, `typeof`, `delete`, `void`, comma, conditional, `**`, `??`, logical assignment, optional chaining); template literals; object and array literals with getters, setters, computed keys, `__proto__`, spread; regular expression literals; BigInt literals and arithmetic/bitwise/relational operators; functions and arrow functions with default and rest parameters, `arguments` mapped and unmapped, `new`, `new.target`, `this` in every call form; closures with TDZ and per-iteration `let`; `var`, `let`, `const`; `if`, loops, `for-in`, labels, `switch`, `with`, `try`/`catch`/`finally` with completion values; strict and sloppy code; direct and indirect `eval` with their declaration rules; `Function()`; global declaration instantiation; Annex B function hoisting in blocks.
+- **From later stages**: destructuring in declarations, parameters and assignments, object rest included; `for-of`; spread in calls and array literals; the iteration protocol with array, string and RegExp string iterators; tagged templates; `Symbol` with the well-known symbols; `Reflect`; `RegExp`; `Date`; `BigInt`.
+- **Stage 1b + RegExp + BigInt + Date library**:
+  - `Object` (constructor, all static methods including `fromEntries`, `groupBy`, `hasOwn`, and prototype including `__proto__` and Annex B `__defineGetter__`/`__defineSetter__`/`__lookupGetter__`/`__lookupSetter__`).
+  - `Function` (`Function()`, `call`, `apply`, `bind`, `toString` with source text including object methods and accessors, `@@hasInstance`).
+  - `Error` (`Error.isError`, `cause`) and all six `NativeErrors`.
+  - `Array` (`isArray`, `from`, `of`, `@@species`, and all prototype methods including stable mutation-safe `sort`, `flat`, `flatMap`, `find`/`findIndex`/`findLast`/`findLastIndex`, `at`, `toReversed`/`toSorted`/`toSpliced`/`with`, `copyWithin`, `fill`, `reduceRight`, `splice`, iterators).
+  - `String` (`fromCharCode`, `fromCodePoint`, `raw`, all prototype methods including `codePointAt`, `at`, `normalize` NFC/NFD/NFKC/NFKD, `padStart`/`padEnd`, `repeat`, `startsWith`/`endsWith`/`includes`, `trimStart`/`trimEnd`, `isWellFormed`/`toWellFormed`, `match`/`matchAll`/`replace`/`replaceAll`/`search`/`split`, Annex B `substr` and HTML wrapper methods, iterator).
+  - `Number` (all of it; conversions in `src/numconv.rs` agree with V8 digit for digit), `Boolean`, `Symbol`, `Reflect`.
+  - `Math` (all constants and 35 functions including `sumPrecise`).
+  - `JSON` (`parse`, `stringify`, `rawJSON`, `isRawJSON`).
+  - Globals: `eval`, `isNaN`, `isFinite`, `parseInt`, `parseFloat`, `encodeURI`, `decodeURI`, `encodeURIComponent`, `decodeURIComponent`, Annex B `escape`/`unescape`, `globalThis`.
+  - `RegExp` on `feather-regexp`: literals, constructor, flags `dgimsuvy` and accessors, `source`, `lastIndex`, `exec`/`test`, `d` match indices, named groups, `RegExp.escape`, `@@match`/`@@matchAll`/`@@replace`/`@@search`/`@@split`, Annex B `compile` and legacy statics (`$1`–`$9`, `input`/`$_`, `lastMatch`/`$&`, `lastParen`/`$+`, `leftContext`/`$\``, `rightContext`/`$'`), with matcher steps charged to the script's budget.
+  - `BigInt` on `feather-bigint`: primitives, literals, arithmetic/bitwise/comparison operators, `BigInt()`, `asIntN`, `asUintN`, `toString(radix)`, `valueOf`, `toLocaleString`.
+  - `Date` on `feather-date`: constructor, `now`/`parse`/`UTC`, all local and UTC getters/setters, ISO/UTC/local string formatting, `toJSON`, `@@toPrimitive`, Annex B `getYear`/`setYear`/`toGMTString`, using `Host` clock and time-zone hooks (defaulting on Windows to the registry `TimeZoneInformation`, read once per process without `unsafe`).
+
+### Not done
+
+- **Stage 2+ language and built-ins** (each stops with `"not supported yet: ..."` or `ReferenceError`, never a wrong answer): classes and `super` (including `super` in object-literal methods), generators, async functions and `await`, modules and `import()`, `using`, `Proxy`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Iterator` helpers, `Promise`, `AggregateError`, `DisposableStack`, `SuppressedError`, `ArrayBuffer`, `SharedArrayBuffer`, `TypedArray`s, `DataView`, `Atomics`, `WeakRef`, `FinalizationRegistry`, `Temporal` (including `Date.prototype.toTemporalInstant`), `Intl` (ECMA-402), `Array.fromAsync`, `[[IsHTMLDDA]]` (`$262.IsHTMLDDA`), functions with more than 96 parameters.
+- **Lone surrogates in `eval()`**: `eval()` currently converts its string argument via UTF-8 (`to_rust_string`), replacing lone surrogates with U+FFFD (6 failing `eval("/.../")` regexp literal tests in `language/literals/regexp` and `annexB/built-ins/RegExp`).
+- **Non-ISO space-separated date formats with single-digit fields** (e.g. `new Date("1997-03-08 1:1:1.01")` in `staging/sm/Date/non-iso.js`) are rejected by `feather-date` (read-only crate for this task).
+- **Error line numbers / stack traces**, property inline caches, lazy compilation, and heap compaction (tracked in `DESIGN.md`).
 
 ### The native interface
 
@@ -407,18 +442,19 @@ On 863 files of npm's own JavaScript bundled into one 5.32 MB script: 633,216 no
 | --- | --- | --- |
 | `src/lexer.rs`, `src/token.rs` | 1,627 | tokens, literals, comments |
 | `src/regexp.rs`, `src/property_names.rs` | 1,660 | pattern validation; the property names (generated) |
-| `src/parser/` | 4,819 | `mod` (driver, limits), `expr`, `stmt`, `pattern`, `class`, `module`, `scope` (declarations, labels, private names) |
-| `src/ast.rs`, `src/atom.rs` | 1,220 | the tree, the string table |
-| `src/debug.rs`, `src/lib.rs` | 1,215 | printer of trees and of bytecode, public entry points |
-| `src/compile/` | 5,386 | `scope` (binding resolution, TDZ, Annex B hoisting, what lives in registers and what in environments), `mod` (functions, declarations), `expr`, `stmt` |
-| `src/bytecode.rs`, `src/value.rs` | 1,203 | the instruction set and compiled code; the 8-byte value |
-| `src/heap/` | 3,051 | `mod` (object records, slots, elements, symbols, accounting), `shape` (shapes, dictionaries), `string` (flat strings, ropes, interning), `gc` (mark and sweep) |
-| `src/vm/` | 6,382 | `mod` (agent, realms, limits, roots), `interp` (the loop, calls, exceptions, iteration, `eval`), `object` (the object model), `convert` (the abstract operations), `env` (environments, global declarations), `native` (the native interface) |
-| `src/builtins/` | 3,249 | the library so far: `object`, `function`, `error`, `array`, `primitives` (String, Number, Boolean, Symbol, Math, JSON, Reflect), `global` |
+| `src/parser/` | 4,990 | `mod` (driver, limits), `expr`, `stmt`, `pattern`, `class`, `module`, `scope` (declarations, labels, private names) |
+| `src/ast.rs`, `src/atom.rs` | 1,239 | the tree, the string table |
+| `src/debug.rs`, `src/lib.rs` | 1,227 | printer of trees and of bytecode, public entry points |
+| `src/compile/` | 5,406 | `scope` (binding resolution, TDZ, Annex B hoisting, what lives in registers and what in environments), `mod` (functions, declarations), `expr`, `stmt` |
+| `src/bytecode.rs`, `src/value.rs` | 1,217 | the instruction set and compiled code; the 8-byte value |
+| `src/heap/` | 3,195 | `mod` (object records, slots, elements, symbols, BigInts, compiled RegExps, accounting), `shape` (shapes, dictionaries), `string` (flat strings, ropes, interning), `gc` (mark and sweep) |
+| `src/vm/` | 6,848 | `mod` (agent, realms, limits, roots, host clock/tz hooks), `interp` (the loop, calls, exceptions, iteration, `eval`, BigInt & RegExp ops), `object` (the object model), `convert` (the abstract operations), `env` (environments, global declarations), `native` (the native interface) |
+| `src/builtins/` | 8,864 | the standard library: `object`, `function`, `error`, `array`, `string`, `primitives` (Number, Boolean, Symbol, Reflect), `math`, `json`, `global`, `regexp`, `bigint`, `date` |
 | `src/numconv.rs` | 3,378 | number to string and back: `toString(radix)`, `toFixed`, `toExponential`, `toPrecision`, `parseInt`, `parseFloat`, StringToNumber; 2,500 lines of it are tests against V8's output |
-| `tests/` | 6,114 | parser suite, newer syntax, parser robustness, dynamic code entry points, the interpreter's programs and limits, the interpreter's robustness, the test262 runner and a slice of the suite |
+| `src/unicode_norm.rs` | 3,281 | Unicode NFC/NFD/NFKC/NFKD tables and normalization (generated by `tools/gen_unicode_norm.py`) |
+| `tests/` | 6,300 | parser suite, newer syntax, parser robustness, dynamic code entry points, the interpreter's programs and limits, the interpreter's robustness, the test262 runner and a slice of the suite |
 | `harness/test262/` | 2,352 | the test262 runner: front matter, modes and verdicts, report, the `Engine` trait, the interpreter as an engine |
 | `harness/suite.rs`, `harness/differential.mjs` | 522 | runner of the parser suite; differential script |
 | `examples/` | 1,078 | `test262`, `conformance`, `dump`, `nesting`, `verdict`, `js` (runs scripts), `bench` (the loops of `DESIGN.md`) |
-| `examples/exec_spike.rs`, `examples/gc_spike.rs`, `harness/spike/` | 1,867 | the experiments of `DESIGN.md`: three throwaway interpreters and a mark-and-sweep heap. `exec_spike.rs` has the crate's only `unsafe` code, two unchecked register accesses that measure what bounds checks cost; it is an example, and the library forbids `unsafe` |
-| `tools/` | 526 | Python scripts: generator of `property_names.rs`, the stage counts of `DESIGN.md`, the npm bundle for `dump --stats`, `score.py` (a test262 run by stage), `failures.py` (failures by reason) |
+| `examples/exec_spike.rs`, `examples/gc_spike.rs`, `harness/spike/` | 1,828 | the experiments of `DESIGN.md`: three throwaway interpreters and a mark-and-sweep heap. `exec_spike.rs` has the crate's only `unsafe` code, two unchecked register accesses that measure what bounds checks cost; it is an example, and the library forbids `unsafe` |
+| `tools/` | 862 | Python scripts: generator of `property_names.rs` and `unicode_norm.rs`, the stage counts of `DESIGN.md`, the npm bundle for `dump --stats`, `score.py` (a test262 run by stage), `failures.py` (failures by reason) |

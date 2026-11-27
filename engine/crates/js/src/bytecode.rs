@@ -50,6 +50,8 @@ opcodes! {
     LoadNum = "load_num",
     /// `R[A] = names[x]` as a string. `+x`
     LoadStr = "load_str",
+    /// `R[A] =` BigInt parsed from `names[x]`. `+x`
+    LoadBigInt = "load_bigint",
     LoadThis = "load_this",
     /// `R[A] =` the global object of the function's realm.
     LoadGlobalThis = "load_global_this",
@@ -158,6 +160,10 @@ opcodes! {
     /// `R[A] =` the template object of the tagged template `Bx` of the
     /// function (13.2.8.4 GetTemplateObject).
     GetTemplate = "get_template",
+    /// `R[A] =` a new `RegExp` object for literal `Bx` of the function.
+    NewRegExp = "new_regexp",
+    /// As `NewRegExp` with the literal index in `x`. `+x`
+    NewRegExpX = "new_regexp_x",
 
     // `R[A] = R[B] op R[C]`
     Add = "add",
@@ -258,6 +264,7 @@ pub(crate) fn has_ext(opcode: u8) -> bool {
     matches!(
         opcode,
         op::LoadStr
+            | op::LoadBigInt
             | op::CheckTdz
             | op::ThrowConst
             | op::GetEnvX
@@ -278,6 +285,7 @@ pub(crate) fn has_ext(opcode: u8) -> bool {
             | op::DeleteField
             | op::DefineField
             | op::NewClosureX
+            | op::NewRegExpX
             | op::JumpIfTrue
             | op::JumpIfFalse
             | op::JumpIfNullish
@@ -452,6 +460,8 @@ pub(crate) struct TemplateSite {
 pub(crate) struct FunctionCode {
     /// The tagged templates in the function.
     pub templates: Vec<TemplateSite>,
+    /// Regular expression literals `(pattern_name, flags_name)`.
+    pub regexps: Vec<(u32, u32)>,
     pub code: Vec<u32>,
     pub numbers: Vec<f64>,
     pub handlers: Vec<Handler>,

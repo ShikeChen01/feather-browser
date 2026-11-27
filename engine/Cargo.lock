@@ -57,6 +57,9 @@ dependencies = [
 name = "feather-js"
 version = "0.1.0"
 dependencies = [
+ "feather-bigint",
+ "feather-date",
+ "feather-regexp",
  "unicode-id-start",
 ]
 

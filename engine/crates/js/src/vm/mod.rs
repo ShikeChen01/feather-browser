@@ -128,6 +128,22 @@ pub trait Host: 'static {
 
     /// Reports every value the host holds that the collector cannot see.
     fn trace(&mut self, _mark: &mut dyn FnMut(Value)) {}
+
+    /// Current UTC wall-clock time in milliseconds since the Unix epoch.
+    fn now_ms(&self) -> f64 {
+        crate::builtins::date::system_now_ms()
+    }
+
+    /// Signed local time-zone offset from UTC in milliseconds (`local - utc`)
+    /// at UTC instant `utc_ms` (positive east of UTC, negative west of UTC).
+    fn timezone_offset_ms(&self, utc_ms: f64) -> f64 {
+        crate::builtins::date::system_timezone_offset_ms(utc_ms)
+    }
+
+    /// Optional display name for the local time zone at UTC instant `utc_ms`.
+    fn timezone_name(&self, utc_ms: f64) -> Option<String> {
+        crate::builtins::date::system_timezone_name(utc_ms)
+    }
 }
 
 /// A host with nothing to say.
@@ -242,6 +258,8 @@ intrinsics! {
     StringPrototype,
     Number,
     NumberPrototype,
+    BigInt,
+    BigIntPrototype,
     Boolean,
     BooleanPrototype,
     Symbol,
@@ -254,6 +272,17 @@ intrinsics! {
     IsFinite,
     ParseInt,
     ParseFloat,
+    DecodeUri,
+    DecodeUriComponent,
+    EncodeUri,
+    EncodeUriComponent,
+    Escape,
+    Unescape,
+    RegExp,
+    RegExpPrototype,
+    RegExpStringIteratorPrototype,
+    Date,
+    DatePrototype,
 }
 
 /// Shapes every realm keeps at hand.
@@ -275,6 +304,8 @@ pub(crate) struct Realm {
     pub global_env: ObjRef,
     pub intrinsics: Vec<Value>,
     pub shapes: RealmShapes,
+    /// Legacy static properties of `%RegExp%` (a 14-element `Kind::List` of strings).
+    pub regexp_legacy: Value,
 }
 
 /// A realm of an agent.
@@ -292,6 +323,8 @@ pub(crate) struct LinkedScript {
     /// The template objects made so far, by function and site: a tagged
     /// template gives the same object every time it is evaluated.
     pub templates: HashMap<(u32, u32), Value>,
+    /// Compiled regular expression literals cached by `(func, site)`.
+    pub regexps: HashMap<(u32, u32), Arc<feather_regexp::Regex>>,
     /// Shape of the environment record of each scope of each function
     /// (0: not built yet).
     pub env_shapes: Vec<Vec<u32>>,
@@ -541,6 +574,7 @@ impl Agent {
             keys: keys.into(),
             globals,
             templates: HashMap::new(),
+            regexps: HashMap::new(),
             env_shapes,
         };
         match self.script_free.pop() {
@@ -697,6 +731,7 @@ impl Cx<'_> {
                 closure,
                 native,
             },
+            regexp_legacy: Value::UNDEFINED,
         });
         self.agent.realm = index;
         builtins::init_realm(self, function_prototype);
@@ -829,6 +864,39 @@ impl Cx<'_> {
         self.throw_error(ErrorKind::SyntaxError, message)
     }
 
+    pub fn uri_error(&mut self, message: &str) -> Thrown {
+        self.throw_error(ErrorKind::UriError, message)
+    }
+
+    pub(crate) fn alloc_bigint(&mut self, value: feather_bigint::BigInt) -> Value {
+        Value::bigint(self.agent.heap.alloc_bigint(value))
+    }
+
+    pub(crate) fn bigint_error(&mut self, err: feather_bigint::BigIntError) -> Thrown {
+        match err {
+            feather_bigint::BigIntError::InvalidSyntax => self.syntax_error(&err.to_string()),
+            _ => self.range_error(&err.to_string()),
+        }
+    }
+
+    pub(crate) fn load_bigint(&mut self, key: Key) -> JsResult<Value> {
+        let text = self.agent.heap.strings.lossy(key.index());
+        let bytes = text.as_bytes();
+        let bi = if !bytes.is_empty()
+            && bytes.len() <= 18
+            && bytes.iter().all(u8::is_ascii_digit)
+        {
+            let mut n = 0u64;
+            for &b in bytes {
+                n = n * 10 + u64::from(b - b'0');
+            }
+            feather_bigint::BigInt::from_u64(n)
+        } else {
+            feather_bigint::BigInt::parse_str(&text).map_err(|e| self.bigint_error(e))?
+        };
+        Ok(self.alloc_bigint(bi))
+    }
+
     /// Stops the script.
     pub fn terminate(&mut self, why: Termination) -> Thrown {
         if self.agent.termination.is_none() {
@@ -868,13 +936,73 @@ impl Cx<'_> {
 
     // ----- limits -----
 
+    /// Runs `regex.exec_from` while charging matcher steps to the script's
+    /// budget, deadline and stop flag.
+    pub(crate) fn exec_regexp_with_budget(
+        &mut self,
+        regex: &feather_regexp::Regex,
+        input: &[u16],
+        start_index: usize,
+    ) -> JsResult<Option<feather_regexp::Captures>> {
+        if self.agent.budget <= 0 {
+            self.refill_in_native()?;
+        }
+        let has_budget = self.agent.budget_left.is_some();
+        let initial: u64 = if let Some(left) = self.agent.budget_left {
+            (self.agent.budget.max(0) as u64).saturating_add(left)
+        } else {
+            50_000_000
+        };
+        let mut steps = initial;
+        let result = regex.exec_from(input, start_index, &mut steps);
+        let used = initial.saturating_sub(steps);
+        if has_budget {
+            let cur = self.agent.budget.max(0) as u64;
+            if used <= cur {
+                self.agent.budget -= used as i64;
+            } else {
+                let over = used - cur;
+                self.agent.budget = 0;
+                if let Some(left) = self.agent.budget_left.as_mut() {
+                    *left = left.saturating_sub(over);
+                }
+            }
+        } else {
+            // Charge proportionally so deadline and stop flag are checked promptly.
+            let charge = (used / 32).clamp(1, BUDGET_CHUNK) as i64;
+            self.agent.budget -= charge;
+        }
+        match result {
+            Ok(caps) => {
+                if self.agent.budget <= 0 {
+                    self.refill_in_native()?;
+                }
+                Ok(caps)
+            }
+            Err(_) => Err(self.terminate(Termination::Budget)),
+        }
+    }
+
     /// Counts one unit of work in a native loop, so that the budget also
     /// bounds work done outside bytecode. Never collects.
     #[inline]
     pub fn tick(&mut self) -> JsResult<()> {
         self.agent.budget -= 1;
         if self.agent.budget <= 0 {
-            return self.refill();
+            return self.refill_in_native();
+        }
+        Ok(())
+    }
+
+    /// The slow part of `tick`. Native code never collects, so what a long
+    /// native loop allocates (the keys of indices past 2^32, strings) only
+    /// adds up: the loop is stopped once the heap is past what it may reach
+    /// between two collections.
+    #[cold]
+    fn refill_in_native(&mut self) -> JsResult<()> {
+        self.refill()?;
+        if self.agent.heap.past_hard_limit() {
+            return Err(self.terminate(Termination::OutOfMemory));
         }
         Ok(())
     }
@@ -1001,6 +1129,7 @@ impl Cx<'_> {
         for realm in &a.realms {
             a.heap.mark_object(realm.global);
             a.heap.mark_object(realm.global_env);
+            a.heap.mark_value(realm.regexp_legacy);
             for value in &realm.intrinsics {
                 a.heap.mark_value(*value);
             }

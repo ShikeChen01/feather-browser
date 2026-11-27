@@ -181,13 +181,21 @@ impl Args {
     /// A value captured when the function object was made
     /// (`Cx::native_function_with`).
     pub fn captured(&self, cx: &Cx<'_>, index: usize) -> Value {
-        cx.agent.heap.slot(self.callee, NATIVE_SLOTS + index)
+        let heap = &cx.agent.heap;
+        let shape = heap.objects[heap.idx(self.callee)].shape;
+        let reserved = usize::from(heap.shapes.get(shape).reserved);
+        if NATIVE_SLOTS + index < reserved {
+            heap.slot(self.callee, NATIVE_SLOTS + index)
+        } else {
+            Value::UNDEFINED
+        }
     }
 }
 
-/// Slots of a native function object before its captured values: native
-/// id, realm, `length`, `name`.
-const NATIVE_SLOTS: usize = 4;
+/// Internal slots of a native function object before its captured
+/// values: native id, realm. The captured values follow, then the slots of
+/// the properties, `length` and `name` first.
+const NATIVE_SLOTS: usize = 2;
 
 impl Cx<'_> {
     /// A function object for `spec`, in the current realm.
@@ -205,19 +213,45 @@ impl Cx<'_> {
     ) -> ObjRef {
         let id = self.agent.native_id(spec);
         let realm = self.agent.realm;
-        let shape = self.realm().shapes.native;
+        let captured = captured.get(..captured.len().min(64)).unwrap_or(captured);
+        let count = captured.len();
+        let shape = if count == 0 {
+            self.realm().shapes.native
+        } else {
+            // The captured values are internal slots: the shape reserves
+            // them, so that no property is ever given their place.
+            let proto = self.intrinsic(Intrinsic::FunctionPrototype);
+            let (length, name) = (self.agent.names.length, self.agent.names.name);
+            let shapes = &mut self.agent.heap.shapes;
+            let root = shapes.root(Value::object(proto), (NATIVE_SLOTS + count) as u8);
+            let with_length = shapes.add(root, length, ATTR_CONFIGURABLE);
+            shapes.add(with_length, name, ATTR_CONFIGURABLE)
+        };
         let name = self.agent.heap.intern_str(name);
         let heap = &mut self.agent.heap;
-        let function = heap.alloc_object(Kind::Native, shape, NATIVE_SLOTS + captured.len());
+        let function = heap.alloc_object(Kind::Native, shape, NATIVE_SLOTS + count + 2);
         heap.set_slot(function, 0, Value::raw(id));
         heap.set_slot(function, 1, Value::raw(realm));
-        heap.set_slot(function, 2, Value::int(i32::from(spec.length)));
-        let name = heap.key_value(name);
-        heap.set_slot(function, 3, name);
         for (index, value) in captured.iter().enumerate() {
             heap.set_slot(function, NATIVE_SLOTS + index, *value);
         }
+        heap.set_slot(
+            function,
+            NATIVE_SLOTS + count,
+            Value::int(i32::from(spec.length)),
+        );
+        let name = heap.key_value(name);
+        heap.set_slot(function, NATIVE_SLOTS + count + 1, name);
         function
+    }
+
+    /// What the slot of the `name` property of a native function holds
+    /// (for `Function.prototype.toString`).
+    pub(crate) fn native_name(&self, function: ObjRef) -> Value {
+        let heap = &self.agent.heap;
+        let shape = heap.objects[heap.idx(function)].shape;
+        let reserved = usize::from(heap.shapes.get(shape).reserved);
+        heap.slot(function, reserved + 1)
     }
 
     /// Defines each function of `specs` as a method of `target` (writable,
@@ -378,11 +412,17 @@ impl Cx<'_> {
         if length > 1 << 22 {
             return Err(self.range_error("Too many arguments"));
         }
-        let mut list = Vec::with_capacity(length as usize);
+        let mut list = Vec::with_capacity((length as usize).min(64));
         for index in 0..length {
+            self.tick()?;
             let element = self.get(object, PropKey::Index(index as u32), value)?;
             // Later elements may come from getters that run script.
             self.root(element);
+            if list.len() * std::mem::size_of::<Value>() > self.agent.limits.heap_bytes
+                || list.try_reserve(1).is_err()
+            {
+                return Err(self.terminate(crate::Termination::OutOfMemory));
+            }
             list.push(element);
         }
         Ok(list)

@@ -9,4 +9,7 @@ version.workspace = true
 name = "feather_js"
 
 [dependencies]
+feather-bigint = { path = "../bigint" }
+feather-date = { path = "../date" }
+feather-regexp = { path = "../regexp" }
 unicode-id-start = "1"

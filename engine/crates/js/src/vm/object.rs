@@ -865,15 +865,22 @@ impl Cx<'_> {
             return Ok(true);
         }
         let new = match (mapped, new) {
-            // Still mapped: the value goes to the parameter.
-            (Some(slot), Prop::Data { value, attrs }) if attrs & ATTR_WRITABLE != 0 => {
+            // 10.4.4.2 step 7.b: the value goes to the parameter, and the
+            // element stays mapped while it is writable. (A definition
+            // that gives a value and makes the element read-only still
+            // sets the parameter, once.)
+            (Some(slot), Prop::Data { value, attrs }) => {
                 let heap = &mut self.agent.heap;
                 if let Some(env) = heap.slot(o, 0).as_object() {
                     heap.set_slot(env, slot as usize + 1, value);
                 }
-                Prop::Data {
-                    value: Value::mapped(slot),
-                    attrs,
+                if attrs & ATTR_WRITABLE != 0 {
+                    Prop::Data {
+                        value: Value::mapped(slot),
+                        attrs,
+                    }
+                } else {
+                    Prop::Data { value, attrs }
                 }
             }
             (_, new) => new,
@@ -985,6 +992,7 @@ impl Cx<'_> {
         let i = heap.idx(o);
         let rec = heap.objects[i];
         if rec.is_plain()
+            && !rec.has(F_NONEXT)
             && let PropKey::Key(k) = key
             && heap.lookup(i, k).is_none()
         {

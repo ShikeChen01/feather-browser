@@ -8,7 +8,8 @@
 use super::{Cx, Intrinsic, JsResult, Thrown};
 use crate::heap::{Kind, PropKey, WellKnown};
 use crate::numconv;
-use crate::value::{ObjRef, StrRef, Value, to_int32, to_uint32};
+use crate::value::{BigRef, ObjRef, StrRef, Value, to_int32, to_uint32};
+use feather_bigint::{BigInt, BigIntError};
 use std::cmp::Ordering;
 
 /// The hint of ToPrimitive.
@@ -41,6 +42,9 @@ impl Cx<'_> {
         if let Some(s) = value.as_string() {
             return self.agent.heap.str_len(s) != 0;
         }
+        if let Some(b) = value.as_bigint() {
+            return !self.agent.heap.bigint(b).is_zero();
+        }
         true
     }
 
@@ -63,6 +67,12 @@ impl Cx<'_> {
             }
             return Ok(result);
         }
+        self.ordinary_to_primitive(object, hint)
+    }
+
+    /// 7.1.1.1 OrdinaryToPrimitive ( O, hint ).
+    pub(crate) fn ordinary_to_primitive(&mut self, object: ObjRef, hint: Hint) -> JsResult<Value> {
+        let value = Value::object(object);
         let names = &self.agent.names;
         let order = if hint == Hint::String {
             [names.to_string, names.value_of]
@@ -109,7 +119,7 @@ impl Cx<'_> {
             let primitive = self.to_primitive(value, Hint::Number)?;
             return self.to_number(primitive);
         }
-        Err(self.unsupported("BigInt"))
+        Err(self.type_error("Cannot convert a BigInt value to a number"))
     }
 
     pub(crate) fn string_to_number(&mut self, s: StrRef) -> f64 {
@@ -137,13 +147,47 @@ impl Cx<'_> {
         numconv::string_to_number(&units)
     }
 
-    /// 7.1.3 ToNumeric. (BigInt is not implemented, so this is ToNumber.)
+    /// 7.1.3 ToNumeric.
     #[inline]
     pub fn to_numeric(&mut self, value: Value) -> JsResult<Value> {
-        if value.is_number() {
+        if value.is_number() || value.is_bigint() {
             return Ok(value);
         }
-        Ok(Value::number(self.number_slow(value)?))
+        let prim = self.to_primitive(value, Hint::Number)?;
+        if prim.is_bigint() {
+            return Ok(prim);
+        }
+        Ok(Value::number(self.to_number(prim)?))
+    }
+
+    /// 7.1.13 ToBigInt.
+    pub fn to_bigint(&mut self, value: Value) -> JsResult<BigRef> {
+        let prim = self.to_primitive(value, Hint::Number)?;
+        if let Some(b) = prim.as_bigint() {
+            return Ok(b);
+        }
+        if let Some(b) = prim.as_boolean() {
+            let bi = if b { BigInt::one() } else { BigInt::zero() };
+            return Ok(self.agent.heap.alloc_bigint(bi));
+        }
+        if let Some(s) = prim.as_string() {
+            let units = self.string_units(s);
+            let bi = BigInt::parse_utf16(&units).map_err(|e| self.bigint_error(e))?;
+            return Ok(self.agent.heap.alloc_bigint(bi));
+        }
+        Err(self.type_error("Cannot convert value to a BigInt"))
+    }
+
+    /// 7.1.22 ToIndex.
+    pub fn to_index(&mut self, value: Value) -> JsResult<u64> {
+        if value.is_undefined() {
+            return Ok(0);
+        }
+        let integer = self.to_integer_or_infinity(value)?;
+        if !integer.is_finite() || !(0.0..=9_007_199_254_740_991.0).contains(&integer) {
+            return Err(self.range_error("Invalid index"));
+        }
+        Ok(integer as u64)
     }
 
     /// 7.1.5 ToIntegerOrInfinity.
@@ -267,8 +311,11 @@ impl Cx<'_> {
         } else if value.is_object() {
             let primitive = self.to_primitive(value, Hint::String)?;
             return self.string_value(primitive);
+        } else if let Some(b) = value.as_bigint() {
+            let text = self.agent.heap.bigint(b).to_decimal_string();
+            return Ok(self.string(&text));
         } else {
-            return Err(self.unsupported("BigInt"));
+            return Err(self.type_error("Cannot convert value to a string"));
         };
         Ok(self.agent.heap.key_value(name))
     }
@@ -292,10 +339,10 @@ impl Cx<'_> {
             (Kind::BooleanObj, Intrinsic::BooleanPrototype)
         } else if value.as_symbol().is_some() {
             (Kind::SymbolObj, Intrinsic::SymbolPrototype)
-        } else if value.is_nullish() {
-            return Err(self.type_error("Cannot convert undefined or null to object"));
+        } else if value.is_bigint() {
+            (Kind::BigIntObj, Intrinsic::BigIntPrototype)
         } else {
-            return Err(self.unsupported("BigInt"));
+            return Err(self.type_error("Cannot convert undefined or null to object"));
         };
         let proto = self.intrinsic(proto);
         Ok(self.new_wrapper(kind, Value::object(proto), value))
@@ -383,10 +430,13 @@ impl Cx<'_> {
         if a.bits() == b.bits() {
             return true;
         }
-        match (a.as_string(), b.as_string()) {
-            (Some(x), Some(y)) => self.strings_equal(x, y),
-            _ => false,
+        if let (Some(x), Some(y)) = (a.as_string(), b.as_string()) {
+            return self.strings_equal(x, y);
         }
+        if let (Some(x), Some(y)) = (a.as_bigint(), b.as_bigint()) {
+            return self.agent.heap.bigint(x) == self.agent.heap.bigint(y);
+        }
+        false
     }
 
     /// 7.2.10 SameValue.
@@ -414,7 +464,13 @@ impl Cx<'_> {
 
     /// 7.2.14 IsLooselyEqual.
     pub fn loose_equals(&mut self, a: Value, b: Value) -> JsResult<bool> {
-        let (mut a, mut b) = (a, b);
+        let mark = self.roots_mark();
+        let res = self.loose_equals_inner(a, b);
+        self.reset_roots(mark);
+        res
+    }
+
+    fn loose_equals_inner(&mut self, mut a: Value, mut b: Value) -> JsResult<bool> {
         loop {
             if a.is_number() && b.is_number() {
                 return Ok(a.as_number() == b.as_number());
@@ -425,7 +481,8 @@ impl Cx<'_> {
             let same_type = (a.is_string() && b.is_string())
                 || (a.is_boolean() && b.is_boolean())
                 || (a.is_object() && b.is_object())
-                || (a.as_symbol().is_some() && b.as_symbol().is_some());
+                || (a.as_symbol().is_some() && b.as_symbol().is_some())
+                || (a.is_bigint() && b.is_bigint());
             if same_type {
                 return Ok(self.strict_equals(a, b));
             }
@@ -437,6 +494,16 @@ impl Cx<'_> {
                 let n = self.to_number(a)?;
                 return Ok(b.as_number() == Some(n));
             }
+            if let (Some(bi), Some(s)) = (a.as_bigint(), b.as_string()) {
+                let units = self.string_units(s);
+                return Ok(BigInt::parse_utf16(&units)
+                    .is_ok_and(|n| *self.agent.heap.bigint(bi) == n));
+            }
+            if let (Some(s), Some(bi)) = (a.as_string(), b.as_bigint()) {
+                let units = self.string_units(s);
+                return Ok(BigInt::parse_utf16(&units)
+                    .is_ok_and(|n| *self.agent.heap.bigint(bi) == n));
+            }
             if let Some(x) = a.as_boolean() {
                 a = Value::int(i32::from(x));
                 continue;
@@ -446,12 +513,20 @@ impl Cx<'_> {
                 continue;
             }
             if a.is_object() && !b.is_object() {
+                self.root(b);
                 a = self.to_primitive(a, Hint::Default)?;
                 continue;
             }
             if b.is_object() && !a.is_object() {
+                self.root(a);
                 b = self.to_primitive(b, Hint::Default)?;
                 continue;
+            }
+            if let (Some(bi), Some(n)) = (a.as_bigint(), b.as_number()) {
+                return Ok(self.agent.heap.bigint(bi).eq_f64(n));
+            }
+            if let (Some(n), Some(bi)) = (a.as_number(), b.as_bigint()) {
+                return Ok(self.agent.heap.bigint(bi).eq_f64(n));
             }
             return Ok(false);
         }
@@ -475,14 +550,42 @@ impl Cx<'_> {
         let px = self.to_primitive(left, Hint::Number)?;
         self.root(px);
         let py = self.to_primitive(right, Hint::Number)?;
+        self.root(py);
         if let (Some(x), Some(y)) = (px.as_string(), py.as_string()) {
             let heap = &mut self.agent.heap;
             let (ix, iy) = (heap.str_ref_ok(x), heap.str_ref_ok(y));
             return Ok(Some(heap.strings.compare(ix, iy)));
         }
-        let x = self.to_number(px)?;
-        let y = self.to_number(py)?;
-        Ok(x.partial_cmp(&y))
+        if let (Some(bx), Some(sy)) = (px.as_bigint(), py.as_string()) {
+            let units = self.string_units(sy);
+            return Ok(BigInt::parse_utf16(&units)
+                .ok()
+                .map(|ny| self.agent.heap.bigint(bx).cmp(&ny)));
+        }
+        if let (Some(sx), Some(by)) = (px.as_string(), py.as_bigint()) {
+            let units = self.string_units(sx);
+            return Ok(BigInt::parse_utf16(&units)
+                .ok()
+                .map(|nx| nx.cmp(self.agent.heap.bigint(by))));
+        }
+        let nx = self.to_numeric(px)?;
+        self.root(nx);
+        let ny = self.to_numeric(py)?;
+        match (nx.as_number(), ny.as_number()) {
+            (Some(x), Some(y)) => Ok(x.partial_cmp(&y)),
+            (Some(x), None) => Ok(ny
+                .as_bigint()
+                .and_then(|by| self.agent.heap.bigint(by).cmp_f64(x).map(Ordering::reverse))),
+            (None, Some(y)) => Ok(nx
+                .as_bigint()
+                .and_then(|bx| self.agent.heap.bigint(bx).cmp_f64(y))),
+            (None, None) => Ok(match (nx.as_bigint(), ny.as_bigint()) {
+                (Some(bx), Some(by)) => {
+                    Some(self.agent.heap.bigint(bx).cmp(self.agent.heap.bigint(by)))
+                }
+                _ => None,
+            }),
+        }
     }
 
     /// The length a concatenation would have, or a RangeError.
@@ -524,17 +627,136 @@ impl Cx<'_> {
             let y = self.to_string(py)?;
             return self.concat(x, y);
         }
-        let x = self.to_number(px)?;
-        let y = self.to_number(py)?;
-        Ok(Value::number(x + y))
+        let nx = self.to_numeric(px)?;
+        self.root(nx);
+        let ny = self.to_numeric(py)?;
+        match (nx.as_number(), ny.as_number()) {
+            (Some(x), Some(y)) => Ok(Value::number(x + y)),
+            (None, None) => {
+                let (Some(a), Some(b)) = (nx.as_bigint(), ny.as_bigint()) else {
+                    return Err(
+                        self.type_error("Cannot mix BigInt and other types, use explicit conversions")
+                    );
+                };
+                let sum = self
+                    .agent
+                    .heap
+                    .bigint(a)
+                    .add(self.agent.heap.bigint(b))
+                    .map_err(|e| self.bigint_error(e))?;
+                Ok(self.alloc_bigint(sum))
+            }
+            _ => Err(self.type_error("Cannot mix BigInt and other types, use explicit conversions")),
+        }
     }
 
-    /// Both operands of an arithmetic operator as numbers, converted in
-    /// order.
-    pub(crate) fn numbers_of(&mut self, left: Value, right: Value) -> JsResult<(f64, f64)> {
-        let x = self.to_number(left)?;
-        let y = self.to_number(right)?;
-        Ok((x, y))
+    /// Binary numeric operator (`-`, `*`, `/`, `%`, `**`, `&`, `|`, `^`, `<<`, `>>`)
+    /// supporting both Number and BigInt operands per 13.15.3.
+    pub(crate) fn numeric_binary(
+        &mut self,
+        left: Value,
+        right: Value,
+        num_op: fn(f64, f64) -> Value,
+        bi_op: fn(&BigInt, &BigInt) -> Result<BigInt, BigIntError>,
+    ) -> JsResult<Value> {
+        let mark = self.roots_mark();
+        let res = self.numeric_binary_inner(left, right, num_op, bi_op);
+        self.reset_roots(mark);
+        res
+    }
+
+    fn numeric_binary_inner(
+        &mut self,
+        left: Value,
+        right: Value,
+        num_op: fn(f64, f64) -> Value,
+        bi_op: fn(&BigInt, &BigInt) -> Result<BigInt, BigIntError>,
+    ) -> JsResult<Value> {
+        let lx = self.to_numeric(left)?;
+        self.root(lx);
+        let rx = self.to_numeric(right)?;
+        self.root(rx);
+        match (lx.as_number(), rx.as_number()) {
+            (Some(x), Some(y)) => Ok(num_op(x, y)),
+            (None, None) => {
+                let (Some(a), Some(b)) = (lx.as_bigint(), rx.as_bigint()) else {
+                    return Err(
+                        self.type_error("Cannot mix BigInt and other types, use explicit conversions")
+                    );
+                };
+                let out = bi_op(self.agent.heap.bigint(a), self.agent.heap.bigint(b))
+                    .map_err(|e| self.bigint_error(e))?;
+                Ok(self.alloc_bigint(out))
+            }
+            _ => Err(self.type_error("Cannot mix BigInt and other types, use explicit conversions")),
+        }
+    }
+
+    /// Unsigned right shift `>>>` (always throws TypeError on BigInt).
+    pub(crate) fn numeric_ushr(&mut self, left: Value, right: Value) -> JsResult<Value> {
+        let mark = self.roots_mark();
+        let res = (|| {
+            let lx = self.to_numeric(left)?;
+            self.root(lx);
+            let rx = self.to_numeric(right)?;
+            match (lx.as_number(), rx.as_number()) {
+                (Some(x), Some(y)) => Ok(Value::from_u32(to_uint32(x) >> (to_uint32(y) & 31))),
+                (None, None) => Err(self.type_error("BigInts have no unsigned right shift, use >> instead")),
+                _ => Err(self.type_error("Cannot mix BigInt and other types, use explicit conversions")),
+            }
+        })();
+        self.reset_roots(mark);
+        res
+    }
+
+    /// Unary minus (`-x`).
+    pub(crate) fn numeric_neg(&mut self, value: Value) -> JsResult<Value> {
+        let nx = self.to_numeric(value)?;
+        if let Some(n) = nx.as_number() {
+            return Ok(Value::number(-n));
+        }
+        if let Some(b) = nx.as_bigint() {
+            let neg = self.agent.heap.bigint(b).neg();
+            return Ok(self.alloc_bigint(neg));
+        }
+        Err(self.type_error("Cannot negate value"))
+    }
+
+    /// Bitwise NOT (`~x`).
+    pub(crate) fn numeric_bitnot(&mut self, value: Value) -> JsResult<Value> {
+        let nx = self.to_numeric(value)?;
+        if let Some(n) = nx.as_number() {
+            return Ok(Value::int(!to_int32(n)));
+        }
+        if let Some(b) = nx.as_bigint() {
+            let out = self
+                .agent
+                .heap
+                .bigint(b)
+                .bitnot()
+                .map_err(|e| self.bigint_error(e))?;
+            return Ok(self.alloc_bigint(out));
+        }
+        Err(self.type_error("Cannot apply bitwise NOT"))
+    }
+
+    /// Prefix/postfix increment or decrement (`step` is +1 or -1).
+    pub(crate) fn numeric_step(&mut self, value: Value, step: i32) -> JsResult<Value> {
+        let nx = self.to_numeric(value)?;
+        if let Some(n) = nx.as_number() {
+            return Ok(Value::number(n + f64::from(step)));
+        }
+        if let Some(b) = nx.as_bigint() {
+            let one = BigInt::one();
+            let out = if step > 0 {
+                self.agent.heap.bigint(b).add(&one)
+            } else {
+                self.agent.heap.bigint(b).sub(&one)
+            }
+            .map_err(|e| self.bigint_error(e))?;
+            return Ok(self.alloc_bigint(out));
+        }
+        Err(self.type_error("Cannot step value"))
     }
 
     /// `typeof value`.
@@ -634,10 +856,10 @@ impl Cx<'_> {
             Intrinsic::BooleanPrototype
         } else if base.as_symbol().is_some() {
             Intrinsic::SymbolPrototype
-        } else if base.is_nullish() {
-            return Err(self.nullish_base(base, key, write));
+        } else if base.is_bigint() {
+            Intrinsic::BigIntPrototype
         } else {
-            return Err(self.unsupported("BigInt"));
+            return Err(self.nullish_base(base, key, write));
         };
         Ok(self.intrinsic(id))
     }
@@ -734,6 +956,9 @@ impl Cx<'_> {
         }
         if value.as_symbol().is_some() {
             return "Symbol()".to_string();
+        }
+        if let Some(b) = value.as_bigint() {
+            return format!("{}n", self.agent.heap.bigint(b).to_decimal_string());
         }
         match value.as_object() {
             Some(o) if self.agent.heap.kind(o).is_function() => "function".to_string(),

@@ -432,6 +432,9 @@ impl fmt::Debug for Value {
         if let Some(s) = self.as_symbol() {
             return write!(f, "{s:?}");
         }
+        if let Some(b) = self.as_bigint() {
+            return write!(f, "{b:?}");
+        }
         match *self {
             Value::UNDEFINED => f.write_str("undefined"),
             Value::NULL => f.write_str("null"),
@@ -546,6 +549,7 @@ mod tests {
             Value::object(ObjRef::new(0, 0)),
             Value::string(StrRef::new(0, 0)),
             Value::symbol(SymRef::new(0, 0)),
+            Value::bigint(BigRef::new(0, 0)),
             Value::code(0, 0),
             Value::mapped(0),
             Value::lazy(0),

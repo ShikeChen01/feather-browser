@@ -192,7 +192,7 @@ fn to_string(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
             Ok(cx.string(&text))
         }
         Kind::Native => {
-            let name = heap.slot(function, 3);
+            let name = cx.native_name(function);
             let name = match name.as_string() {
                 Some(s) => cx.string_lossy(s),
                 None => String::new(),

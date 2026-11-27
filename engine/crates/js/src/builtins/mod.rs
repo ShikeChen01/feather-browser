@@ -9,11 +9,17 @@
 //! `vm/native.rs`.
 
 mod array;
+mod bigint;
+pub(crate) mod date;
 mod error;
 mod function;
 mod global;
+mod json;
+mod math;
 mod object;
 mod primitives;
+pub(crate) mod regexp;
+mod string;
 
 use crate::heap::shape::ATTR_HIDDEN;
 use crate::heap::{Kind, PropKey, WellKnown};
@@ -35,6 +41,7 @@ const GLOBALS: &[(&str, Intrinsic)] = &[
     ("Array", Intrinsic::Array),
     ("String", Intrinsic::String),
     ("Number", Intrinsic::Number),
+    ("BigInt", Intrinsic::BigInt),
     ("Boolean", Intrinsic::Boolean),
     ("Symbol", Intrinsic::Symbol),
     ("Math", Intrinsic::Math),
@@ -45,6 +52,14 @@ const GLOBALS: &[(&str, Intrinsic)] = &[
     ("isFinite", Intrinsic::IsFinite),
     ("parseInt", Intrinsic::ParseInt),
     ("parseFloat", Intrinsic::ParseFloat),
+    ("decodeURI", Intrinsic::DecodeUri),
+    ("decodeURIComponent", Intrinsic::DecodeUriComponent),
+    ("encodeURI", Intrinsic::EncodeUri),
+    ("encodeURIComponent", Intrinsic::EncodeUriComponent),
+    ("escape", Intrinsic::Escape),
+    ("unescape", Intrinsic::Unescape),
+    ("RegExp", Intrinsic::RegExp),
+    ("Date", Intrinsic::Date),
 ];
 
 fn function_prototype(_cx: &mut Cx<'_>, _this: Value, _args: Args) -> JsResult<Value> {
@@ -109,18 +124,59 @@ pub(crate) fn create(cx: &mut Cx<'_>, id: Intrinsic) {
         IteratorPrototype | ArrayIteratorPrototype | StringIteratorPrototype => {
             array::create_iterators(cx);
         }
-        String | StringPrototype => primitives::create_string(cx),
+        String | StringPrototype => string::create(cx),
         Number | NumberPrototype => primitives::create_number(cx),
+        BigInt | BigIntPrototype => bigint::create(cx),
         Boolean | BooleanPrototype => primitives::create_boolean(cx),
         Symbol | SymbolPrototype => primitives::create_symbol(cx),
-        Math => primitives::create_math(cx),
-        Json => primitives::create_json(cx),
+        Math => math::create(cx),
+        Json => json::create(cx),
         Reflect => primitives::create_reflect(cx),
-        Eval | IsNaN | IsFinite | ParseInt | ParseFloat => global::create(cx),
+        Eval | IsNaN | IsFinite | ParseInt | ParseFloat | DecodeUri | DecodeUriComponent
+        | EncodeUri | EncodeUriComponent | Escape | Unescape => global::create(cx),
+        RegExp | RegExpPrototype | RegExpStringIteratorPrototype => regexp::create(cx),
+        Date | DatePrototype => date::create(cx),
     }
 }
 
 // ----- helpers shared by the built-ins -----
+
+/// 7.2.8 IsRegExp ( argument ).
+pub(crate) fn is_regexp(cx: &mut Cx<'_>, value: Value) -> JsResult<bool> {
+    let Some(object) = value.as_object() else {
+        return Ok(false);
+    };
+    let matcher = cx.get(object, WellKnown::Match.key(), value)?;
+    if !matcher.is_undefined() {
+        return Ok(cx.to_boolean(matcher));
+    }
+    Ok(cx.agent.heap.kind(object) == Kind::RegExp)
+}
+
+/// 7.3.25 SpeciesConstructor ( O, defaultConstructor ).
+pub(crate) fn species_constructor(
+    cx: &mut Cx<'_>,
+    object: ObjRef,
+    default: Intrinsic,
+) -> JsResult<Value> {
+    let ctor_key = PropKey::Key(cx.agent.names.constructor);
+    let c = cx.get_of(object, ctor_key)?;
+    if c.is_undefined() {
+        return Ok(Value::object(cx.intrinsic(default)));
+    }
+    let Some(c_obj) = c.as_object() else {
+        return Err(cx.type_error("Object constructor is not an object"));
+    };
+    cx.root(c);
+    let s = cx.get(c_obj, WellKnown::Species.key(), c)?;
+    if s.is_nullish() {
+        return Ok(Value::object(cx.intrinsic(default)));
+    }
+    if cx.is_constructor(s) {
+        return Ok(s);
+    }
+    Err(cx.type_error("Species constructor is not a constructor"))
+}
 
 /// Freezes `object` as `Object.freeze` does. False: it would not.
 pub(crate) fn freeze(cx: &mut Cx<'_>, object: ObjRef) -> JsResult<bool> {
@@ -151,6 +207,31 @@ pub(crate) fn iter_result(cx: &mut Cx<'_>, value: Value, done: bool) -> Value {
         crate::heap::shape::ATTR_DEFAULT,
     );
     Value::object(result)
+}
+
+/// 10.1.17 SetterThatIgnoresPrototypeProperties: what the setter of an
+/// accessor that stands for a data property of `home` does. An assignment
+/// through an object that inherits from `home` gives that object its own
+/// property; an assignment to `home` itself is refused.
+pub(crate) fn setter_that_ignores_prototype_properties(
+    cx: &mut Cx<'_>,
+    this: Value,
+    home: ObjRef,
+    key: PropKey,
+    value: Value,
+) -> JsResult<()> {
+    let Some(object) = this.as_object() else {
+        return Err(cx.type_error("Setter called on a non-object"));
+    };
+    if object == home {
+        let name = cx.key_display(key);
+        return Err(cx.type_error(&format!("Cannot assign to read only property '{name}'")));
+    }
+    if cx.get_own_property(object, key).is_none() {
+        cx.create_data_property_or_throw(object, key, value)
+    } else {
+        cx.set_or_throw(object, key, value)
+    }
 }
 
 /// The object `this` must be for a method of a wrapper type: the

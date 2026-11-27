@@ -300,13 +300,23 @@ impl Cx<'_> {
                                 argc -= 1;
                             }
                             if !self.is_callable(self.agent.regs[abs]) {
+                                // The error is of the realm of `call`.
                                 let callee = self.agent.regs[abs];
-                                return Err(self.not_callable(callee, false));
+                                let saved = self.agent.realm;
+                                self.agent.realm = realm;
+                                let error = self.not_callable(callee, false);
+                                self.agent.realm = saved;
+                                return Err(error);
                             }
                             continue;
                         }
                         NativeKind::Apply if new_target.is_none() => {
-                            argc = self.spread_apply(abs, argc)?;
+                            // The errors of `apply` are of its own realm.
+                            let saved = self.agent.realm;
+                            self.agent.realm = realm;
+                            let spread = self.spread_apply(abs, argc);
+                            self.agent.realm = saved;
+                            argc = spread?;
                             continue;
                         }
                         NativeKind::Function | NativeKind::Call | NativeKind::Apply
@@ -577,24 +587,32 @@ impl Cx<'_> {
                     };
                 }
                 macro_rules! numeric {
-                    ($a:expr, $x:expr, $y:expr, |$p:ident, $q:ident| $body:expr) => {{
-                        let ($p, $q) = match ($x.as_number(), $y.as_number()) {
-                            (Some(p), Some(q)) => (p, q),
-                            _ => tri!(self.numbers_of($x, $y)),
+                    ($a:expr, $x:expr, $y:expr, |$p:ident, $q:ident| $body:expr, $bi:expr) => {{
+                        reg!($a) = match ($x.as_number(), $y.as_number()) {
+                            (Some($p), Some($q)) => Value::number($body),
+                            _ => tri!(self.numeric_binary(
+                                $x,
+                                $y,
+                                |$p, $q| Value::number($body),
+                                $bi
+                            )),
                         };
-                        reg!($a) = Value::number($body);
                     }};
                 }
                 macro_rules! int32 {
-                    ($a:expr, $x:expr, $y:expr, |$p:ident, $q:ident| $body:expr) => {{
-                        let ($p, $q) = match ($x.as_int(), $y.as_int()) {
-                            (Some(p), Some(q)) => (p, q),
-                            _ => {
-                                let (p, q) = tri!(self.numbers_of($x, $y));
-                                (to_int32(p), to_int32(q))
-                            }
+                    ($a:expr, $x:expr, $y:expr, |$p:ident, $q:ident| $body:expr, $bi:expr) => {{
+                        reg!($a) = match ($x.as_int(), $y.as_int()) {
+                            (Some($p), Some($q)) => $body,
+                            _ => tri!(self.numeric_binary(
+                                $x,
+                                $y,
+                                |lx, ly| {
+                                    let ($p, $q) = (to_int32(lx), to_int32(ly));
+                                    $body
+                                },
+                                $bi
+                            )),
                         };
-                        reg!($a) = $body;
                     }};
                 }
 
@@ -625,6 +643,10 @@ impl Cx<'_> {
                     op::LoadStr => {
                         let k = key!(ext!());
                         reg!(a) = self.agent.heap.key_value(k);
+                    }
+                    op::LoadBigInt => {
+                        let k = key!(ext!());
+                        reg!(a) = tri!(self.load_bigint(k));
                     }
                     op::LoadThis => reg!(a) = self.agent.regs[base - 1],
                     op::LoadGlobalThis => {
@@ -925,6 +947,19 @@ impl Cx<'_> {
                         let site = ins_bx(ins) as u32;
                         reg!(a) = tri!(self.template_object(frame.script, frame.func, site));
                     }
+                    op::NewRegExp | op::NewRegExpX => {
+                        let site = if ins_op(ins) == op::NewRegExp {
+                            ins_bx(ins) as u32
+                        } else {
+                            ext!()
+                        };
+                        reg!(a) = tri!(crate::builtins::regexp::from_literal(
+                            self,
+                            frame.script,
+                            frame.func,
+                            site,
+                        ));
+                    }
                     op::CopyDataProps => {
                         let mark = self.roots_mark();
                         // C: one more than the register of the array of keys
@@ -1028,7 +1063,7 @@ impl Cx<'_> {
                                 None => Value::double(f64::from(i) - f64::from(j)),
                             };
                         } else {
-                            numeric!(a, x, y, |p, q| p - q);
+                            numeric!(a, x, y, |p, q| p - q, feather_bigint::BigInt::sub);
                         }
                     }
                     op::Mul => {
@@ -1039,12 +1074,12 @@ impl Cx<'_> {
                         {
                             reg!(a) = Value::int(product);
                         } else {
-                            numeric!(a, x, y, |p, q| p * q);
+                            numeric!(a, x, y, |p, q| p * q, feather_bigint::BigInt::mul);
                         }
                     }
                     op::Div => {
                         let (x, y) = (reg!(b), reg!(c));
-                        numeric!(a, x, y, |p, q| p / q);
+                        numeric!(a, x, y, |p, q| p / q, feather_bigint::BigInt::div);
                     }
                     op::Mod => {
                         let (x, y) = (reg!(b), reg!(c));
@@ -1054,38 +1089,51 @@ impl Cx<'_> {
                         {
                             reg!(a) = Value::int(i % j);
                         } else {
-                            numeric!(a, x, y, |p, q| p % q);
+                            numeric!(a, x, y, |p, q| p % q, feather_bigint::BigInt::rem);
                         }
                     }
                     op::Exp => {
                         let (x, y) = (reg!(b), reg!(c));
-                        numeric!(a, x, y, |p, q| power(p, q));
+                        numeric!(a, x, y, |p, q| power(p, q), feather_bigint::BigInt::pow);
                     }
                     op::BitAnd => {
                         let (x, y) = (reg!(b), reg!(c));
-                        int32!(a, x, y, |p, q| Value::int(p & q));
+                        int32!(a, x, y, |p, q| Value::int(p & q), feather_bigint::BigInt::bitand);
                     }
                     op::BitOr => {
                         let (x, y) = (reg!(b), reg!(c));
-                        int32!(a, x, y, |p, q| Value::int(p | q));
+                        int32!(a, x, y, |p, q| Value::int(p | q), feather_bigint::BigInt::bitor);
                     }
                     op::BitXor => {
                         let (x, y) = (reg!(b), reg!(c));
-                        int32!(a, x, y, |p, q| Value::int(p ^ q));
+                        int32!(a, x, y, |p, q| Value::int(p ^ q), feather_bigint::BigInt::bitxor);
                     }
                     op::Shl => {
                         let (x, y) = (reg!(b), reg!(c));
-                        int32!(a, x, y, |p, q| Value::int(p.wrapping_shl(q as u32 & 31)));
+                        int32!(
+                            a,
+                            x,
+                            y,
+                            |p, q| Value::int(p.wrapping_shl(q as u32 & 31)),
+                            feather_bigint::BigInt::shl
+                        );
                     }
                     op::Shr => {
                         let (x, y) = (reg!(b), reg!(c));
-                        int32!(a, x, y, |p, q| Value::int(p >> (q as u32 & 31)));
+                        int32!(
+                            a,
+                            x,
+                            y,
+                            |p, q| Value::int(p >> (q as u32 & 31)),
+                            feather_bigint::BigInt::shr
+                        );
                     }
                     op::UShr => {
                         let (x, y) = (reg!(b), reg!(c));
-                        int32!(a, x, y, |p, q| Value::from_u32(
-                            (p as u32) >> (q as u32 & 31)
-                        ));
+                        reg!(a) = match (x.as_int(), y.as_int()) {
+                            (Some(p), Some(q)) => Value::from_u32((p as u32) >> (q as u32 & 31)),
+                            _ => tri!(self.numeric_ushr(x, y)),
+                        };
                     }
                     op::Eq => {
                         let (x, y) = (reg!(b), reg!(c));
@@ -1142,7 +1190,7 @@ impl Cx<'_> {
                         let x = reg!(b);
                         reg!(a) = match x.as_int() {
                             Some(i) if i != 0 && i != i32::MIN => Value::int(-i),
-                            _ => Value::number(-tri!(self.to_number(x))),
+                            _ => tri!(self.numeric_neg(x)),
                         };
                     }
                     op::Plus => {
@@ -1156,7 +1204,10 @@ impl Cx<'_> {
                     op::Not => reg!(a) = Value::boolean(!self.to_boolean(reg!(b))),
                     op::BitNot => {
                         let x = reg!(b);
-                        reg!(a) = Value::int(!tri!(self.to_int32(x)));
+                        reg!(a) = match x.as_int() {
+                            Some(i) => Value::int(!i),
+                            None => tri!(self.numeric_bitnot(x)),
+                        };
                     }
                     op::Typeof => reg!(a) = self.type_of(reg!(b)),
                     op::Inc | op::Dec => {
@@ -1167,7 +1218,7 @@ impl Cx<'_> {
                                 Some(n) => Value::int(n),
                                 None => Value::double(f64::from(i) + f64::from(step)),
                             },
-                            None => Value::number(tri!(self.to_number(x)) + f64::from(step)),
+                            None => tri!(self.numeric_step(x, step)),
                         };
                     }
 
@@ -1782,6 +1833,16 @@ impl Cx<'_> {
             let what = self.display(value);
             return Err(self.type_error(&format!("{what} is not iterable")));
         }
+        self.get_iterator_from_method(value, method)
+    }
+
+    /// 7.4.2 GetIteratorFromMethod: an iterator record for `value` from
+    /// its `@@iterator` method, which the caller has read already.
+    pub(crate) fn get_iterator_from_method(
+        &mut self,
+        value: Value,
+        method: Value,
+    ) -> JsResult<Value> {
         let iterator = self.call(method, value, &[])?;
         let Some(object) = iterator.as_object() else {
             return Err(self.type_error("Result of the Symbol.iterator method is not an object"));

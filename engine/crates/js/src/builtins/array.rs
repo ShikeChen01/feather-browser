@@ -1,21 +1,21 @@
-//! `Array`, `Array.prototype` and the array iterator (23.1), as far as
-//! the language tests and their harness need them. The rest of the library
-//! belongs to stage 1b.
+//! `Array`, `Array.prototype` and the array iterator (23.1).
 //!
 //! The generic algorithms work on any object through `get`/`set`; where
 //! `this` is a true array with plain dense elements a shortcut is taken
 //! only when it cannot be observed.
 
 use super::{define_tag, iter_result};
-use crate::heap::shape::ATTR_HIDDEN;
+use crate::heap::shape::{ATTR_CONFIGURABLE, ATTR_DEFAULT, ATTR_HIDDEN};
 use crate::heap::{Kind, PropKey, WellKnown};
 use crate::value::{ObjRef, Value};
 use crate::vm::native::{Args, NativeSpec};
-use crate::vm::{Cx, Intrinsic, JsResult};
+use crate::vm::{Cx, Intrinsic, JsResult, Termination, Thrown};
+use std::cmp::Ordering;
 
 static CONSTRUCTOR: NativeSpec = NativeSpec::constructor("Array", 1, construct);
 
 static STATICS: &[NativeSpec] = &[
+    NativeSpec::function("from", 1, from),
     NativeSpec::function("isArray", 1, is_array),
     NativeSpec::function("of", 0, of),
 ];
@@ -23,10 +23,19 @@ static STATICS: &[NativeSpec] = &[
 static SPECIES: NativeSpec = NativeSpec::function("[Symbol.species]", 0, species);
 
 static PROTOTYPE: &[NativeSpec] = &[
+    NativeSpec::function("at", 1, at),
     NativeSpec::function("concat", 1, concat),
+    NativeSpec::function("copyWithin", 2, copy_within),
     NativeSpec::function("entries", 0, entries),
     NativeSpec::function("every", 1, every),
+    NativeSpec::function("fill", 1, fill),
     NativeSpec::function("filter", 1, filter),
+    NativeSpec::function("find", 1, find),
+    NativeSpec::function("findIndex", 1, find_index),
+    NativeSpec::function("findLast", 1, find_last),
+    NativeSpec::function("findLastIndex", 1, find_last_index),
+    NativeSpec::function("flat", 0, flat),
+    NativeSpec::function("flatMap", 1, flat_map),
     NativeSpec::function("forEach", 1, for_each),
     NativeSpec::function("includes", 1, includes),
     NativeSpec::function("indexOf", 1, index_of),
@@ -37,17 +46,52 @@ static PROTOTYPE: &[NativeSpec] = &[
     NativeSpec::function("pop", 0, pop),
     NativeSpec::function("push", 1, push),
     NativeSpec::function("reduce", 1, reduce),
+    NativeSpec::function("reduceRight", 1, reduce_right),
     NativeSpec::function("reverse", 0, reverse),
     NativeSpec::function("shift", 0, shift),
     NativeSpec::function("slice", 2, slice),
     NativeSpec::function("some", 1, some),
+    NativeSpec::function("sort", 1, sort),
+    NativeSpec::function("splice", 2, splice),
+    NativeSpec::function("toLocaleString", 0, to_locale_string),
+    NativeSpec::function("toReversed", 0, to_reversed),
+    NativeSpec::function("toSorted", 1, to_sorted),
+    NativeSpec::function("toSpliced", 2, to_spliced),
     NativeSpec::function("toString", 0, to_string),
     NativeSpec::function("unshift", 1, unshift),
+    NativeSpec::function("with", 2, with),
 ];
+
+/// 23.1.3.38 Array.prototype [ @@unscopables ]: the names `with` hides.
+const UNSCOPABLES: &[&str] = &[
+    "at",
+    "copyWithin",
+    "entries",
+    "fill",
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "flat",
+    "flatMap",
+    "includes",
+    "keys",
+    "toReversed",
+    "toSorted",
+    "toSpliced",
+    "values",
+];
+
+/// 2^53 - 1, the largest length an array-like object can have.
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 static VALUES: NativeSpec = NativeSpec::function("values", 0, values);
 static ITERATOR_SELF: NativeSpec = NativeSpec::function("[Symbol.iterator]", 0, iterator_self);
 static ITERATOR_NEXT: &[NativeSpec] = &[NativeSpec::function("next", 0, iterator_next)];
+static ITERATOR_TAG_GET: NativeSpec =
+    NativeSpec::function("[Symbol.toStringTag]", 0, iterator_tag_get);
+static ITERATOR_TAG_SET: NativeSpec =
+    NativeSpec::function("[Symbol.toStringTag]", 1, iterator_tag_set);
 
 pub(super) fn create(cx: &mut Cx<'_>) {
     let object_proto = cx.intrinsic(Intrinsic::ObjectPrototype);
@@ -69,11 +113,27 @@ pub(super) fn create(cx: &mut Cx<'_>) {
         Value::object(values),
         ATTR_HIDDEN,
     );
+    let unscopables = cx.new_object_with_proto(Value::NULL);
+    for name in UNSCOPABLES {
+        cx.define_value(unscopables, name, Value::TRUE, ATTR_DEFAULT);
+    }
+    cx.define_direct(
+        proto,
+        WellKnown::Unscopables.key(),
+        Value::object(unscopables),
+        ATTR_CONFIGURABLE,
+    );
 }
 
 pub(super) fn create_iterators(cx: &mut Cx<'_>) {
     let iterator_proto = cx.new_object();
     cx.define_function(iterator_proto, WellKnown::Iterator.key(), &ITERATOR_SELF);
+    cx.define_accessor(
+        iterator_proto,
+        WellKnown::ToStringTag.key(),
+        Some(&ITERATOR_TAG_GET),
+        Some(&ITERATOR_TAG_SET),
+    );
     cx.set_intrinsic(Intrinsic::IteratorPrototype, iterator_proto);
     let array_iterator = cx.new_object_with_proto(Value::object(iterator_proto));
     cx.define_functions(array_iterator, ITERATOR_NEXT);
@@ -82,7 +142,7 @@ pub(super) fn create_iterators(cx: &mut Cx<'_>) {
     // The string iterator is made with `String`.
     let string_iterator = cx.new_object_with_proto(Value::object(iterator_proto));
     cx.set_intrinsic(Intrinsic::StringIteratorPrototype, string_iterator);
-    super::primitives::init_string_iterator(cx, string_iterator);
+    super::string::init_iterator(cx, string_iterator);
 }
 
 fn species(_cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
@@ -91,6 +151,20 @@ fn species(_cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
 
 fn iterator_self(_cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
     Ok(this)
+}
+
+/// 27.1.4.14 `get %Iterator.prototype% [ @@toStringTag ]`.
+fn iterator_tag_get(cx: &mut Cx<'_>, _this: Value, _args: Args) -> JsResult<Value> {
+    Ok(cx.string("Iterator"))
+}
+
+/// 27.1.4.14 `set %Iterator.prototype% [ @@toStringTag ]`.
+fn iterator_tag_set(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let home = cx.intrinsic(Intrinsic::IteratorPrototype);
+    let value = args.get(cx, 0);
+    let key = WellKnown::ToStringTag.key();
+    super::setter_that_ignores_prototype_properties(cx, this, home, key, value)?;
+    Ok(Value::UNDEFINED)
 }
 
 /// 23.1.1.1 Array ( ...values ).
@@ -155,12 +229,131 @@ fn of(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     Ok(Value::object(target))
 }
 
+/// 23.1.2.1 Array.from ( items [ , mapper [ , thisArg ] ] ).
+fn from(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let items = args.get(cx, 0);
+    let mapper = args.get(cx, 1);
+    let this_arg = args.get(cx, 2);
+    let mapping = !mapper.is_undefined();
+    if mapping && !cx.is_callable(mapper) {
+        let what = cx.display(mapper);
+        return Err(cx.type_error(&format!("{what} is not a function")));
+    }
+    let using_iterator = cx.get_method(items, WellKnown::Iterator.key())?;
+    if !using_iterator.is_undefined() {
+        cx.root(using_iterator);
+        let target = if cx.is_constructor(this) {
+            let created = cx.construct(this, &[], this)?;
+            match created.as_object() {
+                Some(o) => o,
+                None => return Err(cx.type_error("Constructor did not return an object")),
+            }
+        } else {
+            cx.new_array(0)
+        };
+        cx.root(Value::object(target));
+        let record = cx.get_iterator_from_method(items, using_iterator)?;
+        cx.root(record);
+        let mut k = 0u64;
+        loop {
+            let mark = cx.roots_mark();
+            if k >= MAX_SAFE_INTEGER {
+                let error = cx.type_error("Array length past 2^53 - 1");
+                return Err(close_iterator(cx, record, error));
+            }
+            let Some(next) = cx.iterator_step(record)? else {
+                cx.reset_roots(mark);
+                set_length(cx, target, k)?;
+                return Ok(Value::object(target));
+            };
+            cx.root(next);
+            let key = key_at(cx, k);
+            let mapped = if mapping {
+                cx.call(mapper, this_arg, &[next, Value::number(k as f64)])
+            } else {
+                Ok(next)
+            };
+            let defined = match mapped {
+                Ok(value) => cx.create_data_property_or_throw(target, key, value),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = defined {
+                return Err(close_iterator(cx, record, error));
+            }
+            cx.reset_roots(mark);
+            k += 1;
+        }
+    }
+    // Not iterable: an array-like object.
+    let array_like = cx.to_object(items)?;
+    cx.root(Value::object(array_like));
+    let length = cx.length_of(array_like)?;
+    let target = if cx.is_constructor(this) {
+        let created = cx.construct(this, &[Value::number(length as f64)], this)?;
+        match created.as_object() {
+            Some(o) => o,
+            None => return Err(cx.type_error("Constructor did not return an object")),
+        }
+    } else {
+        array_create(cx, length)?
+    };
+    cx.root(Value::object(target));
+    for k in 0..length {
+        cx.tick()?;
+        let mark = cx.roots_mark();
+        let key = key_at(cx, k);
+        let mut value = cx.get_of(array_like, key)?;
+        if mapping {
+            value = cx.call(mapper, this_arg, &[value, Value::number(k as f64)])?;
+        }
+        cx.create_data_property_or_throw(target, key, value)?;
+        cx.reset_roots(mark);
+    }
+    set_length(cx, target, length)?;
+    Ok(Value::object(target))
+}
+
 // ----- helpers -----
 
 /// `Set(o, "length", n, true)`.
 fn set_length(cx: &mut Cx<'_>, object: ObjRef, length: u64) -> JsResult<()> {
     let key = PropKey::Key(cx.agent.names.length);
     cx.set_or_throw(object, key, Value::number(length as f64))
+}
+
+/// The key of index `index`, safe to hold while script runs. An index
+/// past 2^32 - 2 is an interned string that nothing else may refer to, so
+/// it is rooted; a loop that makes one per iteration resets the roots
+/// (`roots_mark`, `reset_roots`).
+#[inline]
+fn key_at(cx: &mut Cx<'_>, index: u64) -> PropKey {
+    if index < u64::from(u32::MAX) {
+        return PropKey::Index(index as u32);
+    }
+    rooted_key(cx, index)
+}
+
+#[cold]
+fn rooted_key(cx: &mut Cx<'_>, index: u64) -> PropKey {
+    let key = cx.index_key(index);
+    let value = cx.key_value(key);
+    cx.root(value);
+    key
+}
+
+/// A relative index argument (`at`, `with`): the index it names, if that
+/// is inside `0..length`.
+fn relative_index(cx: &mut Cx<'_>, value: Value, length: u64) -> JsResult<Option<u64>> {
+    let relative = cx.to_integer_or_infinity(value)?;
+    let actual = if relative >= 0.0 {
+        relative
+    } else {
+        length as f64 + relative
+    };
+    if actual < 0.0 || actual >= length as f64 {
+        return Ok(None);
+    }
+    Ok(Some(actual as u64))
 }
 
 /// 10.4.2.2 ArrayCreate with a length check.
@@ -170,9 +363,73 @@ fn array_create(cx: &mut Cx<'_>, length: u64) -> JsResult<ObjRef> {
     }
     let array = cx.new_array(0);
     if length > 0 {
-        set_length(cx, array, length)?;
+        // Holes in a dense block while that is small; the general path
+        // makes a long empty array sparse.
+        let heap = &mut cx.agent.heap;
+        let i = heap.idx(array);
+        if length > 1 << 18 || !heap.dense_set_len(i, length as u32) {
+            set_length(cx, array, length)?;
+        }
     }
     Ok(array)
+}
+
+/// ArrayCreate(length) for a result that is then filled from index 0 up
+/// without a gap (`toSorted`, `toSpliced`, ...): the array starts empty
+/// and grows as it is filled, which ends with the same array.
+fn array_create_filled(cx: &mut Cx<'_>, length: u64) -> JsResult<ObjRef> {
+    if length > u64::from(u32::MAX) {
+        return Err(cx.range_error("Invalid array length"));
+    }
+    Ok(cx.new_array(length.min(1 << 16) as usize))
+}
+
+/// The script cannot go on: the heap refused to grow.
+fn out_of_memory(cx: &mut Cx<'_>) -> Thrown {
+    match cx.agent.heap.poison() {
+        Some(why) => cx.poisoned(why),
+        None => cx.terminate(Termination::OutOfMemory),
+    }
+}
+
+/// Appends to a list of the engine (`Cx::new_list`).
+fn list_push(cx: &mut Cx<'_>, list: ObjRef, value: Value) -> JsResult<()> {
+    let heap = &mut cx.agent.heap;
+    let i = heap.idx(list);
+    let length = heap.dense_len(i);
+    if length == u32::MAX || !heap.dense_set(i, length, value) {
+        return Err(out_of_memory(cx));
+    }
+    Ok(())
+}
+
+fn list_len(cx: &Cx<'_>, list: ObjRef) -> u32 {
+    let heap = &cx.agent.heap;
+    heap.dense_len(heap.idx(list))
+}
+
+fn list_get(cx: &Cx<'_>, list: ObjRef, index: u32) -> Value {
+    let heap = &cx.agent.heap;
+    let value = heap.dense_get(heap.idx(list), index);
+    if value.is_hole() {
+        Value::UNDEFINED
+    } else {
+        value
+    }
+}
+
+/// IfAbruptCloseIterator: closes the iterator of `record` because `error`
+/// is on its way, and gives the error to return.
+fn close_iterator(cx: &mut Cx<'_>, record: Value, error: Thrown) -> Thrown {
+    if error != Thrown::Exception {
+        return error;
+    }
+    let pending = cx.take_exception();
+    cx.root(pending);
+    match cx.iterator_close(record, true) {
+        Ok(()) => cx.throw(pending),
+        Err(stopped) => stopped,
+    }
 }
 
 /// 23.1.3.2.1 ArraySpeciesCreate.
@@ -250,7 +507,7 @@ fn pop(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
         set_length(cx, object, 0)?;
         return Ok(Value::UNDEFINED);
     }
-    let key = cx.index_key(length - 1);
+    let key = key_at(cx, length - 1);
     let element = cx.get_of(object, key)?;
     cx.root(element);
     cx.delete_or_throw(object, key)?;
@@ -270,14 +527,16 @@ fn shift(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
     cx.root(first);
     for index in 1..length {
         cx.tick()?;
-        let from = cx.index_key(index);
-        let to = cx.index_key(index - 1);
+        let mark = cx.roots_mark();
+        let from = key_at(cx, index);
+        let to = key_at(cx, index - 1);
         if cx.has_property(object, from)? {
             let value = cx.get_of(object, from)?;
             cx.set_or_throw(object, to, value)?;
         } else {
             cx.delete_or_throw(object, to)?;
         }
+        cx.reset_roots(mark);
     }
     let last = cx.index_key(length - 1);
     cx.delete_or_throw(object, last)?;
@@ -297,14 +556,16 @@ fn unshift(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
         let mut index = length;
         while index > 0 {
             cx.tick()?;
-            let from = cx.index_key(index - 1);
-            let to = cx.index_key(index + count - 1);
+            let mark = cx.roots_mark();
+            let from = key_at(cx, index - 1);
+            let to = key_at(cx, index + count - 1);
             if cx.has_property(object, from)? {
                 let value = cx.get_of(object, from)?;
                 cx.set_or_throw(object, to, value)?;
             } else {
                 cx.delete_or_throw(object, to)?;
             }
+            cx.reset_roots(mark);
             index -= 1;
         }
         for index in 0..args.len() {
@@ -325,7 +586,7 @@ fn reverse(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
         cx.tick()?;
         let mark = cx.roots_mark();
         let upper = length - lower - 1;
-        let (lower_key, upper_key) = (cx.index_key(lower), cx.index_key(upper));
+        let (lower_key, upper_key) = (key_at(cx, lower), key_at(cx, upper));
         let lower_exists = cx.has_property(object, lower_key)?;
         let lower_value = if lower_exists {
             let v = cx.get_of(object, lower_key)?;
@@ -592,12 +853,13 @@ fn each(cx: &mut Cx<'_>, this: Value, args: Args, mode: Each) -> JsResult<Value>
     }
     let mut kept = 0u64;
     for index in 0..length {
-        let key = cx.index_key(index);
+        let mark = cx.roots_mark();
+        let key = key_at(cx, index);
         if !cx.has_property(object, key)? {
             cx.tick()?;
+            cx.reset_roots(mark);
             continue;
         }
-        let mark = cx.roots_mark();
         let element = cx.get_of(object, key)?;
         cx.root(element);
         let returned = cx.call(
@@ -704,6 +966,740 @@ fn reduce(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
         index += 1;
     }
     Ok(accumulator)
+}
+
+/// 23.1.3.25 Array.prototype.reduceRight.
+fn reduce_right(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let object = cx.to_object(this)?;
+    let object_value = Value::object(object);
+    cx.root(object_value);
+    let length = cx.length_of(object)?;
+    let function = callback(cx, args)?;
+    // The next index to visit is `remaining - 1`.
+    let mut remaining = length;
+    let mut accumulator = Value::UNDEFINED;
+    if args.len() >= 2 {
+        accumulator = args.get(cx, 1);
+    } else {
+        let mut found = false;
+        while remaining > 0 && !found {
+            cx.tick()?;
+            remaining -= 1;
+            let key = cx.index_key(remaining);
+            if cx.has_property(object, key)? {
+                accumulator = cx.get_of(object, key)?;
+                found = true;
+            }
+        }
+        if !found {
+            return Err(cx.type_error("Reduce of empty array with no initial value"));
+        }
+    }
+    while remaining > 0 {
+        remaining -= 1;
+        let mark = cx.roots_mark();
+        cx.root(accumulator);
+        let key = cx.index_key(remaining);
+        if cx.has_property(object, key)? {
+            let element = cx.get_of(object, key)?;
+            accumulator = cx.call(
+                function,
+                Value::UNDEFINED,
+                &[
+                    accumulator,
+                    element,
+                    Value::number(remaining as f64),
+                    object_value,
+                ],
+            )?;
+        } else {
+            cx.tick()?;
+        }
+        cx.reset_roots(mark);
+    }
+    Ok(accumulator)
+}
+
+/// 23.1.3.1 Array.prototype.at.
+fn at(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let object = cx.to_object(this)?;
+    cx.root(Value::object(object));
+    let length = cx.length_of(object)?;
+    match relative_index(cx, args.get(cx, 0), length)? {
+        Some(index) => {
+            let key = cx.index_key(index);
+            cx.get_of(object, key)
+        }
+        None => Ok(Value::UNDEFINED),
+    }
+}
+
+/// 23.1.3.4 Array.prototype.copyWithin.
+fn copy_within(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let object = cx.to_object(this)?;
+    cx.root(Value::object(object));
+    let length = cx.length_of(object)?;
+    let to = cx.to_relative_index(args.get(cx, 0), length, 0)?;
+    let from = cx.to_relative_index(args.get(cx, 1), length, 0)?;
+    let end = cx.to_relative_index(args.get(cx, 2), length, length)?;
+    let mut count = end.saturating_sub(from).min(length - to);
+    // Overlapping with the target ahead: copy from the top down.
+    let backward = from < to && to < from + count;
+    let (mut from, mut to) = if backward && count > 0 {
+        (from + count - 1, to + count - 1)
+    } else {
+        (from, to)
+    };
+    while count > 0 {
+        cx.tick()?;
+        let mark = cx.roots_mark();
+        let from_key = key_at(cx, from);
+        let to_key = key_at(cx, to);
+        if cx.has_property(object, from_key)? {
+            let value = cx.get_of(object, from_key)?;
+            cx.set_or_throw(object, to_key, value)?;
+        } else {
+            cx.delete_or_throw(object, to_key)?;
+        }
+        cx.reset_roots(mark);
+        count -= 1;
+        if backward {
+            // After the last element these are not used again.
+            from = from.wrapping_sub(1);
+            to = to.wrapping_sub(1);
+        } else {
+            from += 1;
+            to += 1;
+        }
+    }
+    Ok(Value::object(object))
+}
+
+/// 23.1.3.7 Array.prototype.fill.
+fn fill(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let object = cx.to_object(this)?;
+    cx.root(Value::object(object));
+    let length = cx.length_of(object)?;
+    let value = args.get(cx, 0);
+    let start = cx.to_relative_index(args.get(cx, 1), length, 0)?;
+    let end = cx.to_relative_index(args.get(cx, 2), length, length)?;
+    for index in start..end {
+        cx.tick()?;
+        let key = cx.index_key(index);
+        cx.set_or_throw(object, key, value)?;
+    }
+    Ok(Value::object(object))
+}
+
+/// 23.1.3.9 to 23.1.3.12: `find`, `findIndex`, `findLast` and
+/// `findLastIndex` (23.1.3.12.1 FindViaPredicate).
+fn find_via_predicate(
+    cx: &mut Cx<'_>,
+    this: Value,
+    args: Args,
+    from_end: bool,
+    want_index: bool,
+) -> JsResult<Value> {
+    let object = cx.to_object(this)?;
+    let object_value = Value::object(object);
+    cx.root(object_value);
+    let length = cx.length_of(object)?;
+    let predicate = callback(cx, args)?;
+    let this_arg = args.get(cx, 1);
+    for step in 0..length {
+        let index = if from_end { length - 1 - step } else { step };
+        let mark = cx.roots_mark();
+        let key = cx.index_key(index);
+        let element = cx.get_of(object, key)?;
+        cx.root(element);
+        let index_value = Value::number(index as f64);
+        let result = cx.call(predicate, this_arg, &[element, index_value, object_value])?;
+        if cx.to_boolean(result) {
+            return Ok(if want_index { index_value } else { element });
+        }
+        cx.reset_roots(mark);
+    }
+    Ok(if want_index {
+        Value::int(-1)
+    } else {
+        Value::UNDEFINED
+    })
+}
+
+fn find(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    find_via_predicate(cx, this, args, false, false)
+}
+
+fn find_index(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    find_via_predicate(cx, this, args, false, true)
+}
+
+fn find_last(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    find_via_predicate(cx, this, args, true, false)
+}
+
+fn find_last_index(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    find_via_predicate(cx, this, args, true, true)
+}
+
+/// 23.1.3.13.1 FlattenIntoArray. `source` and `target` are kept alive by
+/// the caller; `mapper` is the function of `flatMap` with its `this`.
+fn flatten_into(
+    cx: &mut Cx<'_>,
+    target: ObjRef,
+    source: ObjRef,
+    source_length: u64,
+    start: u64,
+    depth: f64,
+    mapper: Option<(Value, Value)>,
+) -> JsResult<u64> {
+    cx.check_stack()?;
+    let mut target_index = start;
+    for source_index in 0..source_length {
+        cx.tick()?;
+        let mark = cx.roots_mark();
+        let key = key_at(cx, source_index);
+        if cx.has_property(source, key)? {
+            let mut element = cx.get_of(source, key)?;
+            if let Some((function, this_arg)) = mapper {
+                element = cx.call(
+                    function,
+                    this_arg,
+                    &[
+                        element,
+                        Value::number(source_index as f64),
+                        Value::object(source),
+                    ],
+                )?;
+            }
+            match element.as_object() {
+                Some(inner) if depth > 0.0 && cx.is_array(element) => {
+                    cx.root(element);
+                    let inner_length = cx.length_of(inner)?;
+                    // Infinity stays infinity.
+                    target_index = flatten_into(
+                        cx,
+                        target,
+                        inner,
+                        inner_length,
+                        target_index,
+                        depth - 1.0,
+                        None,
+                    )?;
+                }
+                _ => {
+                    if target_index >= MAX_SAFE_INTEGER {
+                        return Err(cx.type_error("Array length past 2^53 - 1"));
+                    }
+                    let to = cx.index_key(target_index);
+                    cx.create_data_property_or_throw(target, to, element)?;
+                    target_index += 1;
+                }
+            }
+        }
+        cx.reset_roots(mark);
+    }
+    Ok(target_index)
+}
+
+/// 23.1.3.13 Array.prototype.flat.
+fn flat(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let object = cx.to_object(this)?;
+    cx.root(Value::object(object));
+    let length = cx.length_of(object)?;
+    let depth = args.get(cx, 0);
+    let depth = if depth.is_undefined() {
+        1.0
+    } else {
+        cx.to_integer_or_infinity(depth)?.max(0.0)
+    };
+    let result = array_species_create(cx, object, 0)?;
+    cx.root(Value::object(result));
+    flatten_into(cx, result, object, length, 0, depth, None)?;
+    Ok(Value::object(result))
+}
+
+/// 23.1.3.14 Array.prototype.flatMap.
+fn flat_map(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let object = cx.to_object(this)?;
+    cx.root(Value::object(object));
+    let length = cx.length_of(object)?;
+    let function = callback(cx, args)?;
+    let this_arg = args.get(cx, 1);
+    let result = array_species_create(cx, object, 0)?;
+    cx.root(Value::object(result));
+    flatten_into(
+        cx,
+        result,
+        object,
+        length,
+        0,
+        1.0,
+        Some((function, this_arg)),
+    )?;
+    Ok(Value::object(result))
+}
+
+/// The start and the count of deleted (skipped) elements of `splice` and
+/// `toSpliced`, from their first two arguments (steps 3 to 10 of
+/// 23.1.3.31).
+fn splice_range(cx: &mut Cx<'_>, args: Args, length: u64) -> JsResult<(u64, u64)> {
+    let start = cx.to_relative_index(args.get(cx, 0), length, 0)?;
+    let count = match args.len() {
+        0 => 0,
+        1 => length - start,
+        _ => {
+            let wanted = cx.to_integer_or_infinity(args.get(cx, 1))?;
+            let most = length - start;
+            if wanted <= 0.0 {
+                0
+            } else if wanted >= most as f64 {
+                most
+            } else {
+                wanted as u64
+            }
+        }
+    };
+    Ok((start, count))
+}
+
+/// 23.1.3.31 Array.prototype.splice.
+fn splice(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let object = cx.to_object(this)?;
+    cx.root(Value::object(object));
+    let length = cx.length_of(object)?;
+    let (start, delete_count) = splice_range(cx, args, length)?;
+    let item_count = args.len().saturating_sub(2) as u64;
+    if length - delete_count + item_count > MAX_SAFE_INTEGER {
+        return Err(cx.type_error("Array length past 2^53 - 1"));
+    }
+    let removed = array_species_create(cx, object, delete_count)?;
+    cx.root(Value::object(removed));
+    for k in 0..delete_count {
+        cx.tick()?;
+        let mark = cx.roots_mark();
+        let from = key_at(cx, start + k);
+        if cx.has_property(object, from)? {
+            let value = cx.get_of(object, from)?;
+            let to = cx.index_key(k);
+            cx.create_data_property_or_throw(removed, to, value)?;
+        }
+        cx.reset_roots(mark);
+    }
+    set_length(cx, removed, delete_count)?;
+    if item_count < delete_count {
+        // The tail moves down.
+        for k in start..length - delete_count {
+            cx.tick()?;
+            let mark = cx.roots_mark();
+            let from = key_at(cx, k + delete_count);
+            let to = key_at(cx, k + item_count);
+            if cx.has_property(object, from)? {
+                let value = cx.get_of(object, from)?;
+                cx.set_or_throw(object, to, value)?;
+            } else {
+                cx.delete_or_throw(object, to)?;
+            }
+            cx.reset_roots(mark);
+        }
+        let mut k = length;
+        while k > length - delete_count + item_count {
+            cx.tick()?;
+            let key = cx.index_key(k - 1);
+            cx.delete_or_throw(object, key)?;
+            k -= 1;
+        }
+    } else if item_count > delete_count {
+        // The tail moves up, from the top down.
+        let mut k = length - delete_count;
+        while k > start {
+            cx.tick()?;
+            let mark = cx.roots_mark();
+            let from = key_at(cx, k + delete_count - 1);
+            let to = key_at(cx, k + item_count - 1);
+            if cx.has_property(object, from)? {
+                let value = cx.get_of(object, from)?;
+                cx.set_or_throw(object, to, value)?;
+            } else {
+                cx.delete_or_throw(object, to)?;
+            }
+            cx.reset_roots(mark);
+            k -= 1;
+        }
+    }
+    for index in 2..args.len() {
+        let key = cx.index_key(start + (index - 2) as u64);
+        let value = args.get(cx, index);
+        cx.set_or_throw(object, key, value)?;
+    }
+    set_length(cx, object, length - delete_count + item_count)?;
+    Ok(Value::object(removed))
+}
+
+/// 23.1.3.35 Array.prototype.toSpliced.
+fn to_spliced(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let object = cx.to_object(this)?;
+    cx.root(Value::object(object));
+    let length = cx.length_of(object)?;
+    let (start, skip_count) = splice_range(cx, args, length)?;
+    let insert_count = args.len().saturating_sub(2) as u64;
+    let new_length = length - skip_count + insert_count;
+    if new_length > MAX_SAFE_INTEGER {
+        return Err(cx.type_error("Array length past 2^53 - 1"));
+    }
+    let result = array_create_filled(cx, new_length)?;
+    cx.root(Value::object(result));
+    // From here on every index is below 2^32 - 1, except those read
+    // from the source.
+    let mut i = 0u64;
+    while i < start {
+        cx.tick()?;
+        let key = cx.index_key(i);
+        let value = cx.get_of(object, key)?;
+        cx.create_data_property_or_throw(result, key, value)?;
+        i += 1;
+    }
+    for index in 2..args.len() {
+        let key = cx.index_key(i);
+        let value = args.get(cx, index);
+        cx.create_data_property_or_throw(result, key, value)?;
+        i += 1;
+    }
+    let mut r = start + skip_count;
+    while i < new_length {
+        cx.tick()?;
+        let from = cx.index_key(r);
+        let value = cx.get_of(object, from)?;
+        let key = cx.index_key(i);
+        cx.create_data_property_or_throw(result, key, value)?;
+        i += 1;
+        r += 1;
+    }
+    Ok(Value::object(result))
+}
+
+/// 23.1.3.33 Array.prototype.toReversed.
+fn to_reversed(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
+    let object = cx.to_object(this)?;
+    cx.root(Value::object(object));
+    let length = cx.length_of(object)?;
+    let result = array_create_filled(cx, length)?;
+    cx.root(Value::object(result));
+    for k in 0..length {
+        cx.tick()?;
+        let from = cx.index_key(length - k - 1);
+        let value = cx.get_of(object, from)?;
+        let key = cx.index_key(k);
+        cx.create_data_property_or_throw(result, key, value)?;
+    }
+    Ok(Value::object(result))
+}
+
+/// 23.1.3.39 Array.prototype.with.
+fn with(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let object = cx.to_object(this)?;
+    cx.root(Value::object(object));
+    let length = cx.length_of(object)?;
+    let Some(index) = relative_index(cx, args.get(cx, 0), length)? else {
+        return Err(cx.range_error("Invalid index"));
+    };
+    let result = array_create_filled(cx, length)?;
+    cx.root(Value::object(result));
+    let replacement = args.get(cx, 1);
+    for k in 0..length {
+        cx.tick()?;
+        let key = cx.index_key(k);
+        let value = if k == index {
+            replacement
+        } else {
+            cx.get_of(object, key)?
+        };
+        cx.create_data_property_or_throw(result, key, value)?;
+    }
+    Ok(Value::object(result))
+}
+
+/// 23.1.3.32 Array.prototype.toLocaleString.
+fn to_locale_string(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
+    let object = cx.to_object(this)?;
+    cx.root(Value::object(object));
+    let length = cx.length_of(object)?;
+    let method = cx.key("toLocaleString");
+    let method_name = cx.key_value(method);
+    cx.root(method_name);
+    let limit = cx.agent.limits.max_string_length as usize;
+    let mut out: Vec<u16> = Vec::new();
+    for index in 0..length {
+        cx.tick()?;
+        if index > 0 {
+            out.push(u16::from(b','));
+        }
+        let key = cx.index_key(index);
+        let element = cx.get_of(object, key)?;
+        if !element.is_nullish() {
+            let mark = cx.roots_mark();
+            cx.root(element);
+            let text = cx.invoke(element, method, &[])?;
+            let s = cx.to_string(text)?;
+            out.extend(cx.string_units(s));
+            cx.reset_roots(mark);
+        }
+        if out.len() > limit {
+            return Err(cx.range_error("Invalid string length"));
+        }
+    }
+    Ok(cx.string_from_units(&out))
+}
+
+// ----- sorting -----
+
+/// 23.1.3.30.1 SortIndexedProperties, the collecting part: the values of
+/// the elements below `length` (those that exist, with `skip_holes`), in
+/// a list of the engine that the caller's roots keep alive, without the
+/// undefined ones, which are counted. SortCompare puts undefined after
+/// everything else without asking the comparator, so they need no
+/// sorting.
+fn collect_sort_items(
+    cx: &mut Cx<'_>,
+    object: ObjRef,
+    length: u64,
+    skip_holes: bool,
+) -> JsResult<(ObjRef, u64)> {
+    let items = cx.new_list(&[]);
+    cx.root(Value::object(items));
+    let mut undefined = 0u64;
+    for index in 0..length {
+        cx.tick()?;
+        let key = cx.index_key(index);
+        if skip_holes && !cx.has_property(object, key)? {
+            continue;
+        }
+        let value = cx.get_of(object, key)?;
+        if value.is_undefined() {
+            undefined += 1;
+        } else {
+            list_push(cx, items, value)?;
+        }
+    }
+    Ok((items, undefined))
+}
+
+/// How the items of a sort are compared.
+#[derive(Clone, Copy)]
+enum SortBy {
+    /// By the function given to `sort`.
+    Comparator(Value),
+    /// By their strings. The list has the string of every item whose
+    /// string can be known without running script; the others (objects,
+    /// and symbols, which throw) are converted at each comparison.
+    Strings(ObjRef),
+}
+
+/// The string an item is sorted by when there is no comparator.
+fn sort_string(cx: &mut Cx<'_>, items: ObjRef, strings: ObjRef, index: u32) -> JsResult<Value> {
+    let known = list_get(cx, strings, index);
+    if known.is_string() {
+        return Ok(known);
+    }
+    let item = list_get(cx, items, index);
+    Ok(Value::string(cx.to_string(item)?))
+}
+
+/// 23.1.3.30.2 CompareArrayElements for two items that are not
+/// undefined: must `a` come after `b`?
+fn sorts_after(cx: &mut Cx<'_>, items: ObjRef, by: SortBy, a: u32, b: u32) -> JsResult<bool> {
+    match by {
+        SortBy::Comparator(function) => {
+            let (x, y) = (list_get(cx, items, a), list_get(cx, items, b));
+            let result = cx.call(function, Value::UNDEFINED, &[x, y])?;
+            // NaN compares as equal.
+            Ok(cx.to_number(result)? > 0.0)
+        }
+        SortBy::Strings(strings) => {
+            cx.tick()?;
+            let mark = cx.roots_mark();
+            let x = sort_string(cx, items, strings, a)?;
+            cx.root(x);
+            let y = sort_string(cx, items, strings, b)?;
+            cx.root(y);
+            let order = cx.compare(x, y)?;
+            cx.reset_roots(mark);
+            Ok(order == Some(Ordering::Greater))
+        }
+    }
+}
+
+/// Sorts the items of the list: the order to read them in. A stable merge
+/// sort over indices. Whatever the comparator answers (it may be
+/// inconsistent, and it may change the array being sorted, which is not
+/// looked at again until the sort is over), every step is bounded by the
+/// number of items; an error of the comparator ends the sort at once.
+fn sorted_order(cx: &mut Cx<'_>, items: ObjRef, comparator: Value) -> JsResult<Vec<u32>> {
+    let count = list_len(cx, items);
+    let n = count as usize;
+    let mut order: Vec<u32> = Vec::new();
+    let mut other: Vec<u32> = Vec::new();
+    if order.try_reserve_exact(n).is_err() || other.try_reserve_exact(n).is_err() {
+        return Err(out_of_memory(cx));
+    }
+    order.extend(0..count);
+    if n < 2 {
+        return Ok(order);
+    }
+    other.resize(n, 0);
+    let by = if comparator.is_undefined() {
+        let strings = cx.new_list(&[]);
+        cx.root(Value::object(strings));
+        for index in 0..count {
+            cx.tick()?;
+            let item = list_get(cx, items, index);
+            let known = if item.is_string() {
+                item
+            } else if item.is_object() || item.as_symbol().is_some() {
+                Value::UNDEFINED
+            } else {
+                Value::string(cx.to_string(item)?)
+            };
+            list_push(cx, strings, known)?;
+        }
+        SortBy::Strings(strings)
+    } else {
+        SortBy::Comparator(comparator)
+    };
+    let mut width = 1usize;
+    while width < n {
+        let mut start = 0usize;
+        while start < n {
+            let middle = start.saturating_add(width).min(n);
+            let end = middle.saturating_add(width).min(n);
+            merge_runs(cx, items, by, &order, &mut other, (start, middle, end))?;
+            start = end;
+        }
+        std::mem::swap(&mut order, &mut other);
+        width = width.saturating_mul(2);
+    }
+    Ok(order)
+}
+
+/// Merges the sorted runs `start..middle` and `middle..end` of `from`
+/// into `to`. On equal items the left run goes first, which keeps the
+/// sort stable.
+fn merge_runs(
+    cx: &mut Cx<'_>,
+    items: ObjRef,
+    by: SortBy,
+    from: &[u32],
+    to: &mut [u32],
+    (start, middle, end): (usize, usize, usize),
+) -> JsResult<()> {
+    let (Some(left), Some(right), Some(out)) = (
+        from.get(start..middle),
+        from.get(middle..end),
+        to.get_mut(start..end),
+    ) else {
+        return Ok(());
+    };
+    // Already in order (sorted input, mostly): one comparison instead of
+    // a merge.
+    if let (Some(&last), Some(&first)) = (left.last(), right.first())
+        && !sorts_after(cx, items, by, last, first)?
+    {
+        for (slot, &index) in out.iter_mut().zip(left.iter().chain(right)) {
+            *slot = index;
+        }
+        return Ok(());
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    for slot in out.iter_mut() {
+        *slot = match (left.get(i), right.get(j)) {
+            (Some(&a), Some(&b)) => {
+                if sorts_after(cx, items, by, a, b)? {
+                    j += 1;
+                    b
+                } else {
+                    i += 1;
+                    a
+                }
+            }
+            (Some(&a), None) => {
+                i += 1;
+                a
+            }
+            (None, Some(&b)) => {
+                j += 1;
+                b
+            }
+            (None, None) => break,
+        };
+    }
+    Ok(())
+}
+
+fn sort_comparator(cx: &mut Cx<'_>, args: Args) -> JsResult<Value> {
+    let comparator = args.get(cx, 0);
+    if !comparator.is_undefined() && !cx.is_callable(comparator) {
+        return Err(cx.type_error("The comparison function must be either a function or undefined"));
+    }
+    Ok(comparator)
+}
+
+/// 23.1.3.30 Array.prototype.sort.
+fn sort(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let comparator = sort_comparator(cx, args)?;
+    let object = cx.to_object(this)?;
+    cx.root(Value::object(object));
+    let length = cx.length_of(object)?;
+    let (items, undefined) = collect_sort_items(cx, object, length, true)?;
+    let order = sorted_order(cx, items, comparator)?;
+    let mut j = 0u64;
+    for &index in &order {
+        let value = list_get(cx, items, index);
+        let key = cx.index_key(j);
+        cx.set_or_throw(object, key, value)?;
+        j += 1;
+    }
+    for _ in 0..undefined {
+        cx.tick()?;
+        let key = cx.index_key(j);
+        cx.set_or_throw(object, key, Value::UNDEFINED)?;
+        j += 1;
+    }
+    // As many holes as there were, at the end.
+    while j < length {
+        cx.tick()?;
+        let key = cx.index_key(j);
+        if cx.has_property(object, key)? {
+            cx.delete_or_throw(object, key)?;
+        }
+        j += 1;
+    }
+    Ok(Value::object(object))
+}
+
+/// 23.1.3.34 Array.prototype.toSorted.
+fn to_sorted(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let comparator = sort_comparator(cx, args)?;
+    let object = cx.to_object(this)?;
+    cx.root(Value::object(object));
+    let length = cx.length_of(object)?;
+    let result = array_create_filled(cx, length)?;
+    cx.root(Value::object(result));
+    let (items, undefined) = collect_sort_items(cx, object, length, false)?;
+    let order = sorted_order(cx, items, comparator)?;
+    let mut j = 0u64;
+    for &index in &order {
+        let value = list_get(cx, items, index);
+        let key = cx.index_key(j);
+        cx.create_data_property_or_throw(result, key, value)?;
+        j += 1;
+    }
+    for _ in 0..undefined {
+        cx.tick()?;
+        let key = cx.index_key(j);
+        cx.create_data_property_or_throw(result, key, Value::UNDEFINED)?;
+        j += 1;
+    }
+    Ok(Value::object(result))
 }
 
 // ----- iterators -----
