@@ -16,7 +16,7 @@
 //! (a register a function has not yet written in this activation may hold
 //! a value from an earlier call) is skipped, not followed.
 
-use super::{F_SPARSE, Heap, Key, Kind, class_capacity};
+use super::{F_SPARSE, GenState, Heap, Key, Kind, WELL_KNOWN_SYMBOLS, class_capacity, collection};
 use crate::value::Value;
 
 #[derive(Default)]
@@ -31,6 +31,10 @@ pub(crate) struct Marks {
     string_work: Vec<u32>,
     /// Linked scripts marked since the agent last asked.
     new_scripts: Vec<u32>,
+    /// Side-table ids of `Kind::WeakMap` objects marked in this collection.
+    weak_maps: Vec<u32>,
+    /// Scratch buffer for ephemeron values discovered in one fixpoint pass.
+    ephemeron_work: Vec<Value>,
 }
 
 #[inline]
@@ -63,6 +67,26 @@ pub struct GcStats {
     pub shapes_freed: usize,
     /// Bytes in use after the collection.
     pub live_bytes: usize,
+    /// Bytes the heap held when the collection started.
+    pub bytes_before: usize,
+    /// Bytes the heap's tables hold after the collection (live data, free
+    /// lists and the capacity of the vectors).
+    pub bytes_after: usize,
+    /// How long the collection stopped the script, in nanoseconds.
+    pub pause_ns: u64,
+}
+
+/// Totals over all collections of an agent.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GcTime {
+    pub collections: u64,
+    /// Sum of all pauses, in nanoseconds.
+    pub total_ns: u64,
+    /// The longest pause, in nanoseconds.
+    pub max_pause_ns: u64,
+    /// The most bytes the heap held at the start of a collection, or at
+    /// the last call of `Agent::heap_peak_bytes`.
+    pub peak_bytes: usize,
 }
 
 impl Heap {
@@ -78,6 +102,8 @@ impl Heap {
         marks.work.clear();
         marks.string_work.clear();
         marks.new_scripts.clear();
+        marks.weak_maps.clear();
+        marks.ephemeron_work.clear();
         // The dummy record and its shape.
         test_and_set(&mut marks.objects, 0);
         marks.work.push(0);
@@ -223,6 +249,100 @@ impl Heap {
                         }
                     }
                 }
+                if rec.kind() == Kind::Generator
+                    && let Some(id) = self.slots.get(rec.slots, 0).as_raw()
+                    && let Some(Some(g)) = self.generators.get(id as usize)
+                    && matches!(g.state, GenState::SuspendedStart | GenState::SuspendedYield)
+                {
+                    let (script, env, callee, new_target, args, this, len) = (
+                        g.script,
+                        g.env,
+                        g.callee,
+                        g.new_target,
+                        g.args,
+                        g.this,
+                        g.regs.len(),
+                    );
+                    self.mark_script(script);
+                    self.mark_value(env);
+                    self.mark_value(callee);
+                    self.mark_value(new_target);
+                    self.mark_value(args);
+                    self.mark_value(this);
+                    for ri in 0..len {
+                        let value = self
+                            .generators
+                            .get(id as usize)
+                            .and_then(|o| o.as_ref())
+                            .and_then(|g| g.regs.get(ri))
+                            .copied()
+                            .unwrap_or(Value::UNDEFINED);
+                        if !value.is_number() {
+                            self.mark_value(value);
+                        }
+                    }
+                }
+                if rec.kind() == Kind::Map
+                    && let Some(id) = self.slots.get(rec.slots, 0).as_raw()
+                    && let Some(Some(m)) = self.maps.get(id as usize)
+                {
+                    let len = m.entries.len();
+                    for ei in 0..len {
+                        let Some(entry) = self
+                            .maps
+                            .get(id as usize)
+                            .and_then(|o| o.as_ref())
+                            .and_then(|m| m.entries.get(ei))
+                            .copied()
+                        else {
+                            break;
+                        };
+                        if entry.key.is_hole() {
+                            continue;
+                        }
+                        if !entry.key.is_number() {
+                            self.mark_value(entry.key);
+                        }
+                        if !entry.value.is_number() {
+                            self.mark_value(entry.value);
+                        }
+                    }
+                } else if rec.kind() == Kind::Set
+                    && let Some(id) = self.slots.get(rec.slots, 0).as_raw()
+                    && let Some(Some(s)) = self.sets.get(id as usize)
+                {
+                    let len = s.entries.len();
+                    for ei in 0..len {
+                        let Some(entry) = self
+                            .sets
+                            .get(id as usize)
+                            .and_then(|o| o.as_ref())
+                            .and_then(|s| s.entries.get(ei))
+                            .copied()
+                        else {
+                            break;
+                        };
+                        if !entry.is_hole() && !entry.is_number() {
+                            self.mark_value(entry);
+                        }
+                    }
+                } else if rec.kind() == Kind::WeakMap
+                    && let Some(id) = self.slots.get(rec.slots, 0).as_raw()
+                {
+                    // Do NOT trace keys or values here; ephemeron fixpoint handles them.
+                    self.marks.weak_maps.push(id);
+                }
+                if !self.private_elements.is_empty()
+                    && let Some(entries) = self.private_elements.get(&index)
+                {
+                    let pairs: Vec<(crate::value::ObjRef, Value)> = entries.clone();
+                    for (priv_name, value) in pairs {
+                        self.mark_object(priv_name);
+                        if !value.is_number() {
+                            self.mark_value(value);
+                        }
+                    }
+                }
             } else if let Some(index) = self.marks.string_work.pop() {
                 let (left, right, atom) = self.strings.children(index);
                 for child in [left, right, atom] {
@@ -234,6 +354,121 @@ impl Heap {
                 break;
             }
         }
+    }
+
+    #[inline]
+    fn is_weak_key_marked(&self, key: Value) -> bool {
+        if let Some(o) = key.as_object() {
+            let index = o.index as usize;
+            return self
+                .objects
+                .get(index)
+                .is_some_and(|rec| rec.generation() == o.generation && rec.kind_bits() != 0)
+                && test(&self.marks.objects, index);
+        }
+        if let Some(s) = key.as_symbol() {
+            let index = s.index as usize;
+            // Well-known symbols are permanent and never collected.
+            if index > 0 && index <= WELL_KNOWN_SYMBOLS.len() {
+                return s.generation == 0;
+            }
+            return self
+                .symbols
+                .get(index)
+                .is_some_and(|rec| rec.live && rec.generation == s.generation)
+                && test(&self.marks.symbols, index);
+        }
+        false
+    }
+
+    /// Whether `value` is marked (true for what is not a heap thing, and
+    /// for a stale reference), for the host's weak tracing.
+    pub(crate) fn is_value_marked_pub(&self, value: Value) -> bool {
+        self.is_value_marked(value)
+    }
+
+    #[inline]
+    fn is_value_marked(&self, value: Value) -> bool {
+        if value.is_number() {
+            return true;
+        }
+        if let Some(o) = value.as_object() {
+            let index = o.index as usize;
+            match self.objects.get(index) {
+                Some(rec) if rec.generation() == o.generation && rec.kind_bits() != 0 => {
+                    test(&self.marks.objects, index)
+                }
+                _ => true,
+            }
+        } else if let Some(s) = value.as_string() {
+            if self.strings.generation_of(s.index as usize) == Some(s.generation) {
+                test(&self.marks.strings, s.index as usize)
+            } else {
+                true
+            }
+        } else if let Some(s) = value.as_symbol() {
+            if self
+                .symbols
+                .get(s.index as usize)
+                .is_some_and(|rec| rec.live && rec.generation == s.generation)
+            {
+                test(&self.marks.symbols, s.index as usize)
+            } else {
+                true
+            }
+        } else if let Some(b) = value.as_bigint() {
+            if self
+                .bigints
+                .get(b.index as usize)
+                .is_some_and(|rec| rec.live && rec.generation == b.generation)
+            {
+                test(&self.marks.bigints, b.index as usize)
+            } else {
+                true
+            }
+        } else if let Some((script, _)) = value.as_code() {
+            test(&self.marks.scripts, script as usize)
+        } else {
+            true
+        }
+    }
+
+    /// Ephemeron fixpoint pass: for every marked `WeakMap`, mark values whose
+    /// keys are already marked, draining the normal worklist after each pass
+    /// until no new values are discovered. Returns `true` if any new value was
+    /// marked (which may have marked new linked scripts).
+    pub(crate) fn trace_ephemerons(&mut self) -> bool {
+        let mut any_marked = false;
+        let mut work = std::mem::take(&mut self.marks.ephemeron_work);
+        loop {
+            let wm_count = self.marks.weak_maps.len();
+            work.clear();
+            for i in 0..wm_count {
+                let wm_id = self.marks.weak_maps[i];
+                let Some(Some(wm)) = self.weak_maps.get(wm_id as usize) else {
+                    continue;
+                };
+                if wm.entries.is_empty() {
+                    continue;
+                }
+                for (&key_bits, &val) in &wm.entries {
+                    let key = Value::from_bits(key_bits);
+                    if self.is_weak_key_marked(key) && !self.is_value_marked(val) {
+                        work.push(val);
+                    }
+                }
+            }
+            if work.is_empty() {
+                break;
+            }
+            any_marked = true;
+            while let Some(val) = work.pop() {
+                self.mark_value(val);
+            }
+            self.trace();
+        }
+        self.marks.ephemeron_work = work;
+        any_marked
     }
 
     /// Frees everything unmarked and sets the next collection's trigger.
@@ -258,11 +493,20 @@ impl Heap {
             let rec = &mut self.symbols[index];
             if rec.live && !test(&self.marks.symbols, index) {
                 rec.live = false;
+                rec.registered = false;
                 rec.description = Value::UNDEFINED;
                 rec.generation = rec.generation.wrapping_add(1);
                 self.sym_free.push(index as u32);
             }
         }
+        self.collection_bytes = collection::sweep_tables(
+            &mut self.maps,
+            &mut self.sets,
+            &mut self.weak_maps,
+            &mut self.weak_sets,
+            &self.marks.objects,
+            &self.marks.symbols,
+        );
         let mut live_bigint_bytes = 0usize;
         for index in 1..self.bigints.len() {
             let rec = &mut self.bigints[index];
@@ -286,7 +530,11 @@ impl Heap {
             + (self.slots.data.len().saturating_sub(self.slots.free_slots)) * 8
             + self.strings.bytes()
             + (self.strings.len().saturating_sub(stats.strings_freed)) * super::STRING_BYTES
-            + live_bigint_bytes;
+            + live_bigint_bytes
+            + self.private_bytes
+            + self.generator_bytes
+            + self.collection_bytes
+            + self.job_bytes;
         self.since_gc = 0;
         self.threshold = stats.live_bytes.max(1 << 20);
         self.gc_pending = false;
@@ -397,5 +645,85 @@ mod tests {
             heap.shapes.get(heap.objects[i].shape).parent,
             heap.objects[ik].shape
         );
+    }
+
+    #[test]
+    fn weak_map_ephemeron_reclaims_cycles_and_keeps_transitive_chains() {
+        let mut heap = Heap::new(1 << 30);
+        let root = heap.shapes.root(Value::NULL, 0);
+        let back_key = heap.intern_str("back");
+
+        let wm1 = heap.alloc_weak_map(Value::NULL);
+        let wm2 = heap.alloc_weak_map(Value::NULL);
+        let ws = heap.alloc_weak_set(Value::NULL);
+        let id1 = heap.weak_map_id(wm1).unwrap();
+        let id2 = heap.weak_map_id(wm2).unwrap();
+        let ws_id = heap.weak_set_id(ws).unwrap();
+
+        // 1. Dead key <-> value cycle: nothing external holds `dead_k` or `dead_v`.
+        let dead_k = heap.alloc_object(Kind::Ordinary, root, 0);
+        let dead_v = heap.alloc_object(Kind::Ordinary, root, 0);
+        let idv = heap.idx(dead_v);
+        heap.add_property(idv, back_key, ATTR_DEFAULT, Value::object(dead_k));
+        heap.weak_map_set(id1, Value::object(dead_k), Value::object(dead_v));
+        heap.weak_set_add(ws_id, Value::object(dead_k));
+
+        // 2. Dead non-registered symbol key -> dead value holding that symbol.
+        let dead_sym = heap.alloc_symbol(Value::UNDEFINED);
+        let dead_sym_val = heap.alloc_object(Kind::Ordinary, root, 0);
+        let idsv = heap.idx(dead_sym_val);
+        heap.add_property(idsv, back_key, ATTR_DEFAULT, Value::symbol(dead_sym));
+        heap.weak_map_set(id1, Value::symbol(dead_sym), Value::object(dead_sym_val));
+        heap.weak_set_add(ws_id, Value::symbol(dead_sym));
+
+        // 3. Live transitive chain: k1 -> wm1 -> k2 -> wm2 -> payload.
+        let k1 = heap.alloc_object(Kind::Ordinary, root, 0);
+        let k2 = heap.alloc_object(Kind::Ordinary, root, 0);
+        let payload = heap.alloc_object(Kind::Ordinary, root, 0);
+        heap.weak_map_set(id1, Value::object(k1), Value::object(k2));
+        heap.weak_map_set(id2, Value::object(k2), Value::object(payload));
+        heap.weak_set_add(ws_id, Value::object(k1));
+
+        // 4. Well-known symbol key keeps its value alive even without explicit root.
+        let wk_val = heap.alloc_object(Kind::Ordinary, root, 0);
+        let wk_sym = super::super::WellKnown::Iterator.symbol();
+        heap.weak_map_set(id1, Value::symbol(wk_sym), Value::object(wk_val));
+
+        // Root only wm1, wm2, ws, and k1 (NOT k2, payload, dead_k, dead_v, dead_sym, dead_sym_val, wk_val).
+        heap.begin_collection();
+        heap.mark_object(wm1);
+        heap.mark_object(wm2);
+        heap.mark_object(ws);
+        heap.mark_object(k1);
+        heap.trace();
+        heap.trace_ephemerons();
+        let stats = heap.sweep();
+
+        // dead_k, dead_v, and dead_sym_val must all be freed!
+        assert_eq!(stats.objects_freed, 3);
+        assert!(!heap.symbols[dead_sym.index as usize].live);
+        assert_eq!(heap.poison(), None);
+
+        // Live transitive chain and well-known symbol value survived.
+        assert_eq!(heap.weak_map_get(id1, Value::object(k1)), Some(Value::object(k2)));
+        assert_eq!(
+            heap.weak_map_get(id2, Value::object(k2)),
+            Some(Value::object(payload))
+        );
+        assert_eq!(
+            heap.weak_map_get(id1, Value::symbol(wk_sym)),
+            Some(Value::object(wk_val))
+        );
+        assert!(heap.weak_set_has(ws_id, Value::object(k1)));
+
+        // Dead entries were swept out of WeakMap and WeakSet.
+        assert!(!heap.weak_map_has(id1, Value::object(dead_k)));
+        assert!(!heap.weak_map_has(id1, Value::symbol(dead_sym)));
+        assert!(!heap.weak_set_has(ws_id, Value::object(dead_k)));
+        assert!(!heap.weak_set_has(ws_id, Value::symbol(dead_sym)));
+        assert_eq!(heap.weak_maps[id1 as usize].as_ref().unwrap().entries.len(), 2);
+        assert_eq!(heap.weak_maps[id2 as usize].as_ref().unwrap().entries.len(), 1);
+        assert_eq!(heap.weak_sets[ws_id as usize].as_ref().unwrap().entries.len(), 1);
+        assert_eq!(heap.poison(), None);
     }
 }

@@ -144,7 +144,12 @@ pub struct PaintExtra { background_position: BackgroundPosition, clip: Clip,   /
                     page_break_inside: PageBreakInside }
 pub struct Flex   { direction, wrap, grow: f32, shrink: f32, basis: FlexBasis,
                     justify_content, align_items, align_self, align_content,
-                    justify_items, justify_self, row_gap, column_gap: Gap, order: i32 }
+                    justify_items, justify_self, row_gap, column_gap: Gap, order: i32,
+                    grid: Extra<Grid> }                             // lazy, out-of-line
+pub struct Grid   { template_columns, template_rows: GridTrackList,
+                    template_areas: GridTemplateAreas,
+                    auto_columns, auto_rows: GridAutoTracks, auto_flow: GridAutoFlow,
+                    column_start, column_end, row_start, row_end: GridLine }
 
 pub enum LengthPercentage     { Px(f32), Percent(f32), Calc(Arc<CalcNode>) }   // resolve(basis) -> f32
 pub enum LengthPercentageAuto { Auto, Px(f32), Percent(f32), Calc(..) }        // resolve(basis) -> Option<f32>
@@ -176,7 +181,11 @@ reading is `style.paint.extra.clip`, `style.text.extra.quotes` (and writing,
 for an anonymous box, `Arc::make_mut(&mut style.paint).extra.clip = ...`).
 `ComputedStyle` has shortcuts that hide the path: `clip()`,
 `background_position()`, `counter_reset()`, `counter_increment()`,
-`counter_set()` (each `&[CounterValue]`) and `quotes()`.
+`counter_set()` (each `&[CounterValue]`), `quotes()`, `grid()`, and
+`grid_template_columns()` / `grid_template_rows()` / `grid_template_areas()` /
+`grid_auto_columns()` / `grid_auto_rows()` / `grid_auto_flow()` /
+`grid_column_start()` / `grid_column_end()` / `grid_row_start()` /
+`grid_row_end()`.
 
 What the new values mean:
 
@@ -292,9 +301,20 @@ values are case-insensitive); the four combinators; `:root`, `:empty`,
 `:link`, `:any-link` (links are never visited); `:checked`, `:disabled`,
 `:enabled`, `:required`, `:optional`, `:read-only`, `:read-write`,
 `:placeholder-shown` and friends from attributes; `:lang()`, `:dir()`;
-`:defined`, `:scope`, `:open`, `:heading`. Every other pseudo-class the
-`feather-css` grammar accepts (`:hover`, `:active`, `:focus`,
-`:focus-visible`, `:focus-within`, `:target`, `:visited`, ...) parses and
+`:defined`, `:scope`, `:open`, `:heading`. The pseudo-classes of user
+action, `:hover`, `:active`, `:focus`, `:focus-within` and
+`:focus-visible`, match through `compute_with_state`, `matches_with_state`
+and `query_selector_with_state` with an `InteractionState` (the hovered,
+pressed and focused elements); its `ElementState` answers `:checked`,
+`:indeterminate`, `:disabled`, `:valid`, `:invalid` and
+`:placeholder-shown` from live form state before the attributes do
+(`feather-viewer` passes `feather-forms`' `FormState`). Without a state
+(`compute`, `compute_with`) they never match, as on a page nobody uses.
+`Styles::state_dependencies()` says which of `:hover`, `:active` and the
+focus pseudo-classes the cascade had to ask about, and
+`Styles::same_as()` compares two results, so a viewer restyles and lays
+out again only when a change of state can show. Every other pseudo-class
+the `feather-css` grammar accepts (`:target`, `:visited`, ...) parses and
 never matches. HTML case
 rules: element and attribute names are ASCII case-insensitive for HTML
 elements in HTML documents; ids and classes are case-insensitive in quirks
@@ -377,7 +397,7 @@ names. The other quirks of the Quirks Mode standard are about layout
 (3.3 to 3.10, 3.13) or are not done (3.11 text decoration into tables,
 3.12 tables inherit `color` from `body`, 4.1 `:active`/`:hover`).
 
-**Properties** (220 names with shorthands and aliases; `property_names()`):
+**Properties** (235 names with shorthands and aliases; `property_names()`):
 all 95 non-aural properties of the CSS 2.1 property table (appendix F) with
 all their values, and what the task list had beyond them. `display`,
 `position`, offsets and `inset`, `float`, `clear`, `clip`, `box-sizing`, sizes and `aspect-ratio`, `margin`,
@@ -392,9 +412,12 @@ all their values, and what the task list had beyond them. `display`,
 `text-decoration` and longhands, `text-transform`, `white-space`,
 `word-spacing`, `letter-spacing`, `word-break`, `overflow-wrap`,
 `text-overflow`, `tab-size`, `vertical-align`, `list-style` and longhands,
-`content`, `cursor`, `direction`, `unicode-bidi`, table properties, flexbox
-and alignment (`flex`, `flex-flow`, `gap`, `place-*`, `order`), the logical
-properties, `object-fit`, `pointer-events`, `user-select`. Units: px, em,
+`content`, `cursor`, `direction`, `unicode-bidi`, table properties, flexbox,
+CSS Grid Level 1 (`grid-template-columns`, `grid-template-rows`,
+`grid-template-areas`, `grid-template`, `grid-auto-columns`, `grid-auto-rows`,
+`grid-auto-flow`, `grid`, `grid-column-*`, `grid-row-*`, `grid-column`,
+`grid-row`, `grid-area`), alignment (`flex`, `flex-flow`, `gap`, `place-*`,
+`order`), the logical properties, `object-fit`, `pointer-events`, `user-select`. Units: px, em,
 rem, ex, ch, pt, pc, in, cm, mm, Q, vw, vh, vmin, vmax (and the `sv*`,
 `lv*`, `dv*` forms), %. `calc()`, `min()`, `max()`, `clamp()` with type
 checking, kept as a tree only when a percentage is involved. Colours: named,
@@ -415,6 +438,8 @@ Measured on 2026-11-25, Windows 11, `cargo 1.92`.
 | Computed values (`tests/values.rs`) | 36/36 tests: units, shorthands, fonts, `calc()`, `var()` |
 | HTML (`tests/html.rs`) | 16/16 tests: user-agent sheet, hints, pseudo-elements, text nodes, sharing |
 | CSS 2.1 additions (`tests/css2.rs`) | 28/28 tests: backgrounds, `clip`, counters, quotes, paged media, `::first-line`, `::first-letter`, `::marker`, font metrics, monospace 13px, body attributes, quirks lengths and colours, `url()` bases |
+| User action and form state (`tests/interaction.rs`) | 7/7 tests: `:hover`/`:active` on the element and its ancestors, `:focus`, `:focus-within`, `:focus-visible`, `ElementState` over attributes, `matches_with_state`/`query_selector_with_state`, foreign and stale nodes, `state_dependencies()` and `same_as()` |
+| CSS Grid Level 1 (`tests/grid.rs`) | 10/10 tests: track lists (`fr`, `minmax()`, `fit-content()`, `repeat()` with `auto-fill`/`auto-fit` and safe repeat capping, `[line-names]`), `grid-template-areas` validation, `grid-auto-*`, line placements, `grid-template`/`grid`/`grid-column`/`grid-row`/`grid-area` shorthands, `@supports`, `var()`, font metrics, zero non-grid overhead |
 | CSS 2.1 property table (`tests/css21.rs`) | **95 of 95** properties, 783 of 783 values; 89 of 89 invalid values dropped (below) |
 | Robustness (`tests/robustness.rs`) | 7/7 tests, no panic: 8,366 css-parsing-tests inputs through the cascade in seven positions, 3,187 truncated sheets, 49,840 random declarations over all 220 properties, `var()` cycles (a ring of 2,000), a document 10,004 deep, sheets nested 10,000 deep |
 | Robustness of the additions (`tests/robustness_css2.rs`) | 7/7 tests, no panic: 4,816 random values in the 28 CSS 2 properties in standards and quirks mode, on elements and on every pseudo-element; every one of the 220 properties on every pseudo-element (9,860 declarations); 198 runs with hostile options (a metrics provider answering NaN, infinities and negatives, junk base addresses, sizes and viewports); 1,593 truncations of a CSS 2 sheet; 305 css-parsing-tests inputs as values; a document 10,004 deep with a first line and a first letter at every level and 5,000 markers; `media_matches` on junk queries |

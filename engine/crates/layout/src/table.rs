@@ -44,6 +44,10 @@ pub(crate) struct TableScratch {
     /// For a table with collapsed columns: `(wrapper, uncollapsed_width)`
     /// recorded by `table_width` for the immediately following `table_layout`.
     pub last_uncollapsed: Option<(BoxId, f32)>,
+    /// A height the next `table_layout` of this wrapper must fill, border
+    /// box with captions (a stretched or flexed flex or grid item); turned
+    /// into the least height of its grid box for `grid_layout`.
+    pub fill: Option<(BoxId, f32)>,
 }
 
 struct TCell {
@@ -229,6 +233,23 @@ impl Layout<'_> {
             child = c.next;
         }
         NIL
+    }
+
+    /// The horizontal and vertical padding plus border of a table's grid
+    /// box (no padding when its borders collapse): what a content-box
+    /// `width` or `height` of the table leaves out.
+    pub(crate) fn table_box_insets(&self, wrapper: BoxId) -> [f32; 2] {
+        let grid = self.grid_of(wrapper);
+        if grid == NIL {
+            return [0.0, 0.0];
+        }
+        let edges = self.edges(grid, 0.0);
+        let collapse = self.t.style(grid).text.border_collapse == BorderCollapse::Collapse;
+        let pad = if collapse { [0.0; 4] } else { edges.pad };
+        [
+            pad[LEFT] + pad[RIGHT] + edges.bor[LEFT] + edges.bor[RIGHT],
+            pad[TOP] + pad[BOTTOM] + edges.bor[TOP] + edges.bor[BOTTOM],
+        ]
     }
 
     // ----- the grid (17.5) -----
@@ -909,6 +930,19 @@ impl Layout<'_> {
         })
     }
 
+    /// The least width a table can be laid out at, whatever its `width`:
+    /// its columns' minimums and its captions' (border box).
+    pub(crate) fn table_min_width(&mut self, wrapper: BoxId) -> f32 {
+        let grid = self.grid_of(wrapper);
+        if grid == NIL {
+            return 0.0;
+        }
+        let mut g = self.build_grid(grid, 0.0);
+        self.measure_columns(&mut g);
+        let (min, _) = self.grid_min_max(&g);
+        fin(min.max(self.caption_min(wrapper))).max(0.0)
+    }
+
     pub(crate) fn table_intrinsic(&mut self, wrapper: BoxId) -> [f32; 2] {
         let grid = self.grid_of(wrapper);
         if grid == NIL {
@@ -1184,6 +1218,13 @@ impl Layout<'_> {
     ) -> f32 {
         let grid = self.grid_of(wrapper);
         self.t.boxes[wrapper as usize].w = width;
+        if let Some((asked_for, fill)) = self.tables.fill.take()
+            && asked_for == wrapper
+            && grid != NIL
+        {
+            let captions = self.captions_height(wrapper, width);
+            self.tables.fill = Some((grid, (fill - captions).max(0.0)));
+        }
         let mark = self.pending_abs.len();
         let mut y = 0.0f32;
         let mut baseline = f32::NAN;
@@ -1232,6 +1273,45 @@ impl Layout<'_> {
         fin(y).max(0.0)
     }
 
+    /// The outer heights of a table's captions at `width`, measured
+    /// without leaving anything behind.
+    pub(crate) fn captions_height(&mut self, wrapper: BoxId, width: f32) -> f32 {
+        let marks = (
+            self.lines.len(),
+            self.frags.len(),
+            self.pending_abs.len(),
+            self.tables.edges.len(),
+            self.t.text.len(),
+            self.t.advances.len(),
+            self.t.joins.len(),
+        );
+        self.probe_depth = self.probe_depth.saturating_add(1);
+        let mut total = 0.0f32;
+        let mut child = self.t.boxes[wrapper as usize].first_child;
+        while child != NIL {
+            let (next, kind) = {
+                let c = &self.t.boxes[child as usize];
+                (c.next, c.kind)
+            };
+            if kind == Kind::Caption {
+                let edges = self.edges(child, width);
+                let (_, _, content_w) = self.block_width(child, &edges, width, false);
+                let h = self.block_in_box(child, &edges, content_w, None);
+                total += edges.m(TOP) + h + edges.m(BOTTOM);
+            }
+            child = next;
+        }
+        self.probe_depth = self.probe_depth.saturating_sub(1);
+        self.lines.truncate(marks.0);
+        self.frags.truncate(marks.1);
+        self.pending_abs.truncate(marks.2);
+        self.tables.edges.truncate(marks.3);
+        self.t.text.truncate(marks.4);
+        self.t.advances.truncate(marks.5);
+        self.t.joins.truncate(marks.6);
+        fin(total).max(0.0)
+    }
+
     fn grid_layout(
         &mut self,
         grid: BoxId,
@@ -1277,6 +1357,12 @@ impl Layout<'_> {
             if let Some(least) = self.size_value(&style.size.min_height, cb_h, border_box, inset) {
                 let least = least + inset;
                 h = Some(h.map_or(least, |height| height.max(least)));
+            }
+            if let Some((asked_for, fill)) = self.tables.fill
+                && asked_for == grid
+            {
+                self.tables.fill = None;
+                h = Some(fill);
             }
             h
         };
@@ -1727,6 +1813,7 @@ impl Layout<'_> {
                     frag.x += dx;
                     frag.y += dy;
                     frag.baseline += dy;
+                    crate::words::shift(&mut self.t.joins, frag, dx);
                 }
             }
         }

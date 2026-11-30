@@ -18,9 +18,14 @@
 
 pub(crate) mod convert;
 mod env;
+pub(crate) mod host;
 mod interp;
+pub(crate) mod jobs;
+pub(crate) mod module;
 pub(crate) mod native;
 pub(crate) mod object;
+mod proxy;
+pub(crate) mod typed;
 
 use crate::builtins;
 use crate::bytecode::{Script, ScriptCode};
@@ -34,7 +39,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
-pub use crate::heap::gc::GcStats;
+pub use crate::heap::gc::{GcStats, GcTime};
 
 /// Why an operation did not produce a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +134,39 @@ pub trait Host: 'static {
     /// Reports every value the host holds that the collector cannot see.
     fn trace(&mut self, _mark: &mut dyn FnMut(Value)) {}
 
+    /// Called after the engine's own marking has run out of work, again
+    /// and again until it marks nothing more: the host may mark values
+    /// that are to live only if others are reachable (a DOM wrapper whose
+    /// node's tree still has a reachable wrapper, the listeners of a live
+    /// wrapper). Like the values of a `WeakMap`, an ephemeron step.
+    fn trace_weak(&mut self, _tracer: &mut host::WeakTracer<'_>) {}
+
+    /// Called after every collection, before script runs again: values the
+    /// host kept weakly and did not mark may have been freed; the host
+    /// forgets them here (`live.is_live(value)`), since a freed record is
+    /// reused later.
+    fn after_collection(&mut self, _live: &host::Liveness<'_>) {}
+
+    /// HostLoadImportedModule, first half: the key of the module that
+    /// `specifier` names, imported by the module whose key is `referrer`
+    /// (`None`: from a script). Within a realm the same key is the same
+    /// module. `Err`: the message of the TypeError the import fails with.
+    fn resolve_module(&mut self, _referrer: Option<&str>, specifier: &str) -> Result<String, String> {
+        Err(format!("Cannot load module '{specifier}': this host has no modules"))
+    }
+
+    /// The source text of the module `key` (a key from
+    /// [`Host::resolve_module`]). `Err`: the message of the TypeError.
+    fn fetch_module(&mut self, key: &str) -> Result<String, String> {
+        Err(format!("Cannot load module '{key}'"))
+    }
+
+    /// HostGetImportMetaProperties: string-valued properties of the
+    /// `import.meta` object of the module `key` (a browser gives `url`).
+    fn import_meta_properties(&mut self, _key: &str) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
     /// Current UTC wall-clock time in milliseconds since the Unix epoch.
     fn now_ms(&self) -> f64 {
         crate::builtins::date::system_now_ms()
@@ -194,6 +232,7 @@ names! {
     next = "next",
     done = "done",
     return_ = "return",
+    throw_ = "throw",
     callee = "callee",
     arguments = "arguments",
     caller = "caller",
@@ -212,6 +251,26 @@ names! {
     anonymous = "anonymous",
     default = "default",
     proto = "__proto__",
+    get_prototype_of = "getPrototypeOf",
+    set_prototype_of = "setPrototypeOf",
+    is_extensible = "isExtensible",
+    prevent_extensions = "preventExtensions",
+    get_own_property_descriptor = "getOwnPropertyDescriptor",
+    define_property = "defineProperty",
+    has = "has",
+    delete_property = "deleteProperty",
+    own_keys = "ownKeys",
+    apply = "apply",
+    construct = "construct",
+    then = "then",
+    resolve = "resolve",
+    reject = "reject",
+    promise = "promise",
+    errors = "errors",
+    status = "status",
+    reason = "reason",
+    fulfilled = "fulfilled",
+    rejected = "rejected",
 }
 
 macro_rules! intrinsics {
@@ -251,8 +310,12 @@ intrinsics! {
     Array,
     ArrayPrototype,
     ArrayProtoValues,
+    Iterator,
     IteratorPrototype,
+    WrapForValidIteratorPrototype,
+    IteratorHelperPrototype,
     ArrayIteratorPrototype,
+    ArrayIteratorNext,
     StringIteratorPrototype,
     String,
     StringPrototype,
@@ -283,6 +346,78 @@ intrinsics! {
     RegExpStringIteratorPrototype,
     Date,
     DatePrototype,
+    GeneratorFunction,
+    GeneratorFunctionPrototype,
+    GeneratorPrototype,
+    Map,
+    MapPrototype,
+    MapIteratorPrototype,
+    Set,
+    SetPrototype,
+    SetIteratorPrototype,
+    WeakMap,
+    WeakMapPrototype,
+    WeakSet,
+    WeakSetPrototype,
+    Proxy,
+    Promise,
+    PromisePrototype,
+    AggregateError,
+    AggregateErrorPrototype,
+    AsyncFunction,
+    AsyncFunctionPrototype,
+    AsyncIteratorPrototype,
+    AsyncFromSyncIteratorPrototype,
+    AsyncGeneratorFunction,
+    AsyncGeneratorFunctionPrototype,
+    AsyncGeneratorPrototype,
+    SuppressedError,
+    SuppressedErrorPrototype,
+    DisposableStack,
+    DisposableStackPrototype,
+    AsyncDisposableStack,
+    AsyncDisposableStackPrototype,
+    ArrayBuffer,
+    ArrayBufferPrototype,
+    SharedArrayBuffer,
+    SharedArrayBufferPrototype,
+    DataView,
+    DataViewPrototype,
+    Atomics,
+    TypedArray,
+    TypedArrayPrototype,
+    Int8Array,
+    Int8ArrayPrototype,
+    Uint8Array,
+    Uint8ArrayPrototype,
+    Uint8ClampedArray,
+    Uint8ClampedArrayPrototype,
+    Int16Array,
+    Int16ArrayPrototype,
+    Uint16Array,
+    Uint16ArrayPrototype,
+    Int32Array,
+    Int32ArrayPrototype,
+    Uint32Array,
+    Uint32ArrayPrototype,
+    BigInt64Array,
+    BigInt64ArrayPrototype,
+    BigUint64Array,
+    BigUint64ArrayPrototype,
+    Float16Array,
+    Float16ArrayPrototype,
+    Float32Array,
+    Float32ArrayPrototype,
+    Float64Array,
+    Float64ArrayPrototype,
+    // The self-hosted steps of `AsyncDisposableStack.prototype.disposeAsync`
+    // (`builtins::disposable`), made by its first call.
+    AsyncDisposeBody,
+    // The handler of module namespace proxies (`vm::module`).
+    ModuleNamespaceHandler,
+    // The self-hosted body of `Array.fromAsync` (`builtins::array_async`),
+    // made by its first call; never created by `builtins::create`.
+    ArrayFromAsyncBody,
 }
 
 /// Shapes every realm keeps at hand.
@@ -293,6 +428,13 @@ pub(crate) struct RealmShapes {
     pub array: u32,
     /// Closure: three internal slots, no properties yet.
     pub closure: u32,
+    /// Generator closure: three internal slots, prototype `%GeneratorFunction.prototype%`.
+    pub gen_closure: u32,
+    /// Async function closure: three internal slots, prototype `%AsyncFunction.prototype%`.
+    pub async_closure: u32,
+    /// Async generator closure: three internal slots, prototype
+    /// `%AsyncGeneratorFunction.prototype%`.
+    pub async_gen_closure: u32,
     /// Native function: two internal slots, `length`, `name`.
     pub native: u32,
 }
@@ -328,6 +470,9 @@ pub(crate) struct LinkedScript {
     /// Shape of the environment record of each scope of each function
     /// (0: not built yet).
     pub env_shapes: Vec<Vec<u32>>,
+    /// The module record of a module's code; `module::NO_MODULE` for a
+    /// script, `module::SKIP_MODULE` for indirect eval code.
+    pub module: u32,
 }
 
 /// Where a global name was last found: one word per name of a script.
@@ -346,6 +491,10 @@ pub(crate) const GLOBAL_SLOT: u64 = (1 << 30) - 1;
 
 pub(crate) const FRAME_ENTRY: u32 = 1;
 pub(crate) const FRAME_CONSTRUCT: u32 = 2;
+/// Derived class constructor frame (`this` starts uninitialized; return rules differ).
+pub(crate) const FRAME_DERIVED: u32 = 4;
+/// `regs[base - 1]` holds the `Kind::Env` whose slot 1 is the derived constructor's `this`.
+pub(crate) const FRAME_THIS_IN_ENV: u32 = 8;
 
 /// One activation of compiled code.
 #[derive(Clone, Copy)]
@@ -376,6 +525,8 @@ pub struct Agent {
     /// End of the part of the register file in use.
     pub(crate) top: usize,
     pub(crate) frames: Vec<Frame>,
+    /// Stack of currently `Executing` generator objects (innermost last).
+    pub(crate) active_generators: Vec<ObjRef>,
     pub(crate) scripts: Vec<Option<LinkedScript>>,
     script_free: Vec<u32>,
     pub(crate) realms: Vec<Realm>,
@@ -403,8 +554,26 @@ pub struct Agent {
     /// `Symbol.for` registry: key string and symbol.
     pub(crate) symbol_registry: Vec<(Value, Value)>,
     pub(crate) last_gc: GcStats,
+    pub(crate) gc_time: GcTime,
     /// State of `Math.random`.
     pub(crate) random_state: u64,
+    /// The pending jobs (9.5): promise reactions, thenable resolutions,
+    /// async continuations and host microtasks, oldest first.
+    pub(crate) jobs: std::collections::VecDeque<jobs::Job>,
+    /// The module records, and each by realm and key (the module map).
+    pub(crate) modules: Vec<module::ModuleRec>,
+    pub(crate) module_map: HashMap<(u32, String), u32>,
+    /// Keys only the module records hold (synthetic modules' names).
+    pub(crate) module_names: Vec<Key>,
+    /// Set by `op::ModuleInit`: the frame record of the instantiated body.
+    pub(crate) module_record: Value,
+    /// The last `[[AsyncEvaluation]]` order given.
+    pub(crate) async_order: u64,
+    /// [[CanBlock]]: may `Atomics.wait` suspend this agent?
+    pub(crate) can_block: bool,
+    /// The waiters of `Atomics.waitAsync` (buffer, byte index, promise),
+    /// oldest first; they are collector roots.
+    pub(crate) waiters: Vec<(Value, usize, Value)>,
 }
 
 /// Budget units between two slow checks.
@@ -427,6 +596,7 @@ impl Agent {
             regs: vec![Value::UNDEFINED; 1024],
             top: 0,
             frames: Vec::new(),
+            active_generators: Vec::new(),
             scripts: Vec::new(),
             script_free: Vec::new(),
             realms: Vec::new(),
@@ -448,8 +618,23 @@ impl Agent {
             termination: None,
             symbol_registry: Vec::new(),
             last_gc: GcStats::default(),
+            gc_time: GcTime::default(),
             random_state: 0,
+            jobs: std::collections::VecDeque::new(),
+            modules: Vec::new(),
+            module_map: HashMap::new(),
+            module_names: Vec::new(),
+            module_record: Value::UNDEFINED,
+            async_order: 0,
+            can_block: false,
+            waiters: Vec::new(),
         }
+    }
+
+    /// Sets [[CanBlock]]: whether `Atomics.wait` may suspend this agent
+    /// (false by default, as on a browser's main thread).
+    pub fn set_can_block(&mut self, on: bool) {
+        self.can_block = on;
     }
 
     /// The agent with a host, for one series of operations.
@@ -496,6 +681,19 @@ impl Agent {
     /// Statistics of the last collection.
     pub fn last_gc(&self) -> GcStats {
         self.last_gc
+    }
+
+    /// Pauses and the peak size over all collections so far.
+    pub fn gc_time(&self) -> GcTime {
+        let mut time = self.gc_time;
+        time.peak_bytes = time.peak_bytes.max(self.heap.bytes());
+        time
+    }
+
+    /// The most bytes the heap has held: the larger of its size now and its
+    /// size at the start of every collection so far.
+    pub fn heap_peak_bytes(&self) -> usize {
+        self.gc_time().peak_bytes
     }
 
     /// Keeps `value` alive until [`Agent::release`].
@@ -576,6 +774,7 @@ impl Agent {
             templates: HashMap::new(),
             regexps: HashMap::new(),
             env_shapes,
+            module: module::NO_MODULE,
         };
         match self.script_free.pop() {
             Some(slot) => {
@@ -729,6 +928,9 @@ impl Cx<'_> {
                 object: object_shape,
                 array: 0,
                 closure,
+                gen_closure: 0,
+                async_closure: 0,
+                async_gen_closure: 0,
                 native,
             },
             regexp_legacy: Value::UNDEFINED,
@@ -794,30 +996,41 @@ impl Cx<'_> {
     }
 
     /// The realm a function object belongs to (7.3.24 GetFunctionRealm).
-    pub(crate) fn function_realm(&self, function: ObjRef) -> u32 {
-        let heap = &self.agent.heap;
+    pub(crate) fn function_realm(&mut self, function: ObjRef) -> JsResult<u32> {
         let mut f = function;
-        for _ in 0..1000 {
-            match heap.kind(f) {
+        loop {
+            self.tick()?;
+            match self.agent.heap.kind(f) {
                 Kind::Closure => {
-                    if let Some((script, _)) = heap.slot(f, 0).as_code()
+                    if let Some((script, _)) = self.agent.heap.slot(f, 0).as_code()
                         && let Some(Some(linked)) = self.agent.scripts.get(script as usize)
                     {
-                        return linked.realm;
+                        return Ok(linked.realm);
                     }
                     break;
                 }
                 Kind::Native => {
-                    return heap.slot(f, 1).as_raw().unwrap_or(self.agent.realm);
+                    return Ok(self.agent.heap.slot(f, 1).as_raw().unwrap_or(self.agent.realm));
                 }
-                Kind::Bound => match heap.slot(f, 0).as_object() {
+                Kind::Bound => match self.agent.heap.slot(f, 0).as_object() {
                     Some(target) => f = target,
                     None => break,
                 },
+                Kind::Proxy => {
+                    if self.agent.heap.slot(f, 1).is_null() {
+                        return Err(
+                            self.type_error("Cannot perform 'GetFunctionRealm' on a proxy that has been revoked"),
+                        );
+                    }
+                    match self.agent.heap.slot(f, 0).as_object() {
+                        Some(target) => f = target,
+                        None => break,
+                    }
+                }
                 _ => break,
             }
         }
-        self.agent.realm
+        Ok(self.agent.realm)
     }
 
     // ----- exceptions -----
@@ -1105,7 +1318,9 @@ impl Cx<'_> {
     /// Collects garbage now. Everything not reachable from the stack, the
     /// realms, the roots and the host is freed.
     pub fn collect(&mut self) {
+        let started = Instant::now();
         let a = &mut *self.agent;
+        let bytes_before = a.heap.bytes();
         a.heap.begin_collection();
         let top = a.top.min(a.regs.len());
         for value in &a.regs[..top] {
@@ -1118,6 +1333,9 @@ impl Cx<'_> {
             a.heap.mark_value(frame.args);
             a.heap.mark_script(frame.script);
         }
+        for &generator in &a.active_generators {
+            a.heap.mark_object(generator);
+        }
         a.heap.mark_value(a.pending);
         for value in a.roots.iter().chain(a.persistent.iter()) {
             a.heap.mark_value(*value);
@@ -1125,6 +1343,27 @@ impl Cx<'_> {
         for (key, symbol) in &a.symbol_registry {
             a.heap.mark_value(*key);
             a.heap.mark_value(*symbol);
+        }
+        for job in &a.jobs {
+            for value in job.values {
+                a.heap.mark_value(value);
+            }
+        }
+        a.heap.mark_value(a.module_record);
+        for &(buffer, _, promise) in &a.waiters {
+            a.heap.mark_value(buffer);
+            a.heap.mark_value(promise);
+        }
+        for rec in &a.modules {
+            for value in rec.values() {
+                a.heap.mark_value(value);
+            }
+            if rec.script != u32::MAX {
+                a.heap.mark_script(rec.script);
+            }
+        }
+        for &key in &a.module_names {
+            a.heap.mark_key(key);
         }
         for realm in &a.realms {
             a.heap.mark_object(realm.global);
@@ -1134,7 +1373,15 @@ impl Cx<'_> {
                 a.heap.mark_value(*value);
             }
             let s = realm.shapes;
-            for shape in [s.object, s.array, s.closure, s.native] {
+            for shape in [
+                s.object,
+                s.array,
+                s.closure,
+                s.gen_closure,
+                s.async_closure,
+                s.async_gen_closure,
+                s.native,
+            ] {
                 a.heap.mark_shape(shape);
             }
         }
@@ -1161,8 +1408,15 @@ impl Cx<'_> {
                     }
                 }
             }
-            if !found {
-                break;
+            if !found && !a.heap.trace_ephemerons() {
+                let mut tracer = host::WeakTracer {
+                    heap: &mut a.heap,
+                    marked_any: false,
+                };
+                self.host.trace_weak(&mut tracer);
+                if !tracer.marked_any {
+                    break;
+                }
             }
         }
         for index in 0..a.scripts.len() {
@@ -1175,6 +1429,17 @@ impl Cx<'_> {
         if a.heap.stress {
             a.heap.gc_pending = false;
         }
+        self.host.after_collection(&host::Liveness { heap: &a.heap });
+        let a = &mut *self.agent;
+        let pause = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        a.last_gc.bytes_before = bytes_before;
+        a.last_gc.bytes_after = a.heap.bytes();
+        a.last_gc.pause_ns = pause;
+        let t = &mut a.gc_time;
+        t.collections += 1;
+        t.total_ns = t.total_ns.saturating_add(pause);
+        t.max_pause_ns = t.max_pause_ns.max(pause);
+        t.peak_bytes = t.peak_bytes.max(bytes_before);
     }
 
     // ----- running -----

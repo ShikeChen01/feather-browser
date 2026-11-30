@@ -1,0 +1,9 @@
+[package]
+name = "feather-icu"
+description = "Windows System32 icu.dll platform binding for sandbox-safe IANA time zones and ECMA-402 Intl primitives."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[build-dependencies]
+cc = "1"

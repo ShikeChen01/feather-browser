@@ -383,7 +383,7 @@ fn internalize_json_property(
     cx.root(val);
     let mut context_source: Option<Value> = None;
     if let Some(object) = val.as_object() {
-        if cx.is_array(val) {
+        if cx.is_array(val)? {
             let elem_records = match record {
                 Some(ParseRecord::Array { value, elements }) if cx.same_value(val, *value) => {
                     Some(elements.as_slice())
@@ -413,7 +413,7 @@ fn internalize_json_property(
                 let is_symbol = matches!(k, PropKey::Key(kk) if kk.is_symbol());
                 if !is_symbol
                     && cx
-                        .get_own_property(object, k)
+                        .get_own_property(object, k)?
                         .is_some_and(|p| p.enumerable())
                 {
                     let kv = cx.key_value(k);
@@ -451,6 +451,19 @@ fn internalize_json_property(
     )?;
     cx.reset_roots(mark);
     Ok(result)
+}
+
+/// JSON.parse of `text` without a reviver (the value of a JSON module).
+pub(crate) fn parse_text(cx: &mut Cx<'_>, text: Value) -> JsResult<Value> {
+    let text = cx.to_string(text)?;
+    let units = cx.string_units(text);
+    let mut parser = JsonParser::new(&units, false);
+    let (value, _) = parser.parse_value(cx)?;
+    parser.skip_ws();
+    if parser.pos != units.len() {
+        return Err(cx.syntax_error("Unexpected non-whitespace character after JSON"));
+    }
+    Ok(value)
 }
 
 /// 25.5.1 JSON.parse ( text [ , reviver ] ).
@@ -640,7 +653,7 @@ fn serialize_property(
         if cx.is_callable(value) {
             false
         } else {
-            if cx.is_array(value) {
+            if cx.is_array(value)? {
                 serialize_array(cx, state, object)?;
             } else {
                 serialize_object(cx, state, object)?;
@@ -689,7 +702,7 @@ fn serialize_object(cx: &mut Cx<'_>, state: &mut Stringify, object: ObjRef) -> J
                 let is_symbol = matches!(key, PropKey::Key(k) if k.is_symbol());
                 if !is_symbol
                     && cx
-                        .get_own_property(object, key)
+                        .get_own_property(object, key)?
                         .is_some_and(|p| p.enumerable())
                 {
                     keys.push(key);
@@ -769,7 +782,7 @@ fn json_stringify(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> 
     if cx.is_callable(replacer) {
         state.replacer = replacer;
     } else if let Some(list) = replacer.as_object()
-        && cx.is_array(replacer)
+        && cx.is_array(replacer)?
     {
         let mut allow: Vec<PropKey> = Vec::new();
         let length = cx.length_of(list)?;

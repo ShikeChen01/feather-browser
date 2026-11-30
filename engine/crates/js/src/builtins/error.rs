@@ -2,7 +2,7 @@
 
 use crate::heap::shape::ATTR_HIDDEN;
 use crate::heap::{Kind, PropKey};
-use crate::value::Value;
+use crate::value::{ObjRef, Value};
 use crate::vm::native::{Args, NativeSpec};
 use crate::vm::{Cx, Intrinsic, JsResult};
 
@@ -11,6 +11,7 @@ static TO_STRING: &[NativeSpec] = &[NativeSpec::function("toString", 0, to_strin
 static STATICS: &[NativeSpec] = &[NativeSpec::function("isError", 1, is_error)];
 static STACK_GET: NativeSpec = NativeSpec::function("stack", 0, stack_get);
 static STACK_SET: NativeSpec = NativeSpec::function("stack", 1, stack_set);
+static AGGREGATE: NativeSpec = NativeSpec::constructor("AggregateError", 2, construct_aggregate);
 
 /// Name, constructor and prototype of each error type, `Error` first.
 const KINDS: [(&str, Intrinsic, Intrinsic); 7] = [
@@ -85,6 +86,73 @@ pub(super) fn create(cx: &mut Cx<'_>) {
         cx.set_intrinsic(constructor_id, constructor);
         cx.set_intrinsic(prototype_id, proto);
     }
+}
+
+/// 20.5.7 `AggregateError` and `%AggregateError.prototype%`.
+pub(super) fn create_aggregate(cx: &mut Cx<'_>) {
+    let error = cx.intrinsic(Intrinsic::Error);
+    let error_proto = cx.intrinsic(Intrinsic::ErrorPrototype);
+    let proto = cx.new_object_with_proto(Value::object(error_proto));
+    let constructor = cx.native_function(&AGGREGATE);
+    let heap = &mut cx.agent.heap;
+    let i = heap.idx(constructor);
+    heap.set_prototype(i, Value::object(error));
+    cx.define_value(constructor, "prototype", Value::object(proto), 0);
+    cx.define_value(proto, "constructor", Value::object(constructor), ATTR_HIDDEN);
+    let name_value = cx.string("AggregateError");
+    cx.define_value(proto, "name", name_value, ATTR_HIDDEN);
+    let empty = cx.string("");
+    cx.define_value(proto, "message", empty, ATTR_HIDDEN);
+    cx.set_intrinsic(Intrinsic::AggregateError, constructor);
+    cx.set_intrinsic(Intrinsic::AggregateErrorPrototype, proto);
+}
+
+/// A new `AggregateError` of the current realm with `errors` (an array) as
+/// its `errors` property and no message (for `Promise.any`).
+pub(crate) fn new_aggregate_error(cx: &mut Cx<'_>, errors: Value) -> ObjRef {
+    let proto = cx.intrinsic(Intrinsic::AggregateErrorPrototype);
+    let error = cx.new_object_of(Kind::Error, Value::object(proto), 0);
+    let key = PropKey::Key(cx.agent.names.errors);
+    cx.define_direct(error, key, errors, ATTR_HIDDEN);
+    error
+}
+
+/// 20.5.7.1.1 AggregateError ( errors, message [ , options ] ).
+fn construct_aggregate(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    let new_target = if args.is_construct() {
+        args.new_target
+    } else {
+        Value::object(args.callee)
+    };
+    let proto = cx.prototype_from_constructor(new_target, Intrinsic::AggregateErrorPrototype)?;
+    let error = cx.new_object_of(Kind::Error, Value::object(proto), 0);
+    let result = Value::object(error);
+    cx.root(result);
+    let message = args.get(cx, 1);
+    if !message.is_undefined() {
+        let text = Value::string(cx.to_string(message)?);
+        let key = PropKey::Key(cx.agent.names.message);
+        cx.define_direct(error, key, text, ATTR_HIDDEN);
+    }
+    let options = args.get(cx, 2);
+    if let Some(o) = options.as_object() {
+        let key = PropKey::Key(cx.agent.names.cause);
+        if cx.has_property(o, key)? {
+            let cause = cx.get(o, key, options)?;
+            cx.define_direct(error, key, cause, ATTR_HIDDEN);
+        }
+    }
+    let list = Value::object(cx.new_list(&[]));
+    cx.root(list);
+    let errors = args.get(cx, 0);
+    cx.iterate(errors, &mut |cx, value| {
+        cx.list_push_value(list, value)
+    })?;
+    let values = cx.list_values(list);
+    let array = Value::object(cx.array_from(&values));
+    let key = PropKey::Key(cx.agent.names.errors);
+    cx.define_direct(error, key, array, ATTR_HIDDEN);
+    Ok(result)
 }
 
 /// 20.5.1.1 Error ( message [ , options ] ) and 20.5.6.1.1 NativeError.

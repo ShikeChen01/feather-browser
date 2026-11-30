@@ -241,7 +241,8 @@ opcodes! {
     /// `R[A] =` the next key of the enumerator `R[B]`; jump by `x` when
     /// there is none. `+x`
     ForInNext = "for_in_next",
-    /// `R[A] =` an iterator record for the iterable `R[B]`.
+    /// `R[A] =` an iterator record for the iterable `R[B]` (C = 1: an
+    /// async iterator record, 7.4.3 GetIterator with kind async).
     GetIterator = "get_iterator",
     /// `R[A] =` the next value of the iterator record `R[B]`; jump by `x`
     /// when it is done. `+x`
@@ -254,6 +255,171 @@ opcodes! {
     CreateArguments = "create_arguments",
     /// `R[A] =` an array of the arguments from index `B` on.
     CreateRest = "create_rest",
+
+    // ----- classes, super and private elements -----
+    /// `R[A] = GetSuperBase(R[B])` (with RequireObjectCoercible).
+    LoadSuperBase = "load_super_base",
+    /// `R[A] = R[B].[[Get]](site, R[B + 1])`. `+x`
+    GetSuperField = "get_super_field",
+    /// `R[A].[[Set]](site, R[B], R[A + 1])`. `+x`
+    SetSuperField = "set_super_field",
+    /// `R[A] = R[B].[[Get]](ToPropertyKey(R[C]), R[B + 1])`.
+    GetSuperIndex = "get_super_index",
+    /// `R[A].[[Set]](ToPropertyKey(R[B]), R[C], R[A + 1])`.
+    SetSuperIndex = "set_super_index",
+    /// Sets `R[A].[[HomeObject]] = R[B]`.
+    SetHomeObject = "set_home_object",
+    /// Throws ReferenceError if `R[A]` is uninitialized (`this` in derived constructor).
+    CheckThisInit = "check_this_init",
+    /// Stores the current function `env` in `regs[base - 1]`, sets `FRAME_THIS_IN_ENV`,
+    /// and initializes `env` slot 1 (`this`) to `Value::UNINIT`.
+    BindDerivedThisEnv = "bind_derived_this_env",
+    /// `R[A] = heap.slot(R[B], 1)` (reads derived `this` from its env record).
+    LoadThisFromEnv = "load_this_from_env",
+    /// `R[A] =` environment record `Bx` hops up from `env`.
+    GetEnvObj = "get_env_obj",
+    /// `R[A] = GetPrototypeOf(R[B])` (used for `GetSuperConstructor`).
+    GetProtoOf = "get_proto_of",
+    /// `super(...args)`: `R[A]` = super_ctor (and result), `R[A+1]` = new_target,
+    /// `R[A+2]` = callee, `R[A+3]` = this_env (or undefined), `B` args from `R[A+4]`.
+    SuperCall = "super_call",
+    /// As `SuperCall`, with spread argument array in `R[A + 4]`.
+    SuperCallSpread = "super_call_spread",
+    /// Default derived constructor body: `super(...raw_args)` without Array iterator.
+    DefaultSuperCall = "default_super_call",
+    /// `InitializeInstanceElements(this, callee)` for base class constructors.
+    InitInstanceElements = "init_instance_elements",
+    /// Creates class constructor in `R[A]` and prototype in `R[A + 1]`.
+    /// `B` = superclass register (if `C & 1 != 0`); `x` = constructor function unit. `+x`
+    CreateClass = "create_class",
+    /// Defines non-enumerable class method `R[C]` under key `R[B]` of `R[A]`.
+    DefineClassMethod = "define_class_method",
+    /// Defines non-enumerable class getter / setter `R[C]` under key `R[B]` of `R[A]`.
+    DefineClassGetter = "define_class_getter",
+    DefineClassSetter = "define_class_setter",
+    /// Sets class `R[A]`'s `name` from key `R[B]`, then defines `R[A].prototype = R[C]`
+    /// and `R[C].constructor = R[A]`.
+    SetClassName = "set_class_name",
+    /// `R[A] =` an empty internal `Kind::List`.
+    NewList = "new_list",
+    /// Appends `R[B]` to internal `Kind::List` `R[A]`.
+    ListPush = "list_push",
+    /// Attaches instance fields list `R[B]` and instance private methods list `R[C]` to class `R[A]`.
+    SetClassElements = "set_class_elements",
+    /// Runs static fields & static blocks in list `R[B]` with receiver `R[A]`.
+    RunStaticElements = "run_static_elements",
+    /// Pushes a fresh `Kind::PrivateEnv` for scope `Bx` with fresh `Kind::PrivateName`s.
+    PushPrivateEnv = "push_private_env",
+    /// Stores closure `R[B]` onto `Kind::PrivateName` `R[A]` (C: 0 method, 1 getter, 2 setter).
+    InitPrivateMethod = "init_private_method",
+    /// Looks up `PrivateName` `x` in enclosing `Kind::PrivateEnv` chain (direct eval). `+x`
+    GetPrivateNameDynamic = "get_private_name_dynamic",
+    /// `R[A] = PrivateGet(R[B], R[C])`.
+    GetPrivate = "get_private",
+    /// `PrivateSet(R[A], R[B], R[C])`.
+    SetPrivate = "set_private",
+    /// `R[A] = PrivateIn(R[B], R[C])` (`#x in obj`: `R[B]` = PrivateName, `R[C]` = obj).
+    HasPrivate = "has_private",
+    /// `PrivateMethodOrAccessorAdd(R[A], R[B])`.
+    AddPrivateBrand = "add_private_brand",
+    /// `DefineField`: adds private field or creates public data property `R[B]` = `R[C]` on `R[A]`.
+    DefineClassField = "define_class_field",
+
+    // ----- generators -----
+    /// Suspends the generator at `SuspendedStart` after parameter instantiation
+    /// and returns the fresh generator object to the caller.
+    GeneratorStart = "generator_start",
+    /// Suspends the generator yielding `{ value: R[B], done: false }`.
+    /// On `.next(v)`: `R[A] = v`. On `.return(v)`: `R[A] = v` and jump by `x`. `+x`
+    Yield = "yield",
+    /// Suspends the generator yielding `R[C]` directly (for `yield*`).
+    /// On resume: `R[A] = received`, `R[B] = 0 (next) | 1 (throw) | 2 (return)`.
+    YieldRaw = "yield_raw",
+    /// One step of `yield*`: input `R[A]` (received value), `R[B]` (iterator record),
+    /// `R[C]` (0=next, 1=throw, 2=return). Output: `R[A]` (result/value),
+    /// `R[C]` (0=yield raw `R[A]`, 1=done normal, 2=done return).
+    YieldStarStep = "yield_star_step",
+
+    // ----- async functions -----
+    /// The first instruction of an async function: `R[A] =` the record of
+    /// its suspendable frame (a `Kind::Generator`), which holds the
+    /// function's promise in slot 1.
+    AsyncStart = "async_start",
+    /// `R[A] = await R[B]` in the async function whose frame record is
+    /// `R[C]`: suspends the frame and gives its promise to the caller; the
+    /// job that resumes it stores the fulfilled value, or throws the
+    /// rejection here.
+    Await = "await",
+    /// Resolves (C = 0) or rejects (C = 1) the promise of frame record
+    /// `R[B]` with `R[A]`, and returns that promise.
+    AsyncReturn = "async_return",
+
+    // ----- async generators and async iteration -----
+    /// `yield R[B]` in the async generator `R[C]` (27.6.3.8
+    /// AsyncGeneratorYield; the value was awaited before): settles the
+    /// oldest request and suspends unless another one waits. On `next(v)`:
+    /// `R[A] = v`; on `return(v)`: `R[A] =` the awaited `v` and jump by `x`. `+x`
+    AsyncGenYield = "async_gen_yield",
+    /// The yield of `yield*` in the async generator `R[C]`: yields `R[A]`
+    /// as it is; on resume `R[A] =` the value, `R[B] =` 0 (next), 1
+    /// (throw) or 2 (return, the value awaited).
+    AsyncGenYieldRaw = "async_gen_yield_raw",
+    /// The end of the body of the async generator `R[B]`: completes it
+    /// with `R[A]`, normally (C = 0) or by throwing (C = 1), and settles
+    /// the requests that wait.
+    AsyncGenReturn = "async_gen_return",
+    /// A step of `yield*` in an async generator (15.5.5): `R[A]` the
+    /// value, `R[B]` the iterator record, `R[C]` the state. 0/1/2 (next,
+    /// throw, return received): calls the iterator and sets 10 to 13 (what
+    /// to do with the result, which the next instruction awaits); 10 to
+    /// 13 (awaited): sets 0 (yield `R[A]`), 1 (done, value) or 2 (return
+    /// `R[A]`), or throws.
+    AsyncYieldStar = "async_yield_star",
+    /// `R[A] =` the result of calling the `next` method of the iterator
+    /// record `R[B]` (`for await`, before the await).
+    AsyncIterCall = "async_iter_call",
+    /// `R[A]` is an awaited iterator result of record `R[B]`: TypeError if
+    /// not an object; jump by `x` if it is done; else `R[A] =` its value. `+x`
+    IterResult = "iter_result",
+    /// AsyncIteratorClose of the record `R[B]`, before the await: jump by
+    /// `x` when nothing is to be awaited, else `R[A] =` the result of
+    /// `return()`. C = 1: an exception is on its way, errors are ignored. `+x`
+    AsyncIterClose = "async_iter_close",
+    /// TypeError if `R[A]` (the awaited result of `return()`) is not an
+    /// object.
+    RequireObject = "require_object",
+
+    // ----- explicit resource management -----
+    /// `R[A] =` a new dispose capability (an internal list).
+    NewDisposeStack = "new_dispose_stack",
+    /// AddDisposableResource of `R[B]` to the capability `R[A]`; C = 1:
+    /// `await using`.
+    AddDisposable = "add_disposable",
+    /// DisposeResources of the capability `R[A]` without awaits; the
+    /// completion is `R[B]` (the kind of a `finally` block) and `R[B + 1]`.
+    DisposeSync = "dispose_sync",
+    /// A step of DisposeResources of the capability `R[B]` with the
+    /// completion `R[C]`, `R[C + 1]`: `R[A + 1] =` 0 when done, else 1 and
+    /// `R[A] =` the value to await.
+    DisposeStep = "dispose_step",
+    /// The exception `R[A]` (a rejected await of a disposal) becomes the
+    /// completion `R[B]`, `R[B + 1]`, suppressing an earlier one.
+    DisposeMerge = "dispose_merge",
+
+    // ----- modules -----
+    /// The end of a module's instantiation (InitializeEnvironment): its
+    /// functions exist; the frame (record `R[A]`) is saved until the
+    /// module is evaluated.
+    ModuleInit = "module_init",
+    /// `R[A]` read from an import binding: the binding of the exporting
+    /// module it stands for (an internal list `[env, slot]`) is read;
+    /// uninitialised, a ReferenceError naming `x`. `+x`
+    ImportDeref = "import_deref",
+    /// `R[A] = import.meta`.
+    ImportMeta = "import_meta",
+    /// `R[A] = import(R[B], R[C])`.
+    ImportCall = "import_call",
+
     Debugger = "debugger",
     /// Stops the script: the feature named `x` is not implemented yet. `+x`
     Unsupported = "unsupported",
@@ -301,6 +467,15 @@ pub(crate) fn has_ext(opcode: u8) -> bool {
             | op::DeclareVar
             | op::ForInNext
             | op::IterNext
+            | op::GetSuperField
+            | op::SetSuperField
+            | op::CreateClass
+            | op::GetPrivateNameDynamic
+            | op::Yield
+            | op::AsyncGenYield
+            | op::IterResult
+            | op::AsyncIterClose
+            | op::ImportDeref
             | op::Unsupported
     )
 }
@@ -393,6 +568,18 @@ impl CodeFlags {
     pub const IN_FUNCTION: u32 = 1 << 11;
     /// A function expression that has a binding for its own name.
     pub const NAMED_EXPRESSION: u32 = 1 << 12;
+    /// A class constructor (`[[IsClassConstructor]]`, throws without `new`).
+    pub const CLASS_CONSTRUCTOR: u32 = 1 << 13;
+    /// A derived class constructor (`[[ConstructorKind]] = derived`).
+    pub const DERIVED_CONSTRUCTOR: u32 = 1 << 14;
+    /// A class field initializer or static block (forbids `arguments` in direct eval).
+    pub const FIELD_INIT: u32 = 1 << 15;
+    /// Has a `[[HomeObject]]` (or direct eval / arrow inside one): `super.x` allowed.
+    pub const HAS_HOME_OBJECT: u32 = 1 << 16;
+    /// Has inline strict-mode PC ranges (class definition inside sloppy code).
+    pub const HAS_STRICT_RANGES: u32 = 1 << 17;
+    /// Top-level code of a module.
+    pub const MODULE: u32 = 1 << 18;
 
     #[inline]
     pub fn has(self, flag: u32) -> bool {
@@ -431,6 +618,9 @@ pub(crate) struct ScopeDesc {
     /// separate variable environment of 10.2.11 step 20: its `var`s land
     /// here, but must not have the name of a parameter.
     pub is_param_scope: bool,
+    /// A class private environment (`Kind::PrivateEnv`): `bindings` holds
+    /// `(name_idx, priv_kind_bits)` for each private element declared in the class.
+    pub is_private_scope: bool,
 }
 
 /// Declarations instantiated by name before a script or eval code runs.
@@ -486,7 +676,23 @@ pub(crate) struct FunctionCode {
     pub mapped: Vec<u32>,
     /// `(pc, source offset)` pairs in increasing pc order.
     pub positions: Vec<(u32, u32)>,
+    /// Bytecode PC ranges `[start, end)` that execute in strict mode inside an
+    /// otherwise sloppy function (e.g. class heritage & computed keys).
+    pub strict_ranges: Vec<(u32, u32)>,
     pub decls: Option<Box<TopDeclarations>>,
+}
+
+impl FunctionCode {
+    /// Whether the instruction whose `pc` was just incremented to `pc_after`
+    /// lies inside an inline strict-mode range (class definition in sloppy code).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn is_strict_pc(&self, pc_after: u32) -> bool {
+        let at = pc_after.saturating_sub(1);
+        self.strict_ranges
+            .iter()
+            .any(|&(start, end)| start <= at && at < end)
+    }
 }
 
 /// A compiled script: every function in it, their names, and the source.
@@ -499,7 +705,35 @@ pub struct ScriptCode {
     /// concatenated; `name_ends[i]` is where name `i` ends.
     pub(crate) name_bytes: Vec<u8>,
     pub(crate) name_ends: Vec<u32>,
+    /// For a module: its requests, imports and exports.
+    pub(crate) module: Option<Box<ModuleInfo>>,
 }
+
+/// What a module imports and exports (16.2.1.6 Source Text Module Records,
+/// its entry lists). Names are indices into the script's name table;
+/// `NONE_NAME` marks a namespace import (`import * as`) or `export * as`.
+/// Slots are environment slots of the module scope.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ModuleInfo {
+    /// `[[RequestedModules]]`: specifier and the `type` attribute (or
+    /// `NONE_NAME`), each pair once, in source order.
+    pub requests: Vec<(u32, u32)>,
+    /// Import entries: request, import name, slot of the local binding.
+    pub imports: Vec<(u32, u32, u32)>,
+    /// Local export entries: export name, slot of the local binding.
+    pub local_exports: Vec<(u32, u32)>,
+    /// Indirect export entries: export name, request, import name.
+    pub indirect_exports: Vec<(u32, u32, u32)>,
+    /// Star export entries: requests.
+    pub star_exports: Vec<u32>,
+    /// `[[HasTLA]]`.
+    pub has_tla: bool,
+    /// The scope description (of function 0) of the module environment.
+    pub env_scope: u32,
+}
+
+/// No name: see [`ModuleInfo`].
+pub(crate) const NONE_NAME: u32 = u32::MAX;
 
 impl ScriptCode {
     pub(crate) fn name_count(&self) -> usize {

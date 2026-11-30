@@ -40,6 +40,30 @@ Tokens and component values are `Copy`, arena-backed, and carry zero per-node he
 - `std::mem::size_of::<Token>()` = **12 bytes**
 - `std::mem::size_of::<ComponentValue>()` = **16 bytes**
 
+What a parsed stylesheet keeps (all invisible to readers; the public types are unchanged):
+
+- **Trimmed arenas.** Every parser entry point (and `tokenize`) ends with `CssArena::shrink_to_fit`: the value, number, string and span buffers give back what doubling left unused, and the string pool's lookup table is dropped (only `intern` needs it; the next `intern` on the arena, or on a clone of it, rebuilds it). The rule and item lists are trimmed too.
+- **Shared value lists.** A list of component values equal to one already stored (the same `var(--x)` arguments, the same declaration block, the same selector) gets the range of that one instead of a copy. Children are stored before their parents, so equal subtrees share all the way up. Ranges are read-only slices, so nothing can tell, except that `CvRange`s of equal contents may now be equal.
+- **One payload per number.** A numeric token's value and integer flag follow from its text, so the tokenizer keeps one `NumericValue` per distinct representation (`0`, `1rem`'s `1`, ...): equal numbers have equal `NumId`s.
+- `Stylesheet::heap_bytes` and `CssArena::heap_bytes` / `value_count` / `number_count` / `string_count` report what is held.
+
+Measured with `examples/sheet_memory.rs` on the stylesheet files of the memory page set (`conformance-local/memory-pages/*/res/*.css`, 984 KB of CSS, 18,638 declarations), before and after (2026-11-29):
+
+| | Parsed bytes | Of the text | Per declaration |
+| --- | ---: | ---: | ---: |
+| Before | 5,544,777 | 5.63x | 297.5 B |
+| After | 2,586,342 | 2.63x | 138.8 B |
+| bootstrap-home (472 KB of CSS) | 2,878,998 -> 1,126,799 | 6.10x -> 2.39x | 285.4 -> 111.7 B |
+| whatwg-parsing (48 KB) | 531,888 -> 239,637 | 11.0x -> 4.95x | 477.9 -> 215.3 B |
+
+```sh
+bash target/cargo-locked.sh run --release -p feather-css --example sheet_memory --target-dir target/css -j 2 -- conformance-local/memory-pages/*/res/*.css
+```
+
+The viewer's breakdown tool (`node tools/memory-breakdown.mjs --runs 3`, Rust bytes freed when the page's sheets are dropped, median of 3 runs) agrees: bootstrap-home 2,813 -> 1,101 KB, wikipedia-table 965 -> 590 KB, wikipedia-article 834 -> 523 KB, mdn-css-display 537 -> 225 KB, whatwg-parsing 521 -> 235 KB, bbc-news 460 -> 179 KB; 6.4 -> 3.0 MB over the 12 pages.
+
+What is left is mostly the 16-byte component values themselves (whitespace tokens are a third of them on hand-written sheets); making `ComponentValue` smaller would change the public types `crates/style` matches on.
+
 ## Running tests & conformance harness
 
 From `engine/`:
@@ -104,7 +128,7 @@ cargo clippy -p feather-css --target-dir target/css --all-targets
 
 ### Robustness & fuzzing (`tests/robustness.rs`)
 
-- **5/5** passing: compact type size assertions, comma-separated component values, 20,000-deep nested blocks/parens/squares/functions, 500-deep nested functional selectors, 200-deep `light-dark()`, all truncated UTF-8 prefixes, and 500 deterministic pseudo-random byte/ASCII inputs across all entry points.
+- **5/5** passing (plus 2 unit tests in `src/arena.rs` for trimming, sharing and interning after a trim): compact type size assertions, comma-separated component values, 20,000-deep nested blocks/parens/squares/functions, 500-deep nested functional selectors, 200-deep `light-dark()`, all truncated UTF-8 prefixes, and 500 deterministic pseudo-random byte/ASCII inputs across all entry points.
 
 ## What is missing / out of scope
 

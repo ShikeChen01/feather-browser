@@ -1,7 +1,7 @@
 //! The size of replaced elements: CSS 2.1 sections 10.3.2, 10.6.2 and
 //! the constraint table of 10.4.
 
-use feather_style::BoxSizing;
+use feather_style::{BoxSizing, MaxSize};
 
 use crate::fonts::NO_IMAGE;
 use crate::layout::{Edges, Layout, fin};
@@ -17,6 +17,15 @@ pub(crate) struct Intrinsic {
 }
 
 impl Layout<'_> {
+    /// A replaced element whose `width` or `max-width` is a percentage
+    /// (or a `calc()` with one): its min-content contribution is zero
+    /// (CSS Sizing 3 §5.2.2, compressible replaced elements).
+    pub(crate) fn compressible_replaced(&self, id: BoxId) -> bool {
+        let size = &self.t.style(id).size;
+        size.width.has_percentage()
+            || matches!(size.max_width, MaxSize::Percent(_) | MaxSize::Calc(_))
+    }
+
     pub(crate) fn intrinsic_size(&self, id: BoxId) -> Intrinsic {
         let b = &self.t.boxes[id as usize];
         let style_ratio = self.t.style(id).size.aspect_ratio;
@@ -42,6 +51,15 @@ impl Layout<'_> {
         let ratio = style_ratio
             .ratio
             .filter(|ratio| ratio.is_finite() && *ratio > 0.0);
+        if let Some(control) = self.t.control(id) {
+            // A form control: the size of its text (HTML 15.5), with no
+            // ratio of its own.
+            return Intrinsic {
+                width: Some(control.width),
+                height: Some(control.height),
+                ratio,
+            };
+        }
         if b.b == 1 {
             // An embedded document, video or canvas without a size of
             // its own: 300 by 150 unless the style gives a ratio.

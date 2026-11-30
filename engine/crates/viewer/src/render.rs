@@ -1,13 +1,19 @@
 //! Drawing a loaded page: computed styles, layout, paint.
 
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use feather_gfx::{FaceOverride, Font, FontDesc, FontLibrary, FontStyle, Surface};
+use feather_gfx::{FaceOverride, Font, FontDesc, FontLibrary, FontStyle, Image, Surface};
 use feather_layout::Input;
 use feather_net::Client;
 use feather_style::{FontFamily, Options, SheetRef, Styles, Viewport};
 
-use crate::{Page, PageImages, Slant};
+use crate::images::ProbedFile;
+use crate::interact::{FormElements, Interaction};
+use crate::resource::ResourceFetcher;
+use crate::{LoadedFont, Page, PageImages, Slant};
 
 /// The window a page is drawn for.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,7 +44,7 @@ pub struct RenderTiming {
     pub style: Duration,
     /// Handing the page's font files to the drawing layer.
     pub fonts: Duration,
-    /// Fetching and decoding the page's pictures.
+    /// Fetching and probing the page's pictures.
     pub images: Duration,
     pub layout: Duration,
     pub paint: Duration,
@@ -57,7 +63,122 @@ pub struct Rendered {
     pub images: PageImages,
     pub timing: RenderTiming,
     // Kept so that fonts made from it stay backed by their files.
-    _fonts: FontLibrary,
+    _fonts: Rc<FontLibrary>,
+}
+
+type FontSourceKey = (String, u16, Slant, Arc<[u8]>);
+type FontsReady = (Rc<FontLibrary>, Vec<(String, String)>);
+
+struct CachedFonts {
+    sources: Vec<FontSourceKey>,
+    library: Rc<FontLibrary>,
+    rejected: Vec<(String, String)>,
+}
+
+impl CachedFonts {
+    fn matches(&self, fonts: &[LoadedFont]) -> bool {
+        self.sources.len() == fonts.len()
+            && self
+                .sources
+                .iter()
+                .zip(fonts)
+                .all(|((family, weight, slant, bytes), font)| {
+                    family == &font.family
+                        && *weight == font.weight
+                        && *slant == font.slant
+                        && Arc::ptr_eq(bytes, &font.bytes)
+                })
+    }
+}
+
+/// Reusable assets kept across re-renders of a [`Page`] (for example when a
+/// window is resized or its DPI scale changes): the built [`FontLibrary`],
+/// fetched & header-probed picture bytes keyed by canonical URL, and the
+/// decoded bitmaps from the most recent render.
+///
+/// Belongs to the thread that created it.
+#[derive(Default)]
+pub struct RenderCache {
+    fonts: Option<CachedFonts>,
+    images: HashMap<String, ProbedFile>,
+    decoded: HashMap<(String, u32, u32), Image>,
+}
+
+impl RenderCache {
+    /// An empty cache.
+    pub fn new() -> RenderCache {
+        RenderCache::default()
+    }
+
+    /// What the cache holds: picture files (count, bytes) and decoded
+    /// bitmaps (count, pixel bytes), for the memory report.
+    pub(crate) fn held(&self) -> ((usize, usize), (usize, usize)) {
+        let files = self
+            .images
+            .values()
+            .map(|file| match file {
+                ProbedFile::Ok { bytes, .. } => bytes.len(),
+                ProbedFile::Err(_) => 0,
+            })
+            .sum();
+        let pixels = self
+            .decoded
+            .values()
+            .map(|image| image.width() as usize * image.height() as usize * 4)
+            .sum();
+        ((self.images.len(), files), (self.decoded.len(), pixels))
+    }
+
+    /// The page's font library: its web fonts, shared through the
+    /// process's font cache only with pages of the same `origin`.
+    fn fonts_for(
+        &mut self,
+        page_fonts: &[LoadedFont],
+        origin: &str,
+    ) -> feather_gfx::Result<FontsReady> {
+        if let Some(cached) = &self.fonts
+            && cached.matches(page_fonts)
+        {
+            return Ok((Rc::clone(&cached.library), cached.rejected.clone()));
+        }
+        let mut library = FontLibrary::new()?;
+        if !page_fonts.is_empty() {
+            // At most 256 bytes; a longer origin shares the default partition
+            // with nothing worse than an unshared cache key.
+            let _ = library.set_partition(origin);
+        }
+        let mut rejected = Vec::new();
+        for font in page_fonts {
+            let face = FaceOverride::new(font.family.as_str())
+                .weight(font.weight)
+                .style(match font.slant {
+                    Slant::Normal => FontStyle::Normal,
+                    Slant::Italic => FontStyle::Italic,
+                    Slant::Oblique => FontStyle::Oblique,
+                });
+            if let Err(error) = library.add_bytes_as(&font.bytes, &face) {
+                rejected.push((font.url.clone(), error.to_string()));
+            }
+        }
+        let library = Rc::new(library);
+        let sources = page_fonts
+            .iter()
+            .map(|font| {
+                (
+                    font.family.clone(),
+                    font.weight,
+                    font.slant,
+                    Arc::clone(&font.bytes),
+                )
+            })
+            .collect();
+        self.fonts = Some(CachedFonts {
+            sources,
+            library: Rc::clone(&library),
+            rejected: rejected.clone(),
+        });
+        Ok((library, rejected))
+    }
 }
 
 /// The page's fonts, measured for the style system: the `ex` and `ch`
@@ -101,53 +222,133 @@ pub fn render(
     client: &Client,
     options: &RenderOptions,
 ) -> feather_gfx::Result<Rendered> {
-    let mut timing = RenderTiming::default();
-    let viewport = (options.width as f32, options.height as f32);
+    let mut cache = RenderCache::new();
+    render_with_cache(page, client, options, &mut cache)
+}
 
-    // The fonts first: lengths in `ex` and `ch` are measured in them.
-    let started = Instant::now();
-    let mut fonts = FontLibrary::new()?;
-    let mut rejected_fonts = Vec::new();
-    for font in &page.fonts {
-        let face = FaceOverride::new(font.family.as_str())
-            .weight(font.weight)
-            .style(match font.slant {
-                Slant::Normal => FontStyle::Normal,
-                Slant::Italic => FontStyle::Italic,
-                Slant::Oblique => FontStyle::Oblique,
-            });
-        if let Err(error) = fonts.add_bytes_as(&font.bytes, &face) {
-            rejected_fonts.push((font.url.clone(), error.to_string()));
-        }
-    }
-    timing.fonts = started.elapsed();
+/// Like [`render`], reusing the page's [`FontLibrary`], fetched picture bytes,
+/// and unchanged decoded bitmaps kept in `cache` so resizing or rescaling does
+/// not re-fetch images or rebuild fonts.
+pub fn render_with_cache(
+    page: &Page,
+    client: &Client,
+    options: &RenderOptions,
+    cache: &mut RenderCache,
+) -> feather_gfx::Result<Rendered> {
+    let mut transport = client;
+    render_with_fetcher(page, &mut transport, options, cache)
+}
 
-    let started = Instant::now();
-    let window = Viewport::new(viewport.0, viewport.1);
+pub(crate) fn render_with_fetcher(
+    page: &Page,
+    fetcher: &mut dyn ResourceFetcher,
+    options: &RenderOptions,
+    cache: &mut RenderCache,
+) -> feather_gfx::Result<Rendered> {
+    render_state(page, fetcher, options, cache, None, None)
+}
+
+/// The computed styles of `page` for a window of `options`, with what the
+/// user is doing when `state` is given.
+fn compute_styles(
+    page: &Page,
+    fonts: &FontLibrary,
+    options: &RenderOptions,
+    state: Option<&Interaction>,
+) -> Styles {
+    let window = Viewport::new(options.width as f32, options.height as f32);
     let sheets: Vec<SheetRef<'_>> = page
         .sheets
         .iter()
         .filter_map(|sheet| sheet.style_ref(&window))
         .collect();
-    let measured = Measured { fonts: &fonts };
+    let measured = Measured { fonts };
     let style_options = Options::new()
         .with_font_metrics(&measured)
         .with_document_base(page.base.href());
-    let styles = feather_style::compute_with(&page.document, &sheets, &window, &style_options);
+    match state {
+        Some(state) => {
+            let elements = FormElements {
+                document: &page.document,
+                forms: &state.forms,
+            };
+            feather_style::compute_with_state(
+                &page.document,
+                &sheets,
+                &window,
+                &style_options,
+                &state.style_state(&elements),
+            )
+        }
+        None => feather_style::compute_with(&page.document, &sheets, &window, &style_options),
+    }
+}
+
+/// Only the styles of `page` with `state`: to tell whether hovering or
+/// pressing something changes how the page looks before laying it out.
+pub(crate) fn restyle(
+    page: &Page,
+    options: &RenderOptions,
+    cache: &mut RenderCache,
+    state: &Interaction,
+) -> feather_gfx::Result<Styles> {
+    let (fonts, _) = cache.fonts_for(&page.fonts, &page.url.origin())?;
+    Ok(compute_styles(page, &fonts, options, Some(state)))
+}
+
+/// Styles (unless `styles` already are), lays out and paints `page`, with
+/// the user's hover, focus and form state when `state` is given.
+pub(crate) fn render_state(
+    page: &Page,
+    fetcher: &mut dyn ResourceFetcher,
+    options: &RenderOptions,
+    cache: &mut RenderCache,
+    state: Option<&Interaction>,
+    styles: Option<Styles>,
+) -> feather_gfx::Result<Rendered> {
+    let mut timing = RenderTiming::default();
+    let viewport = (options.width as f32, options.height as f32);
+
+    // The fonts first: lengths in `ex` and `ch` are measured in them.
+    let started = Instant::now();
+    let (fonts, rejected_fonts) = cache.fonts_for(&page.fonts, &page.url.origin())?;
+    timing.fonts = started.elapsed();
+
+    let started = Instant::now();
+    let styles = match styles {
+        Some(styles) => styles,
+        None => compute_styles(page, &fonts, options, state),
+    };
     timing.style = started.elapsed();
 
     let started = Instant::now();
-    let images = PageImages::load(client, &page.document, &styles, &page.base);
+    let previous_decoded = std::mem::take(&mut cache.decoded);
+    let mut images = PageImages::load_with_fetcher(
+        fetcher,
+        &page.document,
+        &styles,
+        &page.url,
+        &page.base,
+        &page.security,
+        &mut cache.images,
+        previous_decoded,
+    );
     timing.images = started.elapsed();
 
     let started = Instant::now();
-    let layout = feather_layout::layout(&Input {
-        document: &page.document,
-        styles: &styles,
-        viewport,
-        fonts: &fonts,
-        images: &images,
-    });
+    let layout = feather_layout::layout_scaled(
+        &Input {
+            document: &page.document,
+            styles: &styles,
+            viewport,
+            fonts: &fonts,
+            images: &images,
+            forms: state.map(|state| &state.forms),
+            focus: state.and_then(Interaction::focused),
+        },
+        options.scale,
+    );
+    cache.decoded = images.finish_render();
     timing.layout = started.elapsed();
 
     let started = Instant::now();

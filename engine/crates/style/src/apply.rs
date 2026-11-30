@@ -509,6 +509,7 @@ pub(crate) fn apply(id: PropertyId, spec: &Spec, style: &mut ComputedStyle, cx: 
             let value = match spec {
                 Spec::None => BackgroundImage::None,
                 Spec::Url(address) => BackgroundImage::Url(address.clone()),
+                Spec::Gradient(grad) => BackgroundImage::Gradient(Arc::new(grad.compute(&cx.lengths))),
                 Spec::Kw(_) => BackgroundImage::Other,
                 _ => return false,
             };
@@ -565,6 +566,43 @@ pub(crate) fn apply(id: PropertyId, spec: &Spec, style: &mut ComputedStyle, cx: 
                 y: pair.1.compute(&cx.lengths),
             };
             set!(style.paint.extra.background_position = value);
+        }
+        P::BackgroundSize => {
+            let Spec::BgSize(size) = spec else {
+                return false;
+            };
+            let value = size.compute(&cx.lengths);
+            set!(style.paint.extra.background_size = value);
+        }
+        P::BoxShadow => {
+            let value = match spec {
+                Spec::None => BoxShadowList::NONE,
+                Spec::BoxShadows(shadows) => BoxShadowList::new(
+                    shadows.iter().map(|s| s.compute(&cx.lengths)).collect(),
+                ),
+                _ => return false,
+            };
+            set!(style.paint.extra.box_shadow = value);
+        }
+        P::Transform => {
+            let value = match spec {
+                Spec::None => TransformList::NONE,
+                Spec::Transforms(ops) => {
+                    TransformList::new(ops.iter().map(|op| op.compute(&cx.lengths)).collect())
+                }
+                _ => return false,
+            };
+            set!(style.paint.extra.transform = value);
+        }
+        P::TransformOrigin => {
+            let Spec::Pair(pair) = spec else {
+                return false;
+            };
+            let value = TransformOrigin {
+                x: pair.0.compute(&cx.lengths),
+                y: pair.1.compute(&cx.lengths),
+            };
+            set!(style.paint.extra.transform_origin = value);
         }
         P::Clip => {
             let value = match spec {
@@ -692,6 +730,62 @@ pub(crate) fn apply(id: PropertyId, spec: &Spec, style: &mut ComputedStyle, cx: 
                 return false;
             };
             set!(style.flex.order = *order);
+        }
+        P::GridTemplateColumns | P::GridTemplateRows => {
+            let value = match spec {
+                Spec::None => GridTrackList::None,
+                Spec::GridTracks(template) => {
+                    GridTrackList::Tracks(Arc::new(template.compute(&cx.lengths)))
+                }
+                _ => return false,
+            };
+            if id == P::GridTemplateColumns {
+                set!(style.flex.grid.template_columns = value);
+            } else {
+                set!(style.flex.grid.template_rows = value);
+            }
+        }
+        P::GridTemplateAreas => {
+            let value = match spec {
+                Spec::None => GridTemplateAreas::None,
+                Spec::GridAreas(areas) => GridTemplateAreas::Areas(areas.clone()),
+                _ => return false,
+            };
+            set!(style.flex.grid.template_areas = value);
+        }
+        P::GridAutoColumns | P::GridAutoRows => {
+            let value = match spec {
+                Spec::GridAutoTracks(tracks) => {
+                    let computed: Vec<TrackSize> =
+                        tracks.iter().map(|t| t.compute(&cx.lengths)).collect();
+                    GridAutoTracks::new(computed)
+                }
+                _ => return false,
+            };
+            if id == P::GridAutoColumns {
+                set!(style.flex.grid.auto_columns = value);
+            } else {
+                set!(style.flex.grid.auto_rows = value);
+            }
+        }
+        P::GridAutoFlow => {
+            let Spec::Kw(index) = spec else {
+                return false;
+            };
+            set!(style.flex.grid.auto_flow = GridAutoFlow::from_index(*index));
+        }
+        P::GridColumnStart | P::GridColumnEnd | P::GridRowStart | P::GridRowEnd => {
+            let value = match spec {
+                Spec::Auto => GridLine::Auto,
+                Spec::GridLine(line) => (**line).clone(),
+                _ => return false,
+            };
+            match id {
+                P::GridColumnStart => set!(style.flex.grid.column_start = value),
+                P::GridColumnEnd => set!(style.flex.grid.column_end = value),
+                P::GridRowStart => set!(style.flex.grid.row_start = value),
+                _ => set!(style.flex.grid.row_end = value),
+            }
         }
         other => {
             let Spec::Kw(index) = spec else {

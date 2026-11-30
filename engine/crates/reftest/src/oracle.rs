@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use feather_dom::{NodeId, NodeKind};
-use feather_reftest::{Server, VIEWPORT, conformance_dir, pages, scan};
+use feather_reftest::{Server, Suite, VIEWPORT, conformance_dir, group_of, pages, scan};
+
+use crate::score::suite_and_arguments;
 use feather_viewer::{RenderOptions, Rendered};
 
 fn results_dir() -> PathBuf {
@@ -38,9 +40,24 @@ fn chrome() -> Option<PathBuf> {
     builds.pop().map(|(_, program)| program)
 }
 
-/// `chrome [path filter]`: measures every scorable test and reference in
-/// the browser and writes `target/reftest/chrome-boxes.tsv`.
+/// The file `chrome` writes and `boxes` reads for a suite:
+/// `chrome-boxes.tsv` for CSS2, `chrome-boxes-<suite>.tsv` for the others.
+fn boxes_file(suite: &Suite) -> PathBuf {
+    if suite.name == "css2" {
+        results_dir().join("chrome-boxes.tsv")
+    } else {
+        results_dir().join(format!("chrome-boxes-{}.tsv", suite.name))
+    }
+}
+
+/// Pages the browser loads at once. The machine is short of memory.
+const BROWSER_TABS: &str = "4";
+
+/// `chrome [path filter] [--suite NAME]`: measures every scorable test and
+/// reference in the browser and writes `target/reftest/chrome-boxes.tsv`
+/// (`chrome-boxes-<suite>.tsv` for a suite other than CSS2).
 pub fn chrome_command(arguments: &[String]) {
+    let (suite, arguments) = suite_and_arguments(arguments);
     let filter = arguments.first().map(String::as_str);
     let Some(chrome) = chrome() else {
         eprintln!(
@@ -48,8 +65,8 @@ pub fn chrome_command(arguments: &[String]) {
         );
         std::process::exit(1);
     };
-    let root = conformance_dir("wpt-css2");
-    let manifest = scan(&root.join("css").join("CSS2"));
+    let root = conformance_dir(suite.checkout);
+    let manifest = scan(&suite.root());
     let server = match Server::start(&root) {
         Ok(server) => server,
         Err(error) => {
@@ -57,7 +74,7 @@ pub fn chrome_command(arguments: &[String]) {
             std::process::exit(1);
         }
     };
-    let prefix = format!("{}/css/CSS2/", server.origin());
+    let prefix = format!("{}{}", server.origin(), suite.server_prefix());
     let addresses = pages(&manifest, server.origin(), &prefix, filter);
     if addresses.is_empty() {
         eprintln!(
@@ -70,7 +87,7 @@ pub fn chrome_command(arguments: &[String]) {
     let folder = results_dir();
     let list = folder.join("chrome-pages.txt");
     let measured = folder.join("chrome-boxes.raw.tsv");
-    let output = folder.join("chrome-boxes.tsv");
+    let output = boxes_file(&suite);
     if let Err(error) =
         std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&list, addresses.join("\n")))
     {
@@ -88,6 +105,7 @@ pub fn chrome_command(arguments: &[String]) {
         .arg(&chrome)
         .arg(&list)
         .arg(&measured)
+        .arg(BROWSER_TABS)
         .status();
     match status {
         Ok(status) if status.success() => {}
@@ -186,25 +204,26 @@ pub fn read_browser_boxes(text: &str) -> (String, Vec<BrowserPage>, Vec<(String,
     (browser, measured, failed)
 }
 
-/// `boxes [path filter]`: loads each page the browser measured with the
-/// engine and compares. So far: whether both see the same elements in the
-/// same order, which is a check of the parsers and the ground the
-/// comparison of positions will stand on.
+/// `boxes [path filter] [--suite NAME]`: loads each page the browser
+/// measured with the engine and compares: whether both see the same
+/// elements in the same order, and where each element's box is.
 pub fn boxes_command(arguments: &[String]) {
+    let (suite, arguments) = suite_and_arguments(arguments);
     let filter = arguments.first().map(String::as_str);
-    let file = results_dir().join("chrome-boxes.tsv");
+    let file = boxes_file(&suite);
     let text = match std::fs::read_to_string(&file) {
         Ok(text) => text,
         Err(error) => {
             eprintln!(
-                "cannot read {}: {error}\nmake it with `feather-reftest chrome`",
-                file.display()
+                "cannot read {}: {error}\nmake it with `feather-reftest chrome --suite {}`",
+                file.display(),
+                suite.name
             );
             std::process::exit(1);
         }
     };
     let (browser, measured, unmeasured) = read_browser_boxes(&text);
-    let root = conformance_dir("wpt-css2");
+    let root = conformance_dir(suite.checkout);
     let server = match Server::start(&root) {
         Ok(server) => server,
         Err(error) => {
@@ -224,7 +243,7 @@ pub fn boxes_command(arguments: &[String]) {
     let (mut elements_browser, mut elements_engine) = (0usize, 0usize);
     let (mut with_a_box, mut scrolling) = (0usize, 0usize);
     let mut different: BTreeMap<String, (usize, String)> = BTreeMap::new();
-    let mut totals = BoxTotals::default();
+    let mut totals = BoxTotals::new(suite.server_prefix());
     let mut examples: Vec<String> = Vec::new();
     for page in &measured {
         if filter.is_some_and(|filter| !page.path.contains(filter)) {
@@ -419,18 +438,19 @@ pub fn compare_boxes(
     agreement
 }
 
-/// The folder of the suite a page is in: `floats` for
-/// `/css/CSS2/floats/float-001.xht`, `(elsewhere)` for a reference kept
-/// outside the suite's own folder.
-pub fn area(path: &str) -> &str {
-    path.strip_prefix("/css/CSS2/")
-        .and_then(|rest| rest.split_once('/'))
-        .map_or("(elsewhere)", |(folder, _)| folder)
+/// The group of the suite a page is in ([`group_of`]): `floats` for
+/// `/css/CSS2/floats/float-001.xht` in the suite at `/css/CSS2/`,
+/// `(elsewhere)` for a reference kept outside the suite's own folder.
+pub fn area(suite_prefix: &str, path: &str) -> String {
+    path.strip_prefix(suite_prefix)
+        .map_or_else(|| "(elsewhere)".to_string(), group_of)
 }
 
 /// Totals of [`BoxAgreement`] over pages, overall and by [`area`].
 #[derive(Debug, Default)]
 pub struct BoxTotals {
+    /// The suite's folder on the server, `/css/CSS2/`: see [`area`].
+    pub suite_prefix: String,
     pub pages: usize,
     pub pages_agreeing: usize,
     pub boxed: usize,
@@ -440,13 +460,23 @@ pub struct BoxTotals {
 }
 
 impl BoxTotals {
+    pub fn new(suite_prefix: String) -> BoxTotals {
+        BoxTotals {
+            suite_prefix,
+            ..BoxTotals::default()
+        }
+    }
+
     pub fn add(&mut self, path: &str, agreement: &BoxAgreement) {
         let agrees = agreement.page_agrees();
         self.pages += 1;
         self.pages_agreeing += usize::from(agrees);
         self.boxed += agreement.boxed;
         self.agreeing += agreement.agreeing;
-        let entry = self.by_area.entry(area(path).to_string()).or_default();
+        let entry = self
+            .by_area
+            .entry(area(&self.suite_prefix, path))
+            .or_default();
         entry.0 += 1;
         entry.1 += usize::from(agrees);
     }
@@ -543,21 +573,29 @@ mod tests {
 
     #[test]
     fn totals_are_kept_by_area() {
-        assert_eq!(area("/css/CSS2/floats/float-001.xht"), "floats");
+        let css2 = "/css/CSS2/";
+        assert_eq!(area(css2, "/css/CSS2/floats/float-001.xht"), "floats");
         assert_eq!(
-            area("/css/CSS2/floats-clear/support/x.html"),
+            area(css2, "/css/CSS2/floats-clear/support/x.html"),
             "floats-clear"
         );
         assert_eq!(
-            area("/css/reference/ref-filled-green-100px-square.xht"),
+            area(css2, "/css/reference/ref-filled-green-100px-square.xht"),
             "(elsewhere)"
         );
-        assert_eq!(area("/css/CSS2/top-level.html"), "(elsewhere)");
+        assert_eq!(area(css2, "/css/CSS2/top-level.html"), "top-level*");
+        assert_eq!(
+            area(
+                "/css/css-grid/",
+                "/css/css-grid/alignment/grid-align-001.html"
+            ),
+            "alignment"
+        );
 
         let browser = [element([0.0, 0.0, 800.0, 100.0])];
         let right = compare_boxes(&browser, &[Some([0.0, 0.0, 800.0, 100.0])], 1.0);
         let wrong = compare_boxes(&browser, &[Some([0.0, 0.0, 800.0, 50.0])], 1.0);
-        let mut totals = BoxTotals::default();
+        let mut totals = BoxTotals::new(css2.into());
         totals.add("/css/CSS2/floats/a.xht", &right);
         totals.add("/css/CSS2/floats/b.xht", &wrong);
         totals.add("/css/CSS2/tables/c.xht", &right);

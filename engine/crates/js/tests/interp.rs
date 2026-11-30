@@ -460,11 +460,93 @@ const PROGRAMS: &[(&str, &str)] = &[
         "var inv = new Date(NaN); var r = inv.setUTCDate({ valueOf() { inv.setTime(0); return 5; } }); var isoErr; try { new Date(NaN).toISOString(); } catch (e) { isoErr = e.name; } String(r) + '|' + inv.getTime() + '|' + isoErr",
         "NaN|0|RangeError",
     ),
-    // Later stages stop cleanly.
-    ("class C {} 1", "!!not supported yet: classes"),
+    // Classes, super, private elements, static blocks, built-in subclassing.
+    ("class C {} typeof C + '|' + C.name", "function|C"),
     (
-        "function* g() {} g(); 1",
-        "!!not supported yet: generator functions",
+        "class A { static method() {} static name() {} static length() {} } Object.getOwnPropertyNames(A).join(',')",
+        "length,name,prototype,method",
+    ),
+    (
+        "class B { #x = 1; constructor(v) { this.v = v; } get #g() { return this.#x; } set #g(n) { this.#x = n; } inc() { this.#g += 10; return this.#g; } static has(o) { return #x in o; } } class D extends B { #x = 100; static log = []; static { this.log.push(this.name); } static s = this.log.push('field'); constructor(v) { super(v + 1); } sum() { return super.inc() + this.#x + this.v; } } var d = new D(5); [d.sum(), B.has(d), B.has({}), D.log.join(',')].join('|')",
+        "117|true|false|D,field",
+    ),
+    (
+        "class MyArr extends Array { sum() { return this.reduce((a, b) => a + b, 0); } } var a = new MyArr(1, 2, 3); [a instanceof MyArr, a instanceof Array, Array.isArray(a), a.length, a.sum()].join('|')",
+        "true|true|true|3|6",
+    ),
+    (
+        "var p = { x: 10, m() { return this.x; } }; var o = { __proto__: p, x: 20, m() { return super.m() + super.x; } }; o.m()",
+        "30",
+    ),
+    // Generators, yield, yield*, GeneratorFunction, GeneratorPrototype.
+    (
+        "function* g(a) { var b = yield a + 1; var c = yield b * 2; return c + 3; } var it = g(10); var r1 = it.next(999); var r2 = it.next(5); var r3 = it.next(7); var r4 = it.next(1); [r1.value, r1.done, r2.value, r2.done, r3.value, r3.done, String(r4.value), r4.done].join(',')",
+        "11,false,10,false,10,true,undefined,true",
+    ),
+    (
+        "var log = []; function* g(x = (log.push('param'), g.prototype = Object.assign(Object.create(g.prototype), { tag: 7 }), 1)) { log.push('body:' + x); yield 1; } var desc = Object.getOwnPropertyDescriptor(g, 'prototype'); var it = g(); var pre = log.join(','); var r = it.next(); [pre, desc.writable, desc.enumerable, desc.configurable, it.tag, r.value, log.join(',')].join('|')",
+        "param|true|false|false|7|1|param,body:1",
+    ),
+    (
+        "var err = ''; function* g(x = (() => { throw new RangeError('sync'); })()) { yield x; } try { g(); } catch (e) { err = e.name + ':' + e.message; } var ctorErr = ''; try { new g(); } catch (e) { ctorErr = e.name; } err + '|' + ctorErr",
+        "RangeError:sync|TypeError",
+    ),
+    (
+        "var ran = false; function* g() { ran = true; yield 1; } var a = g(); var ra = a.return(42); var ra2 = a.next(); var b = g(); var threw = ''; try { b.throw('boom'); } catch (e) { threw = e; } var rb = b.next(); [ran, ra.value, ra.done, String(ra2.value), ra2.done, threw, String(rb.value), rb.done].join(',')",
+        "false,42,true,undefined,true,boom,undefined,true",
+    ),
+    (
+        "var log = []; function* g() { try { try { yield 1; } catch (e) { log.push('catch:' + e); } finally { log.push('fin1'); var v = yield 2; log.push('after2:' + v); } } finally { log.push('fin2'); } } var it = g(); var r1 = it.next(); var r2 = it.return(99); var r3 = it.next('ok'); [r1.value, r2.value, r2.done, r3.value, r3.done, log.join(',')].join('|')",
+        "1|2|false|99|true|fin1,after2:ok,fin2",
+    ),
+    (
+        "var log = []; function* g() { try { yield 1; } finally { yield 2; } } var a = g(); a.next(); a.return(10); var ra = a.return(20); var b = g(); b.next(); b.return(10); var tb = ''; try { b.throw('err'); } catch (e) { tb = e; } function* h() { while (true) { try { yield 1; } finally { break; } } yield 2; } var c = h(); c.next(); var rc = c.return(5); [ra.value, ra.done, tb, rc.value, rc.done].join(',')",
+        "20,true,err,2,false",
+    ),
+    (
+        "var log = []; var outer = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { log.push('closed'); throw 'closeErr'; } }; } }; function* g() { for (var x of outer) { try { yield x; } catch (e) { log.push('innerCatch:' + e); } } } var it = g(); it.next(); var caught = ''; try { it.return(7); } catch (e) { caught = e; } log.join(',') + '|' + caught",
+        "closed|closeErr",
+    ),
+    (
+        "var closed = 0; var iter = { [Symbol.iterator]() { return { next() { return { value: undefined, done: false }; }, return() { closed++; return {}; } }; } }; function* g() { let [a = yield 1, b] = iter; } var it = g(); it.next(); var r = it.return(55); [closed, r.value, r.done].join(',')",
+        "1,55,true",
+    ),
+    (
+        "function* inner() { try { var x = yield 'a'; return 'done:' + x; } catch (e) { yield 'caught:' + e; return 'afterCatch'; } finally { log.push('innerFin'); } } var log = []; function* outer() { var res = yield* inner(); return res + '!'; } var it = outer(); var r1 = it.next(); var r2 = it.throw('E'); var r3 = it.next(); [r1.value, r2.value, r3.value, r3.done, log.join(',')].join('|')",
+        "a|caught:E|afterCatch!|true|innerFin",
+    ),
+    (
+        "var log = []; var rawObj = { value: 1, done: false, extra: 77 }; var custom = { [Symbol.iterator]() { return { next(a) { log.push('next:' + arguments.length + ':' + a); return rawObj; }, return() { log.push('ret:' + arguments.length); return {}; } }; } }; function* g() { try { yield* custom; } catch (e) { log.push('err:' + e.name); } } var it = g(); var r1 = it.next(); var same = r1 === rawObj; it.throw('boom'); [same, r1.extra, log.join(',')].join('|')",
+        "true|77|next:1:undefined,ret:0,err:TypeError",
+    ),
+    (
+        "var log = []; var noRet = { [Symbol.iterator]() { return { next() { return { value: 5, done: false }; } }; } }; function* g() { try { yield* noRet; } finally { log.push('outerFin'); } } var it = g(); var r1 = it.next(); var r2 = it.return(88); [r1.value, r2.value, r2.done, log.join(',')].join('|')",
+        "5|88|true|outerFin",
+    ),
+    (
+        "var g; function* f() { try { g.next(); } catch (e) { yield e.name; } try { g.return(1); } catch (e) { yield e.name; } try { g.throw(1); } catch (e) { yield e.name; } } g = f(); [...g].join(',')",
+        "TypeError,TypeError,TypeError",
+    ),
+    (
+        "class Base { m() { return 10; } } class Sub extends Base { *g(x) { yield super.m() + x; } static *sg() { yield 20; } *#pg() { yield 30; } run() { return [...this.#pg()][0]; } } var s = new Sub(); var o = { *om() { yield 40; } }; [ [...s.g(5)][0], [...Sub.sg()][0], s.run(), [...o.om()][0], Object.getOwnPropertyNames(Sub.prototype.g.prototype).length ].join(',')",
+        "15,20,30,40,0",
+    ),
+    (
+        "var GF = Object.getPrototypeOf(function* () {}).constructor; var GFP = GF.prototype; var GP = GFP.prototype; var f = GF('a', 'yield a * 2'); class SubGF extends GF {} var sf = new SubGF('yield 9'); [GF.name, GF.length, Object.getPrototypeOf(GF) === Function, typeof GFP, GFP.constructor === GF, GP.constructor === GFP, Object.getPrototypeOf(GP) === Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())), Object.prototype.toString.call(f), Object.prototype.toString.call(f(3)), f.name, f.length, f(3).next().value, sf instanceof SubGF, sf().next().value].join('|')",
+        "GeneratorFunction|1|true|object|true|true|true|[object GeneratorFunction]|[object Generator]|anonymous|1|6|true|9",
+    ),
+    // Async generators and `using`.
+    (
+        "async function* f() { yield 1; } var it = f(); [typeof it.next, Object.prototype.toString.call(it)].join()",
+        "function,[object AsyncGenerator]",
+    ),
+    (
+        "var log = []; { using a = { [Symbol.dispose]() { log.push('a'); } }; using b = { [Symbol.dispose]() { log.push('b'); } }; log.push('body'); } log.join()",
+        "body,b,a",
+    ),
+    (
+        "try { using a = { [Symbol.dispose]() { throw 2; } }; throw 1; } catch (e) { [e.constructor.name, e.error, e.suppressed].join() }",
+        "SuppressedError,2,1",
     ),
 ];
 
@@ -540,6 +622,17 @@ const CHURN: &[(&str, &str)] = &[
     (
         "var o = { a: 1 }; var bound = function (p, q) { return this.a + p + q.length; }.bind(o, 2); var acc = 0; for (var i = 0; i < 100; i++) acc += bound('s' + i); acc",
         "590",
+    ),
+    (
+        "function* inner(base, label) { var obj = { label: label, arr: [base, base + 1] }; var x = yield obj; yield { sum: obj.arr[0] + obj.arr[1] + x, tag: obj.label + '!' }; }
+         function* outer(n) { var cap = { n: n }; var fn = () => cap.n; yield* inner(fn(), 'g' + n); return fn() * 10; }
+         var gens = []; for (var i = 0; i < 60; i++) { var g = outer(i); gens.push(g); var junk = { s: 'junk' + i, a: [i, i + 1, i + 2] }; }
+         var total = 0;
+         for (var i = 0; i < gens.length; i++) { var r1 = gens[i].next(); total += r1.value.arr[0] + r1.value.label.length; }
+         for (var i = 0; i < gens.length; i++) { var r2 = gens[i].next(i); total += r2.value.sum + r2.value.tag.length; }
+         for (var i = 0; i < gens.length; i++) { var r3 = gens[i].next(); total += r3.value; }
+         total",
+        "25240",
     ),
     (
         "function A(i) { this.i = i; this.list = [i]; } A.prototype.sum = function () { return this.i + this.list.length; }; var t = 0; for (var i = 0; i < 300; i++) t += new A(i).sum(); t",
@@ -1046,5 +1139,890 @@ fn date_uses_host_clock_and_timezone() {
             "1742034030000|-330|15|50|Sat Mar 15 2025 15:50:30 GMT+0530 (India Standard Time)|true|true"
                 .to_string()
         ))
+    );
+}
+
+#[test]
+fn collections_map_set_weak_and_es2025_methods() {
+    let cases = [
+        // Map: SameValueZero, -0 canonicalisation, BigInt vs Number, live iteration + compaction
+        (
+            "var m = new Map([[-0, 'zero'], [NaN, 'nan'], [1, 'num'], [1n, 'big'], ['ab', 's1']]);
+             m.set('a' + 'b', 's2');
+             [Object.is([...m.keys()][0], +0), m.get(-0), m.get(0/0), m.get(1), m.get(1n), m.get('ab'), m.size,
+              Map.prototype[Symbol.iterator] === Map.prototype.entries].join(',')",
+            "true,zero,nan,num,big,s2,5,true",
+        ),
+        // Map: live iteration across delete, re-add, clear + re-add, and compaction
+        (
+            "var m = new Map();
+             for (var i = 0; i < 40; i++) m.set(i, i);
+             var it = m.keys();
+             var first = it.next().value;
+             for (var i = 1; i < 38; i++) m.delete(i);
+             var second = it.next().value;
+             m.clear();
+             m.set(99, 'x');
+             var third = it.next().value;
+             var fourth = it.next().done;
+             var seen = [];
+             var m2 = new Map([[1, 'a'], [2, 'b']]);
+             m2.forEach(function (v, k) {
+               seen.push(k + ':' + v);
+               if (v === 'a') { m2.delete(1); m2.set(1, 'a2'); m2.delete(2); }
+             });
+             [first, second, third, fourth, seen.join('|')].join(',')",
+            "0,38,99,true,1:a|1:a2",
+        ),
+        // Map.groupBy & getOrInsert / getOrInsertComputed & subclassing
+        (
+            "var g = Map.groupBy([1, 2, 3, 4], function (x) { return x % 2 === 0 ? -0 : 'odd'; });
+             var k0 = [...g.keys()][0];
+             var k1 = [...g.keys()][1];
+             var m = new Map();
+             var a = m.getOrInsert(-0, 10);
+             var b = m.getOrInsert(0, 20);
+             var c = m.getOrInsertComputed('k', function (k) { m.set(k, 1); return 42; });
+             class SubMap extends Map {}
+             var sm = new SubMap([['x', 7]]);
+             [k0, Object.is(k1, +0), g.get(0).join('+'), a, b, c, m.get('k'), sm instanceof SubMap, sm.get('x')].join(',')",
+            "odd,true,2+4,10,10,42,42,true,7",
+        ),
+        // Set: core + ES2025 Set methods + custom set-like with Infinity size and iterator close
+        (
+            "var s1 = new Set([1, 2, 3, -0]);
+             var s2 = new Set([2, 3, 4]);
+             var closed = false;
+             var like = {
+               size: 2,
+               has: function (x) { return x === 2 || x === 9; },
+               keys: function () {
+                 var i = 0, vals = [2, 9];
+                 return {
+                   next: function () { return i < vals.length ? { value: vals[i++], done: false } : { value: undefined, done: true }; },
+                   return: function () { closed = true; return { value: undefined, done: true }; }
+                 };
+               }
+             };
+             var inf = { size: Infinity, has: function (x) { return x === 1 || x === 2; }, keys: function () { throw new Error('should not call'); } };
+             [Set.prototype.keys === Set.prototype.values,
+              Set.prototype[Symbol.iterator] === Set.prototype.values,
+              Object.is([...s1][3], +0),
+              [...s1.union(s2)].join('+'),
+              [...s1.intersection(inf)].join('+'),
+              [...s1.difference(s2)].join('+'),
+              [...s1.symmetricDifference(s2)].join('+'),
+              s1.isSubsetOf(new Set([0, 1, 2, 3, 4])),
+              s1.isSupersetOf(like),
+              closed,
+              s1.isDisjointFrom(new Set([9, 10]))].join(',')",
+            "true,true,true,1+2+3+0+4,1+2,1+0,1+0+4,true,false,true,true",
+        ),
+        // WeakMap & WeakSet: objects, non-registered symbols, well-known symbols, reject Symbol.for
+        (
+            "var wm = new WeakMap(), ws = new WeakSet();
+             var o = {}, s = Symbol('local'), reg = Symbol.for('global');
+             wm.set(o, 1).set(s, 2).set(Symbol.iterator, 3);
+             ws.add(o).add(s).add(Symbol.iterator);
+             var err1 = false, err2 = false;
+             try { wm.set(reg, 4); } catch (e) { err1 = e instanceof TypeError; }
+             try { ws.add(reg); } catch (e) { err2 = e instanceof TypeError; }
+             [wm.get(o), wm.get(s), wm.get(Symbol.iterator), wm.has(reg), wm.get(reg) === undefined,
+              ws.has(o), ws.has(s), ws.has(Symbol.iterator), ws.has(reg), err1, err2].join(',')",
+            "1,2,3,false,true,true,true,true,false,true,true",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(run(source), expected, "{source}");
+        assert_eq!(
+            run_with(source, Limits::default(), true),
+            expected,
+            "stressed: {source}"
+        );
+    }
+}
+
+#[test]
+fn weak_collections_ephemeron_gc_reclamation() {
+    let limits = Limits {
+        heap_bytes: 6 << 20,
+        ..Limits::default()
+    };
+    let mut agent = Agent::new(limits);
+    let mut host = NoHost;
+    let realm = agent.cx(&mut host).create_realm();
+
+    // Create live WeakMap/WeakSet, transitive ephemeron chain (k1 -> k2 -> payload),
+    // and well-known symbol entry, then churn 40,000 unreachable key<->value cycles
+    // and non-registered symbol cycles under a tight 6 MiB heap limit.
+    let setup = "
+        var wm1 = new WeakMap();
+        var wm2 = new WeakMap();
+        var ws = new WeakSet();
+        var k1 = { id: 'k1' };
+        var symLive = Symbol('live');
+        (function () {
+            var k2 = { id: 'k2' };
+            var payload = { secret: 'survived-ephemeron' };
+            wm1.set(k1, k2);
+            wm2.set(k2, payload);
+            wm1.set(symLive, { tag: 'sym-survived' });
+            wm1.set(Symbol.iterator, { tag: 'wk-survived' });
+            ws.add(k1);
+            ws.add(symLive);
+        })();
+        for (var i = 0; i < 40000; i++) {
+            var dk = { n: i };
+            var dv = { back: dk, pad: 'payload-' + i };
+            wm1.set(dk, dv);
+            ws.add(dk);
+            var ds = Symbol('dead-' + i);
+            wm1.set(ds, { back: ds, pad: 'sym-' + i });
+            ws.add(ds);
+        }
+        'setup-ok'
+    ";
+    let res = agent.cx(&mut host).eval_script(setup, realm);
+    assert!(res.is_ok(), "weak collection churn failed: {res:?}");
+
+    // Explicitly collect and verify heap stays well below 6 MiB and live transitive entries survived.
+    agent.cx(&mut host).collect();
+    assert!(
+        agent.heap_bytes() < 4_000_000,
+        "weak entries were not reclaimed: {} bytes held",
+        agent.heap_bytes()
+    );
+    assert!(agent.collections() > 0);
+
+    let check = "
+        var k2 = wm1.get(k1);
+        var payload = wm2.get(k2);
+        [k2.id, payload.secret, wm1.get(symLive).tag, wm1.get(Symbol.iterator).tag,
+         ws.has(k1), ws.has(symLive)].join('|')
+    ";
+    let mut cx = agent.cx(&mut host);
+    let got = cx
+        .eval_script(check, realm)
+        .ok()
+        .map(|v| cx.to_rust_string(v));
+    assert_eq!(
+        got,
+        Some(Ok(
+            "k2|survived-ephemeron|sym-survived|wk-survived|true|true".to_string()
+        ))
+    );
+}
+
+#[test]
+fn proxy_traps_invariants_and_reflect() {
+    let cases = [
+        // Proxy constructor metadata & basic traps
+        (
+            "var noNew = false; try { Proxy({}, {}); } catch (e) { noNew = e instanceof TypeError; }
+             var log = [];
+             var target = { a: 1, b: 2 };
+             var p = new Proxy(target, {
+               get(t, k, r) { log.push('get:' + String(k) + ':' + (r === p)); return Reflect.get(t, k, r); },
+               set(t, k, v, r) { log.push('set:' + String(k) + '=' + v); return Reflect.set(t, k, v, r); },
+               has(t, k) { log.push('has:' + String(k)); return Reflect.has(t, k); },
+               deleteProperty(t, k) { log.push('del:' + String(k)); return Reflect.deleteProperty(t, k); },
+               ownKeys(t) { log.push('keys'); return Reflect.ownKeys(t); },
+               getOwnPropertyDescriptor(t, k) { log.push('gopd:' + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },
+               defineProperty(t, k, d) { log.push('def:' + String(k)); return Reflect.defineProperty(t, k, d); },
+               getPrototypeOf(t) { log.push('gpo'); return Reflect.getPrototypeOf(t); },
+               setPrototypeOf(t, pr) { log.push('spo'); return Reflect.setPrototypeOf(t, pr); },
+               isExtensible(t) { log.push('ext'); return Reflect.isExtensible(t); },
+               preventExtensions(t) { log.push('pext'); return Reflect.preventExtensions(t); },
+             });
+             var v = p.a;
+             p.c = 3;
+             var h = 'b' in p;
+             delete p.b;
+             var ks = Object.keys(p);
+             Object.getPrototypeOf(p);
+             Object.setPrototypeOf(p, null);
+             var e1 = Object.isExtensible(p);
+             Object.preventExtensions(p);
+             var e2 = Object.isExtensible(p);
+             [noNew, Proxy.hasOwnProperty('prototype'), Proxy.length, Proxy.name, v, h, ks.join('+'), e1, e2, log.join('|')].join(';')",
+            "true;false;2;Proxy;1;true;a+c;true;false;get:a:true|set:c=3|gopd:c|def:c|has:b|del:b|keys|gopd:a|gopd:c|gpo|spo|ext|pext|ext",
+        ),
+        // Callable/constructible proxy, revocation, typeof, IsArray, toString
+        (
+            "function Base(x) { this.x = x; }
+             var r1 = Proxy.revocable(Base, {
+               apply(t, th, a) { return a[0] * 10; },
+               construct(t, a, nt) { return { made: a[0], same: nt === r1.proxy }; }
+             });
+             var callRes = r1.proxy(4);
+             var newRes = new r1.proxy(5);
+             var ts1 = Object.prototype.toString.call(r1.proxy);
+             var fts = typeof Function.prototype.toString.call(r1.proxy);
+             r1.revoke();
+             r1.revoke();
+             var callErr = false, newErr = false, arrErr = false, tsErr = false;
+             try { r1.proxy(); } catch (e) { callErr = e instanceof TypeError; }
+             try { new r1.proxy(); } catch (e) { newErr = e instanceof TypeError; }
+             try { Array.isArray(r1.proxy); } catch (e) { arrErr = e instanceof TypeError; }
+             try { Object.prototype.toString.call(r1.proxy); } catch (e) { tsErr = e instanceof TypeError; }
+             var wrapped = new Proxy(r1.proxy, {});
+             var arrProxy = new Proxy([1, 2], {});
+             var nonCallFts = false;
+             try { Function.prototype.toString.call(arrProxy); } catch (e) { nonCallFts = e instanceof TypeError; }
+             [callRes, newRes.made, newRes.same, ts1, fts, typeof r1.proxy, typeof wrapped,
+              callErr, newErr, arrErr, tsErr, Array.isArray(arrProxy),
+              Object.prototype.toString.call(arrProxy), nonCallFts].join(',')",
+            "40,5,true,[object Function],string,function,function,true,true,true,true,true,[object Array],true",
+        ),
+        // for..in and with() with Proxy
+        (
+            "var proto = new Proxy({ a: 1, b: 2 }, {
+               ownKeys() { return ['b', 'a']; }
+             });
+             var obj = Object.create(proto);
+             Object.defineProperty(obj, 'a', { value: 9, enumerable: false });
+             obj.c = 3;
+             var seen = [];
+             for (var k in obj) seen.push(k);
+             var wlog = [];
+             var wp = new Proxy({ x: 10 }, {
+               has(t, k) { wlog.push('has:' + String(k)); return Reflect.has(t, k); },
+               get(t, k, r) { wlog.push('get:' + String(k)); return Reflect.get(t, k, r); },
+               set(t, k, v, r) { wlog.push('set:' + String(k)); return Reflect.set(t, k, v, r); }
+             });
+             with (wp) { x += 5; }
+             [seen.join('+'), wp.x, wlog.slice(0, 5).join('|')].join(';')",
+            "c+b;15;has:x|get:Symbol(Symbol.unscopables)|has:x|get:x|has:x",
+        ),
+        // Revoking inside trap getter still finishes using captured target/handler
+        (
+            "var rev;
+             var target = { k: 42 };
+             var handler = { get get() { rev.revoke(); return undefined; } };
+             rev = Proxy.revocable(target, handler);
+             var v = rev.proxy.k;
+             var afterErr = false;
+             try { rev.proxy.k; } catch (e) { afterErr = e instanceof TypeError; }
+             v + ',' + afterErr",
+            "42,true",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(run(source), expected, "{source}");
+        assert_eq!(
+            run_with(source, Limits::default(), true),
+            expected,
+            "stressed: {source}"
+        );
+    }
+}
+
+#[test]
+fn proxy_deep_chains_and_revocation_gc() {
+    // 10,000 nested proxies must throw catchable RangeError (never stack overflow),
+    // and Array.isArray iteratively unwraps 10,000 proxies without overflowing.
+    let deep = "
+        var p = [];
+        for (var i = 0; i < 10000; i++) p = new Proxy(p, {});
+        var isArr = Array.isArray(p);
+        var fp = function () { return 1; };
+        for (var i = 0; i < 10000; i++) fp = new Proxy(fp, {});
+        function catchName(fn) { try { fn(); return 'ok'; } catch (e) { return e.name; } }
+        [
+          isArr,
+          catchName(function () { return p.x; }),
+          catchName(function () { p.x = 1; }),
+          catchName(function () { return 'x' in p; }),
+          catchName(function () { delete p.x; }),
+          catchName(function () { Object.keys(p); }),
+          catchName(function () { Object.getPrototypeOf(p); }),
+          catchName(function () { fp(); }),
+          catchName(function () { new fp(); })
+        ].join(',')
+    ";
+    assert_eq!(
+        run(deep),
+        "true,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError"
+    );
+
+    // Revoking proxies allows their targets and handlers to be reclaimed by GC.
+    let limits = Limits {
+        heap_bytes: 6 << 20,
+        ..Limits::default()
+    };
+    let mut agent = Agent::new(limits);
+    let mut host = NoHost;
+    let realm = agent.cx(&mut host).create_realm();
+    let gc_script = "
+        var kept = [];
+        for (var i = 0; i < 2000; i++) {
+            var bigTarget = { data: 'x'.repeat(2048) + i };
+            var bigHandler = { pad: 'y'.repeat(2048) + i };
+            var r = Proxy.revocable(bigTarget, bigHandler);
+            r.revoke();
+            kept.push(r.proxy);
+        }
+        kept.length
+    ";
+    let res = agent.cx(&mut host).eval_script(gc_script, realm);
+    assert!(res.is_ok(), "revocation GC test failed: {res:?}");
+    agent.cx(&mut host).collect();
+    assert!(
+        agent.heap_bytes() < 2_000_000,
+        "revoked proxy targets/handlers were not reclaimed: {} bytes held",
+        agent.heap_bytes()
+    );
+}
+
+#[test]
+fn iterator_constructor_helpers_and_concat() {
+    let cases = [
+        // Iterator abstract constructor, subclassing, constructor & @@toStringTag accessors
+        (
+            "var noNew = false, directNew = false, protoAssign = false, tagAssign = false;
+             try { Iterator(); } catch (e) { noNew = e instanceof TypeError; }
+             try { new Iterator(); } catch (e) { directNew = e instanceof TypeError; }
+             try { Iterator.prototype.constructor = 1; } catch (e) { protoAssign = e instanceof TypeError; }
+             try { Iterator.prototype[Symbol.toStringTag] = 'X'; } catch (e) { tagAssign = e instanceof TypeError; }
+             class SubIter extends Iterator {
+               constructor(n) { super(); this.n = n; this.i = 0; }
+               next() { return this.i < this.n ? { value: this.i++, done: false } : { value: undefined, done: true }; }
+             }
+             var sub = new SubIter(3);
+             var custom = Object.create(Iterator.prototype);
+             custom.constructor = 42;
+             custom[Symbol.toStringTag] = 'CustomIter';
+             [noNew, directNew, protoAssign, tagAssign,
+              sub instanceof SubIter, sub instanceof Iterator,
+              sub.toArray().join('+'),
+              Iterator.prototype.constructor === Iterator,
+              Object.prototype.toString.call(Iterator.prototype),
+              custom.constructor, Object.prototype.toString.call(custom)].join(',')",
+            "true,true,true,true,true,true,0+1+2,true,[object Iterator],42,[object CustomIter]",
+        ),
+        // Iterator.from: strings, plain iterator, iterable, passthrough, primitive rejection, wrapper return()
+        (
+            "var closed = 0;
+             var plain = { i: 0, next() { return this.i < 2 ? { value: this.i++ * 10, done: false } : { value: undefined, done: true }; }, return() { closed++; return { value: 'bye', done: true }; } };
+             var w = Iterator.from(plain);
+             var first = w.next().value;
+             var ret = w.return();
+             var gen = (function* () { yield 7; })();
+             var same = Iterator.from(gen) === gen;
+             var noPrim = false;
+             try { Iterator.from(123); } catch (e) { noPrim = e instanceof TypeError; }
+             var strArr = Iterator.from('ab').toArray().join('+');
+             [first, ret.value, closed, same, noPrim, strArr, w instanceof Iterator].join(',')",
+            "0,bye,1,true,true,a+b,true",
+        ),
+        // Lazy helpers: map, filter, take, drop, flatMap + counters + drop skips .value + flatMap rejects strings
+        (
+            "var droppedValueRead = false;
+             var src = {
+               __proto__: Iterator.prototype,
+               i: 0,
+               next() {
+                 var cur = this.i++;
+                 if (cur >= 4) return { value: undefined, done: true };
+                 if (cur === 0) return { done: false, get value() { droppedValueRead = true; return 0; } };
+                 return { done: false, value: cur };
+               }
+             };
+             var chain = src.drop(1).map((v, i) => v * 10 + i).filter((v, i) => i !== 1).take(2).toArray();
+             var flat = [1, 2, 3].values().flatMap((v, i) => [v, v + i]).toArray();
+             var strReject = false;
+             try { [1].values().flatMap(() => 'nope').next(); } catch (e) { strReject = e instanceof TypeError; }
+             var tag = Object.prototype.toString.call([1].values().map(x => x));
+             [droppedValueRead, chain.join('+'), flat.join('+'), strReject, tag].join(',')",
+            "false,10+32,1+1+2+3+3+5,true,[object Iterator Helper]",
+        ),
+        // Eager consumers: reduce (with & without initialValue), forEach, some, every, find + early close
+        (
+            "var log = [];
+             function make(arr) {
+               var i = 0;
+               return {
+                 __proto__: Iterator.prototype,
+                 next() { return i < arr.length ? { value: arr[i++], done: false } : { value: undefined, done: true }; },
+                 return() { log.push('close'); return { value: undefined, done: true }; }
+               };
+             }
+             var r1 = make([2, 3, 4]).reduce((a, v, i) => a + v * i);
+             var r2 = make([2, 3, 4]).reduce((a, v, i) => a + v * (i + 1), 10);
+             var fe = [];
+             make(['a', 'b']).forEach((v, i) => fe.push(i + ':' + v));
+             var s1 = make([1, 2, 3]).some(v => v === 2);
+             var e1 = make([2, 4, 5, 6]).every(v => v % 2 === 0);
+             var f1 = make([1, 5, 9]).find(v => v > 3);
+             var emptyErr = false;
+             try { [].values().reduce((a, b) => a + b); } catch (e) { emptyErr = e instanceof TypeError; }
+             [r1, r2, fe.join('|'), s1, e1, f1, log.length, emptyErr].join(',')",
+            "13,30,0:a|1:b,true,false,5,3,true",
+        ),
+        // Iterator.concat: eager validation, lazy open, close forwarding, rejects string primitives
+        (
+            "var events = [];
+             function makeIterable(name, vals) {
+               return {
+                 [Symbol.iterator]() {
+                   events.push('open:' + name);
+                   var i = 0;
+                   return {
+                     next() { return i < vals.length ? { value: vals[i++], done: false } : { value: undefined, done: true }; },
+                     return() { events.push('close:' + name); return { value: undefined, done: true }; }
+                   };
+                 }
+               };
+             }
+             var c1 = Iterator.concat(makeIterable('a', [1, 2]), makeIterable('b', [3]));
+             var v1 = c1.next().value;
+             c1.return();
+             c1.return();
+             var c2 = Iterator.concat(makeIterable('never', [9]));
+             c2.return();
+             var strPrimErr = false;
+             try { Iterator.concat('abc'); } catch (e) { strPrimErr = e instanceof TypeError; }
+             var strObj = Iterator.concat(new String('hi'), [1]).toArray().join('+');
+             [v1, events.join('|'), strPrimErr, strObj].join(',')",
+            "1,open:a|close:a,true,h+i+1",
+        ),
+        // Re-entrancy TypeError, abrupt-close ordering, take(0) close, flatMap inner+outer close
+        (
+            "var log = [];
+             var closable = {
+               __proto__: Iterator.prototype,
+               get next() { log.push('next'); return () => ({ value: 1, done: false }); },
+               return() { log.push('close'); return {}; }
+             };
+             var badMap = false, badTake = false;
+             try { closable.map(123); } catch (e) { badMap = e instanceof TypeError; }
+             try { closable.take(-1); } catch (e) { badTake = e instanceof RangeError; }
+             var reent = false;
+             var h;
+             h = [1, 2].values().map(() => { h.next(); });
+             try { h.next(); } catch (e) { reent = e instanceof TypeError; }
+             var afterThrow = h.next().done;
+             var fmLog = [];
+             var fmOuter = {
+               __proto__: Iterator.prototype,
+               next() { return { value: 1, done: false }; },
+               return() { fmLog.push('outer'); return {}; }
+             };
+             var fm = fmOuter.flatMap(() => ({
+               next() { return { value: 99, done: false }; },
+               return() { fmLog.push('inner'); return {}; }
+             }));
+             var fmVal = fm.next().value;
+             fm.return();
+             var t0Closed = false;
+             var t0 = { __proto__: Iterator.prototype, next() { return { value: 1, done: false }; }, return() { t0Closed = true; return {}; } }.take(0);
+             var t0Res = t0.next().done;
+             [badMap, badTake, log.join('|'), reent, afterThrow, fmVal, fmLog.join('|'), t0Res, t0Closed].join(',')",
+            "true,true,close|close,true,true,99,inner|outer,true,true",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(run(source), expected, "{source}");
+        assert_eq!(
+            run_with(source, Limits::default(), true),
+            expected,
+            "stressed: {source}"
+        );
+    }
+}
+
+#[test]
+fn iterator_hostile_infinite_and_gc_reclamation() {
+    // Hostile infinite iterators must stop cleanly on budget or heap cap, never hang or panic.
+    let budget_limits = Limits {
+        budget: Some(50_000),
+        ..Limits::default()
+    };
+    let infinite_cases = [
+        "var inf = { __proto__: Iterator.prototype, next() { return { value: 1, done: false }; } }; inf.filter(() => false).next()",
+        "var inf = { __proto__: Iterator.prototype, next() { return { value: 1, done: false }; } }; inf.drop(Infinity).next()",
+        "var inf = { __proto__: Iterator.prototype, next() { return { value: 1, done: false }; } }; inf.flatMap(() => []).next()",
+        "var inf = { __proto__: Iterator.prototype, next() { return { value: 1, done: false }; } }; inf.forEach(() => {})",
+        "var inf = { __proto__: Iterator.prototype, next() { return { value: 1, done: false }; } }; inf.some(() => false)",
+        "var inf = { __proto__: Iterator.prototype, next() { return { value: 1, done: false }; } }; inf.every(() => true)",
+        "var inf = { __proto__: Iterator.prototype, next() { return { value: 1, done: false }; } }; inf.find(() => false)",
+        "var inf = { __proto__: Iterator.prototype, next() { return { value: 1, done: false }; } }; inf.reduce((a, b) => a + b, 0)",
+        "var inf = { __proto__: Iterator.prototype, next() { return { value: 1, done: false }; } }; inf.toArray()",
+    ];
+    for source in infinite_cases {
+        assert_eq!(
+            run_with(source, budget_limits.clone(), false),
+            "!!execution budget exhausted",
+            "{source}"
+        );
+    }
+
+    // `toArray()` on an infinite iterator under a tight heap limit stops cleanly with OOM.
+    let heap_limits = Limits {
+        heap_bytes: 4 << 20,
+        ..Limits::default()
+    };
+    let oom = run_with(
+        "var inf = { __proto__: Iterator.prototype, next() { return { value: 1, done: false }; } }; inf.toArray()",
+        heap_limits,
+        false,
+    );
+    assert_eq!(oom, "!!heap limit exceeded");
+
+    // Completed IteratorHelper objects release their underlying iterators and closures for GC.
+    let gc_limits = Limits {
+        heap_bytes: 6 << 20,
+        ..Limits::default()
+    };
+    let mut agent = Agent::new(gc_limits);
+    let mut host = NoHost;
+    let realm = agent.cx(&mut host).create_realm();
+    let gc_script = "
+        var kept = [];
+        for (var i = 0; i < 2000; i++) {
+            var big = 'x'.repeat(2048) + i;
+            var h = [1].values().map(v => v + big.length);
+            h.return();
+            kept.push(h);
+        }
+        kept.length
+    ";
+    let res = agent.cx(&mut host).eval_script(gc_script, realm);
+    assert!(res.is_ok(), "iterator helper GC test failed: {res:?}");
+    agent.cx(&mut host).collect();
+    assert!(
+        agent.heap_bytes() < 2_000_000,
+        "completed iterator helpers retained underlying state: {} bytes held",
+        agent.heap_bytes()
+    );
+}
+
+/// Runs `source`, then the jobs it queued, then `result` (an expression
+/// that reads what the jobs left), in one agent and realm.
+fn run_jobs_with(source: &str, result: &str, stress: bool) -> String {
+    let mut agent = Agent::new(Limits::default());
+    agent.set_gc_stress(stress);
+    let mut host = NoHost;
+    let mut cx = agent.cx(&mut host);
+    let realm = cx.create_realm();
+    let outcome = cx
+        .eval_script(source, realm)
+        .and_then(|_| cx.run_jobs())
+        .and_then(|()| cx.eval_script(result, realm));
+    match outcome {
+        Ok(value) => cx.to_rust_string(value).unwrap_or_default(),
+        Err(Failure::Thrown(value)) => {
+            let (name, message) = cx.describe_exception(value);
+            format!("!{name}: {message}")
+        }
+        Err(Failure::Terminated(why)) => format!("!!{why}"),
+    }
+}
+
+#[test]
+fn promises_jobs_and_async_functions() {
+    let cases = [
+        // Reaction order: synchronous code first, then jobs oldest first.
+        (
+            "var log = [];
+             Promise.resolve(1).then(function (v) { log.push('a' + v); });
+             Promise.reject(2).catch(function (v) { log.push('b' + v); });
+             new Promise(function (r) { log.push('exec'); r(3); }).then(function (v) { log.push('c' + v); });
+             log.push('sync');",
+            "log.join(',')",
+            "exec,sync,a1,b2,c3",
+        ),
+        // Combinators, withResolvers, try, AggregateError.
+        (
+            "var log = [];
+             Promise.all([1, Promise.resolve(2), { then: function (r) { r(3); } }]).then(function (v) { log.push('all:' + v); });
+             Promise.allSettled([Promise.reject('x'), 4]).then(function (v) { log.push('settled:' + v.map(function (e) { return e.status + '=' + (e.value || e.reason); })); });
+             Promise.any([Promise.reject('e1'), Promise.reject('e2')]).catch(function (e) { log.push('any:' + e.constructor.name + ':' + e.errors); });
+             Promise.race([new Promise(function () {}), Promise.resolve('fast')]).then(function (v) { log.push('race:' + v); });
+             var w = Promise.withResolvers(); w.reject('no'); w.promise.catch(function (v) { log.push('wr:' + v); });
+             Promise.try(function () { throw 'thrown'; }).catch(function (v) { log.push('try:' + v); });",
+            "log.sort().join(' ')",
+            "all:1,2,3 any:AggregateError:e1,e2 race:fast settled:rejected=x,fulfilled=4 try:thrown wr:no",
+        ),
+        // Async functions: interleaving, exceptions, finally, methods, arrows.
+        (
+            "var log = [];
+             async function f(x) { log.push('f1'); var y = await x; log.push('f2:' + y); return y + 1; }
+             async function g() { try { await Promise.reject(new Error('boom')); } catch (e) { return e.message; } }
+             async function h() { try { return 'h'; } finally { log.push('fin'); } }
+             class K { async m() { return this instanceof K; } static async s() { return await 's'; } }
+             var arrow = async (a) => a + await 1;
+             f(1).then(function (v) { log.push('f:' + v); });
+             log.push('after');
+             g().then(function (v) { log.push('g:' + v); });
+             h().then(function (v) { log.push('h:' + v); });
+             new K().m().then(function (v) { log.push('m:' + v); });
+             K.s().then(function (v) { log.push('s:' + v); });
+             arrow(41).then(function (v) { log.push('arrow:' + v); });",
+            "log.join(',')",
+            "f1,after,fin,f2:1,h:h,m:true,f:2,g:boom,s:s,arrow:42",
+        ),
+        // Parameter errors reject; the promise is an instance of Promise;
+        // AsyncFunction; deep chains of awaits do not use the native stack.
+        (
+            "var log = [];
+             async function p(a = (function () { throw new TypeError('param'); })()) {}
+             var promise = p();
+             log.push(promise instanceof Promise);
+             promise.catch(function (e) { log.push(e.message); });
+             var AF = Object.getPrototypeOf(async function () {}).constructor;
+             log.push(AF.name, Object.prototype.toString.call(AF.prototype), (async function () {}).hasOwnProperty('prototype'));
+             AF('a', 'return await a * 2')(21).then(function (v) { log.push(v); });
+             async function deep(n) { return n ? await deep(n - 1) + 1 : 0; }
+             deep(3000).then(function (v) { log.push('deep:' + v); });",
+            "log.join(',')",
+            "true,AsyncFunction,[object AsyncFunction],false,param,42,deep:3000",
+        ),
+        // Array.fromAsync over async iterables, sync iterables and array-likes.
+        (
+            "var log = [];
+             var asyncIterable = { [Symbol.asyncIterator]() { var i = 0; return { next() { i++; return Promise.resolve({ value: i, done: i > 3 }); } }; } };
+             Array.fromAsync(asyncIterable).then(function (a) { log.push('async:' + a); });
+             Array.fromAsync([Promise.resolve('a'), 'b'], function (x, i) { return x + i; }).then(function (a) { log.push('sync:' + a); });
+             Array.fromAsync({ length: 2, 0: 1, 1: Promise.resolve(2) }).then(function (a) { log.push('like:' + a); });
+             Array.fromAsync(null).catch(function (e) { log.push('null:' + (e instanceof TypeError)); });",
+            "log.sort().join(' ')",
+            "async:1,2,3 like:1,2 null:true sync:a0,b1",
+        ),
+        // A job that queues jobs without end is stopped by nothing but the
+        // budget; one that throws is reported.
+        (
+            "var log = [];
+             queueLater = function (n) { if (n) Promise.resolve().then(function () { queueLater(n - 1); }); else log.push('done'); };
+             queueLater(10000);",
+            "log.join(',')",
+            "done",
+        ),
+    ];
+    for (source, result, expected) in cases {
+        assert_eq!(run_jobs_with(source, result, false), expected, "{source}");
+        assert_eq!(run_jobs_with(source, result, true), expected, "stressed: {source}");
+    }
+}
+
+#[test]
+fn job_queue_limits() {
+    // An endless chain of jobs is stopped by the budget and the queue is
+    // emptied; an exception escaping a job is reported to the host.
+    let mut agent = Agent::new(Limits {
+        budget: Some(200_000),
+        ..Limits::default()
+    });
+    let mut host = NoHost;
+    let mut cx = agent.cx(&mut host);
+    let realm = cx.create_realm();
+    assert!(
+        cx.eval_script("function again() { Promise.resolve().then(again); } again();", realm)
+            .is_ok()
+    );
+    match cx.run_jobs() {
+        Err(Failure::Terminated(Termination::Budget)) => {}
+        other => panic!("expected the budget to stop the jobs: {other:?}"),
+    }
+    assert!(!cx.has_pending_jobs());
+}
+
+/// Modules from memory: a key is the specifier itself.
+struct MemoryModules {
+    files: Vec<(&'static str, &'static str)>,
+    log: Vec<String>,
+}
+
+impl Host for MemoryModules {
+    fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
+    fn resolve_module(&mut self, _referrer: Option<&str>, specifier: &str) -> Result<String, String> {
+        Ok(specifier.to_string())
+    }
+    fn fetch_module(&mut self, key: &str) -> Result<String, String> {
+        self.files
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, source)| source.to_string())
+            .ok_or_else(|| format!("no module {key}"))
+    }
+    fn import_meta_properties(&mut self, key: &str) -> Vec<(String, String)> {
+        vec![("url".to_string(), format!("mem:{key}"))]
+    }
+}
+
+fn log(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    let text = cx.to_rust_string(args.get(cx, 0))?;
+    if let Some(host) = cx.host.as_any().downcast_mut::<MemoryModules>() {
+        host.log.push(text);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+static LOG: NativeSpec = NativeSpec::function("log", 1, log);
+
+/// Runs the module `main` of `files`; the log, then `!message` if the
+/// evaluation failed.
+fn run_module(files: &[(&'static str, &'static str)], stress: bool) -> Vec<String> {
+    let mut agent = Agent::new(Limits::default());
+    agent.set_gc_stress(stress);
+    let mut host = MemoryModules {
+        files: files.to_vec(),
+        log: Vec::new(),
+    };
+    let mut outcome = None;
+    {
+        let mut cx = agent.cx(&mut host);
+        let realm = cx.create_realm();
+        let global = cx.global_object();
+        let log = cx.native_function(&LOG);
+        cx.define_value(global, "log", Value::object(log), ATTR_HIDDEN);
+        let source = files.iter().find(|f| f.0 == "main").map_or("", |f| f.1);
+        let script = feather_js::compile_module(source).expect("main compiles");
+        let result = cx
+            .load_module("main", &script, realm)
+            .and_then(|m| cx.evaluate_module(m))
+            .and_then(|promise| cx.run_jobs().map(|()| promise));
+        match result {
+            Ok(promise) => {
+                if let Some(Err(reason)) = cx.promise_settled(promise) {
+                    outcome = Some(format!("!{}", cx.describe_exception(reason).1));
+                }
+            }
+            Err(Failure::Thrown(value)) => outcome = Some(format!("!{}", cx.describe_exception(value).1)),
+            Err(Failure::Terminated(why)) => outcome = Some(format!("!!{why}")),
+        }
+    }
+    let mut log = host.log;
+    log.extend(outcome);
+    log
+}
+
+#[test]
+fn modules_link_evaluate_and_share_live_bindings() {
+    let files: &[(&str, &str)] = &[
+        (
+            "main",
+            "import { count, bump } from 'counter';\n\
+             import * as ns from 'counter';\n\
+             import value from 'json' with { type: 'json' };\n\
+             log(count); bump(); log(count + ' ' + ns.count);\n\
+             log(Object.keys(ns).join());\n\
+             log(value.a);\n\
+             log(import.meta.url);\n\
+             const later = await import('late');\n\
+             log(later.default);\n\
+             try { count = 1; } catch (e) { log(e.constructor.name); }",
+        ),
+        (
+            "counter",
+            "import { first } from 'cycle';\n\
+             export let count = 0;\n\
+             export function bump() { count++; }\n\
+             log('counter ' + first());",
+        ),
+        ("cycle", "import { bump } from 'counter';\nexport function first() { return typeof bump; }\nlog('cycle');"),
+        ("json", "{\"a\": [1, 2]}"),
+        ("late", "await null; export default 'late ' + typeof Promise;"),
+    ];
+    let expected = vec![
+        "cycle", "counter function", "0", "1 1", "bump,count", "1,2", "mem:main", "late function",
+        "TypeError",
+    ];
+    assert_eq!(run_module(files, false), expected);
+    assert_eq!(run_module(files, true), expected);
+    // An import that names nothing is an error before anything runs.
+    let bad: &[(&str, &str)] = &[("main", "log('no'); import { nope } from 'x';"), ("x", "export {};")];
+    let out = run_module(bad, false);
+    assert_eq!(out.len(), 1);
+    assert!(out[0].contains("nope"), "{out:?}");
+}
+
+#[test]
+fn typed_arrays_buffers_and_views() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "var b = new ArrayBuffer(8); var u = new Uint8Array(b); var f = new Float64Array(b); \
+             f[0] = 1.5; [u[6], u[7], f.length, u.length].join()",
+            "248,63,1,8",
+        ),
+        (
+            "var a = new Int16Array([1, -2, 40000]); a[5] = 7; [a.join(), a[5], 5 in a, a.length].join(';')",
+            "1,-2,-25536;;false;3",
+        ),
+        ("var c = new Uint8ClampedArray([300, -5, 1.5, 2.5]); c.join()", "255,0,2,2"),
+        (
+            "var r = new ArrayBuffer(4, {maxByteLength: 16}); var t = new Uint32Array(r); \
+             r.resize(12); var n1 = t.length; r.resize(2); [n1, t.length, r.byteLength].join()",
+            "3,0,2",
+        ),
+        (
+            "var d = new DataView(new ArrayBuffer(16)); d.setBigInt64(0, -2n); d.setFloat16(8, 1/3, true); \
+             [d.getBigUint64(0), d.getUint8(7), d.getFloat16(8, true)].join()",
+            "18446744073709551614,254,0.333251953125",
+        ),
+        (
+            "var a = new ArrayBuffer(4); var t = new Uint8Array(a); var b = a.transfer(8); \
+             [a.detached, a.byteLength, t.length, b.byteLength].join()",
+            "true,0,0,8",
+        ),
+        (
+            "var x = new Float32Array([3, 1, NaN, -0, 2]); x.toSorted().join() + ' ' + x.with(0, 9).subarray(0, 2).join()",
+            "0,1,2,3,NaN 9,1",
+        ),
+        (
+            "Uint8Array.fromBase64('SGVsbG8=').toHex() + ' ' + Uint8Array.fromHex('48690a').toBase64()",
+            "48656c6c6f SGkK",
+        ),
+        (
+            "var s = new Int32Array(new SharedArrayBuffer(8)); Atomics.add(s, 0, 5); \
+             [Atomics.compareExchange(s, 0, 5, 9), Atomics.load(s, 0), Atomics.wait(s, 1, 1, 0), Atomics.notify(s, 0)].join()",
+            "!TypeError",
+        ),
+        ("Math.f16round(65520) + ' ' + Math.f16round(1.337)", "Infinity 1.3369140625"),
+        // `a = f(a)` with `a` the top register read the callee, not `a`.
+        (
+            "function f(a) { a = String(a); return a; } function g(a) { a = [5, 6][a]; return a; }              function h(a) { var a = Number(a); return a; } function k(m) { m = new String(m); return m; }              [f(9), g(1), h('7'), k('x')].join()",
+            "9,6,7,x",
+        ),
+    ];
+    for &(source, expected) in cases {
+        for stress in [false, true] {
+            let got = run_with(source, Limits::default(), stress);
+            if let Some(name) = expected.strip_prefix('!') {
+                assert!(got.starts_with(&format!("!{name}")), "{source}: {got}");
+            } else {
+                assert_eq!(got, expected, "{source} (stress {stress})");
+            }
+        }
+    }
+
+    // A buffer bigger than the heap limit is a RangeError, not a termination.
+    let small = Limits {
+        heap_bytes: 4 << 20,
+        ..Limits::default()
+    };
+    let got = run_with(
+        "try { new ArrayBuffer(64 * 1024 * 1024); 'no' } catch (e) { e.name }",
+        small.clone(),
+        false,
+    );
+    assert_eq!(got, "RangeError");
+
+    // The bytes of dead buffers are counted and freed by the collector.
+    let mut agent = Agent::new(small);
+    let mut host = NoHost;
+    let realm = agent.cx(&mut host).create_realm();
+    let res = agent.cx(&mut host).eval_script(
+        "for (var i = 0; i < 200; i++) { var t = new Float64Array(16384); t[16383] = i; } t[16383]",
+        realm,
+    );
+    assert!(res.is_ok(), "buffer churn failed: {res:?}");
+    agent.cx(&mut host).collect();
+    assert!(
+        agent.heap_bytes() < 2_000_000,
+        "dead buffers were kept: {} bytes held",
+        agent.heap_bytes()
     );
 }

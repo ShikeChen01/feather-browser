@@ -78,6 +78,8 @@ pub struct StringPool {
     buf: String,
     spans: Vec<StrSpan>,
     /// Open-addressed hash table storing `StrId.0 + 1` (`0` = empty slot).
+    /// Empty after [`shrink_to_fit`](Self::shrink_to_fit): only interning
+    /// needs it, and the next call to [`intern`](Self::intern) rebuilds it.
     buckets: Vec<u32>,
 }
 
@@ -121,6 +123,9 @@ impl StringPool {
         }
         if (self.spans.len() + 1) * 4 >= self.buckets.len() * 3 {
             self.grow_buckets();
+            if self.buckets.is_empty() {
+                return StrId::EMPTY;
+            }
         }
         let hash = fnv1a_hash(s.as_bytes());
         let mask = self.buckets.len() - 1;
@@ -181,14 +186,42 @@ impl StringPool {
         self.spans.is_empty()
     }
 
+    /// Gives back unused capacity and drops the lookup table, which only
+    /// interning needs (the next [`intern`](Self::intern) rebuilds it).
+    /// Lookups by [`StrId`] are unaffected.
+    pub fn shrink_to_fit(&mut self) {
+        self.buf.shrink_to_fit();
+        self.spans.shrink_to_fit();
+        self.buckets = Vec::new();
+    }
+
+    /// Heap bytes held by the pool (allocated capacity, not only what is used).
+    pub fn heap_bytes(&self) -> usize {
+        self.buf.capacity()
+            + self.spans.capacity() * std::mem::size_of::<StrSpan>()
+            + self.buckets.capacity() * std::mem::size_of::<u32>()
+    }
+
+    /// Total length in bytes of the interned strings.
+    pub fn text_bytes(&self) -> usize {
+        self.buf.len()
+    }
+
     fn grow_buckets(&mut self) {
-        let new_len = (self.buckets.len() * 2).max(32);
+        let mut new_len = (self.buckets.len() * 2).max(32);
+        // After `shrink_to_fit` the table is rebuilt for every string at once.
+        while (self.spans.len() + 1) * 4 >= new_len * 3 {
+            let Some(doubled) = new_len.checked_mul(2) else {
+                return;
+            };
+            new_len = doubled;
+        }
         let mut new_buckets = vec![0u32; new_len];
         let mask = new_len - 1;
         for (idx, span) in self.spans.iter().enumerate() {
             let start = span.start as usize;
             let end = start + span.len as usize;
-            let bytes = &self.buf.as_bytes()[start..end];
+            let bytes = self.buf.as_bytes().get(start..end).unwrap_or(&[]);
             let hash = fnv1a_hash(bytes);
             let mut slot = (hash as usize) & mask;
             while new_buckets[slot] != 0 {
@@ -296,28 +329,39 @@ impl CssArena {
         CvRange { start, len }
     }
 
-    /// Appends component values drained from an iterator contiguously into the arena.
-    pub(crate) fn extend_values<I>(&mut self, iter: I) -> CvRange
-    where
-        I: IntoIterator<Item = ComponentValue>,
-    {
-        let Ok(start) = u32::try_from(self.values.len()) else {
-            return CvRange::EMPTY;
-        };
-        self.values.extend(iter);
-        let len = self.values.len().saturating_sub(start as usize);
-        let Ok(len_u32) = u32::try_from(len) else {
-            self.values.truncate(start as usize);
-            return CvRange::EMPTY;
-        };
-        if len_u32 == 0 {
-            CvRange::EMPTY
-        } else {
-            CvRange {
-                start,
-                len: len_u32,
-            }
-        }
+    /// Gives back the unused capacity of every buffer (the parsers call this
+    /// when they finish). Handles stay valid; the arena can still grow.
+    pub fn shrink_to_fit(&mut self) {
+        self.strings.shrink_to_fit();
+        self.numbers.shrink_to_fit();
+        self.values.shrink_to_fit();
+    }
+
+    /// Number of interned strings.
+    pub fn string_count(&self) -> usize {
+        self.strings.len()
+    }
+
+    /// Number of numeric payloads.
+    pub fn number_count(&self) -> usize {
+        self.numbers.len()
+    }
+
+    /// Number of component values stored (all ranges together).
+    pub fn value_count(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Heap bytes held by the arena (allocated capacity, not only what is used).
+    pub fn heap_bytes(&self) -> usize {
+        self.strings.heap_bytes()
+            + self.numbers.capacity() * std::mem::size_of::<NumericValue>()
+            + self.values.capacity() * std::mem::size_of::<ComponentValue>()
+    }
+
+    /// The string pool.
+    pub fn strings(&self) -> &StringPool {
+        &self.strings
     }
 
     /// Resolves a [`CvRange`] to its slice of [`ComponentValue`]s.
@@ -326,5 +370,63 @@ impl CssArena {
         let start = range.start as usize;
         let end = start.saturating_add(range.len as usize);
         self.values.get(start..end).unwrap_or(&[])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_stylesheet;
+    use crate::tokenizer::Token;
+
+    #[test]
+    fn interning_after_shrink_rebuilds_the_table() {
+        let mut pool = StringPool::new();
+        let ids: Vec<StrId> = (0..1000).map(|i| pool.intern(&format!("name{i}"))).collect();
+        pool.shrink_to_fit();
+        assert!(pool.buckets.is_empty());
+        assert_eq!(pool.buf.capacity(), pool.buf.len());
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(pool.get(*id), format!("name{i}"));
+        }
+        assert_eq!(pool.intern("name500"), ids[500]);
+        let fresh = pool.intern("fresh");
+        assert_eq!(fresh.index(), 1001);
+        assert_eq!(pool.get(fresh), "fresh");
+        assert_eq!(pool.intern(""), StrId::EMPTY);
+        // A cloned, shrunk pool interns on its own.
+        let mut copy = pool.clone();
+        copy.shrink_to_fit();
+        assert_eq!(copy.intern("name7"), ids[7]);
+    }
+
+    #[test]
+    fn parsed_sheets_are_trimmed_and_share_equal_values() {
+        let sheet = parse_stylesheet("a { color: red; margin: 0 0 0 0 } b { color: red; margin: 0 0 0 0 } i { margin: 0 }");
+        let arena = &sheet.arena;
+        assert_eq!(arena.values.capacity(), arena.values.len());
+        assert_eq!(arena.numbers.capacity(), arena.numbers.len());
+        assert_eq!(sheet.rules.capacity(), sheet.rules.len());
+        // The four zeros and the fifth are one number.
+        assert_eq!(arena.number_count(), 1);
+        let blocks: Vec<CvRange> = sheet
+            .rules
+            .iter()
+            .filter_map(|rule| match rule {
+                crate::RuleItem::Rule(crate::Rule::Qualified(rule)) => Some(rule.block),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0], blocks[1]);
+        assert_ne!(blocks[0], blocks[2]);
+        let first = arena.values(blocks[0]);
+        assert!(matches!(first[1], ComponentValue::Token(Token::Ident(id)) if arena.str(id) == "color"));
+        // The arena can still grow: style rewrites values into a copy.
+        let mut copy = arena.clone();
+        let range = copy.push_values(first);
+        assert_eq!(copy.values(range), first);
+        let color = copy.intern("color");
+        assert_eq!(copy.str(color), "color");
     }
 }

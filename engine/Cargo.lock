@@ -17,6 +17,21 @@ name = "feather-bigint"
 version = "0.1.0"
 
 [[package]]
+name = "feather-canvas"
+version = "0.1.0"
+dependencies = [
+ "feather-css",
+ "feather-gfx",
+]
+
+[[package]]
+name = "feather-cdp"
+version = "0.1.0"
+dependencies = [
+ "feather-wincrypto",
+]
+
+[[package]]
 name = "feather-css"
 version = "0.1.0"
 dependencies = [
@@ -39,6 +54,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "feather-fetch"
+version = "0.1.0"
+dependencies = [
+ "feather-net",
+ "feather-security",
+ "feather-url",
+]
+
+[[package]]
+name = "feather-forms"
+version = "0.1.0"
+dependencies = [
+ "feather-dom",
+ "feather-regexp",
+ "feather-url",
+]
+
+[[package]]
 name = "feather-gfx"
 version = "0.1.0"
 dependencies = [
@@ -51,6 +84,13 @@ version = "0.1.0"
 dependencies = [
  "feather-dom",
  "serde_json",
+]
+
+[[package]]
+name = "feather-icu"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -68,11 +108,20 @@ name = "feather-layout"
 version = "0.1.0"
 dependencies = [
  "feather-dom",
+ "feather-forms",
  "feather-gfx",
+ "feather-html",
  "feather-net",
  "feather-reftest",
  "feather-style",
  "feather-viewer",
+]
+
+[[package]]
+name = "feather-media"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -97,6 +146,35 @@ name = "feather-regexp"
 version = "0.1.0"
 
 [[package]]
+name = "feather-runtime"
+version = "0.1.0"
+dependencies = [
+ "feather-css",
+ "feather-dom",
+ "feather-forms",
+ "feather-html",
+ "feather-js",
+ "feather-style",
+ "feather-url",
+ "feather-webcore",
+]
+
+[[package]]
+name = "feather-sandbox"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "feather-security"
+version = "0.1.0"
+dependencies = [
+ "feather-url",
+ "feather-wincrypto",
+]
+
+[[package]]
 name = "feather-style"
 version = "0.1.0"
 dependencies = [
@@ -112,6 +190,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "feather-svg"
+version = "0.1.0"
+dependencies = [
+ "feather-css",
+ "feather-dom",
+ "feather-xml",
+]
+
+[[package]]
 name = "feather-url"
 version = "0.1.0"
 dependencies = [
@@ -123,16 +210,38 @@ name = "feather-viewer"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "feather-cdp",
  "feather-css",
  "feather-dom",
  "feather-encoding",
+ "feather-fetch",
+ "feather-forms",
  "feather-gfx",
  "feather-html",
+ "feather-js",
  "feather-layout",
  "feather-net",
+ "feather-runtime",
+ "feather-security",
  "feather-style",
+ "feather-svg",
  "feather-url",
  "feather-xml",
+]
+
+[[package]]
+name = "feather-webcore"
+version = "0.1.0"
+dependencies = [
+ "feather-dom",
+ "feather-url",
+]
+
+[[package]]
+name = "feather-wincrypto"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

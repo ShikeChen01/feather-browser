@@ -1,7 +1,7 @@
 //! `Object` and `Object.prototype` (20.1).
 
 use crate::heap::shape::{ATTR_DEFAULT, ATTR_HIDDEN, ATTR_WRITABLE};
-use crate::heap::{Kind, PropKey, WellKnown};
+use crate::heap::{F_K1, Kind, PropKey, WellKnown};
 use crate::value::{ObjRef, Value};
 use crate::vm::native::{Args, NativeSpec};
 use crate::vm::object::{Descriptor, Prop};
@@ -85,7 +85,10 @@ fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
 
 fn has_own_property(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let key = cx.to_property_key(args.get(cx, 0))?;
+    let kv = cx.key_value(key);
+    cx.root(kv);
     let object = cx.to_object(this)?;
+    cx.root(Value::object(object));
     Ok(Value::boolean(cx.has_own_property(object, key)?))
 }
 
@@ -94,20 +97,44 @@ fn is_prototype_of(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> 
         return Ok(Value::FALSE);
     };
     let object = cx.to_object(this)?;
+    let mark = cx.roots_mark();
+    cx.root(Value::object(object));
+    let mut res = Ok(Value::FALSE);
     loop {
-        match cx.get_prototype_of(value)?.as_object() {
-            Some(proto) if proto == object => return Ok(Value::TRUE),
-            Some(proto) => value = proto,
-            None => return Ok(Value::FALSE),
+        if let Err(e) = cx.tick() {
+            res = Err(e);
+            break;
         }
+        let next = match cx.get_prototype_of(value) {
+            Ok(v) => v,
+            Err(e) => {
+                res = Err(e);
+                break;
+            }
+        };
+        let Some(proto) = next.as_object() else {
+            break;
+        };
+        if proto == object {
+            res = Ok(Value::TRUE);
+            break;
+        }
+        cx.reset_roots(mark + 1);
+        cx.root(next);
+        value = proto;
     }
+    cx.reset_roots(mark);
+    res
 }
 
 fn property_is_enumerable(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let key = cx.to_property_key(args.get(cx, 0))?;
+    let kv = cx.key_value(key);
+    cx.root(kv);
     let object = cx.to_object(this)?;
+    cx.root(Value::object(object));
     Ok(Value::boolean(
-        cx.get_own_property(object, key)
+        cx.get_own_property(object, key)?
             .is_some_and(|p| p.enumerable()),
     ))
 }
@@ -122,17 +149,22 @@ pub(super) fn to_string(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<V
     }
     let object = cx.to_object(this)?;
     cx.root(Value::object(object));
-    let builtin = match cx.agent.heap.kind(object) {
-        Kind::Array => "Array",
-        Kind::Arguments => "Arguments",
-        Kind::Closure | Kind::Native | Kind::Bound => "Function",
-        Kind::Error => "Error",
-        Kind::BooleanObj => "Boolean",
-        Kind::NumberObj => "Number",
-        Kind::StringObj => "String",
-        Kind::RegExp => "RegExp",
-        Kind::Date => "Date",
-        _ => "Object",
+    let is_array = cx.is_array(Value::object(object))?;
+    let builtin = if is_array {
+        "Array"
+    } else {
+        match cx.agent.heap.kind(object) {
+            Kind::Arguments => "Arguments",
+            Kind::Closure | Kind::Native | Kind::Bound => "Function",
+            Kind::Proxy if cx.agent.heap.rec(object).has(F_K1) => "Function",
+            Kind::Error => "Error",
+            Kind::BooleanObj => "Boolean",
+            Kind::NumberObj => "Number",
+            Kind::StringObj => "String",
+            Kind::RegExp => "RegExp",
+            Kind::Date => "Date",
+            _ => "Object",
+        }
     };
     let tag = cx.get(object, WellKnown::ToStringTag.key(), Value::object(object))?;
     let text = match tag.as_string() {
@@ -202,6 +234,8 @@ fn define_accessor(cx: &mut Cx<'_>, this: Value, args: Args, setter: bool) -> Js
         desc.get = Some(function);
     }
     let key = cx.to_property_key(args.get(cx, 0))?;
+    let kv = cx.key_value(key);
+    cx.root(kv);
     cx.define_property_or_throw(object, key, &desc)?;
     Ok(Value::UNDEFINED)
 }
@@ -220,15 +254,23 @@ fn lookup_accessor(cx: &mut Cx<'_>, this: Value, args: Args, setter: bool) -> Js
     let mut object = cx.to_object(this)?;
     cx.root(Value::object(object));
     let key = cx.to_property_key(args.get(cx, 0))?;
+    let kv = cx.key_value(key);
+    cx.root(kv);
+    let mark = cx.roots_mark();
     loop {
         cx.tick()?;
-        match cx.get_own_property(object, key) {
+        match cx.get_own_property(object, key)? {
             Some(Prop::Accessor { get, set, .. }) => return Ok(if setter { set } else { get }),
             Some(Prop::Data { .. }) => return Ok(Value::UNDEFINED),
             None => {}
         }
-        match cx.get_prototype_of(object)?.as_object() {
-            Some(proto) => object = proto,
+        let next = cx.get_prototype_of(object)?;
+        match next.as_object() {
+            Some(proto) => {
+                cx.reset_roots(mark);
+                cx.root(next);
+                object = proto;
+            }
             None => return Ok(Value::UNDEFINED),
         }
     }
@@ -298,6 +340,39 @@ pub(crate) fn to_property_descriptor(cx: &mut Cx<'_>, value: Value) -> JsResult<
     Ok(desc)
 }
 
+/// 6.2.6.4 FromPropertyDescriptor for a (possibly partial) `Descriptor`.
+pub(crate) fn from_descriptor(cx: &mut Cx<'_>, desc: &Descriptor) -> Value {
+    let object = cx.new_object();
+    let names = &cx.agent.names;
+    let (value_key, writable, get_key, set_key, enumerable, configurable) = (
+        PropKey::Key(names.value),
+        PropKey::Key(names.writable),
+        PropKey::Key(names.get),
+        PropKey::Key(names.set),
+        PropKey::Key(names.enumerable),
+        PropKey::Key(names.configurable),
+    );
+    if let Some(v) = desc.value {
+        cx.define_direct(object, value_key, v, ATTR_DEFAULT);
+    }
+    if let Some(w) = desc.writable {
+        cx.define_direct(object, writable, Value::boolean(w), ATTR_DEFAULT);
+    }
+    if let Some(g) = desc.get {
+        cx.define_direct(object, get_key, g, ATTR_DEFAULT);
+    }
+    if let Some(s) = desc.set {
+        cx.define_direct(object, set_key, s, ATTR_DEFAULT);
+    }
+    if let Some(e) = desc.enumerable {
+        cx.define_direct(object, enumerable, Value::boolean(e), ATTR_DEFAULT);
+    }
+    if let Some(c) = desc.configurable {
+        cx.define_direct(object, configurable, Value::boolean(c), ATTR_DEFAULT);
+    }
+    Value::object(object)
+}
+
 /// 6.2.6.4 FromPropertyDescriptor.
 pub(crate) fn from_property_descriptor(cx: &mut Cx<'_>, prop: Option<Prop>) -> Value {
     let Some(prop) = prop else {
@@ -352,7 +427,7 @@ fn object_define_properties(cx: &mut Cx<'_>, object: ObjRef, properties: Value) 
     cx.root(Value::object(props));
     let mut descriptors = Vec::new();
     for key in cx.own_keys(props)? {
-        if let Some(prop) = cx.get_own_property(props, key)
+        if let Some(prop) = cx.get_own_property(props, key)?
             && prop.enumerable()
         {
             let value = cx.get(props, key, Value::object(props))?;
@@ -393,15 +468,19 @@ fn get_own_property_descriptor(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsR
     let object = cx.to_object(args.get(cx, 0))?;
     cx.root(Value::object(object));
     let key = cx.to_property_key(args.get(cx, 1))?;
-    let prop = cx.get_own_property(object, key);
+    let kv = cx.key_value(key);
+    cx.root(kv);
+    let prop = cx.get_own_property(object, key)?;
     Ok(from_property_descriptor(cx, prop))
 }
 
 fn get_own_property_descriptors(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     let object = cx.to_object(args.get(cx, 0))?;
+    cx.root(Value::object(object));
     let result = cx.new_object();
+    cx.root(Value::object(result));
     for key in cx.own_keys(object)? {
-        let prop = cx.get_own_property(object, key);
+        let prop = cx.get_own_property(object, key)?;
         let descriptor = from_property_descriptor(cx, prop);
         if !descriptor.is_undefined() {
             cx.create_data_property(result, key, descriptor)?;
@@ -412,6 +491,7 @@ fn get_own_property_descriptors(cx: &mut Cx<'_>, _this: Value, args: Args) -> Js
 
 fn own_keys_array(cx: &mut Cx<'_>, value: Value, symbols: bool) -> JsResult<Value> {
     let object = cx.to_object(value)?;
+    cx.root(Value::object(object));
     let mut values = Vec::new();
     for key in cx.own_keys(object)? {
         let is_symbol = matches!(key, PropKey::Key(k) if k.is_symbol());
@@ -445,18 +525,18 @@ fn enumerable_own(cx: &mut Cx<'_>, value: Value, what: u8) -> JsResult<Value> {
         if matches!(key, PropKey::Key(k) if k.is_symbol()) {
             continue;
         }
-        let Some(prop) = cx.get_own_property(object, key) else {
+        let Some(prop) = cx.get_own_property(object, key)? else {
             continue;
         };
         if !prop.enumerable() {
             continue;
         }
-        let name = cx.key_string(key);
         let item = match what {
-            0 => name,
+            0 => cx.key_string(key),
             1 => cx.get(object, key, Value::object(object))?,
             _ => {
                 let v = cx.get(object, key, Value::object(object))?;
+                let name = cx.key_string(key);
                 Value::object(cx.array_from(&[name, v]))
             }
         };
@@ -526,7 +606,7 @@ fn group_by(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
             &[value, Value::number(k as f64)],
         )?;
         let key = cx.to_property_key(key)?;
-        match cx.get_own_property(result, key) {
+        match cx.get_own_property(result, key)? {
             Some(Prop::Data { value: group, .. }) => {
                 if let Some(group) = group.as_object() {
                     let length = cx.length_of(group)?;
@@ -587,12 +667,13 @@ fn prevent_extensions(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Val
 
 /// 7.3.15 SetIntegrityLevel.
 pub(super) fn set_integrity(cx: &mut Cx<'_>, object: ObjRef, frozen: bool) -> JsResult<bool> {
+    cx.root(Value::object(object));
     if !cx.prevent_extensions(object)? {
         return Ok(false);
     }
     for key in cx.own_keys(object)? {
         let desc = if frozen {
-            match cx.get_own_property(object, key) {
+            match cx.get_own_property(object, key)? {
                 Some(Prop::Data { .. }) => Descriptor {
                     configurable: Some(false),
                     writable: Some(false),
@@ -617,11 +698,12 @@ pub(super) fn set_integrity(cx: &mut Cx<'_>, object: ObjRef, frozen: bool) -> Js
 
 /// 7.3.16 TestIntegrityLevel.
 fn test_integrity(cx: &mut Cx<'_>, object: ObjRef, frozen: bool) -> JsResult<bool> {
+    cx.root(Value::object(object));
     if cx.is_extensible(object)? {
         return Ok(false);
     }
     for key in cx.own_keys(object)? {
-        if let Some(prop) = cx.get_own_property(object, key) {
+        if let Some(prop) = cx.get_own_property(object, key)? {
             if prop.configurable() {
                 return Ok(false);
             }
@@ -676,6 +758,8 @@ fn has_own(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     let object = cx.to_object(args.get(cx, 0))?;
     cx.root(Value::object(object));
     let key = cx.to_property_key(args.get(cx, 1))?;
+    let kv = cx.key_value(key);
+    cx.root(kv);
     Ok(Value::boolean(cx.has_own_property(object, key)?))
 }
 
@@ -690,7 +774,7 @@ fn assign(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
         let from = cx.to_object(source)?;
         cx.root(Value::object(from));
         for key in cx.own_keys(from)? {
-            if let Some(prop) = cx.get_own_property(from, key)
+            if let Some(prop) = cx.get_own_property(from, key)?
                 && prop.enumerable()
             {
                 let value = cx.get(from, key, Value::object(from))?;

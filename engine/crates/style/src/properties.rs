@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use crate::calc::SpecLen;
+use crate::calc::{LengthContext, SpecLen, non_negative};
 use crate::computed::ComputedStyle;
 use crate::values::*;
 
@@ -25,7 +25,7 @@ macro_rules! flag {
 macro_rules! longhands {
     (
         stored { $( $id:ident $name:literal $inh:ident $group:ident $(. $rest:ident)+ ; )* }
-        logical { $( $lid:ident $lname:literal $ltr:ident $rtl:ident ; )* }
+        logical { $( $lid:ident $lname:literal [$g0:ident $g1:ident $g2:ident $g3:ident] $kind:expr ; )* }
     ) => {
         /// A longhand property. The discriminant indexes the cascade's tables.
         #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -60,12 +60,16 @@ macro_rules! longhands {
                 }
             }
 
-            /// For a direction-dependent logical property: the physical
-            /// property it stands for in left-to-right and in right-to-left
-            /// text.
-            pub(crate) fn physical(self) -> Option<(PropertyId, PropertyId)> {
+            /// For a logical property (CSS Logical 1): the four physical
+            /// properties it may stand for (top, right, bottom, left; for
+            /// sizes width, height, width, height; for corners top-left,
+            /// top-right, bottom-right, bottom-left) and which of them it is.
+            pub(crate) fn physical(self) -> Option<([PropertyId; 4], Logical)> {
                 match self {
-                    $( PropertyId::$lid => Some((PropertyId::$ltr, PropertyId::$rtl)), )*
+                    $( PropertyId::$lid => Some((
+                        [PropertyId::$g0, PropertyId::$g1, PropertyId::$g2, PropertyId::$g3],
+                        $kind,
+                    )), )*
                     _ => None,
                 }
             }
@@ -122,6 +126,9 @@ longhands! {
         BorderSpacing "border-spacing" inherited text.border_spacing;
         CaptionSide "caption-side" inherited text.caption_side;
         EmptyCells "empty-cells" inherited text.empty_cells;
+        WritingMode "writing-mode" inherited text.writing_mode;
+        TextOrientation "text-orientation" inherited text.text_orientation;
+        TextCombineUpright "text-combine-upright" inherited text.text_combine_upright;
         Quotes "quotes" inherited text.extra.quotes;
         Orphans "orphans" inherited text.extra.orphans;
         Widows "widows" inherited text.extra.widows;
@@ -196,6 +203,12 @@ longhands! {
         BackgroundRepeat "background-repeat" reset paint.background_repeat;
         BackgroundAttachment "background-attachment" reset paint.background_attachment;
         BackgroundPosition "background-position" reset paint.extra.background_position;
+        BackgroundSize "background-size" reset paint.extra.background_size;
+        BackgroundOrigin "background-origin" reset paint.extra.background_origin;
+        BackgroundClip "background-clip" reset paint.extra.background_clip;
+        BoxShadow "box-shadow" reset paint.extra.box_shadow;
+        Transform "transform" reset paint.extra.transform;
+        TransformOrigin "transform-origin" reset paint.extra.transform_origin;
         CounterReset "counter-reset" reset paint.extra.counter_reset;
         CounterIncrement "counter-increment" reset paint.extra.counter_increment;
         CounterSet "counter-set" reset paint.extra.counter_set;
@@ -214,20 +227,89 @@ longhands! {
         RowGap "row-gap" reset flex.row_gap;
         ColumnGap "column-gap" reset flex.column_gap;
         Order "order" reset flex.order;
+        // Grid (stored out-of-line in `flex.grid`).
+        GridTemplateColumns "grid-template-columns" reset flex.grid.template_columns;
+        GridTemplateRows "grid-template-rows" reset flex.grid.template_rows;
+        GridTemplateAreas "grid-template-areas" reset flex.grid.template_areas;
+        GridAutoColumns "grid-auto-columns" reset flex.grid.auto_columns;
+        GridAutoRows "grid-auto-rows" reset flex.grid.auto_rows;
+        GridAutoFlow "grid-auto-flow" reset flex.grid.auto_flow;
+        GridColumnStart "grid-column-start" reset flex.grid.column_start;
+        GridColumnEnd "grid-column-end" reset flex.grid.column_end;
+        GridRowStart "grid-row-start" reset flex.grid.row_start;
+        GridRowEnd "grid-row-end" reset flex.grid.row_end;
     }
     logical {
-        MarginInlineStart "margin-inline-start" MarginLeft MarginRight;
-        MarginInlineEnd "margin-inline-end" MarginRight MarginLeft;
-        PaddingInlineStart "padding-inline-start" PaddingLeft PaddingRight;
-        PaddingInlineEnd "padding-inline-end" PaddingRight PaddingLeft;
-        InsetInlineStart "inset-inline-start" Left Right;
-        InsetInlineEnd "inset-inline-end" Right Left;
-        BorderInlineStartWidth "border-inline-start-width" BorderLeftWidth BorderRightWidth;
-        BorderInlineStartStyle "border-inline-start-style" BorderLeftStyle BorderRightStyle;
-        BorderInlineStartColor "border-inline-start-color" BorderLeftColor BorderRightColor;
-        BorderInlineEndWidth "border-inline-end-width" BorderRightWidth BorderLeftWidth;
-        BorderInlineEndStyle "border-inline-end-style" BorderRightStyle BorderLeftStyle;
-        BorderInlineEndColor "border-inline-end-color" BorderRightColor BorderLeftColor;
+        MarginBlockStart "margin-block-start" [MarginTop MarginRight MarginBottom MarginLeft] Logical::BlockStart;
+        MarginBlockEnd "margin-block-end" [MarginTop MarginRight MarginBottom MarginLeft] Logical::BlockEnd;
+        MarginInlineStart "margin-inline-start" [MarginTop MarginRight MarginBottom MarginLeft] Logical::InlineStart;
+        MarginInlineEnd "margin-inline-end" [MarginTop MarginRight MarginBottom MarginLeft] Logical::InlineEnd;
+        PaddingBlockStart "padding-block-start" [PaddingTop PaddingRight PaddingBottom PaddingLeft] Logical::BlockStart;
+        PaddingBlockEnd "padding-block-end" [PaddingTop PaddingRight PaddingBottom PaddingLeft] Logical::BlockEnd;
+        PaddingInlineStart "padding-inline-start" [PaddingTop PaddingRight PaddingBottom PaddingLeft] Logical::InlineStart;
+        PaddingInlineEnd "padding-inline-end" [PaddingTop PaddingRight PaddingBottom PaddingLeft] Logical::InlineEnd;
+        InsetBlockStart "inset-block-start" [Top Right Bottom Left] Logical::BlockStart;
+        InsetBlockEnd "inset-block-end" [Top Right Bottom Left] Logical::BlockEnd;
+        InsetInlineStart "inset-inline-start" [Top Right Bottom Left] Logical::InlineStart;
+        InsetInlineEnd "inset-inline-end" [Top Right Bottom Left] Logical::InlineEnd;
+        BorderBlockStartWidth "border-block-start-width" [BorderTopWidth BorderRightWidth BorderBottomWidth BorderLeftWidth] Logical::BlockStart;
+        BorderBlockStartStyle "border-block-start-style" [BorderTopStyle BorderRightStyle BorderBottomStyle BorderLeftStyle] Logical::BlockStart;
+        BorderBlockStartColor "border-block-start-color" [BorderTopColor BorderRightColor BorderBottomColor BorderLeftColor] Logical::BlockStart;
+        BorderBlockEndWidth "border-block-end-width" [BorderTopWidth BorderRightWidth BorderBottomWidth BorderLeftWidth] Logical::BlockEnd;
+        BorderBlockEndStyle "border-block-end-style" [BorderTopStyle BorderRightStyle BorderBottomStyle BorderLeftStyle] Logical::BlockEnd;
+        BorderBlockEndColor "border-block-end-color" [BorderTopColor BorderRightColor BorderBottomColor BorderLeftColor] Logical::BlockEnd;
+        BorderInlineStartWidth "border-inline-start-width" [BorderTopWidth BorderRightWidth BorderBottomWidth BorderLeftWidth] Logical::InlineStart;
+        BorderInlineStartStyle "border-inline-start-style" [BorderTopStyle BorderRightStyle BorderBottomStyle BorderLeftStyle] Logical::InlineStart;
+        BorderInlineStartColor "border-inline-start-color" [BorderTopColor BorderRightColor BorderBottomColor BorderLeftColor] Logical::InlineStart;
+        BorderInlineEndWidth "border-inline-end-width" [BorderTopWidth BorderRightWidth BorderBottomWidth BorderLeftWidth] Logical::InlineEnd;
+        BorderInlineEndStyle "border-inline-end-style" [BorderTopStyle BorderRightStyle BorderBottomStyle BorderLeftStyle] Logical::InlineEnd;
+        BorderInlineEndColor "border-inline-end-color" [BorderTopColor BorderRightColor BorderBottomColor BorderLeftColor] Logical::InlineEnd;
+        InlineSize "inline-size" [Width Height Width Height] Logical::InlineSize;
+        BlockSize "block-size" [Width Height Width Height] Logical::BlockSize;
+        MinInlineSize "min-inline-size" [MinWidth MinHeight MinWidth MinHeight] Logical::InlineSize;
+        MinBlockSize "min-block-size" [MinWidth MinHeight MinWidth MinHeight] Logical::BlockSize;
+        MaxInlineSize "max-inline-size" [MaxWidth MaxHeight MaxWidth MaxHeight] Logical::InlineSize;
+        MaxBlockSize "max-block-size" [MaxWidth MaxHeight MaxWidth MaxHeight] Logical::BlockSize;
+        BorderStartStartRadius "border-start-start-radius" [BorderTopLeftRadius BorderTopRightRadius BorderBottomRightRadius BorderBottomLeftRadius] Logical::Corner(false, false);
+        BorderStartEndRadius "border-start-end-radius" [BorderTopLeftRadius BorderTopRightRadius BorderBottomRightRadius BorderBottomLeftRadius] Logical::Corner(false, true);
+        BorderEndStartRadius "border-end-start-radius" [BorderTopLeftRadius BorderTopRightRadius BorderBottomRightRadius BorderBottomLeftRadius] Logical::Corner(true, false);
+        BorderEndEndRadius "border-end-end-radius" [BorderTopLeftRadius BorderTopRightRadius BorderBottomRightRadius BorderBottomLeftRadius] Logical::Corner(true, true);
+    }
+}
+
+/// Which physical property of its group a logical property stands for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Logical {
+    BlockStart,
+    BlockEnd,
+    InlineStart,
+    InlineEnd,
+    InlineSize,
+    BlockSize,
+    /// A corner: (at the block end, at the inline end).
+    Corner(bool, bool),
+}
+
+/// The physical side (0 top, 1 right, 2 bottom, 3 left) of a logical side
+/// in a writing mode and direction (CSS Writing Modes 3, section 6.4).
+pub(crate) fn physical_side(side: Logical, mode: WritingMode, rtl: bool) -> usize {
+    const TOP: usize = 0;
+    const RIGHT: usize = 1;
+    const BOTTOM: usize = 2;
+    const LEFT: usize = 3;
+    let (block_start, inline_start) = match mode {
+        WritingMode::HorizontalTb => (TOP, if rtl { RIGHT } else { LEFT }),
+        WritingMode::VerticalRl | WritingMode::SidewaysRl => {
+            (RIGHT, if rtl { BOTTOM } else { TOP })
+        }
+        WritingMode::VerticalLr => (LEFT, if rtl { BOTTOM } else { TOP }),
+        WritingMode::SidewaysLr => (LEFT, if rtl { TOP } else { BOTTOM }),
+    };
+    match side {
+        Logical::BlockEnd => (block_start + 2) % 4,
+        Logical::InlineStart => inline_start,
+        Logical::InlineEnd => (inline_start + 2) % 4,
+        _ => block_start,
     }
 }
 
@@ -236,10 +318,54 @@ impl PropertyId {
         Self::ALL.get(index).copied()
     }
 
+    /// Whether this is a logical property, which stands for a physical one.
+    pub(crate) fn is_logical(self) -> bool {
+        self.physical().is_some()
+    }
+
+    /// The physical property a logical property stands for in a writing
+    /// mode and direction; `None` for a physical property.
+    pub(crate) fn physical_in(self, mode: WritingMode, rtl: bool) -> Option<PropertyId> {
+        let (group, logical) = self.physical()?;
+        let index = match logical {
+            Logical::InlineSize => usize::from(mode.is_vertical()),
+            Logical::BlockSize => usize::from(!mode.is_vertical()),
+            Logical::Corner(block_end, inline_end) => {
+                let block_side = if block_end {
+                    Logical::BlockEnd
+                } else {
+                    Logical::BlockStart
+                };
+                let inline_side = if inline_end {
+                    Logical::InlineEnd
+                } else {
+                    Logical::InlineStart
+                };
+                let block = physical_side(block_side, mode, rtl);
+                let inline = physical_side(inline_side, mode, rtl);
+                // One of the two is top or bottom, the other left or right.
+                let (vertical, horizontal) = if block % 2 == 0 {
+                    (block, inline)
+                } else {
+                    (inline, block)
+                };
+                match (vertical, horizontal) {
+                    (0, 3) => 0,
+                    (0, _) => 1,
+                    (_, 1) => 2,
+                    _ => 3,
+                }
+            }
+            side => physical_side(side, mode, rtl),
+        };
+        Some(group[index])
+    }
+
     /// The property whose value syntax this one shares: itself, or for a
     /// logical property its physical counterpart.
     pub(crate) fn syntax(self) -> PropertyId {
-        self.physical().map_or(self, |(ltr, _)| ltr)
+        self.physical_in(WritingMode::HorizontalTb, false)
+            .unwrap_or(self)
     }
 }
 
@@ -284,6 +410,455 @@ pub(crate) enum ContentSpec {
     Attr(Arc<str>),
 }
 
+/// Specified track breadth (before font/viewport lengths are resolved).
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum SpecTrackBreadth {
+    Length(SpecLen),
+    Fr(f32),
+    MinContent,
+    MaxContent,
+    Auto,
+}
+
+impl SpecTrackBreadth {
+    pub(crate) fn compute(&self, cx: &LengthContext) -> TrackBreadth {
+        match self {
+            SpecTrackBreadth::Length(len) => TrackBreadth::Length(non_negative(len.compute(cx))),
+            SpecTrackBreadth::Fr(fr) => TrackBreadth::Fr(clean(fr.max(0.0))),
+            SpecTrackBreadth::MinContent => TrackBreadth::MinContent,
+            SpecTrackBreadth::MaxContent => TrackBreadth::MaxContent,
+            SpecTrackBreadth::Auto => TrackBreadth::Auto,
+        }
+    }
+
+    pub(crate) fn uses_font_metrics(&self) -> bool {
+        matches!(self, SpecTrackBreadth::Length(len) if len.uses_font_metrics())
+    }
+
+    pub(crate) fn with_font_metrics(&self, ex: f32, ch: f32) -> SpecTrackBreadth {
+        match self {
+            SpecTrackBreadth::Length(len) => SpecTrackBreadth::Length(len.with_font_metrics(ex, ch)),
+            other => other.clone(),
+        }
+    }
+}
+
+/// Specified `<track-size>`.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum SpecTrackSize {
+    Breadth(SpecTrackBreadth),
+    MinMax(SpecTrackBreadth, SpecTrackBreadth),
+    FitContent(SpecLen),
+}
+
+impl SpecTrackSize {
+    pub(crate) fn is_fixed(&self) -> bool {
+        matches!(
+            self,
+            SpecTrackSize::Breadth(SpecTrackBreadth::Length(_))
+                | SpecTrackSize::MinMax(SpecTrackBreadth::Length(_), _)
+                | SpecTrackSize::MinMax(_, SpecTrackBreadth::Length(_))
+        )
+    }
+
+    pub(crate) fn compute(&self, cx: &LengthContext) -> TrackSize {
+        match self {
+            SpecTrackSize::Breadth(b) => TrackSize::Breadth(b.compute(cx)),
+            SpecTrackSize::MinMax(min, max) => TrackSize::MinMax(min.compute(cx), max.compute(cx)),
+            SpecTrackSize::FitContent(len) => {
+                TrackSize::FitContent(non_negative(len.compute(cx)))
+            }
+        }
+    }
+
+    pub(crate) fn uses_font_metrics(&self) -> bool {
+        match self {
+            SpecTrackSize::Breadth(b) => b.uses_font_metrics(),
+            SpecTrackSize::MinMax(a, b) => a.uses_font_metrics() || b.uses_font_metrics(),
+            SpecTrackSize::FitContent(len) => len.uses_font_metrics(),
+        }
+    }
+
+    pub(crate) fn with_font_metrics(&self, ex: f32, ch: f32) -> SpecTrackSize {
+        match self {
+            SpecTrackSize::Breadth(b) => SpecTrackSize::Breadth(b.with_font_metrics(ex, ch)),
+            SpecTrackSize::MinMax(a, b) => {
+                SpecTrackSize::MinMax(a.with_font_metrics(ex, ch), b.with_font_metrics(ex, ch))
+            }
+            SpecTrackSize::FitContent(len) => {
+                SpecTrackSize::FitContent(len.with_font_metrics(ex, ch))
+            }
+        }
+    }
+}
+
+/// Specified `repeat(...)` entry.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct SpecTrackRepeat {
+    pub count: RepeatCount,
+    pub tracks: Box<[SpecTrackSize]>,
+    pub line_names: Box<[Box<[Arc<str>]>]>,
+}
+
+/// Specified item inside a grid track template.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum SpecTrackListItem {
+    Track(SpecTrackSize),
+    Repeat(SpecTrackRepeat),
+}
+
+/// Specified `grid-template-columns` / `grid-template-rows` value.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct SpecTrackTemplate {
+    pub items: Box<[SpecTrackListItem]>,
+    pub line_names: Box<[Box<[Arc<str>]>]>,
+}
+
+impl SpecTrackTemplate {
+    pub(crate) fn compute(&self, cx: &LengthContext) -> GridTrackTemplate {
+        let items = self
+            .items
+            .iter()
+            .map(|item| match item {
+                SpecTrackListItem::Track(size) => TrackListItem::Track(size.compute(cx)),
+                SpecTrackListItem::Repeat(rep) => TrackListItem::Repeat(TrackRepeat {
+                    count: rep.count,
+                    tracks: rep.tracks.iter().map(|t| t.compute(cx)).collect(),
+                    line_names: rep.line_names.clone(),
+                }),
+            })
+            .collect();
+        GridTrackTemplate {
+            items,
+            line_names: self.line_names.clone(),
+        }
+    }
+
+    pub(crate) fn uses_font_metrics(&self) -> bool {
+        self.items.iter().any(|item| match item {
+            SpecTrackListItem::Track(size) => size.uses_font_metrics(),
+            SpecTrackListItem::Repeat(rep) => {
+                rep.tracks.iter().any(SpecTrackSize::uses_font_metrics)
+            }
+        })
+    }
+
+    pub(crate) fn with_font_metrics(&self, ex: f32, ch: f32) -> SpecTrackTemplate {
+        let items = self
+            .items
+            .iter()
+            .map(|item| match item {
+                SpecTrackListItem::Track(size) => {
+                    SpecTrackListItem::Track(size.with_font_metrics(ex, ch))
+                }
+                SpecTrackListItem::Repeat(rep) => SpecTrackListItem::Repeat(SpecTrackRepeat {
+                    count: rep.count,
+                    tracks: rep
+                        .tracks
+                        .iter()
+                        .map(|t| t.with_font_metrics(ex, ch))
+                        .collect(),
+                    line_names: rep.line_names.clone(),
+                }),
+            })
+            .collect();
+        SpecTrackTemplate {
+            items,
+            line_names: self.line_names.clone(),
+        }
+    }
+}
+
+/// Specified `background-size` (first layer).
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum SpecBackgroundSize {
+    Cover,
+    Contain,
+    Size(Option<SpecLen>, Option<SpecLen>),
+}
+
+impl SpecBackgroundSize {
+    pub(crate) const AUTO: SpecBackgroundSize = SpecBackgroundSize::Size(None, None);
+
+    pub(crate) fn compute(&self, cx: &LengthContext) -> BackgroundSize {
+        let one = |opt: &Option<SpecLen>| match opt {
+            None => LengthPercentageAuto::Auto,
+            Some(len) => non_negative(len.compute(cx)).into(),
+        };
+        match self {
+            SpecBackgroundSize::Cover => BackgroundSize::Cover,
+            SpecBackgroundSize::Contain => BackgroundSize::Contain,
+            SpecBackgroundSize::Size(w, h) => BackgroundSize::Size(one(w), one(h)),
+        }
+    }
+
+    pub(crate) fn uses_font_metrics(&self) -> bool {
+        match self {
+            SpecBackgroundSize::Size(w, h) => {
+                w.as_ref().is_some_and(SpecLen::uses_font_metrics)
+                    || h.as_ref().is_some_and(SpecLen::uses_font_metrics)
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn with_font_metrics(&self, ex: f32, ch: f32) -> SpecBackgroundSize {
+        match self {
+            SpecBackgroundSize::Size(w, h) => SpecBackgroundSize::Size(
+                w.as_ref().map(|l| l.with_font_metrics(ex, ch)),
+                h.as_ref().map(|l| l.with_font_metrics(ex, ch)),
+            ),
+            other => other.clone(),
+        }
+    }
+}
+
+/// Specified gradient colour stop.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct SpecColorStop {
+    pub color: SpecColor,
+    pub position: Option<SpecLen>,
+}
+
+/// Specified `radial-gradient()` size.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum SpecRadialSize {
+    Extent(RadialExtent),
+    CircleRadius(SpecLen),
+    EllipseRadii(SpecLen, SpecLen),
+}
+
+/// Specified gradient image.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum SpecGradient {
+    Linear {
+        direction: GradientDirection,
+        stops: Box<[SpecColorStop]>,
+        repeating: bool,
+    },
+    Radial {
+        shape: RadialShape,
+        size: SpecRadialSize,
+        position: (SpecLen, SpecLen),
+        stops: Box<[SpecColorStop]>,
+        repeating: bool,
+    },
+}
+
+impl SpecGradient {
+    pub(crate) fn compute(&self, cx: &LengthContext) -> Gradient {
+        let to_color = |c: SpecColor| match c {
+            SpecColor::Rgba(rgba) => Color::Rgba(rgba),
+            SpecColor::CurrentColor => Color::CurrentColor,
+        };
+        let map_stops = |stops: &[SpecColorStop]| -> Box<[ColorStop]> {
+            stops
+                .iter()
+                .map(|stop| ColorStop {
+                    color: to_color(stop.color),
+                    position: stop.position.as_ref().map(|len| len.compute(cx)),
+                })
+                .collect()
+        };
+        match self {
+            SpecGradient::Linear {
+                direction,
+                stops,
+                repeating,
+            } => Gradient::Linear(LinearGradient {
+                direction: match *direction {
+                    GradientDirection::Angle(deg) => GradientDirection::Angle(clean(deg)),
+                    other => other,
+                },
+                stops: map_stops(stops),
+                repeating: *repeating,
+            }),
+            SpecGradient::Radial {
+                shape,
+                size,
+                position,
+                stops,
+                repeating,
+            } => Gradient::Radial(RadialGradient {
+                shape: *shape,
+                size: match size {
+                    SpecRadialSize::Extent(e) => RadialSize::Extent(*e),
+                    SpecRadialSize::CircleRadius(len) => {
+                        RadialSize::CircleRadius(clean(len.compute_px(cx, 0.0).max(0.0)))
+                    }
+                    SpecRadialSize::EllipseRadii(rx, ry) => RadialSize::EllipseRadii(
+                        non_negative(rx.compute(cx)),
+                        non_negative(ry.compute(cx)),
+                    ),
+                },
+                position: BackgroundPosition {
+                    x: position.0.compute(cx),
+                    y: position.1.compute(cx),
+                },
+                stops: map_stops(stops),
+                repeating: *repeating,
+            }),
+        }
+    }
+
+    pub(crate) fn uses_font_metrics(&self) -> bool {
+        let stops_use = |stops: &[SpecColorStop]| {
+            stops
+                .iter()
+                .any(|s| s.position.as_ref().is_some_and(SpecLen::uses_font_metrics))
+        };
+        match self {
+            SpecGradient::Linear { stops, .. } => stops_use(stops),
+            SpecGradient::Radial {
+                size,
+                position,
+                stops,
+                ..
+            } => {
+                let size_uses = match size {
+                    SpecRadialSize::Extent(_) => false,
+                    SpecRadialSize::CircleRadius(r) => r.uses_font_metrics(),
+                    SpecRadialSize::EllipseRadii(rx, ry) => {
+                        rx.uses_font_metrics() || ry.uses_font_metrics()
+                    }
+                };
+                size_uses
+                    || position.0.uses_font_metrics()
+                    || position.1.uses_font_metrics()
+                    || stops_use(stops)
+            }
+        }
+    }
+
+    pub(crate) fn with_font_metrics(&self, ex: f32, ch: f32) -> SpecGradient {
+        let map_stops = |stops: &[SpecColorStop]| -> Box<[SpecColorStop]> {
+            stops
+                .iter()
+                .map(|s| SpecColorStop {
+                    color: s.color,
+                    position: s.position.as_ref().map(|l| l.with_font_metrics(ex, ch)),
+                })
+                .collect()
+        };
+        match self {
+            SpecGradient::Linear {
+                direction,
+                stops,
+                repeating,
+            } => SpecGradient::Linear {
+                direction: *direction,
+                stops: map_stops(stops),
+                repeating: *repeating,
+            },
+            SpecGradient::Radial {
+                shape,
+                size,
+                position,
+                stops,
+                repeating,
+            } => SpecGradient::Radial {
+                shape: *shape,
+                size: match size {
+                    SpecRadialSize::Extent(e) => SpecRadialSize::Extent(*e),
+                    SpecRadialSize::CircleRadius(r) => {
+                        SpecRadialSize::CircleRadius(r.with_font_metrics(ex, ch))
+                    }
+                    SpecRadialSize::EllipseRadii(rx, ry) => SpecRadialSize::EllipseRadii(
+                        rx.with_font_metrics(ex, ch),
+                        ry.with_font_metrics(ex, ch),
+                    ),
+                },
+                position: (
+                    position.0.with_font_metrics(ex, ch),
+                    position.1.with_font_metrics(ex, ch),
+                ),
+                stops: map_stops(stops),
+                repeating: *repeating,
+            },
+        }
+    }
+}
+
+/// Specified `box-shadow` entry.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct SpecBoxShadow {
+    pub offset_x: SpecLen,
+    pub offset_y: SpecLen,
+    pub blur: SpecLen,
+    pub spread: SpecLen,
+    pub color: SpecColor,
+    pub inset: bool,
+}
+
+impl SpecBoxShadow {
+    pub(crate) fn compute(&self, cx: &LengthContext) -> BoxShadow {
+        BoxShadow {
+            offset_x: clean(self.offset_x.compute_px(cx, 0.0)),
+            offset_y: clean(self.offset_y.compute_px(cx, 0.0)),
+            blur: clean(self.blur.compute_px(cx, 0.0).max(0.0)),
+            spread: clean(self.spread.compute_px(cx, 0.0)),
+            color: match self.color {
+                SpecColor::Rgba(rgba) => Color::Rgba(rgba),
+                SpecColor::CurrentColor => Color::CurrentColor,
+            },
+            inset: self.inset,
+        }
+    }
+
+    pub(crate) fn uses_font_metrics(&self) -> bool {
+        self.offset_x.uses_font_metrics()
+            || self.offset_y.uses_font_metrics()
+            || self.blur.uses_font_metrics()
+            || self.spread.uses_font_metrics()
+    }
+
+    pub(crate) fn with_font_metrics(&self, ex: f32, ch: f32) -> SpecBoxShadow {
+        SpecBoxShadow {
+            offset_x: self.offset_x.with_font_metrics(ex, ch),
+            offset_y: self.offset_y.with_font_metrics(ex, ch),
+            blur: self.blur.with_font_metrics(ex, ch),
+            spread: self.spread.with_font_metrics(ex, ch),
+            color: self.color,
+            inset: self.inset,
+        }
+    }
+}
+
+/// Specified 2D transform function.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum SpecTransformOp {
+    Translate(SpecLen, SpecLen),
+    Scale(f32, f32),
+    Rotate(f32),
+    Skew(f32, f32),
+    Matrix([f32; 6]),
+}
+
+impl SpecTransformOp {
+    pub(crate) fn compute(&self, cx: &LengthContext) -> TransformOp {
+        match self {
+            SpecTransformOp::Translate(x, y) => TransformOp::Translate(x.compute(cx), y.compute(cx)),
+            SpecTransformOp::Scale(sx, sy) => TransformOp::Scale(clean(*sx), clean(*sy)),
+            SpecTransformOp::Rotate(rad) => TransformOp::Rotate(clean(*rad)),
+            SpecTransformOp::Skew(ax, ay) => TransformOp::Skew(clean(*ax), clean(*ay)),
+            SpecTransformOp::Matrix(m) => TransformOp::Matrix(m.map(clean)),
+        }
+    }
+
+    pub(crate) fn uses_font_metrics(&self) -> bool {
+        matches!(self, SpecTransformOp::Translate(x, y) if x.uses_font_metrics() || y.uses_font_metrics())
+    }
+
+    pub(crate) fn with_font_metrics(&self, ex: f32, ch: f32) -> SpecTransformOp {
+        match self {
+            SpecTransformOp::Translate(x, y) => {
+                SpecTransformOp::Translate(x.with_font_metrics(ex, ch), y.with_font_metrics(ex, ch))
+            }
+            other => other.clone(),
+        }
+    }
+}
+
 /// A declared value of a longhand, parsed. What each variant means depends
 /// on the property; `parse.rs` produces them and `apply.rs` consumes them.
 #[derive(Clone, PartialEq, Debug)]
@@ -307,7 +882,7 @@ pub(crate) enum Spec {
     Int(i32),
     Color(SpecColor),
     /// Two lengths: a corner radius, `border-spacing`,
-    /// `background-position` (horizontal, vertical).
+    /// `background-position` (horizontal, vertical), `transform-origin`.
     Pair(Box<(SpecLen, SpecLen)>),
     /// `clip: rect()`: top, right, bottom, left; `None` is `auto`.
     Rect(Box<[Option<SpecLen>; 4]>),
@@ -320,6 +895,22 @@ pub(crate) enum Spec {
     Families(Arc<[FontFamily]>),
     Url(Arc<str>),
     Content(Arc<[ContentSpec]>),
+    /// `background-size`.
+    BgSize(Box<SpecBackgroundSize>),
+    /// Gradient `background-image`.
+    Gradient(Arc<SpecGradient>),
+    /// `box-shadow`.
+    BoxShadows(Arc<[SpecBoxShadow]>),
+    /// `transform`.
+    Transforms(Arc<[SpecTransformOp]>),
+    /// `grid-template-columns` and `grid-template-rows`.
+    GridTracks(Arc<SpecTrackTemplate>),
+    /// `grid-auto-columns` and `grid-auto-rows`.
+    GridAutoTracks(Arc<[SpecTrackSize]>),
+    /// `grid-template-areas`.
+    GridAreas(Arc<GridAreasData>),
+    /// `grid-column-start`, `grid-column-end`, `grid-row-start`, `grid-row-end`.
+    GridLine(Box<GridLine>),
 }
 
 /// The shorthand properties.
@@ -361,12 +952,19 @@ pub(crate) enum Shorthand {
     BorderInline,
     BorderInlineStart,
     BorderInlineEnd,
+    BorderBlockStart,
+    BorderBlockEnd,
     BorderBlockWidth,
     BorderBlockStyle,
     BorderBlockColor,
     BorderInlineWidth,
     BorderInlineStyle,
     BorderInlineColor,
+    GridTemplate,
+    Grid,
+    GridColumn,
+    GridRow,
+    GridArea,
 }
 
 impl Shorthand {
@@ -406,12 +1004,19 @@ impl Shorthand {
         Shorthand::BorderInline,
         Shorthand::BorderInlineStart,
         Shorthand::BorderInlineEnd,
+        Shorthand::BorderBlockStart,
+        Shorthand::BorderBlockEnd,
         Shorthand::BorderBlockWidth,
         Shorthand::BorderBlockStyle,
         Shorthand::BorderBlockColor,
         Shorthand::BorderInlineWidth,
         Shorthand::BorderInlineStyle,
         Shorthand::BorderInlineColor,
+        Shorthand::GridTemplate,
+        Shorthand::Grid,
+        Shorthand::GridColumn,
+        Shorthand::GridRow,
+        Shorthand::GridArea,
     ];
 
     pub(crate) fn from_index(index: u8) -> Option<Shorthand> {
@@ -498,6 +1103,9 @@ impl Shorthand {
                 P::BackgroundRepeat,
                 P::BackgroundAttachment,
                 P::BackgroundPosition,
+                P::BackgroundSize,
+                P::BackgroundOrigin,
+                P::BackgroundClip,
             ],
             Shorthand::TextDecoration => &[
                 P::TextDecorationLine,
@@ -511,19 +1119,29 @@ impl Shorthand {
             Shorthand::PlaceContent => &[P::AlignContent, P::JustifyContent],
             Shorthand::PlaceItems => &[P::AlignItems, P::JustifyItems],
             Shorthand::PlaceSelf => &[P::AlignSelf, P::JustifySelf],
-            Shorthand::MarginBlock => &[P::MarginTop, P::MarginBottom],
+            Shorthand::MarginBlock => &[P::MarginBlockStart, P::MarginBlockEnd],
             Shorthand::MarginInline => &[P::MarginInlineStart, P::MarginInlineEnd],
-            Shorthand::PaddingBlock => &[P::PaddingTop, P::PaddingBottom],
+            Shorthand::PaddingBlock => &[P::PaddingBlockStart, P::PaddingBlockEnd],
             Shorthand::PaddingInline => &[P::PaddingInlineStart, P::PaddingInlineEnd],
-            Shorthand::InsetBlock => &[P::Top, P::Bottom],
+            Shorthand::InsetBlock => &[P::InsetBlockStart, P::InsetBlockEnd],
             Shorthand::InsetInline => &[P::InsetInlineStart, P::InsetInlineEnd],
             Shorthand::BorderBlock => &[
-                P::BorderTopWidth,
-                P::BorderBottomWidth,
-                P::BorderTopStyle,
-                P::BorderBottomStyle,
-                P::BorderTopColor,
-                P::BorderBottomColor,
+                P::BorderBlockStartWidth,
+                P::BorderBlockEndWidth,
+                P::BorderBlockStartStyle,
+                P::BorderBlockEndStyle,
+                P::BorderBlockStartColor,
+                P::BorderBlockEndColor,
+            ],
+            Shorthand::BorderBlockStart => &[
+                P::BorderBlockStartWidth,
+                P::BorderBlockStartStyle,
+                P::BorderBlockStartColor,
+            ],
+            Shorthand::BorderBlockEnd => &[
+                P::BorderBlockEndWidth,
+                P::BorderBlockEndStyle,
+                P::BorderBlockEndColor,
             ],
             Shorthand::BorderInline => &[
                 P::BorderInlineStartWidth,
@@ -543,12 +1161,33 @@ impl Shorthand {
                 P::BorderInlineEndStyle,
                 P::BorderInlineEndColor,
             ],
-            Shorthand::BorderBlockWidth => &[P::BorderTopWidth, P::BorderBottomWidth],
-            Shorthand::BorderBlockStyle => &[P::BorderTopStyle, P::BorderBottomStyle],
-            Shorthand::BorderBlockColor => &[P::BorderTopColor, P::BorderBottomColor],
+            Shorthand::BorderBlockWidth => &[P::BorderBlockStartWidth, P::BorderBlockEndWidth],
+            Shorthand::BorderBlockStyle => &[P::BorderBlockStartStyle, P::BorderBlockEndStyle],
+            Shorthand::BorderBlockColor => &[P::BorderBlockStartColor, P::BorderBlockEndColor],
             Shorthand::BorderInlineWidth => &[P::BorderInlineStartWidth, P::BorderInlineEndWidth],
             Shorthand::BorderInlineStyle => &[P::BorderInlineStartStyle, P::BorderInlineEndStyle],
             Shorthand::BorderInlineColor => &[P::BorderInlineStartColor, P::BorderInlineEndColor],
+            Shorthand::GridTemplate => &[
+                P::GridTemplateRows,
+                P::GridTemplateColumns,
+                P::GridTemplateAreas,
+            ],
+            Shorthand::Grid => &[
+                P::GridTemplateRows,
+                P::GridTemplateColumns,
+                P::GridTemplateAreas,
+                P::GridAutoRows,
+                P::GridAutoColumns,
+                P::GridAutoFlow,
+            ],
+            Shorthand::GridColumn => &[P::GridColumnStart, P::GridColumnEnd],
+            Shorthand::GridRow => &[P::GridRowStart, P::GridRowEnd],
+            Shorthand::GridArea => &[
+                P::GridRowStart,
+                P::GridColumnStart,
+                P::GridRowEnd,
+                P::GridColumnEnd,
+            ],
         }
     }
 }
@@ -624,6 +1263,11 @@ fn build_table() -> HashMap<&'static str, PropertyName> {
         ("place-content", Shorthand::PlaceContent),
         ("place-items", Shorthand::PlaceItems),
         ("place-self", Shorthand::PlaceSelf),
+        ("grid-template", Shorthand::GridTemplate),
+        ("grid", Shorthand::Grid),
+        ("grid-column", Shorthand::GridColumn),
+        ("grid-row", Shorthand::GridRow),
+        ("grid-area", Shorthand::GridArea),
         ("margin-block", Shorthand::MarginBlock),
         ("margin-inline", Shorthand::MarginInline),
         ("padding-block", Shorthand::PaddingBlock),
@@ -632,10 +1276,8 @@ fn build_table() -> HashMap<&'static str, PropertyName> {
         ("inset-inline", Shorthand::InsetInline),
         ("border-block", Shorthand::BorderBlock),
         ("border-inline", Shorthand::BorderInline),
-        // The block axis is vertical (only horizontal writing is
-        // supported), so these two are the physical shorthands.
-        ("border-block-start", Shorthand::BorderTop),
-        ("border-block-end", Shorthand::BorderBottom),
+        ("border-block-start", Shorthand::BorderBlockStart),
+        ("border-block-end", Shorthand::BorderBlockEnd),
         ("border-inline-start", Shorthand::BorderInlineStart),
         ("border-inline-end", Shorthand::BorderInlineEnd),
         ("border-block-width", Shorthand::BorderBlockWidth),
@@ -654,32 +1296,16 @@ fn build_table() -> HashMap<&'static str, PropertyName> {
     for &(name, shorthand) in shorthands {
         table.insert(name, S(shorthand));
     }
-    // Other names for longhands: the block-axis logical properties (the
-    // block axis is always vertical here), legacy names and prefixes.
+    // Other names for longhands: legacy names and prefixes.
     let aliases: &[(&str, PropertyId)] = &[
         ("font-variant", P::FontVariantCaps),
         ("font-width", P::FontStretch),
         ("word-wrap", P::OverflowWrap),
         ("grid-row-gap", P::RowGap),
         ("grid-column-gap", P::ColumnGap),
-        ("margin-block-start", P::MarginTop),
-        ("margin-block-end", P::MarginBottom),
-        ("padding-block-start", P::PaddingTop),
-        ("padding-block-end", P::PaddingBottom),
-        ("inset-block-start", P::Top),
-        ("inset-block-end", P::Bottom),
-        ("border-block-start-width", P::BorderTopWidth),
-        ("border-block-start-style", P::BorderTopStyle),
-        ("border-block-start-color", P::BorderTopColor),
-        ("border-block-end-width", P::BorderBottomWidth),
-        ("border-block-end-style", P::BorderBottomStyle),
-        ("border-block-end-color", P::BorderBottomColor),
-        ("inline-size", P::Width),
-        ("block-size", P::Height),
-        ("min-inline-size", P::MinWidth),
-        ("min-block-size", P::MinHeight),
-        ("max-inline-size", P::MaxWidth),
-        ("max-block-size", P::MaxHeight),
+        ("-webkit-writing-mode", P::WritingMode),
+        ("-webkit-text-orientation", P::TextOrientation),
+        ("-webkit-text-combine-upright", P::TextCombineUpright),
         ("-webkit-box-sizing", P::BoxSizing),
         ("-moz-box-sizing", P::BoxSizing),
         ("-webkit-user-select", P::UserSelect),
@@ -707,6 +1333,13 @@ fn build_table() -> HashMap<&'static str, PropertyName> {
             P::BorderBottomLeftRadius,
         ),
         ("-moz-tab-size", P::TabSize),
+        ("-webkit-background-size", P::BackgroundSize),
+        ("-webkit-background-origin", P::BackgroundOrigin),
+        ("-webkit-background-clip", P::BackgroundClip),
+        ("-webkit-box-shadow", P::BoxShadow),
+        ("-moz-box-shadow", P::BoxShadow),
+        ("-webkit-transform", P::Transform),
+        ("-webkit-transform-origin", P::TransformOrigin),
     ];
     for &(name, id) in aliases {
         table.insert(name, L(id));
@@ -763,6 +1396,9 @@ keyword_properties! {
     BorderCollapse: BorderCollapse => text.border_collapse;
     CaptionSide: CaptionSide => text.caption_side;
     EmptyCells: EmptyCells => text.empty_cells;
+    WritingMode: WritingMode => text.writing_mode;
+    TextOrientation: TextOrientation => text.text_orientation;
+    TextCombineUpright: TextCombineUpright => text.text_combine_upright;
     Position: Position => layout.position;
     Float: Float => layout.float;
     Clear: Clear => layout.clear;
@@ -780,6 +1416,8 @@ keyword_properties! {
     PageBreakInside: PageBreakInside => paint.extra.page_break_inside;
     BackgroundRepeat: BackgroundRepeat => paint.background_repeat;
     BackgroundAttachment: BackgroundAttachment => paint.background_attachment;
+    BackgroundOrigin: BackgroundBox => paint.extra.background_origin;
+    BackgroundClip: BackgroundBox => paint.extra.background_clip;
     TextDecorationStyle: TextDecorationStyle => paint.text_decoration_style;
     TextOverflow: TextOverflow => paint.text_overflow;
     OutlineStyle: OutlineStyle => paint.outline_style;
@@ -794,7 +1432,7 @@ mod tests {
 
     #[test]
     fn ids_are_dense_and_named() {
-        const { assert!(PropertyId::COUNT < 128) };
+        const { assert!(PropertyId::COUNT <= u8::MAX as usize) };
         for (index, &id) in PropertyId::ALL.iter().enumerate() {
             assert_eq!(id as usize, index);
             assert_eq!(lookup(id.name()), Some(PropertyName::Longhand(id)));

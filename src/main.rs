@@ -20,7 +20,7 @@ mod native;
 mod view;
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,8 @@ use view::{BlockerShared, TabView};
 const CHROME_HEIGHT: f64 = 80.0;
 /// WebView2 profile that holds nothing but the toolbar page.
 const UI_PROFILE: &str = "FeatherUI";
+/// Base Chromium flags passed to every WebView2 environment.
+const BASE_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI";
 const TICK: Duration = Duration::from_secs(2);
 /// How long to wait before asking a tab to freeze again after a refusal.
 const SUSPEND_RETRY: Duration = Duration::from_secs(30);
@@ -136,7 +138,7 @@ impl Tab {
 
     fn state(&self) -> &'static str {
         match &self.view {
-            Some(view) if view.suspended => "sleeping",
+            Some(view) if view.is_suspended() => "sleeping",
             Some(_) => "live",
             None if self.url.is_empty() => "blank",
             None => "unloaded",
@@ -156,7 +158,10 @@ impl Tab {
 }
 
 struct App {
-    // Field order matters: webviews must be dropped before the window.
+    // Field order matters: webviews must be dropped before the window, and
+    // before the environments backing them. `ui` owns its own environment ref
+    // (isolated under `ui-profile` when CDP is enabled), while `env` keeps the
+    // content tabs' environment alive.
     tabs: Vec<Tab>,
     ui: WebView,
     window: Window,
@@ -174,7 +179,6 @@ struct App {
     next_id: u32,
     closed: Vec<SavedTab>,
     memory: native::MemStats,
-    browser_pid: u32,
     window_fullscreen: bool,
     minimized: bool,
     ui_ready: bool,
@@ -371,7 +375,7 @@ impl App {
         };
         tab.last_active = now;
         tab.hidden_since = Some(now);
-        if let Some(view) = tab.view.as_ref() {
+        if let Some(view) = tab.view.as_mut() {
             view.background();
         }
     }
@@ -478,10 +482,21 @@ impl App {
     // ---- memory policy -----------------------------------------------------
 
     fn sample_memory(&mut self) {
-        if self.browser_pid == 0 {
-            self.browser_pid = view::browser_process_id(&self.ui.webview());
-        }
-        if let Some(stats) = native::mem_tree(&[std::process::id(), self.browser_pid]) {
+        let ui_pid = view::browser_process_id(&self.ui.webview());
+        // When CDP is enabled, tabs live in a separate WebView2 environment
+        // with its own browser process tree; include both trees (mem_tree
+        // ignores 0 and deduplicates identical roots).
+        let tabs_pid = if self.config.remote_debugging_port != 0 {
+            self.tabs
+                .iter()
+                .find_map(|tab| tab.view.as_ref())
+                .map(|view| view::browser_process_id(&view.webview.webview()))
+                .filter(|&pid| pid != 0)
+                .unwrap_or_else(|| view::environment_browser_process_id(&self.env))
+        } else {
+            0
+        };
+        if let Some(stats) = native::mem_tree(&[std::process::id(), ui_pid, tabs_pid]) {
             self.memory = stats;
         }
     }
@@ -532,11 +547,15 @@ impl App {
                 tab.unload();
                 continue;
             }
-            let view = tab.view.as_ref().expect("checked above");
+            let view = tab.view.as_mut().expect("checked above");
             let may_retry = tab
                 .suspend_tried
                 .is_none_or(|at| now.duration_since(at) >= SUSPEND_RETRY);
-            if !view.suspended && hidden >= suspend_after && may_retry {
+            if self.config.suspend_after_secs > 0
+                && view.can_suspend()
+                && hidden >= suspend_after
+                && may_retry
+            {
                 tab.suspend_tried = Some(now);
                 view.try_suspend(&self.proxy, tab.id);
             }
@@ -804,14 +823,8 @@ impl App {
                 }
             }
             Ev::Suspended(id, ok) => {
-                let is_active = self.index_of(id) == Some(self.active);
                 if let Some(view) = self.tab_mut(id).and_then(|tab| tab.view.as_mut()) {
-                    // The user may have come back while the freeze was in flight.
-                    if is_active {
-                        view.wake();
-                    } else {
-                        view.suspended = ok;
-                    }
+                    view.on_suspend_result(ok);
                     self.dirty = true;
                 }
             }
@@ -911,6 +924,53 @@ fn restore_place(window: &Window, place: &WindowPlace) {
     window.set_maximized(place.maximized);
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct EnvironmentPlan {
+    ui_data_dir: PathBuf,
+    ui_browser_args: String,
+    ui_extensions_enabled: bool,
+    /// Separate WebView2 environment for content tabs when CDP is enabled, so
+    /// the privileged toolbar WebView is never exposed on the debugging port.
+    tabs_env: Option<TabsEnvironmentPlan>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TabsEnvironmentPlan {
+    data_dir: PathBuf,
+    browser_args: String,
+    extensions_enabled: bool,
+}
+
+fn environment_plan(data_dir: &Path, config: &Config, extensions_enabled: bool) -> EnvironmentPlan {
+    let mut tab_args = String::from(BASE_BROWSER_ARGS);
+    if config.process_per_site {
+        tab_args.push_str(" --process-per-site");
+    }
+    if config.remote_debugging_port != 0 {
+        tab_args.push_str(&format!(
+            " --remote-debugging-port={}",
+            config.remote_debugging_port
+        ));
+        EnvironmentPlan {
+            ui_data_dir: data_dir.join("ui-profile"),
+            ui_browser_args: String::from(BASE_BROWSER_ARGS),
+            ui_extensions_enabled: false,
+            tabs_env: Some(TabsEnvironmentPlan {
+                data_dir: data_dir.join("profile"),
+                browser_args: tab_args,
+                extensions_enabled,
+            }),
+        }
+    } else {
+        EnvironmentPlan {
+            ui_data_dir: data_dir.join("profile"),
+            ui_browser_args: tab_args,
+            ui_extensions_enabled: extensions_enabled,
+            tabs_env: None,
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = config::data_dir();
     std::fs::create_dir_all(&data_dir)?;
@@ -947,21 +1007,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     window.set_visible(true);
 
-    // The UI view is created first; its WebView2 environment (one browser
-    // process, one profile on disk) is then shared by every tab.
-    let mut browser_args = String::from("--disable-features=msWebOOUI,msPdfOOUI");
-    if config.process_per_site {
-        browser_args.push_str(" --process-per-site");
-    }
-    if config.remote_debugging_port != 0 {
-        browser_args.push_str(&format!(
-            " --remote-debugging-port={}",
-            config.remote_debugging_port
-        ));
-    }
     // Extension support is switched on only when `<data dir>\extensions` exists.
     let extensions = Extensions::open(&data_dir);
-    let mut context = WebContext::new(Some(data_dir.join("profile")));
+    // Normal browsing shares one WebView2 environment between the toolbar and
+    // every tab (zero extra process overhead). When remote debugging is on,
+    // the toolbar is isolated in `ui-profile` without `--remote-debugging-port`
+    // or extensions so CDP clients can never inspect or script Feather's UI.
+    let env_plan = environment_plan(&data_dir, &config, extensions.is_some());
+    let mut context = WebContext::new(Some(env_plan.ui_data_dir));
     let size = window.inner_size();
     let ui_proxy = proxy.clone();
     let ui = WebViewBuilder::new_with_web_context(&mut context)
@@ -972,18 +1025,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         // The toolbar must stay the toolbar: nothing may navigate it elsewhere.
         .with_navigation_handler(|url| url.starts_with("data:") || url.starts_with("about:"))
-        .with_additional_browser_args(browser_args)
+        .with_additional_browser_args(env_plan.ui_browser_args)
         // The toolbar gets a profile of its own. Extensions are installed in
         // the tabs' profile and can only reach pages of that profile, so they
         // can neither see nor script the browser's interface.
         .with_profile_name(UI_PROFILE)
-        .with_browser_extensions_enabled(extensions.is_some())
+        .with_browser_extensions_enabled(env_plan.ui_extensions_enabled)
         .with_browser_accelerator_keys(false)
         .with_devtools(false)
         .with_focused(true)
         .build_as_child(&window)?;
     view::watch_keys(&ui.controller(), &proxy, true)?;
-    let env = ui.environment();
+    let env = match env_plan.tabs_env {
+        Some(tabs_env) => view::create_environment(
+            &tabs_env.data_dir,
+            &tabs_env.browser_args,
+            tabs_env.extensions_enabled,
+        )?,
+        None => ui.environment(),
+    };
 
     let blocker = BlockerShared {
         enabled: Rc::new(Cell::new(config.block_trackers)),
@@ -1011,7 +1071,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             next_id: 1,
             closed: Vec::new(),
             memory: native::MemStats::default(),
-            browser_pid: 0,
             window_fullscreen: false,
             minimized: false,
             ui_ready: false,
@@ -1104,4 +1163,67 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             *control_flow = ControlFlow::WaitUntil(app.next_tick);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_mode_reuses_single_environment() {
+        let data_dir = Path::new("C:\\FeatherData");
+        let config = Config {
+            remote_debugging_port: 0,
+            process_per_site: false,
+            ..Config::default()
+        };
+        let plan = environment_plan(data_dir, &config, true);
+        assert_eq!(plan.ui_data_dir, data_dir.join("profile"));
+        assert_eq!(plan.ui_browser_args, BASE_BROWSER_ARGS);
+        assert!(plan.ui_extensions_enabled);
+        assert_eq!(plan.tabs_env, None);
+
+        let config_pps = Config {
+            remote_debugging_port: 0,
+            process_per_site: true,
+            ..Config::default()
+        };
+        let plan_pps = environment_plan(data_dir, &config_pps, false);
+        assert_eq!(plan_pps.ui_data_dir, data_dir.join("profile"));
+        assert_eq!(
+            plan_pps.ui_browser_args,
+            format!("{BASE_BROWSER_ARGS} --process-per-site")
+        );
+        assert!(!plan_pps.ui_extensions_enabled);
+        assert_eq!(plan_pps.tabs_env, None);
+    }
+
+    #[test]
+    fn cdp_mode_isolates_toolbar_environment() {
+        let data_dir = Path::new("C:\\FeatherData");
+        let config = Config {
+            remote_debugging_port: 9811,
+            process_per_site: true,
+            ..Config::default()
+        };
+        let plan = environment_plan(data_dir, &config, true);
+
+        // UI gets its own user data folder, no debugging port, no extensions.
+        assert_eq!(plan.ui_data_dir, data_dir.join("ui-profile"));
+        assert_eq!(plan.ui_browser_args, BASE_BROWSER_ARGS);
+        assert!(!plan.ui_browser_args.contains("--remote-debugging-port"));
+        assert!(!plan.ui_extensions_enabled);
+
+        // Content tabs get the user's profile with CDP, extensions, and process-per-site.
+        assert_eq!(
+            plan.tabs_env,
+            Some(TabsEnvironmentPlan {
+                data_dir: data_dir.join("profile"),
+                browser_args: format!(
+                    "{BASE_BROWSER_ARGS} --process-per-site --remote-debugging-port=9811"
+                ),
+                extensions_enabled: true,
+            })
+        );
+    }
 }

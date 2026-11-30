@@ -81,6 +81,67 @@ pub fn process_memory() -> Option<ProcessMemory> {
     None
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct HeapSummary {
+    cb: u32,
+    allocated: usize,
+    committed: usize,
+    reserved: usize,
+    max_reserve: usize,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetProcessHeap() -> *mut c_void;
+    fn HeapSummary(heap: *mut c_void, flags: u32, summary: *mut HeapSummary) -> i32;
+}
+
+/// The process heap's allocated and committed bytes: where Rust's
+/// allocator, C++ `new`, DirectWrite, Direct2D and WIC take memory from.
+pub(crate) fn process_heap() -> Option<(usize, usize)> {
+    let mut summary = HeapSummary {
+        cb: size_of::<HeapSummary>() as u32,
+        ..HeapSummary::default()
+    };
+    // SAFETY: `summary` is valid for a write and its size is in `cb`; the
+    // heap handle is the process's own, which needs no closing.
+    let ok = unsafe { HeapSummary(GetProcessHeap(), 0, &mut summary) };
+    (ok != 0).then_some((summary.allocated, summary.committed))
+}
+
+#[repr(C)]
+struct OptimizeResources {
+    version: u32,
+    flags: u32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn HeapSetInformation(heap: *mut c_void, class: u32, information: *const c_void, length: usize) -> i32;
+}
+
+/// Asks Windows to give back the free pages of every heap of the process
+/// (`HeapOptimizeResources`): after a page has loaded and been drawn, the
+/// heap keeps the room its transient buffers took.
+pub(crate) fn trim_heaps() {
+    const HEAP_OPTIMIZE_RESOURCES: u32 = 3;
+    let information = OptimizeResources {
+        version: 1,
+        flags: 0,
+    };
+    // SAFETY: a null heap means every heap of the process; `information` is
+    // a valid HEAP_OPTIMIZE_RESOURCES_INFORMATION for the call's duration.
+    unsafe {
+        HeapSetInformation(
+            std::ptr::null_mut(),
+            HEAP_OPTIMIZE_RESOURCES,
+            (&raw const information).cast(),
+            size_of::<OptimizeResources>(),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::process_memory;

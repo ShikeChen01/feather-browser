@@ -6,7 +6,8 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 
 use feather_gfx::{
-    Color, Context, DisplayItem, ErrorKind, Font, FontDesc, Image, Rect, Sides, Surface,
+    Color, Context, DisplayItem, ErrorKind, Font, FontDesc, GradientStop, Image, Rect, Sides,
+    Surface,
 };
 
 const RED: Color = Color::rgb(255, 0, 0);
@@ -1700,5 +1701,360 @@ fn dropped_surfaces_and_images_give_their_memory_back() {
     assert!(
         grown < 64 << 20,
         "{grown} bytes kept after dropping 400 MiB of surfaces and images"
+    );
+}
+
+// ---- Modern primitives: rounded rects, clips, gradients, opacity, transforms, shadows ----
+
+#[test]
+fn rounded_rect_uniform_and_asymmetric_corners_and_clamping() {
+    // Uniform radius: corners are white, centre and edge midpoints are red.
+    let mut surface = white_surface(100, 100, 1.0);
+    surface
+        .fill_rounded_rect(Rect::new(10.0, 10.0, 80.0, 80.0), [20.0; 4], RED)
+        .unwrap();
+    let pixels = Pixels::of(&surface);
+    assert_eq!(pixels.at(50, 50), RED);
+    assert_eq!(pixels.at(50, 12), RED);
+    assert_eq!(pixels.at(12, 50), RED);
+    assert_eq!(pixels.at(11, 11), WHITE, "top-left corner clipped by curve");
+    assert_eq!(pixels.at(88, 11), WHITE, "top-right corner clipped by curve");
+    assert_eq!(pixels.at(88, 88), WHITE, "bottom-right corner clipped by curve");
+    assert_eq!(pixels.at(11, 88), WHITE, "bottom-left corner clipped by curve");
+
+    // Asymmetric corners: only top-left is rounded (radius 30), other 3 are sharp.
+    let mut surface = white_surface(100, 100, 1.0);
+    surface
+        .fill_rounded_rect(
+            Rect::new(10.0, 10.0, 80.0, 80.0),
+            [30.0, 0.0, 0.0, 0.0],
+            BLUE,
+        )
+        .unwrap();
+    let pixels = Pixels::of(&surface);
+    assert_eq!(pixels.at(12, 12), WHITE, "rounded top-left corner");
+    assert_eq!(pixels.at(88, 11), BLUE, "sharp top-right corner");
+    assert_eq!(pixels.at(88, 88), BLUE, "sharp bottom-right corner");
+    assert_eq!(pixels.at(11, 88), BLUE, "sharp bottom-left corner");
+
+    // Overlapping radii clamped proportionally (CSS Backgrounds 3 §5.5):
+    // 40x40 box with radii [100, 100, 100, 100] becomes a circle of radius 20.
+    let mut surface = white_surface(60, 60, 1.0);
+    surface
+        .fill_rounded_rect(Rect::new(10.0, 10.0, 40.0, 40.0), [100.0; 4], GREEN)
+        .unwrap();
+    let pixels = Pixels::of(&surface);
+    assert_eq!(pixels.at(30, 30), GREEN);
+    assert_eq!(pixels.at(11, 11), WHITE);
+    assert_eq!(pixels.at(48, 48), WHITE);
+}
+
+#[test]
+fn rounded_stroke_and_multicolor_rounded_border() {
+    let mut surface = white_surface(100, 100, 1.0);
+    surface
+        .stroke_rounded_rect(Rect::new(10.0, 10.0, 80.0, 80.0), [20.0; 4], 6.0, RED)
+        .unwrap();
+    let pixels = Pixels::of(&surface);
+    // Middle of each edge lies in the 6px border band; centre and outer corners are white.
+    assert_eq!(pixels.at(50, 12), RED);
+    assert_eq!(pixels.at(50, 87), RED);
+    assert_eq!(pixels.at(12, 50), RED);
+    assert_eq!(pixels.at(87, 50), RED);
+    assert_eq!(pixels.at(50, 50), WHITE);
+    assert_eq!(pixels.at(11, 11), WHITE, "outside rounded corner");
+    assert_eq!(pixels.at(50, 20), WHITE, "inside inner edge");
+
+    // Multi-colour rounded border.
+    let mut surface = white_surface(100, 100, 1.0);
+    surface
+        .draw_rounded_border(
+            Rect::new(10.0, 10.0, 80.0, 80.0),
+            [16.0; 4],
+            Sides::all(8.0),
+            Sides::new(RED, GREEN, BLUE, BLACK),
+        )
+        .unwrap();
+    let pixels = Pixels::of(&surface);
+    assert_eq!(pixels.at(50, 13), RED);
+    assert_eq!(pixels.at(86, 50), GREEN);
+    assert_eq!(pixels.at(50, 86), BLUE);
+    assert_eq!(pixels.at(13, 50), BLACK);
+    assert_eq!(pixels.at(50, 50), WHITE);
+    assert_eq!(pixels.at(11, 11), WHITE);
+}
+
+#[test]
+fn rounded_clip_clips_contents_to_curve() {
+    let mut surface = white_surface(100, 100, 1.0);
+    surface
+        .push_rounded_clip(Rect::new(10.0, 10.0, 80.0, 80.0), [25.0; 4])
+        .unwrap();
+    surface
+        .fill_rect(Rect::new(0.0, 0.0, 100.0, 100.0), RED)
+        .unwrap();
+    surface.pop_rounded_clip().unwrap();
+    // Drawing after pop is unclipped.
+    surface
+        .fill_rect(Rect::new(0.0, 0.0, 5.0, 5.0), BLUE)
+        .unwrap();
+
+    let pixels = Pixels::of(&surface);
+    assert_eq!(pixels.at(50, 50), RED);
+    assert_eq!(pixels.at(12, 12), WHITE, "corner clipped out by rounded clip");
+    assert_eq!(pixels.at(87, 87), WHITE, "bottom-right clipped out");
+    assert_eq!(pixels.at(2, 2), BLUE, "unclipped after pop");
+}
+
+#[test]
+fn linear_and_radial_gradients_interpolate_and_repeat() {
+    // Horizontal linear gradient from red (left) to blue (right).
+    let mut surface = white_surface(100, 40, 1.0);
+    let stops = [GradientStop::new(0.0, RED), GradientStop::new(1.0, BLUE)];
+    surface
+        .fill_linear_gradient(
+            Rect::new(0.0, 0.0, 100.0, 40.0),
+            [0.0; 4],
+            (0.0, 20.0),
+            (100.0, 20.0),
+            &stops,
+            false,
+        )
+        .unwrap();
+    let pixels = Pixels::of(&surface);
+    let left = pixels.at(1, 20);
+    let mid = pixels.at(50, 20);
+    let right = pixels.at(98, 20);
+    assert!(left.r > 240 && left.b < 15, "left={left:?}");
+    assert!(mid.r > 100 && mid.r < 160 && mid.b > 100 && mid.b < 160, "mid={mid:?}");
+    assert!(right.b > 240 && right.r < 15, "right={right:?}");
+
+    // Repeating linear gradient: [0.0..0.25] repeats 4 times across 100px.
+    let mut surface = white_surface(100, 20, 1.0);
+    let rep_stops = [
+        GradientStop::new(0.0, RED),
+        GradientStop::new(0.12, RED),
+        GradientStop::new(0.13, BLUE),
+        GradientStop::new(0.25, BLUE),
+    ];
+    surface
+        .fill_linear_gradient(
+            Rect::new(0.0, 0.0, 100.0, 20.0),
+            [0.0; 4],
+            (0.0, 10.0),
+            (100.0, 10.0),
+            &rep_stops,
+            true,
+        )
+        .unwrap();
+    let pixels = Pixels::of(&surface);
+    assert!(pixels.at(5, 10).r > 220, "cycle 1 red: {:?}", pixels.at(5, 10));
+    assert!(pixels.at(20, 10).b > 220, "cycle 1 blue: {:?}", pixels.at(20, 10));
+    assert!(pixels.at(30, 10).r > 220, "cycle 2 red: {:?}", pixels.at(30, 10));
+    assert!(pixels.at(45, 10).b > 220, "cycle 2 blue: {:?}", pixels.at(45, 10));
+
+    // Radial gradient centred at (50, 50) with radius 40: red in centre, green at rim.
+    let mut surface = white_surface(100, 100, 1.0);
+    let r_stops = [GradientStop::new(0.0, RED), GradientStop::new(1.0, GREEN)];
+    surface
+        .fill_radial_gradient(
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            [0.0; 4],
+            (50.0, 50.0),
+            (40.0, 40.0),
+            &r_stops,
+            false,
+        )
+        .unwrap();
+    let pixels = Pixels::of(&surface);
+    assert!(pixels.at(50, 50).r > 240 && pixels.at(50, 50).g < 15);
+    assert!(pixels.at(70, 50).r > 90 && pixels.at(70, 50).g > 90);
+    assert!(pixels.at(95, 50).g > 240 && pixels.at(95, 50).r < 15);
+}
+
+#[test]
+fn opacity_layer_composites_group_as_a_whole() {
+    // Draw opaque red, then overlapping opaque blue inside push_opacity(0.5).
+    // Group compositing means blue completely occludes red BEFORE blending at 50%
+    // over white, yielding (128, 128, 255) instead of red bleeding through!
+    let mut surface = white_surface(80, 40, 1.0);
+    surface.push_opacity(0.5).unwrap();
+    surface
+        .fill_rect(Rect::new(10.0, 10.0, 40.0, 20.0), RED)
+        .unwrap();
+    surface
+        .fill_rect(Rect::new(25.0, 10.0, 40.0, 20.0), BLUE)
+        .unwrap();
+    surface.pop_opacity().unwrap();
+    let pixels = Pixels::of(&surface);
+
+    // Left (only red): 50% red over white = (255, 128, 128)
+    assert!(
+        near(pixels.at(15, 20), Color::rgb(255, 128, 128), 3),
+        "red only: {:?}",
+        pixels.at(15, 20)
+    );
+    // Overlap (blue over red inside group): 50% blue over white = (128, 128, 255)
+    assert!(
+        near(pixels.at(35, 20), Color::rgb(128, 128, 255), 3),
+        "group overlap: {:?}",
+        pixels.at(35, 20)
+    );
+    // Right (only blue): same as overlap!
+    assert_eq!(pixels.at(35, 20), pixels.at(55, 20));
+}
+
+#[test]
+fn affine_transforms_translate_scale_rotate_and_nest() {
+    let mut surface = white_surface(100, 100, 1.0);
+    // Translate by (20, 10), then scale by (2, 2) -> rect (5, 5, 10, 10) becomes (30, 20, 20, 20).
+    surface
+        .push_transform([1.0, 0.0, 0.0, 1.0, 20.0, 10.0])
+        .unwrap();
+    surface
+        .push_transform([2.0, 0.0, 0.0, 2.0, 0.0, 0.0])
+        .unwrap();
+    surface
+        .fill_rect(Rect::new(5.0, 5.0, 10.0, 10.0), RED)
+        .unwrap();
+    surface.pop_transform().unwrap();
+    // Only outer translate (20, 10) active: (0, 0, 5, 5) -> (20, 10, 5, 5).
+    surface
+        .fill_rect(Rect::new(0.0, 0.0, 5.0, 5.0), GREEN)
+        .unwrap();
+    surface.pop_transform().unwrap();
+    // Identity again: (0, 0, 5, 5) -> (0, 0, 5, 5).
+    surface
+        .fill_rect(Rect::new(0.0, 0.0, 5.0, 5.0), BLUE)
+        .unwrap();
+
+    let pixels = Pixels::of(&surface);
+    assert_eq!(pixels.at(35, 25), RED);
+    assert_eq!(pixels.at(49, 39), RED);
+    assert_eq!(pixels.at(29, 25), WHITE);
+    assert_eq!(pixels.at(22, 12), GREEN);
+    assert_eq!(pixels.at(2, 2), BLUE);
+}
+
+#[test]
+fn outer_and_inset_box_shadows_sharp_and_blurred() {
+    // 1. Sharp outer shadow (blur == 0) with offset (10, 10):
+    // must NOT draw inside the element's own rect!
+    let mut surface = white_surface(100, 100, 1.0);
+    surface
+        .draw_box_shadow(
+            Rect::new(20.0, 20.0, 40.0, 40.0),
+            [0.0; 4],
+            (10.0, 10.0),
+            0.0,
+            0.0,
+            BLACK,
+            false,
+        )
+        .unwrap();
+    let pixels = Pixels::of(&surface);
+    assert_eq!(pixels.at(40, 40), WHITE, "outer shadow excluded from box interior");
+    assert_eq!(pixels.at(65, 50), BLACK, "outer shadow visible right of box");
+    assert_eq!(pixels.at(50, 65), BLACK, "outer shadow visible below box");
+    assert_eq!(pixels.at(72, 50), WHITE, "outside shadow extent");
+
+    // 2. Blurred outer shadow (blur == 12): fades smoothly outward, still excluded inside.
+    let mut surface = white_surface(120, 120, 1.0);
+    surface
+        .draw_box_shadow(
+            Rect::new(30.0, 30.0, 40.0, 40.0),
+            [0.0; 4],
+            (0.0, 0.0),
+            12.0,
+            4.0,
+            BLACK,
+            false,
+        )
+        .unwrap();
+    let pixels = Pixels::of(&surface);
+    assert_eq!(pixels.at(50, 50), WHITE, "blurred outer shadow excluded inside box");
+    let near_edge = pixels.at(72, 50).r;
+    let mid_blur = pixels.at(76, 50).r;
+    let far_out = pixels.at(105, 50).r;
+    assert!(
+        near_edge < mid_blur && mid_blur < far_out && far_out == 255,
+        "expected smooth falloff: near={near_edge}, mid={mid_blur}, far={far_out}"
+    );
+
+    // 3. Sharp inset shadow (blur == 0): drawn inside the box edges, nothing outside.
+    let mut surface = white_surface(100, 100, 1.0);
+    surface
+        .draw_box_shadow(
+            Rect::new(20.0, 20.0, 60.0, 60.0),
+            [0.0; 4],
+            (8.0, 8.0),
+            0.0,
+            0.0,
+            BLACK,
+            true,
+        )
+        .unwrap();
+    let pixels = Pixels::of(&surface);
+    assert_eq!(pixels.at(18, 50), WHITE, "inset shadow never leaks outside");
+    assert_eq!(pixels.at(24, 50), BLACK, "inset shadow on left inside edge");
+    assert_eq!(pixels.at(50, 24), BLACK, "inset shadow on top inside edge");
+    assert_eq!(pixels.at(50, 50), WHITE, "centre of box stays clear");
+
+    // 4. Blurred inset shadow: darker near top-left inside edge, fading toward centre.
+    let mut surface = white_surface(100, 100, 1.0);
+    surface
+        .draw_box_shadow(
+            Rect::new(20.0, 20.0, 60.0, 60.0),
+            [0.0; 4],
+            (0.0, 0.0),
+            12.0,
+            4.0,
+            BLACK,
+            true,
+        )
+        .unwrap();
+    let pixels = Pixels::of(&surface);
+    assert_eq!(pixels.at(18, 50), WHITE, "blurred inset never leaks outside");
+    let rim = pixels.at(22, 50).r;
+    let middle = pixels.at(50, 50).r;
+    assert!(rim < middle && middle > 240, "rim={rim}, middle={middle}");
+}
+
+#[test]
+fn modern_display_list_unwinds_layers_and_transforms_on_error() {
+    let mut surface = white_surface(40, 40, 1.0);
+    let err = surface
+        .draw(&[
+            DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, 10.0, 10.0]),
+            DisplayItem::PushOpacity(0.5),
+            DisplayItem::PushRoundedClip {
+                rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                radii: [5.0; 4],
+            },
+            // Triggers InvalidArgument mid-list: all three pushes must unwind!
+            DisplayItem::FillRoundedRect {
+                rect: Rect::new(f32::NAN, 0.0, 10.0, 10.0),
+                radii: [2.0; 4],
+                color: RED,
+            },
+        ])
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+    // Surface is completely restored: opaque, untransformed, unclipped!
+    surface
+        .fill_rect(Rect::new(0.0, 0.0, 40.0, 40.0), RED)
+        .unwrap();
+    assert_eq!(Pixels::of(&surface).at(35, 35), RED);
+    assert_eq!(
+        surface.pop_opacity().unwrap_err().kind(),
+        ErrorKind::ClipStack
+    );
+    assert_eq!(
+        surface.pop_rounded_clip().unwrap_err().kind(),
+        ErrorKind::ClipStack
+    );
+    assert_eq!(
+        surface.pop_transform().unwrap_err().kind(),
+        ErrorKind::ClipStack
     );
 }

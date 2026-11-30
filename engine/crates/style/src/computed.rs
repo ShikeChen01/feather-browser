@@ -220,6 +220,18 @@ impl ExtraValues for TextExtra {
 pub struct PaintExtra {
     /// `background-position` (first layer).
     pub background_position: BackgroundPosition,
+    /// `background-size` (first layer).
+    pub background_size: BackgroundSize,
+    /// `background-origin` (first layer).
+    pub background_origin: BackgroundBox,
+    /// `background-clip` (first layer).
+    pub background_clip: BackgroundBox,
+    /// `box-shadow`. Empty for `none`.
+    pub box_shadow: BoxShadowList,
+    /// `transform`. Empty for `none`.
+    pub transform: TransformList,
+    /// `transform-origin`.
+    pub transform_origin: TransformOrigin,
     /// `clip`. Only absolutely positioned elements are clipped by it.
     pub clip: Clip,
     /// `counter-reset`: the counters this element creates, with their
@@ -241,6 +253,12 @@ pub struct PaintExtra {
 
 hash_struct!(PaintExtra {
     background_position,
+    background_size,
+    background_origin,
+    background_clip,
+    box_shadow,
+    transform,
+    transform_origin,
     clip,
     counter_reset,
     counter_increment,
@@ -254,6 +272,12 @@ impl ExtraValues for PaintExtra {
     fn initial() -> &'static PaintExtra {
         static INITIAL: PaintExtra = PaintExtra {
             background_position: BackgroundPosition::INITIAL,
+            background_size: BackgroundSize::AUTO,
+            background_origin: BackgroundBox::PaddingBox,
+            background_clip: BackgroundBox::BorderBox,
+            box_shadow: BoxShadowList::NONE,
+            transform: TransformList::NONE,
+            transform_origin: TransformOrigin::INITIAL,
             clip: Clip::Auto,
             counter_reset: CounterList::NONE,
             counter_increment: CounterList::NONE,
@@ -314,6 +338,12 @@ pub struct Text {
     pub caption_side: CaptionSide,
     /// `empty-cells`.
     pub empty_cells: EmptyCells,
+    /// `writing-mode`.
+    pub writing_mode: WritingMode,
+    /// `text-orientation`.
+    pub text_orientation: TextOrientation,
+    /// `text-combine-upright`.
+    pub text_combine_upright: TextCombineUpright,
     /// `quotes`, `orphans` and `widows`: `style.text.extra.quotes`.
     pub extra: Extra<TextExtra>,
 }
@@ -348,6 +378,9 @@ hash_struct!(Text {
     border_spacing,
     caption_side,
     empty_cells,
+    writing_mode,
+    text_orientation,
+    text_combine_upright,
     extra,
 });
 
@@ -586,8 +619,64 @@ hash_struct!(Paint {
     extra,
 });
 
-/// The flexible box and alignment properties, parsed and kept for the
-/// flex (and later grid) layout code.
+/// CSS Grid container and item properties, kept out-of-line behind
+/// [`Flex::grid`] so non-grid elements pay zero heap allocation.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Grid {
+    /// `grid-template-columns`.
+    pub template_columns: GridTrackList,
+    /// `grid-template-rows`.
+    pub template_rows: GridTrackList,
+    /// `grid-template-areas`.
+    pub template_areas: GridTemplateAreas,
+    /// `grid-auto-columns`.
+    pub auto_columns: GridAutoTracks,
+    /// `grid-auto-rows`.
+    pub auto_rows: GridAutoTracks,
+    /// `grid-auto-flow`.
+    pub auto_flow: GridAutoFlow,
+    /// `grid-column-start`.
+    pub column_start: GridLine,
+    /// `grid-column-end`.
+    pub column_end: GridLine,
+    /// `grid-row-start`.
+    pub row_start: GridLine,
+    /// `grid-row-end`.
+    pub row_end: GridLine,
+}
+
+hash_struct!(Grid {
+    template_columns,
+    template_rows,
+    template_areas,
+    auto_columns,
+    auto_rows,
+    auto_flow,
+    column_start,
+    column_end,
+    row_start,
+    row_end,
+});
+
+impl ExtraValues for Grid {
+    fn initial() -> &'static Grid {
+        static INITIAL: Grid = Grid {
+            template_columns: GridTrackList::None,
+            template_rows: GridTrackList::None,
+            template_areas: GridTemplateAreas::None,
+            auto_columns: GridAutoTracks::AUTO,
+            auto_rows: GridAutoTracks::AUTO,
+            auto_flow: GridAutoFlow::Row,
+            column_start: GridLine::Auto,
+            column_end: GridLine::Auto,
+            row_start: GridLine::Auto,
+            row_end: GridLine::Auto,
+        };
+        &INITIAL
+    }
+}
+
+/// The flexible box, grid and alignment properties.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Flex {
     /// `flex-direction`.
@@ -610,7 +699,7 @@ pub struct Flex {
     pub align_content: AlignContent,
     /// `justify-items` (`Normal` is the initial value).
     pub justify_items: JustifyContent,
-    /// `justify-self` (`Normal` stands for `auto`).
+    /// `justify-self`.
     pub justify_self: JustifyContent,
     /// `row-gap`.
     pub row_gap: Gap,
@@ -618,6 +707,8 @@ pub struct Flex {
     pub column_gap: Gap,
     /// `order`.
     pub order: i32,
+    /// CSS Grid properties, allocated lazily only when set.
+    pub grid: Extra<Grid>,
 }
 
 hash_struct!(Flex {
@@ -635,6 +726,7 @@ hash_struct!(Flex {
     row_gap,
     column_gap,
     order,
+    grid,
 });
 
 /// The computed style of one element, pseudo-element or text node.
@@ -718,6 +810,36 @@ impl ComputedStyle {
         &self.paint.extra.background_position
     }
 
+    /// `background-size` (first layer).
+    pub fn background_size(&self) -> &BackgroundSize {
+        &self.paint.extra.background_size
+    }
+
+    /// `background-origin` (first layer).
+    pub fn background_origin(&self) -> BackgroundBox {
+        self.paint.extra.background_origin
+    }
+
+    /// `background-clip` (first layer).
+    pub fn background_clip(&self) -> BackgroundBox {
+        self.paint.extra.background_clip
+    }
+
+    /// `box-shadow`. Empty for `none`.
+    pub fn box_shadows(&self) -> &[BoxShadow] {
+        &self.paint.extra.box_shadow
+    }
+
+    /// `transform`. Empty for `none`.
+    pub fn transform(&self) -> &TransformList {
+        &self.paint.extra.transform
+    }
+
+    /// `transform-origin`.
+    pub fn transform_origin(&self) -> &TransformOrigin {
+        &self.paint.extra.transform_origin
+    }
+
     /// `clip`. Only absolutely positioned elements are clipped by it.
     pub fn clip(&self) -> &Clip {
         &self.paint.extra.clip
@@ -743,6 +865,61 @@ impl ComputedStyle {
     /// `quotes`: what `open-quote` and `close-quote` stand for.
     pub fn quotes(&self) -> &Quotes {
         &self.text.extra.quotes
+    }
+
+    /// CSS Grid container and item properties (`&self.flex.grid`).
+    pub fn grid(&self) -> &Grid {
+        &self.flex.grid
+    }
+
+    /// `grid-template-columns`.
+    pub fn grid_template_columns(&self) -> &GridTrackList {
+        &self.flex.grid.template_columns
+    }
+
+    /// `grid-template-rows`.
+    pub fn grid_template_rows(&self) -> &GridTrackList {
+        &self.flex.grid.template_rows
+    }
+
+    /// `grid-template-areas`.
+    pub fn grid_template_areas(&self) -> &GridTemplateAreas {
+        &self.flex.grid.template_areas
+    }
+
+    /// `grid-auto-columns`.
+    pub fn grid_auto_columns(&self) -> &GridAutoTracks {
+        &self.flex.grid.auto_columns
+    }
+
+    /// `grid-auto-rows`.
+    pub fn grid_auto_rows(&self) -> &GridAutoTracks {
+        &self.flex.grid.auto_rows
+    }
+
+    /// `grid-auto-flow`.
+    pub fn grid_auto_flow(&self) -> GridAutoFlow {
+        self.flex.grid.auto_flow
+    }
+
+    /// `grid-column-start`.
+    pub fn grid_column_start(&self) -> &GridLine {
+        &self.flex.grid.column_start
+    }
+
+    /// `grid-column-end`.
+    pub fn grid_column_end(&self) -> &GridLine {
+        &self.flex.grid.column_end
+    }
+
+    /// `grid-row-start`.
+    pub fn grid_row_start(&self) -> &GridLine {
+        &self.flex.grid.row_start
+    }
+
+    /// `grid-row-end`.
+    pub fn grid_row_end(&self) -> &GridLine {
+        &self.flex.grid.row_end
     }
 
     // Shortcuts for what layout asks most.
@@ -885,6 +1062,9 @@ fn build_initial() -> ComputedStyle {
             border_spacing: (0.0, 0.0),
             caption_side: CaptionSide::Top,
             empty_cells: EmptyCells::Show,
+            writing_mode: WritingMode::HorizontalTb,
+            text_orientation: TextOrientation::Mixed,
+            text_combine_upright: TextCombineUpright::None,
             extra: Extra::INITIAL,
         }),
         layout: Arc::new(Layout {
@@ -954,10 +1134,11 @@ fn build_initial() -> ComputedStyle {
             align_self: AlignItems::Auto,
             align_content: AlignContent::Normal,
             justify_items: JustifyContent::Normal,
-            justify_self: JustifyContent::Normal,
+            justify_self: JustifyContent::Auto,
             row_gap: Gap::Normal,
             column_gap: Gap::Normal,
             order: 0,
+            grid: Extra::INITIAL,
         }),
         vars: 0,
     }

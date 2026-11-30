@@ -1,0 +1,13 @@
+[package]
+name = "feather-canvas"
+description = "Feather engine: memory-efficient, clean-room HTML5 Canvas 2D rendering context"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "feather_canvas"
+
+[dependencies]
+feather-css = { path = "../css" }
+feather-gfx = { path = "../gfx" }

@@ -1,9 +1,12 @@
-// The per-thread context (COM and the three factories), error reporting, and
+// The per-thread context (COM, the Direct2D and WIC factories, a reference to
+// the process-wide font cache), the glyph cache budget, error reporting, and
 // UTF-8 decoding.
 
 #include "common.h"
 
 #include <psapi.h>
+
+#include <algorithm>
 
 namespace {
 
@@ -86,15 +89,16 @@ Utf16::Utf16(const char* utf8, size_t len, bool single_line) {
     }
 }
 
+uint64_t private_bytes() { return fg_process_private_bytes(); }
+
 }  // namespace fg
 
 FgContext::~FgContext() {
     // The factories must go before COM does.
     wic.Reset();
     d2d.Reset();
-    gdi.Reset();
-    fonts.Reset();
     dwrite.Reset();
+    if (cache_held) fg::cache_release();
     if (com_owned) CoUninitialize();
 }
 
@@ -126,11 +130,11 @@ extern "C" FgStatus fg_context_create(FgContext** out) {
         if (FAILED(com) && com != RPC_E_CHANGED_MODE) return fg::fail(FG_ERR_COM, com);
         ctx->com_owned = SUCCEEDED(com);
 
-        FG_HR(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                  reinterpret_cast<IUnknown**>(ctx->dwrite.GetAddressOf())),
-              FG_ERR_DWRITE);
-        FG_HR(ctx->dwrite->GetSystemFontCollection(&ctx->fonts, FALSE), FG_ERR_DWRITE);
-        FG_HR(ctx->dwrite->GetGdiInterop(&ctx->gdi), FG_ERR_DWRITE);
+        // DirectWrite: the process's one factory and font cache. Needs
+        // IDWriteFactory5 (Windows 10 version 1703).
+        FG_HR(fg::cache_acquire(&ctx->dwrite), FG_ERR_DWRITE);
+        ctx->cache_held = true;
+        ctx->glyph_budget = fg::default_glyph_budget();
 
         D2D1_FACTORY_OPTIONS options{};
         options.debugLevel = D2D1_DEBUG_LEVEL_NONE;
@@ -153,6 +157,35 @@ extern "C" FgStatus fg_context_destroy(FgContext* ctx) {
         FG_ON_THREAD(ctx);
         if (ctx->live != 0) return fg::fail(FG_ERR_BUSY, HRESULT_FROM_WIN32(ERROR_BUSY));
         delete ctx;
+        return FG_OK;
+    });
+}
+
+extern "C" FgStatus fg_context_glyph_stats(FgContext* ctx, FgGlyphStats* out) {
+    return fg::guarded([&]() -> FgStatus {
+        FG_REQUIRE(ctx && out);
+        FG_ON_THREAD(ctx);
+        out->estimate = ctx->glyph_estimate;
+        out->budget = ctx->glyph_budget;
+        out->generations = ctx->glyph_generations;
+        return FG_OK;
+    });
+}
+
+extern "C" FgStatus fg_context_set_glyph_budget(FgContext* ctx, uint64_t bytes) {
+    return fg::guarded([&]() -> FgStatus {
+        FG_REQUIRE(ctx);
+        FG_ON_THREAD(ctx);
+        ctx->glyph_budget = bytes;
+        return FG_OK;
+    });
+}
+
+extern "C" FgStatus fg_context_trim_glyphs(FgContext* ctx) {
+    return fg::guarded([&]() -> FgStatus {
+        FG_REQUIRE(ctx);
+        FG_ON_THREAD(ctx);
+        FG_HR(fg::new_d2d_generation(ctx), FG_ERR_D2D);
         return FG_OK;
     });
 }

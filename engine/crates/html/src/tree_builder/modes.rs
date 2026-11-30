@@ -1083,7 +1083,12 @@ impl TreeBuilder<'_> {
                 return Step::Reprocess;
             }
             Tok::End(_) => {
-                // For `</script>` this is where a script would run.
+                // For `</script>` this is where a script runs: the parser
+                // stops for the embedder when it asked to.
+                let node = self.current();
+                if self.options.pause_at_scripts && self.doc.is_html_element(node, a::SCRIPT) {
+                    self.pending_script = Some(node);
+                }
                 self.pop();
                 self.mode = self.original_mode;
             }

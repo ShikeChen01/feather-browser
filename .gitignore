@@ -8,3 +8,8 @@ node_modules/
 # The conformance suites are fetched by engine/conformance/fetch.mjs at the
 # commits pinned in engine/conformance/suites.json.
 /engine/conformance/*/
+
+# Saved copies of real web pages for the memory benchmark: other sites'
+# content, re-created by engine/tools/memory-pages.mjs from the manifest.
+/engine/conformance-local/memory-pages/*
+!/engine/conformance-local/memory-pages/manifest.json

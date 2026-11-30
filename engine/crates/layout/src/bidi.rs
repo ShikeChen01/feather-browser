@@ -479,19 +479,20 @@ pub(crate) fn resolve_paragraph(
     let mut levels: Vec<u8> = vec![para_level; len];
 
     // X1–X8: explicit levels and directions.
-    let mut stack: Vec<Status> = Vec::with_capacity(16);
-    stack.push(Status {
+    let base_status = Status {
         level: para_level,
         override_status: Override::Neutral,
         isolate_status: false,
-    });
+    };
+    let mut stack: Vec<Status> = Vec::with_capacity(16);
+    stack.push(base_status);
     let mut overflow_isolate = 0u32;
     let mut overflow_embedding = 0u32;
     let mut valid_isolate = 0u32;
 
     for i in 0..len {
         let orig = input[i].class;
-        let top = *stack.last().unwrap();
+        let top = stack.last().copied().unwrap_or(base_status);
         match orig {
             BidiClass::RLE | BidiClass::LRE | BidiClass::RLO | BidiClass::LRO => {
                 let rtl = matches!(orig, BidiClass::RLE | BidiClass::RLO);
@@ -549,7 +550,7 @@ pub(crate) fn resolve_paragraph(
                     overflow_isolate -= 1;
                 } else if valid_isolate > 0 {
                     overflow_embedding = 0;
-                    while stack.len() > 1 && !stack.last().unwrap().isolate_status {
+                    while stack.len() > 1 && stack.last().is_some_and(|s| !s.isolate_status) {
                         stack.pop();
                     }
                     if stack.len() > 1 {
@@ -557,7 +558,7 @@ pub(crate) fn resolve_paragraph(
                     }
                     valid_isolate -= 1;
                 }
-                let cur = *stack.last().unwrap();
+                let cur = stack.last().copied().unwrap_or(base_status);
                 levels[i] = cur.level;
                 match cur.override_status {
                     Override::L => types[i] = BidiClass::L,

@@ -28,7 +28,7 @@ use crate::bytecode::{
     ScopeDesc, Script, ScriptCode, TopDeclarations, op,
 };
 use crate::{EvalContext, SyntaxError};
-use scope::{Analysis, NONE, Res, ScopeKind, Storage, TopKind, VarKind};
+use scope::{Analysis, NONE, Res, ScopeKind, Storage, SynthUnit, TopKind, VarKind};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -71,12 +71,32 @@ fn first_error(errors: Vec<SyntaxError>) -> CompileError {
     }
 }
 
-/// Compiles eval code. `in_function` says the code may use `new.target`.
-pub(crate) fn compile_eval(source: &str, context: EvalContext) -> Result<Script, CompileError> {
-    let program = crate::parse_eval(source, context).map_err(first_error)?;
+/// Compiles a module (the Module goal). Run it with [`crate::Cx::load_module`].
+pub fn compile_module(source: &str) -> Result<Script, CompileError> {
+    let program = crate::parse(source, crate::SourceKind::Module).map_err(first_error)?;
+    compile_program(&program, source, TopKind::Module, CodeFlags(0))
+}
+
+/// Compiles eval code with its lexical/class context and visible private names.
+pub(crate) fn compile_eval(
+    source: &str,
+    context: EvalContext,
+    private_names: &[String],
+) -> Result<Script, CompileError> {
+    let program =
+        crate::parse_eval_with_private(source, context, private_names).map_err(first_error)?;
     let mut flags = CodeFlags::EVAL;
     if context.in_function {
         flags |= CodeFlags::IN_FUNCTION;
+    }
+    if context.in_method {
+        flags |= CodeFlags::HAS_HOME_OBJECT;
+    }
+    if context.in_derived_constructor {
+        flags |= CodeFlags::DERIVED_CONSTRUCTOR;
+    }
+    if context.in_class_field_initializer {
+        flags |= CodeFlags::FIELD_INIT;
     }
     compile_program(&program, source, TopKind::Eval, CodeFlags(flags))
 }
@@ -141,6 +161,7 @@ fn compile_with_stack(
     let units = analysis.funcs.len();
     let mut c = Compiler {
         p: program,
+        source,
         a: analysis,
         names: Names::new(program),
         functions: (0..units).map(|_| FunctionCode::default()).collect(),
@@ -154,6 +175,7 @@ fn compile_with_stack(
         overflow: false,
         top,
         top_flags,
+        module: None,
     };
     c.compile_top();
     while let Some(unit) = c.queue.pop() {
@@ -182,6 +204,7 @@ fn compile_with_stack(
         functions: c.functions,
         name_bytes: c.names.bytes,
         name_ends: c.names.ends,
+        module: c.module.take(),
     })
 }
 
@@ -244,11 +267,14 @@ enum Ctl {
         /// and what to do then.
         exits: Vec<(i16, Exit)>,
     },
-    /// An iterator to close.
-    Iterator { record: u8 },
+    /// An iterator to close when an abrupt exit crosses it.
+    Iterator {
+        value_reg: u8,
+        exits: Vec<(Exit, Vec<usize>)>,
+    },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Exit {
     Break(usize),
     Continue(usize),
@@ -269,6 +295,7 @@ struct FnState {
     templates: Vec<bytecode::TemplateSite>,
     regexps: Vec<(u32, u32)>,
     positions: Vec<(u32, u32)>,
+    strict_ranges: Vec<(u32, u32)>,
     next_reg: u32,
     max_reg: u32,
     /// Current scope of the analysis.
@@ -283,10 +310,22 @@ struct FnState {
     pending_labels: Vec<Atom>,
     /// The function needs more registers than a frame has.
     failed: Option<&'static str>,
+    /// In an async function: the register of its frame record
+    /// (`op::AsyncStart`); the one after it is a scratch register of the
+    /// returns.
+    async_reg: Option<u8>,
+    /// The function is an async generator: `async_reg` holds its object.
+    async_gen: bool,
+    /// The register of the dispose capability of the innermost scope with
+    /// `using` declarations.
+    dispose: Option<u8>,
+    /// An `await` was emitted.
+    awaits: bool,
 }
 
 pub(crate) struct Compiler<'p> {
     p: &'p Program,
+    source: &'p str,
     a: Analysis,
     names: Names,
     functions: Vec<FunctionCode>,
@@ -302,6 +341,8 @@ pub(crate) struct Compiler<'p> {
     overflow: bool,
     top: TopKind,
     top_flags: CodeFlags,
+    /// What the module imports and exports, once its top level is compiled.
+    module: Option<Box<bytecode::ModuleInfo>>,
 }
 
 /// Registers of one frame.
@@ -322,6 +363,9 @@ impl Compiler<'_> {
 
     #[inline]
     fn emit_abc(&mut self, opcode: u8, a: u8, b: u8, c: u8) {
+        if opcode == op::Await {
+            self.s.awaits = true;
+        }
         self.s.code.push(bytecode::abc(opcode, a, b, c));
     }
 
@@ -522,6 +566,7 @@ impl Compiler<'_> {
             _ => false,
         };
         let is_param_scope = kind == ScopeKind::Function && unit.body_scope != NONE;
+        let is_private_scope = kind == ScopeKind::ClassPrivate;
         let mut bindings = vec![(0u32, 0u8); data.env_slots as usize];
         let vars = data.vars.clone();
         for id in vars {
@@ -529,23 +574,28 @@ impl Compiler<'_> {
             let Storage::Env(slot) = var.storage else {
                 continue;
             };
-            let bits = match var.kind {
-                VarKind::Var
-                | VarKind::Param
-                | VarKind::Function
-                | VarKind::Arguments
-                | VarKind::Catch => BIND_MUTABLE | BIND_VAR,
-                VarKind::Let => BIND_MUTABLE | BIND_LEXICAL,
-                VarKind::Const => BIND_LEXICAL | BIND_STRICT,
-                VarKind::BlockFunction => BIND_MUTABLE,
-                VarKind::FuncName => BIND_VAR,
-                VarKind::This | VarKind::NewTarget => 0,
-            };
-            // Parameters of a list with defaults or patterns start dead.
-            let bits = if var.kind == VarKind::Param && var.has_tdz {
-                bits | BIND_LEXICAL
+            let bits = if is_private_scope {
+                var.priv_kind
             } else {
-                bits
+                let bits = match var.kind {
+                    VarKind::Var
+                    | VarKind::Param
+                    | VarKind::Function
+                    | VarKind::Arguments
+                    | VarKind::Catch => BIND_MUTABLE | BIND_VAR,
+                    VarKind::Let => BIND_MUTABLE | BIND_LEXICAL,
+                    VarKind::Const => BIND_LEXICAL | BIND_STRICT,
+                    VarKind::BlockFunction => BIND_MUTABLE,
+                    VarKind::FuncName => BIND_VAR,
+                    VarKind::Import => BIND_STRICT,
+                    VarKind::This | VarKind::NewTarget | VarKind::Callee | VarKind::Private => 0,
+                };
+                // Parameters of a list with defaults or patterns start dead.
+                if var.kind == VarKind::Param && var.has_tdz {
+                    bits | BIND_LEXICAL
+                } else {
+                    bits
+                }
             };
             let atom = var.name;
             let name = self.name(atom);
@@ -558,6 +608,7 @@ impl Compiler<'_> {
             bindings,
             is_var_scope,
             is_param_scope,
+            is_private_scope,
         });
         self.s.scope_index.insert(scope, index);
         index
@@ -570,6 +621,15 @@ impl Compiler<'_> {
             return;
         }
         self.emit(bytecode::abx(op::PushEnv, 0, index as u16));
+    }
+
+    fn emit_push_private_env(&mut self, scope: u32) {
+        let index = self.scope_desc(scope);
+        if index > u32::from(u16::MAX) {
+            self.s.failed = Some("function has too many scopes");
+            return;
+        }
+        self.emit(bytecode::abx(op::PushPrivateEnv, 0, index as u16));
     }
 
     /// Gives every register variable of `scope` its register.
@@ -648,6 +708,10 @@ impl Compiler<'_> {
                     let name = self.name(atom);
                     self.emit_x(op::CheckTdz, t, 0, 0, name);
                 }
+                if self.a.vars[id as usize].kind == VarKind::Import {
+                    let name = self.name(atom);
+                    self.emit_x(op::ImportDeref, t, 0, 0, name);
+                }
                 t
             }
         }
@@ -670,6 +734,10 @@ impl Compiler<'_> {
                 if check {
                     let name = self.name(atom);
                     self.emit_x(op::CheckTdz, dst, 0, 0, name);
+                }
+                if self.a.vars[id as usize].kind == VarKind::Import {
+                    let name = self.name(atom);
+                    self.emit_x(op::ImportDeref, dst, 0, 0, name);
                 }
             }
         }
@@ -710,7 +778,7 @@ impl Compiler<'_> {
             self.release(mark);
         }
         match kind {
-            VarKind::Const => {
+            VarKind::Const | VarKind::Import => {
                 let name = self.name(atom);
                 self.emit_x(op::ThrowConst, 0, 0, 0, name);
                 false
@@ -741,6 +809,7 @@ impl Compiler<'_> {
             code.templates = Vec::new();
             code.regexps = Vec::new();
             code.positions = Vec::new();
+            code.strict_ranges = Vec::new();
         } else {
             code.code = state.code;
             code.numbers = state.numbers;
@@ -750,6 +819,10 @@ impl Compiler<'_> {
             code.templates = state.templates;
             code.regexps = state.regexps;
             code.positions = state.positions;
+            if !state.strict_ranges.is_empty() {
+                code.flags.0 |= CodeFlags::HAS_STRICT_RANGES;
+            }
+            code.strict_ranges = state.strict_ranges;
             code.nregs = state.max_reg.max(1);
         }
         self.functions[unit as usize] = code;
@@ -782,8 +855,230 @@ impl Compiler<'_> {
         out
     }
 
+    /// Compiles the top-level code of a module: an async function body
+    /// (for top-level `await`) whose environment the machine makes. Its
+    /// first part, up to `op::ModuleInit`, makes the functions; the rest
+    /// runs when the module is evaluated.
+    fn compile_module_top(&mut self) {
+        let scope = self.a.funcs[0].scope;
+        self.s = FnState {
+            unit: 0,
+            scope,
+            strict: true,
+            ..FnState::default()
+        };
+        let record = self.tmp();
+        let caught = self.tmp();
+        self.s.async_reg = Some(record);
+        self.emit_abc(op::AsyncStart, record, 0, 0);
+        let start = self.pc();
+        let env_scope = self.scope_desc(scope);
+        self.allocate_registers(scope);
+        self.capture_this(0);
+        let body = self.p.body().to_vec();
+        self.declare_functions(body.clone());
+        self.emit_abc(op::ModuleInit, record, 0, 0);
+        self.s.awaits = false;
+        self.stmts_with_disposal(body);
+        self.emit_return(None);
+        let end = self.pc();
+        self.emit_abc(op::AsyncReturn, caught, record, 1);
+        self.s.handlers.push(Handler {
+            start: start as u32,
+            end: end as u32,
+            target: end as u32,
+            reg: caught,
+        });
+        let mut info = self.module_entries(scope);
+        info.has_tla = self.s.awaits;
+        info.env_scope = env_scope;
+        self.module = Some(Box::new(info));
+        let code = FunctionCode {
+            name: NONE,
+            flags: CodeFlags(CodeFlags::STRICT | CodeFlags::ASYNC | CodeFlags::MODULE),
+            span: (0, self.p.span(self.p.root).end),
+            ..FunctionCode::default()
+        };
+        self.finish_function(0, code);
+    }
+
+    /// The import and export entries of the module (16.2.1.6.1
+    /// ParseModule steps 4 to 10).
+    fn module_entries(&mut self, scope: u32) -> bytecode::ModuleInfo {
+        use bytecode::NONE_NAME;
+        let mut info = bytecode::ModuleInfo::default();
+        let slot_of = |c: &Self, atom: Atom| -> u32 {
+            match c.find_var(scope, atom).map(|v| c.a.vars[v as usize].storage) {
+                Some(Storage::Env(slot)) => slot,
+                _ => NONE_NAME,
+            }
+        };
+        let body = self.p.body().to_vec();
+        // Local names bound by imports: name -> (request, import name).
+        let mut imported: Vec<(Atom, u32, u32)> = Vec::new();
+        let mut local_exports: Vec<(u32, Atom)> = Vec::new();
+        for &stmt in &body {
+            match self.p.kind(stmt) {
+                NodeKind::ImportDecl {
+                    specifiers,
+                    request,
+                } => {
+                    let r = self.module_request(&mut info, request);
+                    for &spec in self.p.list(specifiers) {
+                        let (local, name) = match self.p.kind(spec) {
+                            NodeKind::ImportDefault { local } => (local, self.name(atoms::DEFAULT)),
+                            NodeKind::ImportNamespace { local } => (local, NONE_NAME),
+                            NodeKind::ImportNamed { imported, local } => {
+                                (local, self.name(imported))
+                            }
+                            _ => continue,
+                        };
+                        let slot = slot_of(self, local);
+                        info.imports.push((r, name, slot));
+                        imported.push((local, r, name));
+                    }
+                }
+                NodeKind::ExportNamed {
+                    specifiers,
+                    request,
+                } => {
+                    let r = request.map(|request| self.module_request(&mut info, request));
+                    for &spec in self.p.list(specifiers) {
+                        let NodeKind::ExportSpecifier { local, exported } = self.p.kind(spec)
+                        else {
+                            continue;
+                        };
+                        let exported = self.name(exported);
+                        match r {
+                            Some(r) => {
+                                let local = self.name(local);
+                                info.indirect_exports.push((exported, r, local));
+                            }
+                            None => local_exports.push((exported, local)),
+                        }
+                    }
+                }
+                NodeKind::ExportAll { exported, request } => {
+                    let r = self.module_request(&mut info, request);
+                    match exported {
+                        Some(name) => {
+                            let name = self.name(name);
+                            info.indirect_exports.push((name, r, NONE_NAME));
+                        }
+                        None => info.star_exports.push(r),
+                    }
+                }
+                NodeKind::ExportDecl { declaration } => {
+                    let mut names = Vec::new();
+                    self.declared_names(declaration, &mut names);
+                    for atom in names {
+                        let name = self.name(atom);
+                        local_exports.push((name, atom));
+                    }
+                }
+                NodeKind::ExportDefault { declaration } => {
+                    let local = match self.p.kind(declaration) {
+                        NodeKind::FunctionDecl(id) => {
+                            self.p.function(id).name.unwrap_or(atoms::STAR_DEFAULT)
+                        }
+                        NodeKind::ClassDecl { name: Some(name), .. } => match self.p.kind(name) {
+                            NodeKind::BindingIdent(atom) => atom,
+                            _ => atoms::STAR_DEFAULT,
+                        },
+                        _ => atoms::STAR_DEFAULT,
+                    };
+                    let name = self.name(atoms::DEFAULT);
+                    local_exports.push((name, local));
+                }
+                _ => {}
+            }
+        }
+        for (exported, local) in local_exports {
+            match imported.iter().find(|(atom, ..)| *atom == local) {
+                // A re-export of an imported binding (ParseModule 10.b.ii);
+                // of an imported namespace, the same as `export * as`.
+                Some(&(_, r, name)) => {
+                    info.indirect_exports.push((exported, r, name));
+                }
+                _ => {
+                    let slot = slot_of(self, local);
+                    info.local_exports.push((exported, slot));
+                }
+            }
+        }
+        info
+    }
+
+    /// The index of a module request in `info.requests`, added if new.
+    fn module_request(&mut self, info: &mut bytecode::ModuleInfo, request: NodeId) -> u32 {
+        let NodeKind::ModuleRequest { source, attributes } = self.p.kind(request) else {
+            return 0;
+        };
+        let specifier = self.name(source);
+        let mut kind = bytecode::NONE_NAME;
+        for &attribute in self.p.list(attributes) {
+            if let NodeKind::ImportAttribute { key, value } = self.p.kind(attribute)
+                && self.p.text(key) == "type"
+            {
+                kind = self.name(value);
+            }
+        }
+        let entry = (specifier, kind);
+        match info.requests.iter().position(|&r| r == entry) {
+            Some(index) => index as u32,
+            None => {
+                info.requests.push(entry);
+                (info.requests.len() - 1) as u32
+            }
+        }
+    }
+
+    /// The names a declaration binds (BoundNames).
+    fn declared_names(&self, node: NodeId, out: &mut Vec<Atom>) {
+        match self.p.kind(node) {
+            NodeKind::VarDecl { declarations, .. } => {
+                for &declarator in self.p.list(declarations) {
+                    if let NodeKind::Declarator { target, .. } = self.p.kind(declarator) {
+                        self.pattern_names(target, out);
+                    }
+                }
+            }
+            NodeKind::FunctionDecl(id) => {
+                if let Some(name) = self.p.function(id).name {
+                    out.push(name);
+                }
+            }
+            NodeKind::ClassDecl { name: Some(name), .. } => self.pattern_names(name, out),
+            _ => {}
+        }
+    }
+
+    /// The names a binding pattern binds, iteratively.
+    fn pattern_names(&self, node: NodeId, out: &mut Vec<Atom>) {
+        let mut work = vec![node];
+        while let Some(node) = work.pop() {
+            match self.p.kind(node) {
+                NodeKind::BindingIdent(atom) => out.push(atom),
+                NodeKind::ArrayPattern { elements } => {
+                    work.extend(self.p.list(elements).iter().rev());
+                }
+                NodeKind::ObjectPattern { properties } => {
+                    work.extend(self.p.list(properties).iter().rev());
+                }
+                NodeKind::WithDefault { target, .. } => work.push(target),
+                NodeKind::Rest { argument } => work.push(argument),
+                NodeKind::Property { value, .. } => work.push(value),
+                _ => {}
+            }
+        }
+    }
+
     /// Compiles the top-level code of the script or eval.
     fn compile_top(&mut self) {
+        if self.top == TopKind::Module {
+            self.compile_module_top();
+            return;
+        }
         let scope = self.a.funcs[0].scope;
         self.s = FnState {
             unit: 0,
@@ -848,21 +1143,41 @@ impl Compiler<'_> {
         self.finish_function(0, code);
     }
 
-    /// Stores `this` and `new.target` where the arrow functions of the
-    /// unit find them.
+    /// Stores `this`, `new.target` and `callee` where arrow functions and
+    /// direct `eval` inside the unit find them.
     fn capture_this(&mut self, unit: u32) {
         let info = &self.a.funcs[unit as usize];
-        let (this_var, new_target_var) = (info.this_var, info.new_target_var);
+        let (this_var, new_target_var, callee_var, is_derived) = (
+            info.this_var,
+            info.new_target_var,
+            info.callee_var,
+            info.flags.contains(FunctionFlags::DERIVED_CONSTRUCTOR),
+        );
         if this_var != NONE {
-            let t = self.tmp();
-            self.emit_abc(op::LoadThis, t, 0, 0);
-            self.var_write(this_var, t);
-            self.release(u32::from(t));
+            if unit != 0 && is_derived {
+                self.emit_abc(op::BindDerivedThisEnv, 0, 0, 0);
+            } else if unit == 0 && self.top_flags.has(CodeFlags::DERIVED_CONSTRUCTOR) {
+                let t = self.tmp();
+                self.emit_abc(op::LoadThis, t, 1, 0);
+                self.var_write(this_var, t);
+                self.release(u32::from(t));
+            } else {
+                let t = self.tmp();
+                self.emit_abc(op::LoadThis, t, 0, 0);
+                self.var_write(this_var, t);
+                self.release(u32::from(t));
+            }
         }
         if new_target_var != NONE {
             let t = self.tmp();
             self.emit_abc(op::LoadNewTarget, t, 0, 0);
             self.var_write(new_target_var, t);
+            self.release(u32::from(t));
+        }
+        if callee_var != NONE {
+            let t = self.tmp();
+            self.emit_abc(op::LoadCallee, t, 0, 0);
+            self.var_write(callee_var, t);
             self.release(u32::from(t));
         }
     }
@@ -881,8 +1196,13 @@ impl Compiler<'_> {
         let mut found = Vec::new();
         for &stmt in stmts {
             let mut node = stmt;
-            while let NodeKind::Labeled { body, .. } = self.p.kind(node) {
-                node = body;
+            loop {
+                match self.p.kind(node) {
+                    NodeKind::Labeled { body, .. } => node = body,
+                    NodeKind::ExportDecl { declaration }
+                    | NodeKind::ExportDefault { declaration } => node = declaration,
+                    _ => break,
+                }
             }
             if let NodeKind::FunctionDecl(id) = self.p.kind(node) {
                 found.push((node, id));
@@ -933,6 +1253,10 @@ impl Compiler<'_> {
     }
 
     fn compile_function(&mut self, unit: u32) {
+        if let Some(synth) = self.a.funcs[unit as usize].synth {
+            self.compile_synthetic(unit, synth);
+            return;
+        }
         let id = FuncId(unit - 1);
         let data = *self.p.function(id);
         let info = self.a.funcs[unit as usize].clone();
@@ -953,8 +1277,16 @@ impl Compiler<'_> {
             code_flags |= CodeFlags::STRICT;
         }
         let is_arrow = flags.contains(FunctionFlags::ARROW);
-        // `new.target` means something in a function that is not an arrow
-        // function, and in the arrow functions and eval code inside one.
+        let is_method = flags.contains(FunctionFlags::METHOD);
+        let is_accessor =
+            flags.contains(FunctionFlags::GETTER) || flags.contains(FunctionFlags::SETTER);
+        let is_generator = flags.contains(FunctionFlags::GENERATOR);
+        let is_async = flags.contains(FunctionFlags::ASYNC);
+        let is_class_ctor = flags.contains(FunctionFlags::CLASS_CONSTRUCTOR);
+        let is_derived_ctor = flags.contains(FunctionFlags::DERIVED_CONSTRUCTOR);
+
+        // `new.target`, `super.prop`, `super()` and `arguments` rules inherit
+        // from the nearest enclosing non-arrow function (or eval top-level).
         let mut owner = unit;
         while owner != 0
             && self.a.funcs[owner as usize]
@@ -963,14 +1295,38 @@ impl Compiler<'_> {
         {
             owner = self.a.funcs[owner as usize].parent;
         }
-        if owner != 0 || self.top_flags.has(CodeFlags::IN_FUNCTION) {
+        if owner != 0 {
             code_flags |= CodeFlags::IN_FUNCTION;
+            let owner_info = &self.a.funcs[owner as usize];
+            let of = owner_info.flags;
+            if of.contains(FunctionFlags::METHOD)
+                || of.contains(FunctionFlags::GETTER)
+                || of.contains(FunctionFlags::SETTER)
+                || of.contains(FunctionFlags::CLASS_CONSTRUCTOR)
+                || owner_info.is_field_init
+            {
+                code_flags |= CodeFlags::HAS_HOME_OBJECT;
+            }
+            if of.contains(FunctionFlags::DERIVED_CONSTRUCTOR) {
+                code_flags |= CodeFlags::DERIVED_CONSTRUCTOR;
+            }
+            if owner_info.is_field_init {
+                code_flags |= CodeFlags::FIELD_INIT;
+            }
+        } else {
+            if self.top_flags.has(CodeFlags::IN_FUNCTION) {
+                code_flags |= CodeFlags::IN_FUNCTION;
+            }
+            if self.top_flags.has(CodeFlags::HAS_HOME_OBJECT) {
+                code_flags |= CodeFlags::HAS_HOME_OBJECT;
+            }
+            if self.top_flags.has(CodeFlags::DERIVED_CONSTRUCTOR) {
+                code_flags |= CodeFlags::DERIVED_CONSTRUCTOR;
+            }
+            if self.top_flags.has(CodeFlags::FIELD_INIT) {
+                code_flags |= CodeFlags::FIELD_INIT;
+            }
         }
-        let is_method = flags.contains(FunctionFlags::METHOD);
-        let is_accessor =
-            flags.contains(FunctionFlags::GETTER) || flags.contains(FunctionFlags::SETTER);
-        let is_generator = flags.contains(FunctionFlags::GENERATOR);
-        let is_async = flags.contains(FunctionFlags::ASYNC);
         if is_arrow {
             code_flags |= CodeFlags::ARROW;
         }
@@ -986,7 +1342,13 @@ impl Compiler<'_> {
         if is_async {
             code_flags |= CodeFlags::ASYNC;
         }
-        if !(is_arrow || is_method || is_accessor || is_generator || is_async) {
+        if is_class_ctor {
+            code_flags |= CodeFlags::CLASS_CONSTRUCTOR;
+        }
+        if is_derived_ctor {
+            code_flags |= CodeFlags::DERIVED_CONSTRUCTOR;
+        }
+        if is_class_ctor || !(is_arrow || is_method || is_accessor || is_generator || is_async) {
             code_flags |= CodeFlags::CONSTRUCTOR;
         }
 
@@ -1021,15 +1383,7 @@ impl Compiler<'_> {
             ..FunctionCode::default()
         };
 
-        let unsupported = if is_generator {
-            Some("generator functions")
-        } else if is_async {
-            Some("async functions")
-        } else if flags.contains(FunctionFlags::CLASS_CONSTRUCTOR)
-            || flags.contains(FunctionFlags::DERIVED_CONSTRUCTOR)
-        {
-            Some("classes")
-        } else if nparams > 96 {
+        let unsupported = if nparams > 96 {
             Some("functions with more than 96 parameters")
         } else {
             None
@@ -1045,6 +1399,31 @@ impl Compiler<'_> {
         // The arguments arrive in registers 0..nparams.
         self.s.next_reg = nparams;
         self.s.max_reg = nparams;
+
+        // An async function makes its promise before anything else, and
+        // every exception from here on rejects it (27.7.5.1, 10.2.1.4).
+        let mut async_body = if is_async {
+            let record = self.tmp();
+            let caught = self.tmp();
+            self.s.async_reg = Some(record);
+            if is_generator {
+                // An async generator's object is made at `GeneratorStart`,
+                // after the parameters, whose errors are thrown to the
+                // caller (27.6.3.1 step 1); its body is covered from there.
+                self.s.async_gen = true;
+            } else {
+                self.emit_abc(op::AsyncStart, record, 0, 0);
+            }
+            Some((self.pc(), record, caught))
+        } else {
+            None
+        };
+
+        // Base class constructors initialize instance elements before parameter
+        // defaults and body evaluation (ECMA-262 10.2.2 step 10).
+        if is_class_ctor && !is_derived_ctor {
+            self.emit_abc(op::InitInstanceElements, 0, 0, 0);
+        }
 
         // 1. The scope of the function's own name.
         if info.name_var != NONE {
@@ -1172,19 +1551,63 @@ impl Compiler<'_> {
         if flags.contains(FunctionFlags::EXPRESSION_BODY) {
             let mark = self.mark();
             let value = self.expr_any(data.body);
-            self.emit_abc(op::Return, value, 0, 0);
+            self.emit_return(Some(value));
             self.release(mark);
         } else if let NodeKind::FunctionBody { body } = self.p.kind(data.body) {
             let stmts = self.p.list(body).to_vec();
             self.declare_functions(stmts.clone());
-            for stmt in stmts {
-                self.stmt(stmt);
+            if is_generator {
+                match async_body.as_mut() {
+                    Some((start, record, _)) => {
+                        self.emit_abc(op::GeneratorStart, *record, 1, 0);
+                        *start = self.pc();
+                    }
+                    None => self.emit_abc(op::GeneratorStart, 0, 0, 0),
+                }
             }
-            self.emit_abc(op::ReturnUndef, 0, 0, 0);
+            self.stmts_with_disposal(stmts);
+            self.emit_return(None);
+        }
+        if let Some((start, record, caught)) = async_body {
+            let end = self.pc();
+            let target = self.pc();
+            if self.s.async_gen {
+                self.emit_abc(op::AsyncGenReturn, caught, record, 1);
+            } else {
+                self.emit_abc(op::AsyncReturn, caught, record, 1);
+            }
+            if end > start {
+                self.s.handlers.push(Handler {
+                    start: start as u32,
+                    end: end as u32,
+                    target: target as u32,
+                    reg: caught,
+                });
+            }
         }
 
         code.flags = CodeFlags(code_flags);
         self.finish_function(unit, code);
+    }
+
+    /// Returns from the function with the value in `value` (undefined when
+    /// `None`); in an async function, settles its promise first.
+    pub(super) fn emit_return(&mut self, value: Option<u8>) {
+        let async_return = if self.s.async_gen {
+            op::AsyncGenReturn
+        } else {
+            op::AsyncReturn
+        };
+        match (self.s.async_reg, value) {
+            (Some(record), Some(value)) => self.emit_abc(async_return, value, record, 0),
+            (Some(record), None) => {
+                let scratch = record + 1;
+                self.emit_abc(op::LoadUndef, scratch, 0, 0);
+                self.emit_abc(async_return, scratch, record, 0);
+            }
+            (None, Some(value)) => self.emit_abc(op::Return, value, 0, 0),
+            (None, None) => self.emit_abc(op::ReturnUndef, 0, 0, 0),
+        }
     }
 
     /// Initialises variable `id` with the result of the one-register
@@ -1232,6 +1655,209 @@ impl Compiler<'_> {
             }
             _ => self.bind_pattern(param, reg, BindMode::Init),
         }
+    }
+
+    /// Compiles a compiler-synthesised unit (default class constructor,
+    /// class field initializer, or class static block).
+    fn compile_synthetic(&mut self, unit: u32, synth: SynthUnit) {
+        let info = self.a.funcs[unit as usize].clone();
+        match synth {
+            SynthUnit::DefaultBaseCtor { class_node } => {
+                self.s = FnState {
+                    unit,
+                    scope: NONE,
+                    strict: true,
+                    max_reg: 1,
+                    ..FnState::default()
+                };
+                self.emit_abc(op::InitInstanceElements, 0, 0, 0);
+                self.emit_abc(op::ReturnUndef, 0, 0, 0);
+                let span = self.p.span(class_node);
+                let code = FunctionCode {
+                    nparams: 0,
+                    length: 0,
+                    name: self.hints[unit as usize],
+                    flags: CodeFlags(
+                        CodeFlags::STRICT
+                            | CodeFlags::CONSTRUCTOR
+                            | CodeFlags::CLASS_CONSTRUCTOR
+                            | CodeFlags::HAS_HOME_OBJECT
+                            | CodeFlags::IN_FUNCTION,
+                    ),
+                    span: (span.start, span.end),
+                    ..FunctionCode::default()
+                };
+                self.finish_function(unit, code);
+            }
+            SynthUnit::DefaultDerivedCtor { class_node } => {
+                self.s = FnState {
+                    unit,
+                    scope: NONE,
+                    strict: true,
+                    max_reg: 1,
+                    ..FnState::default()
+                };
+                self.emit_abc(op::DefaultSuperCall, 0, 0, 0);
+                self.emit_abc(op::ReturnUndef, 0, 0, 0);
+                let span = self.p.span(class_node);
+                let code = FunctionCode {
+                    nparams: 0,
+                    length: 0,
+                    name: self.hints[unit as usize],
+                    flags: CodeFlags(
+                        CodeFlags::STRICT
+                            | CodeFlags::CONSTRUCTOR
+                            | CodeFlags::CLASS_CONSTRUCTOR
+                            | CodeFlags::DERIVED_CONSTRUCTOR
+                            | CodeFlags::HAS_HOME_OBJECT
+                            | CodeFlags::IN_FUNCTION
+                            | CodeFlags::KEEP_ARGUMENTS,
+                    ),
+                    span: (span.start, span.end),
+                    ..FunctionCode::default()
+                };
+                self.finish_function(unit, code);
+            }
+            SynthUnit::FieldInit {
+                expr,
+                computed,
+                key,
+            } => {
+                let scope = info.scope;
+                self.s = FnState {
+                    unit,
+                    scope,
+                    strict: true,
+                    next_reg: 1,
+                    max_reg: 1,
+                    ..FnState::default()
+                };
+                if self.a.scopes[scope as usize].has_env {
+                    self.emit_push_env(scope);
+                }
+                self.allocate_registers(scope);
+                self.capture_this(unit);
+                let dst = self.tmp();
+                if computed {
+                    self.expr_named_key(expr, dst, 0);
+                } else {
+                    let hint = match self.p.kind(key) {
+                        NodeKind::PrivateName(atom) => self.private_name_id(atom),
+                        _ => self.key_name(key).unwrap_or(NONE),
+                    };
+                    self.expr_named(expr, dst, hint);
+                }
+                self.emit_abc(op::Return, dst, 0, 0);
+                let span = self.p.span(expr);
+                let code = FunctionCode {
+                    nparams: 1,
+                    length: 0,
+                    name: NONE,
+                    flags: CodeFlags(
+                        CodeFlags::STRICT
+                            | CodeFlags::METHOD
+                            | CodeFlags::HAS_HOME_OBJECT
+                            | CodeFlags::FIELD_INIT
+                            | CodeFlags::IN_FUNCTION,
+                    ),
+                    span: (span.start, span.end),
+                    ..FunctionCode::default()
+                };
+                self.finish_function(unit, code);
+            }
+            SynthUnit::StaticBlock { body } => {
+                let scope = info.scope;
+                self.s = FnState {
+                    unit,
+                    scope,
+                    strict: true,
+                    ..FnState::default()
+                };
+                if self.a.scopes[scope as usize].has_env {
+                    self.emit_push_env(scope);
+                }
+                self.allocate_registers(scope);
+                self.capture_this(unit);
+                self.init_vars_undefined(scope);
+                let stmts = self.p.list(body).to_vec();
+                self.declare_functions(stmts.clone());
+                self.stmts_with_disposal(stmts);
+                self.emit_abc(op::ReturnUndef, 0, 0, 0);
+                let span = match self.spans[unit as usize] {
+                    (0, 0) => (0, 0),
+                    s => s,
+                };
+                let code = FunctionCode {
+                    nparams: 0,
+                    length: 0,
+                    name: NONE,
+                    flags: CodeFlags(
+                        CodeFlags::STRICT
+                            | CodeFlags::METHOD
+                            | CodeFlags::HAS_HOME_OBJECT
+                            | CodeFlags::FIELD_INIT
+                            | CodeFlags::IN_FUNCTION,
+                    ),
+                    span,
+                    ..FunctionCode::default()
+                };
+                self.finish_function(unit, code);
+            }
+        }
+    }
+
+    /// Interns `"#<atom>"` into the script name table.
+    pub(super) fn private_name_id(&mut self, atom: Atom) -> u32 {
+        let raw = self.p.atoms().bytes(atom);
+        let mut buf = Vec::with_capacity(1 + raw.len());
+        buf.push(b'#');
+        buf.extend_from_slice(raw);
+        self.names.bytes(&buf)
+    }
+
+    /// Advances past the leading `static` keyword (and any following JS
+    /// whitespace / comments) so `Function.prototype.toString` on a static
+    /// class method returns the `MethodDefinition` text without `static`.
+    pub(super) fn skip_static_prefix(&self, start: u32, end: u32) -> u32 {
+        let Some(slice) = self.source.get(start as usize..end as usize) else {
+            return start;
+        };
+        let Some(mut rest) = slice.strip_prefix("static") else {
+            return start;
+        };
+        let mut offset = 6usize;
+        loop {
+            if let Some(ch) = rest.chars().next()
+                && (ch.is_whitespace() || ch == '\u{FEFF}')
+            {
+                let len = ch.len_utf8();
+                offset += len;
+                rest = &rest[len..];
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("//") {
+                let mut skip = 2usize;
+                for ch in after.chars() {
+                    skip += ch.len_utf8();
+                    if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                        break;
+                    }
+                }
+                offset += skip;
+                rest = &rest[skip..];
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("/*")
+                && let Some(close) = after.find("*/")
+            {
+                let skip = 2 + close + 2;
+                offset += skip;
+                rest = &rest[skip..];
+                continue;
+            }
+            break;
+        }
+        start.saturating_add(offset as u32)
     }
 
     /// The name an anonymous function assigned to this binding gets.

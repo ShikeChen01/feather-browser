@@ -190,6 +190,16 @@ impl Args {
             Value::UNDEFINED
         }
     }
+
+    /// Updates a captured slot on the running native function object.
+    pub(crate) fn set_captured(&self, cx: &mut Cx<'_>, index: usize, value: Value) {
+        let heap = &mut cx.agent.heap;
+        let shape = heap.objects[heap.idx(self.callee)].shape;
+        let reserved = usize::from(heap.shapes.get(shape).reserved);
+        if NATIVE_SLOTS + index < reserved {
+            heap.set_slot(self.callee, NATIVE_SLOTS + index, value);
+        }
+    }
 }
 
 /// Internal slots of a native function object before its captured
@@ -252,6 +262,22 @@ impl Cx<'_> {
         let shape = heap.objects[heap.idx(function)].shape;
         let reserved = usize::from(heap.shapes.get(shape).reserved);
         heap.slot(function, reserved + 1)
+    }
+
+    /// Captured value `index` of a native function made by
+    /// [`Cx::native_function_with`], read from outside the function.
+    pub(crate) fn native_captured(&self, function: ObjRef, index: usize) -> Value {
+        let heap = &self.agent.heap;
+        if heap.kind(function) != Kind::Native {
+            return Value::UNDEFINED;
+        }
+        let shape = heap.objects[heap.idx(function)].shape;
+        let reserved = usize::from(heap.shapes.get(shape).reserved);
+        if NATIVE_SLOTS + index < reserved {
+            heap.slot(function, NATIVE_SLOTS + index)
+        } else {
+            Value::UNDEFINED
+        }
     }
 
     /// Defines each function of `specs` as a method of `target` (writable,

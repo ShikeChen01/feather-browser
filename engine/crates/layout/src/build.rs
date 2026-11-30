@@ -10,11 +10,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use feather_dom::{Document, Namespace, NodeId, NodeKind, atom};
+use feather_forms::FormState;
 use feather_style::{
     BackgroundImage, ComputedStyle, Content, ContentItem, Display, Float, ListStyleImage,
     ListStylePosition, ListStyleType, Overflow, Position, Styles, TextTransform, WhiteSpace,
 };
 
+use crate::controls::{self, CONTROL_BASE, Control, ControlKind, MAX_CANVAS_SIZE, Spec};
 use crate::fonts::{NO_IMAGE, Resources};
 use crate::lists;
 use crate::tree::{BoxId, Item, ItemKind, Kind, LBox, NIL, Tree, flag};
@@ -79,6 +81,17 @@ pub(crate) struct Builder<'a, 'r> {
     name_ids: HashMap<feather_dom::Atom, u16>,
     /// `(block_box, fl_style_id)` collected for elements matching `::first-line`.
     raw_first_lines: Vec<(BoxId, u32)>,
+    /// The live state of the page's form controls, if it is being used.
+    forms: Option<&'a FormState>,
+    /// The element with focus: a text control shows its caret.
+    focused: Option<NodeId>,
+    /// Stands in for `forms` when there is none: every control shows its
+    /// attributes.
+    empty_forms: FormState,
+    /// By box: whether right-to-left `bidi-override` reaches its text
+    /// through inline boxes (0 not known, 1 no, 2 yes). Made the first
+    /// time the walk up is long (text deep in nested inline boxes).
+    override_memo: Vec<u8>,
 }
 
 fn style_key(style: &ComputedStyle) -> [usize; 9] {
@@ -178,6 +191,11 @@ impl<'a, 'r> Builder<'a, 'r> {
             in_inline: Vec::new(),
             first_line_boxes: Vec::new(),
             first_line_text: Vec::new(),
+            controls: Vec::new(),
+            joins: Vec::new(),
+            vertical: false,
+            upright: std::collections::HashMap::new(),
+            combined: std::collections::HashMap::new(),
         };
         Builder {
             doc,
@@ -198,12 +216,28 @@ impl<'a, 'r> Builder<'a, 'r> {
             node_name: 0,
             name_ids: HashMap::new(),
             raw_first_lines: Vec::new(),
+            forms: None,
+            focused: None,
+            empty_forms: FormState::new(),
+            override_memo: Vec::new(),
         }
+    }
+
+    /// Form controls show what `forms` holds (for a page nobody uses:
+    /// what their attributes say), and `focused` shows a caret.
+    pub(crate) fn with_forms(
+        mut self,
+        forms: Option<&'a FormState>,
+        focused: Option<NodeId>,
+    ) -> Builder<'a, 'r> {
+        self.forms = forms;
+        self.focused = focused;
+        self
     }
 
     // ----- small helpers -----
 
-    fn new_box(&mut self, kind: Kind, node: u32, style: u32, flags: u32) -> BoxId {
+    fn new_box(&mut self, kind: Kind, node: Option<NodeId>, style: u32, flags: u32) -> BoxId {
         let style = if (style as usize) < self.t.styles.len() {
             style
         } else {
@@ -212,7 +246,7 @@ impl<'a, 'r> Builder<'a, 'r> {
         self.ensure_font(style);
         let id = self.t.boxes.len() as BoxId;
         self.t.boxes.push(LBox::new(kind, node, style, flags));
-        let named = node != 0 && (kind != Kind::Text || flags & flag::BREAK != 0);
+        let named = node.is_some() && (kind != Kind::Text || flags & flag::BREAK != 0);
         self.t.box_name.push(if named { self.node_name } else { 0 });
         id
     }
@@ -409,7 +443,7 @@ impl<'a, 'r> Builder<'a, 'r> {
             flags |= flag::WS_ONLY;
         }
         let source = self.owned_text(text);
-        let id = self.new_box(Kind::Text, 0, style, flags);
+        let id = self.new_box(Kind::Text, None, style, flags);
         self.t.boxes[id as usize].a = source;
         self.t.append(parent, id);
     }
@@ -419,7 +453,7 @@ impl<'a, 'r> Builder<'a, 'r> {
     pub(crate) fn run(mut self) -> Tree {
         let doc = self.doc;
         let viewport_style = 0;
-        let viewport = self.new_box(Kind::Viewport, 0, viewport_style, flag::BFC | flag::ANON);
+        let viewport = self.new_box(Kind::Viewport, None, viewport_style, flag::BFC | flag::ANON);
         self.stack.push(Frame {
             node: doc.root(),
             next: doc.first_child(doc.root()),
@@ -449,6 +483,12 @@ impl<'a, 'r> Builder<'a, 'r> {
         self.t.fonts = self.res.infos.clone();
         self.t.images = self.res.image_infos.clone();
         self.t.max_depth = self.measure_depth();
+        // The tree is complete: give back the room its arenas grew into.
+        self.t.boxes.shrink_to_fit();
+        self.t.box_name.shrink_to_fit();
+        self.t.items.shrink_to_fit();
+        self.t.advances.shrink_to_fit();
+        self.t.text.shrink_to_fit();
         self.t
     }
 
@@ -505,7 +545,7 @@ impl<'a, 'r> Builder<'a, 'r> {
         }
         let source = self.text_src.len() as u32;
         self.text_src.push(TextSrc::Node(node));
-        let id = self.new_box(Kind::Text, node.get(), style, flags);
+        let id = self.new_box(Kind::Text, Some(node), style, flags);
         self.t.boxes[id as usize].a = source;
         self.t.append(parent, id);
     }
@@ -564,7 +604,7 @@ impl<'a, 'r> Builder<'a, 'r> {
             // positioned against the initial containing block.
             flags |= flag::ROOT | flag::BFC;
         }
-        let node_id = node.get();
+        let node_id = Some(node);
 
         // Elements that are not their children.
         if self.html(node, atom::BR) {
@@ -613,6 +653,18 @@ impl<'a, 'r> Builder<'a, 'r> {
                     self.t.append(parent_box, id);
                     return;
                 }
+                Replaced::Control(spec) => {
+                    let mut flags = flags;
+                    if inline_level && flags & flag::OUT_OF_FLOW == 0 {
+                        flags |= flag::INLINE_LEVEL;
+                    }
+                    let id = self.new_box(Kind::Replaced, node_id, style_id, flags);
+                    let index = self.add_control(*spec, style_id);
+                    self.t.boxes[id as usize].a = NO_IMAGE;
+                    self.t.boxes[id as usize].b = CONTROL_BASE.saturating_add(index);
+                    self.t.append(parent_box, id);
+                    return;
+                }
                 Replaced::AltText(alt) => {
                     // The alternative text, in an inline box, or in an
                     // inline-block when the element has a size.
@@ -652,6 +704,9 @@ impl<'a, 'r> Builder<'a, 'r> {
                     .has(flag::ROOT));
         if self.html(node, atom::BODY) && parent_is_root && box_id != NIL {
             self.t.boxes[box_id as usize].flags |= flag::BODY;
+        }
+        if self.html(node, atom::BUTTON) && box_id != NIL {
+            self.fill_empty_button(node, box_id, style_id);
         }
         if self.t.boxes[box_id as usize].kind == Kind::Cell {
             let colspan = parse_span(doc.attribute(node, atom::COLSPAN), 1, 1000, 1);
@@ -695,7 +750,7 @@ impl<'a, 'r> Builder<'a, 'r> {
     #[allow(clippy::too_many_arguments)]
     fn make_element_box(
         &mut self,
-        node_id: u32,
+        node_id: Option<NodeId>,
         style_id: u32,
         style: &ComputedStyle,
         display: Display,
@@ -717,14 +772,33 @@ impl<'a, 'r> Builder<'a, 'r> {
                 }
                 Kind::Block
             }
-            // Flex and grid containers are laid out as blocks that keep
-            // their floats and margins to themselves, until those
-            // layouts exist.
-            Display::FlowRoot | Display::Flex | Display::Grid => {
+            Display::Flex => {
+                flags |= flag::BFC;
+                Kind::Flex
+            }
+            Display::InlineFlex => {
+                flags |= flag::BFC;
+                if !out_of_flow {
+                    flags |= flag::INLINE_LEVEL;
+                }
+                Kind::Flex
+            }
+            Display::Grid => {
+                flags |= flag::BFC;
+                Kind::Grid
+            }
+            Display::InlineGrid => {
+                flags |= flag::BFC;
+                if !out_of_flow {
+                    flags |= flag::INLINE_LEVEL;
+                }
+                Kind::Grid
+            }
+            Display::FlowRoot => {
                 flags |= flag::BFC;
                 Kind::Block
             }
-            Display::InlineBlock | Display::InlineFlex | Display::InlineGrid => {
+            Display::InlineBlock => {
                 flags |= flag::BFC;
                 if !out_of_flow {
                     flags |= flag::INLINE_LEVEL;
@@ -782,6 +856,10 @@ impl<'a, 'r> Builder<'a, 'r> {
     fn replaced_element(&mut self, node: NodeId) -> Option<Replaced> {
         let doc = self.doc;
         if doc.known_namespace(node) == Some(Namespace::Svg) {
+            let image = self.res.inline_svg(node);
+            if image != NO_IMAGE {
+                return Some(Replaced::Image(image));
+            }
             return Some(Replaced::Empty { default_size: true });
         }
         if self.html(node, atom::IMG) {
@@ -817,6 +895,15 @@ impl<'a, 'r> Builder<'a, 'r> {
             }
             return Some(Replaced::Empty { default_size: true });
         }
+        if self.html(node, atom::INPUT)
+            || self.html(node, atom::TEXTAREA)
+            || self.html(node, atom::SELECT)
+        {
+            let forms = self.forms.unwrap_or(&self.empty_forms);
+            if let Some(spec) = controls::spec(doc, node, forms, self.focused) {
+                return Some(Replaced::Control(Box::new(spec)));
+            }
+        }
         if self.html(node, atom::INPUT) {
             let kind = doc.attribute(node, atom::TYPE).unwrap_or("text");
             if kind.eq_ignore_ascii_case("image") {
@@ -842,13 +929,122 @@ impl<'a, 'r> Builder<'a, 'r> {
             }
             return Some(Replaced::AltText(label));
         }
-        if self.html(node, atom::IFRAME)
-            || self.html(node, atom::VIDEO)
-            || self.html(node, atom::CANVAS)
-        {
+        if self.html(node, atom::CANVAS) {
+            // HTML 4.12.5: the canvas's intrinsic size is its bitmap's,
+            // `width` and `height` (300 by 150 when missing or invalid).
+            let dimension = |name, default: u32| match doc.attribute(node, name) {
+                Some(value) => {
+                    let digits: String = value
+                        .trim_start_matches([' ', '\t', '\n', '\r', '\x0c'])
+                        .chars()
+                        .take_while(char::is_ascii_digit)
+                        .take(9)
+                        .collect();
+                    digits
+                        .parse::<u32>()
+                        .map_or(default, |number| number.min(MAX_CANVAS_SIZE))
+                }
+                None => default,
+            };
+            let width = dimension(atom::WIDTH, 300);
+            let height = dimension(atom::HEIGHT, 150);
+            return Some(Replaced::Image(self.res.canvas(node, width, height)));
+        }
+        if self.html(node, atom::IFRAME) || self.html(node, atom::VIDEO) {
             return Some(Replaced::Empty { default_size: true });
         }
         None
+    }
+
+    /// Measures a form control and files it in the tree: its number.
+    fn add_control(&mut self, spec: Spec, style: u32) -> u32 {
+        self.ensure_font(style);
+        let font = self.t.style_font.get(style as usize).copied().unwrap_or(0);
+        let info = self.res.infos.get(font as usize).copied().unwrap_or_default();
+        let size = self
+            .t
+            .styles
+            .get(style as usize)
+            .map_or(16.0, |style| style.font.size);
+        let size = if size.is_finite() {
+            size.clamp(0.0, 10_000.0)
+        } else {
+            16.0
+        };
+        let (ascent, descent) = if info.ascent + info.descent > 0.0 {
+            (info.ascent, info.descent)
+        } else {
+            ((size * 0.9).round(), (size * 0.25).round())
+        };
+        let line = (ascent + descent).max(1.0);
+
+        let start = self.t.text.len() as u32;
+        self.t.text.push_str(&spec.text);
+        let adv = self.t.advances.len();
+        for (index, piece) in spec.text.split('\n').enumerate() {
+            if index > 0 {
+                self.t.advances.push(0.0);
+            }
+            if !piece.is_empty() {
+                self.res.measure(font, piece, &mut self.t.advances);
+            }
+        }
+        let chars = spec.text.chars().count();
+        self.t.advances.resize(adv + chars, 0.0);
+        let text_width: f32 = self.t.advances[adv..].iter().sum();
+        let mut scratch = Vec::new();
+        self.res.measure(font, "0", &mut scratch);
+        let zero = scratch
+            .first()
+            .copied()
+            .filter(|width| width.is_finite() && *width > 0.0)
+            .unwrap_or(size * 0.5);
+        let mut widest = 0.0f32;
+        if matches!(spec.kind, ControlKind::Select | ControlKind::ListBox) {
+            for option in &spec.options {
+                scratch.clear();
+                self.res.measure(font, option, &mut scratch);
+                widest = widest.max(scratch.iter().sum());
+            }
+        }
+        let (width, height) = controls::intrinsic(&spec, line, zero, text_width, widest);
+        let index = self.t.controls.len() as u32;
+        self.t.controls.push(Control {
+            kind: spec.kind,
+            width,
+            height,
+            start,
+            len: spec.text.len() as u32,
+            adv: adv as u32,
+            chars: chars as u32,
+            placeholder: spec.placeholder,
+            checked: spec.checked,
+            indeterminate: spec.indeterminate,
+            disabled: spec.disabled,
+            focused: spec.focused,
+            caret: spec.caret,
+            selection: spec.selection,
+            frac: spec.frac,
+            ascent,
+            descent,
+            selected: spec.selected,
+        });
+        index
+    }
+
+    /// An empty `<button>` gets a line box of its own font's height, as
+    /// in browsers: a zero-width space for content.
+    fn fill_empty_button(&mut self, node: NodeId, box_id: BoxId, style_id: u32) {
+        let doc = self.doc;
+        let empty = doc.children(node).all(|child| match doc.kind(child) {
+            NodeKind::Element => false,
+            NodeKind::Text => doc.text(child).is_none_or(|text| text.chars().all(is_collapsible_space)),
+            _ => true,
+        });
+        if empty {
+            let text_style = self.anon_style(style_id, Display::Inline);
+            self.add_generated_text(box_id, text_style, "\u{200B}", 0);
+        }
     }
 
     // ----- generated content -----
@@ -897,7 +1093,7 @@ impl<'a, 'r> Builder<'a, 'r> {
         } else {
             display
         };
-        let (box_id, _) = self.make_element_box(0, style_id, style, display, flags, parent, depth);
+        let (box_id, _) = self.make_element_box(None, style_id, style, display, flags, parent, depth);
         let text_style = self.anon_style(style_id, Display::Inline);
         // Text from several items is one run of text (it is shaped and
         // measured as one).
@@ -912,7 +1108,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                         run.clear();
                         let replaced = self.new_box(
                             Kind::Replaced,
-                            0,
+                            None,
                             text_style,
                             flag::INLINE_LEVEL | flag::ANON,
                         );
@@ -1104,14 +1300,14 @@ impl<'a, 'r> Builder<'a, 'r> {
             };
             self.new_box(
                 Kind::Block,
-                0,
+                None,
                 letter_style,
                 side | flag::BFC | flag::ANON | flag::FIRST_LETTER,
             )
         } else {
             self.new_box(
                 Kind::Inline,
-                0,
+                None,
                 letter_style,
                 flag::ANON | flag::FIRST_LETTER,
             )
@@ -1120,7 +1316,7 @@ impl<'a, 'r> Builder<'a, 'r> {
         let first = self.owned_text(&text[..end]);
         let letter = self.new_box(
             Kind::Text,
-            0,
+            None,
             text_style,
             flag::GENERATED | flag::ANON | flag::FIRST_LETTER,
         );
@@ -1243,7 +1439,7 @@ impl<'a, 'r> Builder<'a, 'r> {
         }
         let holder = self.new_box(
             Kind::Inline,
-            0,
+            None,
             letter_style,
             flag::ANON | flag::FIRST_LETTER,
         );
@@ -1251,7 +1447,7 @@ impl<'a, 'r> Builder<'a, 'r> {
         let first = self.owned_text(&text[..end]);
         let letter = self.new_box(
             Kind::Text,
-            0,
+            None,
             text_style,
             flag::GENERATED | flag::ANON | flag::FIRST_LETTER,
         );
@@ -1283,7 +1479,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                 continue;
             }
             if let Some(target) = self.find_first_line_ifc(owner, 0) {
-                let fl_box = self.new_box(Kind::Inline, 0, fl_style, flag::ANON);
+                let fl_box = self.new_box(Kind::Inline, None, fl_style, flag::ANON);
                 self.t.boxes[fl_box as usize].parent = target;
                 self.t.first_line_boxes.push((target, fl_box));
                 entries.push((target, owner, fl_box));
@@ -1379,7 +1575,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                             self.t.styles.push(next_style);
                             let fl_tb = self.new_box(
                                 Kind::Text,
-                                0,
+                                None,
                                 sid,
                                 flag::ANON | flag::GENERATED,
                             );
@@ -1472,7 +1668,14 @@ impl<'a, 'r> Builder<'a, 'r> {
                         kid = self.t.boxes[kid as usize].next;
                     }
                 }
-                Kind::Marker | Kind::Replaced | Kind::Block | Kind::TableWrapper => return true,
+                Kind::Marker
+                | Kind::Replaced
+                | Kind::Block
+                | Kind::Flex
+                | Kind::Grid
+                | Kind::TableWrapper => {
+                    return true;
+                }
                 _ => {}
             }
         }
@@ -1724,7 +1927,7 @@ impl<'a, 'r> Builder<'a, 'r> {
             text.push_str(". ");
             self.owned_text(&text)
         };
-        let id = self.new_box(Kind::Marker, 0, marker_style, flags);
+        let id = self.new_box(Kind::Marker, None, marker_style, flags);
         self.t.boxes[id as usize].a = image;
         self.t.boxes[id as usize].b = text;
         self.t.append(item, id);
@@ -1796,7 +1999,9 @@ impl<'a, 'r> Builder<'a, 'r> {
             return false;
         }
         match b.kind {
-            Kind::Block | Kind::Replaced | Kind::TableWrapper => !b.has(flag::INLINE_LEVEL),
+            Kind::Block | Kind::Flex | Kind::Grid | Kind::Replaced | Kind::TableWrapper => {
+                !b.has(flag::INLINE_LEVEL)
+            }
             _ => false,
         }
     }
@@ -1825,6 +2030,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                     }
                     self.wrap_inline_runs(id);
                 }
+                Kind::Flex | Kind::Grid => self.finish_flex_container(id),
                 Kind::Table => self.place_captions(id),
                 _ => {}
             }
@@ -1933,7 +2139,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                     |b| b.kind == Kind::Row,
                     |this| {
                         let style = this.anon_style(parent_style, Display::TableRowGroup);
-                        this.new_box(Kind::RowGroup, 0, style, flag::ANON)
+                        this.new_box(Kind::RowGroup, None, style, flag::ANON)
                     },
                     work,
                 );
@@ -1988,7 +2194,7 @@ impl<'a, 'r> Builder<'a, 'r> {
             |b| b.kind == Kind::Cell,
             |this| {
                 let style = this.anon_style(parent_style, Display::TableRow);
-                this.new_box(Kind::Row, 0, style, flag::ANON)
+                this.new_box(Kind::Row, None, style, flag::ANON)
             },
             work,
         );
@@ -2029,8 +2235,8 @@ impl<'a, 'r> Builder<'a, 'r> {
             if inline_parent {
                 wrapper_flags |= flag::INLINE_LEVEL;
             }
-            let wrapper = self.new_box(Kind::TableWrapper, 0, style, wrapper_flags);
-            let grid = self.new_box(Kind::Table, 0, style, flag::ANON | flag::BFC);
+            let wrapper = self.new_box(Kind::TableWrapper, None, style, wrapper_flags);
+            let grid = self.new_box(Kind::Table, None, style, flag::ANON | flag::BFC);
             self.wrap_range(parent, first, last, grid);
             // `wrap_range` put the grid where the run was; the
             // wrapper goes there and takes the grid.
@@ -2093,7 +2299,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                 if kind == Kind::Cell {
                     flags |= flag::BFC;
                 }
-                let wrapper = self.new_box(kind, 0, style, flags);
+                let wrapper = self.new_box(kind, None, style, flags);
                 if kind == Kind::Cell {
                     let cell = &mut self.t.boxes[wrapper as usize];
                     cell.a = 1;
@@ -2195,14 +2401,14 @@ impl<'a, 'r> Builder<'a, 'r> {
             if self.is_block_level(kid) {
                 self.t.unlink(kid);
                 if let Some(sid) = rel_style {
-                    let wrap = self.new_box(Kind::Block, 0, sid, flag::ANON | flag::REL);
+                    let wrap = self.new_box(Kind::Block, None, sid, flag::ANON | flag::REL);
                     self.t.append(wrap, kid);
                     self.t.insert_before(parent, wrap, after);
                 } else {
                     self.t.insert_before(parent, kid, after);
                 }
-                if node != 0 {
-                    self.t.in_inline.push((kid, node));
+                if let Some(node_id) = node {
+                    self.t.in_inline.push((kid, node_id.get()));
                 }
                 self.t.boxes[current as usize].flags |= flag::NO_END;
                 let piece = self.new_box(Kind::Inline, node, style, keep | flag::NO_START);
@@ -2273,13 +2479,83 @@ impl<'a, 'r> Builder<'a, 'r> {
                 let style = self.anon_style(parent_style, Display::Block);
                 let wrapper = self.new_box(
                     Kind::Block,
-                    0,
+                    None,
                     style,
                     flag::ANON | flag::INLINE_KIDS | flag::WRAPS_INLINE,
                 );
                 self.wrap_range(parent, first, last, wrapper);
             } else {
                 self.drop_ws(parent, first, resume);
+            }
+            at = resume;
+        }
+    }
+
+    /// CSS Flexbox Level 1 §4: builds flex items from the direct children of a
+    /// flex container. Contiguous runs of inline/text content (excluding
+    /// whitespace-only runs) are wrapped into anonymous block flex items;
+    /// out-of-flow positioned children remain direct children of the flex
+    /// container; `float` has no effect on flex items, and each flex item
+    /// establishes an independent formatting context.
+    fn finish_flex_container(&mut self, parent: BoxId) {
+        let parent_style = self.t.boxes[parent as usize].style;
+        let is_inline_content =
+            |b: &LBox| matches!(b.kind, Kind::Text | Kind::Inline | Kind::Marker);
+        let mut at = self.t.boxes[parent as usize].first_child;
+        while at != NIL {
+            let (next, flags, kind) = {
+                let b = &self.t.boxes[at as usize];
+                (b.next, b.flags, b.kind)
+            };
+            if flags & flag::POSITIONED_OUT != 0 {
+                at = next;
+                continue;
+            }
+            if !is_inline_content(&self.t.boxes[at as usize]) {
+                let b = &mut self.t.boxes[at as usize];
+                b.flags &= !(flag::FLOAT | flag::INLINE_LEVEL);
+                if kind == Kind::Block {
+                    b.flags |= flag::BFC;
+                }
+                at = next;
+                continue;
+            }
+            let mut run: Vec<BoxId> = Vec::new();
+            let mut real = false;
+            let mut scan = at;
+            while scan != NIL {
+                let b = &self.t.boxes[scan as usize];
+                if b.has(flag::POSITIONED_OUT) {
+                    scan = b.next;
+                    continue;
+                }
+                if !is_inline_content(b) {
+                    break;
+                }
+                if !self.is_ws_text(scan) {
+                    real = true;
+                }
+                run.push(scan);
+                scan = b.next;
+            }
+            let resume = scan;
+            if real && let Some(&first) = run.first() {
+                let style = self.anon_style(parent_style, Display::Block);
+                let wrapper = self.new_box(
+                    Kind::Block,
+                    None,
+                    style,
+                    flag::ANON | flag::BFC | flag::INLINE_KIDS | flag::WRAPS_INLINE,
+                );
+                self.t.insert_before(parent, wrapper, first);
+                for kid in run {
+                    self.t.unlink(kid);
+                    self.t.append(wrapper, kid);
+                }
+            } else {
+                for kid in run {
+                    self.kill(kid);
+                }
             }
             at = resume;
         }
@@ -2528,6 +2804,63 @@ impl<'a, 'r> Builder<'a, 'r> {
 
     /// Emits the items of one text box. Returns whether anything that
     /// makes a line box real was emitted.
+    /// What box `at` says about `bidi-override` for the text in it: `None`
+    /// if it says nothing and the text sees the box around it too.
+    fn override_at(&self, at: BoxId) -> Option<bool> {
+        let b = &self.t.boxes[at as usize];
+        let s = self.t.style(at);
+        if matches!(
+            s.layout.unicode_bidi,
+            feather_style::UnicodeBidi::BidiOverride | feather_style::UnicodeBidi::IsolateOverride
+        ) {
+            return Some(s.text.direction == feather_style::Direction::Rtl);
+        }
+        if b.kind != Kind::Inline {
+            return Some(false);
+        }
+        None
+    }
+
+    /// Whether text in box `at` is overridden to right-to-left: the
+    /// nearest `bidi-override` among `at` and the inline boxes around it.
+    fn rtl_override(&mut self, at: BoxId) -> bool {
+        // Most walks are short: no memory for them.
+        let mut p = at;
+        for _ in 0..32 {
+            if p == NIL || p as usize >= self.t.boxes.len() {
+                return false;
+            }
+            if let Some(found) = self.override_at(p) {
+                return found;
+            }
+            p = self.t.boxes[p as usize].parent;
+        }
+        if self.override_memo.len() != self.t.boxes.len() {
+            self.override_memo.resize(self.t.boxes.len(), 0);
+        }
+        let mut path = Vec::new();
+        let mut p = at;
+        let found = loop {
+            if p == NIL || p as usize >= self.t.boxes.len() {
+                break false;
+            }
+            match self.override_memo[p as usize] {
+                1 => break false,
+                2 => break true,
+                _ => {}
+            }
+            path.push(p);
+            if let Some(found) = self.override_at(p) {
+                break found;
+            }
+            p = self.t.boxes[p as usize].parent;
+        };
+        for step in path {
+            self.override_memo[step as usize] = if found { 2 } else { 1 };
+        }
+        found
+    }
+
     fn text_items(&mut self, id: BoxId, state: &mut Collapse) -> bool {
         let source = self.t.boxes[id as usize].a;
         let doc = self.doc;
@@ -2555,27 +2888,7 @@ impl<'a, 'r> Builder<'a, 'r> {
         let letter_spacing = style.text.letter_spacing;
         let word_spacing = style.text.word_spacing;
         let font = self.t.font_id(id);
-        let rtl_override = {
-            let mut ov = false;
-            let mut p = self.t.boxes[id as usize].parent;
-            while p != NIL {
-                let b = &self.t.boxes[p as usize];
-                let s = self.t.style(p);
-                if matches!(
-                    s.layout.unicode_bidi,
-                    feather_style::UnicodeBidi::BidiOverride
-                        | feather_style::UnicodeBidi::IsolateOverride
-                ) {
-                    ov = s.text.direction == feather_style::Direction::Rtl;
-                    break;
-                }
-                if b.kind != Kind::Inline {
-                    break;
-                }
-                p = b.parent;
-            }
-            ov
-        };
+        let rtl_override = self.rtl_override(self.t.boxes[id as usize].parent);
 
         let mut real = false;
         let mut run_start = self.t.text.len();
@@ -2665,6 +2978,8 @@ enum Replaced {
     Image(u32),
     Empty { default_size: bool },
     AltText(String),
+    /// A form control drawn by [`controls`].
+    Control(Box<Spec>),
 }
 
 struct Collapse {

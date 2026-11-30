@@ -13,7 +13,7 @@
 use super::scope::{NONE, Res, Storage, VarKind};
 use super::{BindMode, Compiler, Ctl, Exit};
 use crate::ast::{NodeId, NodeKind, VarKind as DeclKind};
-use crate::atom::Atom;
+use crate::atom::{Atom, atoms};
 use crate::bytecode::{self, Handler, op};
 
 impl Compiler<'_> {
@@ -77,7 +77,38 @@ impl Compiler<'_> {
                     self.annex_copy(node, res);
                 }
             }
-            NodeKind::ClassDecl { .. } => self.unsupported("classes"),
+            NodeKind::ClassDecl {
+                name,
+                superclass,
+                body,
+            } => {
+                let t = self.tmp();
+                self.class_definition(
+                    node,
+                    name,
+                    superclass,
+                    body,
+                    t,
+                    super::expr::ClassNameHint::None,
+                );
+                if let Some(name_node) = name {
+                    match super::res_or_dynamic(self.a.res(name_node)) {
+                        Res::Var { id, .. } => self.var_write(id, t),
+                        Res::Global => {
+                            if let NodeKind::BindingIdent(atom) = self.p.kind(name_node) {
+                                let hint = self.name(atom);
+                                self.emit_x(op::InitGlobal, t, 0, 0, hint);
+                            }
+                        }
+                        _ => {
+                            if let NodeKind::BindingIdent(atom) = self.p.kind(name_node) {
+                                let hint = self.name(atom);
+                                self.emit_x(op::SetName, t, 0, 0, hint);
+                            }
+                        }
+                    }
+                }
+            }
             NodeKind::Empty | NodeKind::Debugger => {}
             NodeKind::Block { body } => {
                 let stmts = self.p.list(body).to_vec();
@@ -85,16 +116,10 @@ impl Compiler<'_> {
                     Some(scope) => {
                         self.enter_scope(scope);
                         self.declare_functions(stmts.clone());
-                        for stmt in stmts {
-                            self.stmt(stmt);
-                        }
+                        self.stmts_with_disposal(stmts);
                         self.exit_scope(scope, mark);
                     }
-                    None => {
-                        for stmt in stmts {
-                            self.stmt(stmt);
-                        }
-                    }
+                    None => self.stmts_with_disposal(stmts),
                 }
             }
             NodeKind::ExprStmt { expr, .. } => match self.s.completion {
@@ -153,7 +178,7 @@ impl Compiler<'_> {
             }
             NodeKind::For { head, body } => self.for_statement(node, head, body, labels),
             NodeKind::ForIn { left, right, body } => {
-                self.for_in_of(node, left, right, body, labels, false);
+                self.for_in_of(node, left, right, body, labels, false, false);
             }
             NodeKind::ForOf {
                 left,
@@ -161,14 +186,20 @@ impl Compiler<'_> {
                 body,
                 is_await,
             } => {
-                if is_await {
-                    self.unsupported("for await");
-                } else {
-                    self.for_in_of(node, left, right, body, labels, true);
-                }
+                self.for_in_of(node, left, right, body, labels, true, is_await);
             }
             NodeKind::Return { argument } => {
                 let value = match argument {
+                    // In an async generator the value is awaited first
+                    // (15.10.1 step 3).
+                    Some(argument) if self.s.async_gen => {
+                        let t = self.tmp();
+                        self.expr(argument, t);
+                        if let Some(record) = self.s.async_reg {
+                            self.emit_abc(op::Await, t, t, record);
+                        }
+                        t
+                    }
                     Some(argument) => self.expr_any(argument),
                     None => {
                         let t = self.tmp();
@@ -225,11 +256,12 @@ impl Compiler<'_> {
                 self.s.ctl.pop();
                 self.emit_abc(op::PopEnv, 0, 0, 0);
             }
+            // Bound when the module is linked.
             NodeKind::ImportDecl { .. }
             | NodeKind::ExportNamed { .. }
-            | NodeKind::ExportAll { .. }
-            | NodeKind::ExportDecl { .. }
-            | NodeKind::ExportDefault { .. } => self.unsupported("modules"),
+            | NodeKind::ExportAll { .. } => {}
+            NodeKind::ExportDecl { declaration } => self.stmt(declaration),
+            NodeKind::ExportDefault { declaration } => self.export_default(declaration),
             _ => self.expr_discard(node),
         }
         self.release(mark);
@@ -264,7 +296,9 @@ impl Compiler<'_> {
         let mark = self.mark();
         let is_var = kind == DeclKind::Var;
         if matches!(kind, DeclKind::Using | DeclKind::AwaitUsing) {
-            self.unsupported("explicit resource management");
+            self.using_declarator(kind, target, init);
+            self.release(mark);
+            return;
         }
         if let NodeKind::BindingIdent(atom) = self.p.kind(target) {
             let hint = self.name(atom);
@@ -322,6 +356,218 @@ impl Compiler<'_> {
             self.bind_pattern(target, t, mode);
         }
         self.release(mark);
+    }
+
+    // ----- modules -----
+
+    /// `export default ...` (16.2.3.7): a function declaration is made
+    /// with the others; a class or a value initialises `*default*`
+    /// unless it binds a name of its own.
+    fn export_default(&mut self, declaration: NodeId) {
+        let default = self.name(atoms::DEFAULT);
+        match self.p.kind(declaration) {
+            NodeKind::FunctionDecl(id) => {
+                if self.p.function(id).name.is_none() {
+                    self.hints[super::Analysis::unit(id) as usize] = default;
+                }
+            }
+            NodeKind::ClassDecl { name: Some(_), .. } => self.stmt(declaration),
+            NodeKind::ClassDecl {
+                name: None,
+                superclass,
+                body,
+            } => {
+                let mark = self.mark();
+                let t = self.tmp();
+                self.class_definition(
+                    declaration,
+                    None,
+                    superclass,
+                    body,
+                    t,
+                    super::expr::ClassNameHint::Static(default),
+                );
+                self.init_star_default(t);
+                self.release(mark);
+            }
+            _ => {
+                let mark = self.mark();
+                let t = self.tmp();
+                self.expr_named(declaration, t, default);
+                self.init_star_default(t);
+                self.release(mark);
+            }
+        }
+    }
+
+    fn init_star_default(&mut self, src: u8) {
+        let scope = self.a.funcs[0].scope;
+        if let Some(var) = self.find_var(scope, atoms::STAR_DEFAULT) {
+            self.var_write(var, src);
+        }
+    }
+
+    // ----- explicit resource management -----
+
+    /// `using x = v` / `await using x = v`: AddDisposableResource, then
+    /// the binding is initialised.
+    fn using_declarator(&mut self, kind: DeclKind, target: NodeId, init: Option<NodeId>) {
+        let (Some(stack), NodeKind::BindingIdent(atom), Some(init)) =
+            (self.s.dispose, self.p.kind(target), init)
+        else {
+            self.unsupported("using in this position");
+            return;
+        };
+        let hint = self.name(atom);
+        let t = self.tmp();
+        self.expr_named(init, t, hint);
+        self.emit_abc(
+            op::AddDisposable,
+            stack,
+            t,
+            u8::from(kind == DeclKind::AwaitUsing),
+        );
+        self.init_binding(target, t);
+    }
+
+    /// Initialises the binding `target` (a binding identifier) with `src`.
+    fn init_binding(&mut self, target: NodeId, src: u8) {
+        let NodeKind::BindingIdent(atom) = self.p.kind(target) else {
+            return;
+        };
+        let hint = self.name(atom);
+        match super::res_or_dynamic(self.a.res(target)) {
+            Res::Var { id, .. } => self.var_write(id, src),
+            Res::Global => self.emit_x(op::InitGlobal, src, 0, 0, hint),
+            _ => self.emit_x(op::SetName, src, 0, 0, hint),
+        }
+    }
+
+    /// The `using` declarations directly among `stmts`: whether there is
+    /// one, and whether one is `await using`.
+    fn using_kinds(&self, stmts: &[NodeId]) -> (bool, bool) {
+        let mut any = false;
+        let mut is_async = false;
+        for &stmt in stmts {
+            if let NodeKind::VarDecl { kind, .. } = self.p.kind(stmt) {
+                match kind {
+                    DeclKind::Using => any = true,
+                    DeclKind::AwaitUsing => {
+                        any = true;
+                        is_async = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (any, is_async)
+    }
+
+    /// The statements of a block or body; with `using` declarations among
+    /// them, inside a disposal scope.
+    pub(super) fn stmts_with_disposal(&mut self, stmts: Vec<NodeId>) {
+        let (any, is_async) = self.using_kinds(&stmts);
+        if !any {
+            for stmt in stmts {
+                self.stmt(stmt);
+            }
+            return;
+        }
+        self.with_disposal(is_async, |c| {
+            for stmt in stmts {
+                c.stmt(stmt);
+            }
+        });
+    }
+
+    /// Compiles `body` as the protected part of a scope whose resources
+    /// are disposed however it is left (DisposeResources with the
+    /// scope's completion): a `finally` block whose body disposes.
+    pub(super) fn with_disposal(&mut self, is_async: bool, body: impl FnOnce(&mut Self)) {
+        let record = match (is_async, self.s.async_reg) {
+            (false, _) => 0,
+            (true, Some(record)) => record,
+            (true, None) => {
+                self.unsupported("await using outside an async function");
+                return;
+            }
+        };
+        let stack = self.tmp();
+        self.emit_abc(op::NewDisposeStack, stack, 0, 0);
+        let saved = self.s.dispose.replace(stack);
+        let env = self.tmp();
+        self.emit_abc(op::SaveEnv, env, 0, 0);
+        let kind_reg = self.tmp();
+        let value_reg = self.tmp();
+        let finally_index = self.s.ctl.len();
+        self.s.ctl.push(Ctl::Finally {
+            kind_reg,
+            value_reg,
+            entries: Vec::new(),
+            exits: Vec::new(),
+        });
+        let start = self.pc();
+        body(self);
+        let mut after = Vec::new();
+        self.leave_protected(Some((kind_reg, value_reg)), finally_index, &mut after);
+        let region_end = self.pc();
+        let (entries, exits) = match self.s.ctl.pop() {
+            Some(Ctl::Finally { entries, exits, .. }) => (entries, exits),
+            _ => (Vec::new(), Vec::new()),
+        };
+        self.s.dispose = saved;
+        let throw_entry = self.pc();
+        if region_end > start {
+            self.s.handlers.push(Handler {
+                start: start as u32,
+                end: region_end as u32,
+                target: throw_entry as u32,
+                reg: value_reg,
+            });
+        }
+        self.emit(bytecode::asbx(op::LoadInt, kind_reg, 1));
+        self.patch_all(entries);
+        self.emit_abc(op::RestoreEnv, env, 0, 0);
+        if is_async {
+            let s = self.tmps(2);
+            let top = self.pc();
+            self.emit_abc(op::DisposeStep, s, stack, kind_reg);
+            let done = self.pc();
+            self.emit_x(op::JumpIfInt, s + 1, 0, 0, 0);
+            let await_at = self.pc();
+            self.emit_abc(op::Await, s, s, record);
+            let await_end = self.pc();
+            self.emit_loop(top);
+            let rejected = self.pc();
+            self.s.handlers.push(Handler {
+                start: await_at as u32,
+                end: await_end as u32,
+                target: rejected as u32,
+                reg: s,
+            });
+            self.emit_abc(op::DisposeMerge, s, kind_reg, 0);
+            self.emit_loop(top);
+            self.patch(done);
+        } else {
+            self.emit_abc(op::DisposeSync, stack, kind_reg, 0);
+        }
+        // Where to now?
+        let rethrow = self.pc();
+        self.emit_x(op::JumpIfInt, kind_reg, 1, 0, 0);
+        let mut stubs = Vec::new();
+        for (code, exit) in exits {
+            let at = self.pc();
+            self.emit_x(op::JumpIfInt, kind_reg, code as u8, 0, 0);
+            stubs.push((at, exit));
+        }
+        after.push(self.jump());
+        self.patch(rethrow);
+        self.emit_abc(op::Throw, value_reg, 0, 0);
+        for (at, exit) in stubs {
+            self.patch(at);
+            self.emit_exit(exit, finally_index, value_reg);
+        }
+        self.patch_all(after);
     }
 
     // ----- jumps out -----
@@ -382,7 +628,7 @@ impl Compiler<'_> {
     /// Emits a `break`, `continue` or `return` from inside the control
     /// entries below index `from`. `value` is the register of a returned
     /// value.
-    fn emit_exit(&mut self, exit: Exit, from: usize, value: u8) {
+    pub(super) fn emit_exit(&mut self, exit: Exit, from: usize, value: u8) {
         let stop = match exit {
             Exit::Break(target) | Exit::Continue(target) => target + 1,
             Exit::Return => 0,
@@ -396,9 +642,20 @@ impl Compiler<'_> {
                         self.emit_abc(op::PopEnv, 0, 0, 0);
                     }
                 }
-                Ctl::Iterator { record } => {
-                    let record = *record;
-                    self.emit_abc(op::IterClose, record, 0, 0);
+                Ctl::Iterator { value_reg, .. } => {
+                    let value_reg = *value_reg;
+                    if matches!(exit, Exit::Return) && value != value_reg {
+                        self.emit_abc(op::Move, value_reg, value, 0);
+                    }
+                    let at = self.jump();
+                    if let Ctl::Iterator { exits, .. } = &mut self.s.ctl[index] {
+                        if let Some((_, jumps)) = exits.iter_mut().find(|(e, _)| *e == exit) {
+                            jumps.push(at);
+                        } else {
+                            exits.push((exit, vec![at]));
+                        }
+                    }
+                    return;
                 }
                 Ctl::Finally {
                     kind_reg,
@@ -407,13 +664,7 @@ impl Compiler<'_> {
                     ..
                 } => {
                     let (kind_reg, value_reg) = (*kind_reg, *value_reg);
-                    let same = |a: &Exit, b: &Exit| match (a, b) {
-                        (Exit::Break(x), Exit::Break(y)) => x == y,
-                        (Exit::Continue(x), Exit::Continue(y)) => x == y,
-                        (Exit::Return, Exit::Return) => true,
-                        _ => false,
-                    };
-                    let code = match exits.iter().find(|(_, e)| same(e, &exit)) {
+                    let code = match exits.iter().find(|(_, e)| *e == exit) {
                         Some((code, _)) => *code,
                         None => {
                             let code = exits.len() as i16 + 2;
@@ -436,7 +687,7 @@ impl Compiler<'_> {
             }
         }
         match exit {
-            Exit::Return => self.emit_abc(op::Return, value, 0, 0),
+            Exit::Return => self.emit_return(Some(value)),
             Exit::Break(target) => {
                 let at = self.jump();
                 if let Some(Ctl::Target { breaks, .. }) = self.s.ctl.get_mut(target) {
@@ -523,9 +774,9 @@ impl Compiler<'_> {
                     reg: value_reg,
                 });
             }
-            self.emit_abc(op::RestoreEnv, env, 0, 0);
             self.emit(bytecode::asbx(op::LoadInt, kind_reg, 1));
             self.patch_all(entries);
+            self.emit_abc(op::RestoreEnv, env, 0, 0);
             // The finally block does not change the completion value
             // unless it ends abruptly.
             let saved = self.s.completion.map(|c| {
@@ -671,6 +922,36 @@ impl Compiler<'_> {
         if let Some(scope) = scope {
             self.enter_scope(scope);
         }
+        let using = match init.map(|i| self.p.kind(i)) {
+            Some(NodeKind::VarDecl {
+                kind: kind @ (DeclKind::Using | DeclKind::AwaitUsing),
+                ..
+            }) => Some(kind == DeclKind::AwaitUsing),
+            _ => None,
+        };
+        if let Some(is_async) = using {
+            self.with_disposal(is_async, |c| {
+                c.for_loop_rest(init, test, update, body, labels, per_iteration);
+            });
+        } else {
+            self.for_loop_rest(init, test, update, body, labels, per_iteration);
+        }
+        match scope {
+            Some(scope) => self.exit_scope(scope, mark),
+            None => self.release(mark),
+        }
+    }
+
+    /// The part of a `for (;;)` loop inside its scope.
+    fn for_loop_rest(
+        &mut self,
+        init: Option<NodeId>,
+        test: Option<NodeId>,
+        update: Option<NodeId>,
+        body: NodeId,
+        labels: Vec<Atom>,
+        per_iteration: bool,
+    ) {
         if let Some(init) = init {
             if matches!(self.p.kind(init), NodeKind::VarDecl { .. }) {
                 self.stmt(init);
@@ -701,12 +982,9 @@ impl Compiler<'_> {
         self.emit_loop(start);
         self.patch_all(exit);
         self.pop_target();
-        match scope {
-            Some(scope) => self.exit_scope(scope, mark),
-            None => self.release(mark),
-        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn for_in_of(
         &mut self,
         node: NodeId,
@@ -715,7 +993,18 @@ impl Compiler<'_> {
         body: NodeId,
         labels: Vec<Atom>,
         is_of: bool,
+        is_await: bool,
     ) {
+        // `for await` outside an async body (a module's top level, before
+        // modules run) cannot await.
+        let record = match self.s.async_reg {
+            Some(record) => record,
+            None if is_await => {
+                self.unsupported("for await outside an async function");
+                return;
+            }
+            None => 0,
+        };
         let mark = self.mark();
         let outer = self.s.scope;
         let scope = self.a.node_scope.get(&(node.index() as u32)).copied();
@@ -753,33 +1042,62 @@ impl Compiler<'_> {
         self.reset_completion();
 
         let state = self.tmp();
-        let (env, caught) = if is_of {
-            self.emit_abc(op::GetIterator, state, subject, 0);
+        let (env, caught, iter_ctl, iter_val) = if is_of {
+            self.emit_abc(op::GetIterator, state, subject, u8::from(is_await));
             let env = self.tmp();
             self.emit_abc(op::SaveEnv, env, 0, 0);
-            self.s.ctl.push(Ctl::Iterator { record: state });
-            (env, self.tmp())
+            let value_reg = self.tmp();
+            let iter_ctl = self.s.ctl.len();
+            self.s.ctl.push(Ctl::Iterator {
+                value_reg,
+                exits: Vec::new(),
+            });
+            (env, self.tmp(), iter_ctl, value_reg)
         } else {
             self.emit_abc(op::ForInPrep, state, subject, 0);
-            (0, 0)
+            (0, 0, 0, 0)
         };
         self.push_loop(labels);
         let start = self.pc();
         let value = self.tmp();
-        let next = self.pc();
-        self.emit_x(
-            if is_of { op::IterNext } else { op::ForInNext },
-            value,
-            state,
-            0,
-            0,
-        );
+        let next = if is_await {
+            self.emit_abc(op::AsyncIterCall, value, state, 0);
+            self.emit_abc(op::Await, value, value, record);
+            let at = self.pc();
+            self.emit_x(op::IterResult, value, state, 0, 0);
+            at
+        } else {
+            let at = self.pc();
+            self.emit_x(
+                if is_of { op::IterNext } else { op::ForInNext },
+                value,
+                state,
+                0,
+                0,
+            );
+            at
+        };
         let body_start = self.pc();
         if has_env && let Some(scope) = scope {
             self.emit_push_env(scope);
             self.s.ctl.push(Ctl::Env);
         }
         match declaration {
+            Some((kind @ (DeclKind::Using | DeclKind::AwaitUsing), target, _)) => {
+                // A fresh capability per iteration, disposed after the body.
+                self.with_disposal(kind == DeclKind::AwaitUsing, |c| {
+                    if let Some(stack) = c.s.dispose {
+                        c.emit_abc(
+                            op::AddDisposable,
+                            stack,
+                            value,
+                            u8::from(kind == DeclKind::AwaitUsing),
+                        );
+                    }
+                    c.bind_pattern(target, value, BindMode::Init);
+                    c.stmt(body);
+                });
+            }
             Some((kind, target, _)) => {
                 let mode = if kind == DeclKind::Var {
                     BindMode::Var
@@ -787,10 +1105,13 @@ impl Compiler<'_> {
                     BindMode::Init
                 };
                 self.bind_pattern(target, value, mode);
+                self.stmt(body);
             }
-            None => self.bind_pattern(left, value, BindMode::Assign),
+            None => {
+                self.bind_pattern(left, value, BindMode::Assign);
+                self.stmt(body);
+            }
         }
-        self.stmt(body);
         if has_env {
             self.s.ctl.pop();
             self.emit_abc(op::PopEnv, 0, 0, 0);
@@ -803,7 +1124,25 @@ impl Compiler<'_> {
             let over = self.jump();
             let target = self.pc();
             self.emit_abc(op::RestoreEnv, env, 0, 0);
-            self.emit_abc(op::IterClose, state, 1, 0);
+            if is_await {
+                // AsyncIteratorClose with a throw completion: whatever
+                // `return()` and its await do is ignored.
+                let scratch = self.tmp();
+                let skip = self.pc();
+                self.emit_x(op::AsyncIterClose, scratch, state, 1, 0);
+                let await_at = self.pc();
+                self.emit_abc(op::Await, scratch, scratch, record);
+                let await_end = self.pc();
+                self.patch(skip);
+                self.s.handlers.push(Handler {
+                    start: await_at as u32,
+                    end: await_end as u32,
+                    target: await_end as u32,
+                    reg: scratch,
+                });
+            } else {
+                self.emit_abc(op::IterClose, state, 1, 0);
+            }
             self.emit_abc(op::Throw, caught, 0, 0);
             self.patch(over);
             if body_end > body_start {
@@ -817,14 +1156,44 @@ impl Compiler<'_> {
             // `break` lands here and closes the iterator; when the
             // iterator is exhausted the close does nothing.
             self.pop_target();
-            self.s.ctl.pop();
+            let exits = match self.s.ctl.pop() {
+                Some(Ctl::Iterator { exits, .. }) => exits,
+                _ => Vec::new(),
+            };
             self.patch(next);
-            self.emit_abc(op::IterClose, state, 0, 0);
+            self.emit_iter_close(state, is_await, record);
+            if !exits.is_empty() {
+                let after_stubs = self.jump();
+                for (exit, jumps) in exits {
+                    self.patch_all(jumps);
+                    self.emit_abc(op::RestoreEnv, env, 0, 0);
+                    self.emit_iter_close(state, is_await, record);
+                    self.emit_exit(exit, iter_ctl, iter_val);
+                }
+                self.patch(after_stubs);
+            }
         } else {
             self.patch(next);
             self.pop_target();
         }
         self.s.scope = outer;
+        self.release(mark);
+    }
+
+    /// IteratorClose (or AsyncIteratorClose) of the record `state` with a
+    /// normal completion.
+    fn emit_iter_close(&mut self, state: u8, is_await: bool, record: u8) {
+        if !is_await {
+            self.emit_abc(op::IterClose, state, 0, 0);
+            return;
+        }
+        let mark = self.mark();
+        let scratch = self.tmp();
+        let skip = self.pc();
+        self.emit_x(op::AsyncIterClose, scratch, state, 0, 0);
+        self.emit_abc(op::Await, scratch, scratch, record);
+        self.emit_abc(op::RequireObject, scratch, 0, 0);
+        self.patch(skip);
         self.release(mark);
     }
 
@@ -843,10 +1212,6 @@ impl Compiler<'_> {
                 | NodeKind::Arrow(_)
                 | NodeKind::Binary { .. }
                 | NodeKind::Unary { .. }
-                | NodeKind::Call { .. }
-                | NodeKind::Member { .. }
-                | NodeKind::Index { .. }
-                | NodeKind::New { .. }
         )
     }
 }

@@ -20,6 +20,8 @@
 //! the heap: the operation acts on a reserved dummy record, and the
 //! interpreter terminates the script at its next safepoint.
 
+pub(crate) mod buffer;
+pub(crate) mod collection;
 pub(crate) mod gc;
 pub(crate) mod shape;
 pub(crate) mod string;
@@ -85,11 +87,147 @@ pub(crate) enum Kind {
     RegExpStringIterator,
     /// `Date` object. Slot 0: `[[DateValue]]` as `Value::double(f64)`.
     Date,
+    /// Unique private name identity created per class evaluation.
+    /// Slots: kind (`PRIV_*`), description string, method/getter closure, setter closure.
+    PrivateName,
+    /// Private environment record (slot 0: parent env; slots 1..: `PrivateName` objects).
+    PrivateEnv,
+    /// Generator object (27.5). Slot 0: generator side-table id (`Value::raw`).
+    Generator,
+    /// `Map` object (24.1). Slot 0: map side-table id (`Value::raw`).
+    Map,
+    /// `Map` iterator (24.1.5). Slots: target map (or undefined), cursor (`Value::raw`), kind.
+    MapIterator,
+    /// `Set` object (24.2). Slot 0: set side-table id (`Value::raw`).
+    Set,
+    /// `Set` iterator (24.2.5). Slots: target set (or undefined), cursor (`Value::raw`), kind.
+    SetIterator,
+    /// `WeakMap` object (24.3). Slot 0: weak-map side-table id (`Value::raw`).
+    WeakMap,
+    /// `WeakSet` object (24.4). Slot 0: weak-set side-table id (`Value::raw`).
+    WeakSet,
+    /// Proxy exotic object (10.5). Slots: `[[ProxyTarget]]`, `[[ProxyHandler]]`
+    /// (`Value::NULL` when revoked). Flags: `F_K1` = callable, `F_K2` = constructible.
+    Proxy,
+    /// `Iterator.from` wrapper (27.1.3.2.1). Slots: `[[Iterated]].[[Iterator]]`, `[[NextMethod]]`.
+    WrapForValidIterator,
+    /// Lazy iterator helper (27.1.2.1): `map`, `filter`, `take`, `drop`, `flatMap`, `concat`.
+    /// 7 internal slots: meta, underlying iter/next, aux, counter/cursor, inner iter/next.
+    IteratorHelper,
+    /// Promise (27.2). Slots: state, result, reaction list, is-handled,
+    /// already-resolved flag of the engine's own capability
+    /// (`builtins::promise`).
+    Promise,
+    /// `%AsyncFromSyncIteratorPrototype%` object (27.1.6). Slots: sync
+    /// iterator record.
+    AsyncFromSyncIterator,
+    /// An object of the embedder (a DOM wrapper, say): an ordinary object
+    /// whose slot 0 holds the host's data word (`Value::double`, an
+    /// integer below 2^53), then any further internal values the host
+    /// keeps on it, which the collector traces like properties.
+    Host,
+    /// `DisposableStack` (27.3 of explicit resource management). Slots:
+    /// the dispose capability (an internal list, `builtins::disposable`),
+    /// disposed flag.
+    DisposableStack,
+    /// `AsyncDisposableStack`, laid out the same way.
+    AsyncDisposableStack,
+    /// The target of a module namespace proxy (`vm::module`): an ordinary
+    /// object whose slot 0 is the module's index.
+    Namespace,
+    /// `ArrayBuffer` or, with `F_K1`, `SharedArrayBuffer` (25.1, 25.2).
+    /// Slot 0: the id of its bytes in `Heap::buffers` (`Value::raw`).
+    ArrayBuffer,
+    /// Typed array (10.4.5, 23.2). Slots: the buffer object, the element
+    /// type and flags (`Value::raw`, `vm::typed`), byte offset, length
+    /// (both numbers; the length is unused while it tracks the buffer).
+    TypedArray,
+    /// `DataView` (25.3). Slots: the buffer object, flags (`Value::raw`),
+    /// byte offset, byte length.
+    DataView,
 }
+
+pub(crate) const PRIV_FIELD: i32 = 0;
+pub(crate) const PRIV_METHOD: i32 = 1;
+pub(crate) const PRIV_ACCESSOR: i32 = 2;
+
+/// Execution state of a generator object (ECMA-262 27.5.2).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GenState {
+    SuspendedStart,
+    SuspendedYield,
+    Executing,
+    Completed,
+}
+
+/// `[[AsyncGeneratorState]]` (27.6.2), kept as an integer in slot 2 of an
+/// async generator object.
+pub(crate) const AGEN_SUSPENDED_START: i32 = 0;
+pub(crate) const AGEN_SUSPENDED_YIELD: i32 = 1;
+pub(crate) const AGEN_EXECUTING: i32 = 2;
+pub(crate) const AGEN_DRAINING: i32 = 3;
+pub(crate) const AGEN_COMPLETED: i32 = 4;
+/// Kinds of the requests in an async generator's queue.
+pub(crate) const AGEN_NEXT: i32 = 0;
+pub(crate) const AGEN_THROW: i32 = 1;
+pub(crate) const AGEN_RETURN: i32 = 2;
+
+/// How a generator is being resumed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ResumeKind {
+    Next,
+    Throw,
+    Return,
+}
+
+/// What instruction paused a suspended generator.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SuspendKind {
+    /// Paused at `op::GeneratorStart` before the first body statement.
+    Start,
+    /// Paused at `op::Yield`: `dst` receives the resumed value, `return_pc` handles `.return()`.
+    Yield { dst: u8, return_pc: u32 },
+    /// Paused at `op::YieldRaw`: writes `(received, kind)` into `(val_reg, kind_reg)`.
+    YieldRaw { val_reg: u8, kind_reg: u8 },
+    /// Paused at `op::Await` of an async function: `dst` receives the
+    /// fulfilled value; a rejection is thrown at the `await`.
+    Await { dst: u8 },
+    /// An async generator resumed with `return` at a `yield` awaits the
+    /// returned value (27.6.3.7 AsyncGeneratorUnwrapYieldResumption): the
+    /// fulfilled value goes to `dst` and the frame goes on at `return_pc`;
+    /// a rejection is thrown at the `yield`.
+    AwaitReturn { dst: u8, return_pc: u32 },
+    /// The same at the `yield` of a `yield*` (`op::AsyncGenYieldRaw`): the
+    /// value goes to `val_reg`, and `kind_reg` says 2 (return) or 1 (throw).
+    AwaitReturnRaw { val_reg: u8, kind_reg: u8 },
+}
+
+/// GC-traced state of a generator object stored in `Heap::generators`.
+pub(crate) struct GeneratorData {
+    pub state: GenState,
+    pub suspend: SuspendKind,
+    pub script: u32,
+    pub func: u32,
+    pub pc: u32,
+    pub env: Value,
+    pub callee: Value,
+    pub new_target: Value,
+    pub args: Value,
+    pub this: Value,
+    pub flags: u32,
+    pub realm: u32,
+    /// Saved register window (`regs[base..base+nregs]`). Empty while `Executing` or `Completed`.
+    pub regs: Vec<Value>,
+    /// The frame of an async generator (27.6): its object has the request
+    /// queue in slot 1 and the generator state in slot 2.
+    pub async_gen: bool,
+}
+
+const GENERATOR_BASE_BYTES: usize = 96;
 
 impl Kind {
     fn from_bits(bits: u32) -> Kind {
-        const ALL: [Kind; 25] = [
+        const ALL: [Kind; 46] = [
             Kind::Free,
             Kind::Ordinary,
             Kind::Array,
@@ -115,6 +253,27 @@ impl Kind {
             Kind::RegExp,
             Kind::RegExpStringIterator,
             Kind::Date,
+            Kind::PrivateName,
+            Kind::PrivateEnv,
+            Kind::Generator,
+            Kind::Map,
+            Kind::MapIterator,
+            Kind::Set,
+            Kind::SetIterator,
+            Kind::WeakMap,
+            Kind::WeakSet,
+            Kind::Proxy,
+            Kind::WrapForValidIterator,
+            Kind::IteratorHelper,
+            Kind::Promise,
+            Kind::AsyncFromSyncIterator,
+            Kind::Host,
+            Kind::DisposableStack,
+            Kind::AsyncDisposableStack,
+            Kind::Namespace,
+            Kind::ArrayBuffer,
+            Kind::TypedArray,
+            Kind::DataView,
         ];
         ALL.get(bits as usize).copied().unwrap_or(Kind::Free)
     }
@@ -330,6 +489,9 @@ pub(crate) struct SymRec {
     pub description: Value,
     pub generation: u16,
     pub live: bool,
+    /// True iff this symbol is in the GlobalSymbolRegistry (`Symbol.for`).
+    /// Registered symbols cannot be held weakly (`CanBeHeldWeakly` is false).
+    pub registered: bool,
 }
 
 pub(crate) struct BigRec {
@@ -390,7 +552,7 @@ impl WellKnown {
     }
 
     #[inline]
-    pub(crate) fn key(self) -> PropKey {
+    pub fn key(self) -> PropKey {
         PropKey::Key(Key::symbol(self as u32))
     }
 }
@@ -454,6 +616,28 @@ pub(crate) struct Heap {
     pub(crate) bigint_free: Vec<u32>,
     pub(crate) bigint_bytes: usize,
     pub(crate) shapes: ShapeTable,
+    /// Per-object `[[PrivateElements]]`, keyed by object index.
+    pub(crate) private_elements: shape::IntMap<u32, Vec<(ObjRef, Value)>>,
+    pub(crate) private_bytes: usize,
+    pub(crate) generators: Vec<Option<GeneratorData>>,
+    generators_free: Vec<u32>,
+    pub(crate) generator_bytes: usize,
+    pub(crate) maps: Vec<Option<collection::MapData>>,
+    maps_free: Vec<u32>,
+    pub(crate) sets: Vec<Option<collection::SetData>>,
+    sets_free: Vec<u32>,
+    pub(crate) weak_maps: Vec<Option<collection::WeakMapData>>,
+    weak_maps_free: Vec<u32>,
+    pub(crate) weak_sets: Vec<Option<collection::WeakSetData>>,
+    weak_sets_free: Vec<u32>,
+    pub(crate) collection_bytes: usize,
+    /// The bytes of array buffers (`buffer.rs`).
+    pub(crate) buffers: Vec<Option<buffer::BufferData>>,
+    buffers_free: Vec<u32>,
+    pub(crate) buffer_bytes: usize,
+    /// Bytes of the agent's job queue (`vm::jobs`), which lives outside the
+    /// heap but counts against its limit.
+    pub(crate) job_bytes: usize,
 
     /// Bytes allocated since the last collection.
     pub(crate) since_gc: usize,
@@ -503,6 +687,24 @@ impl Heap {
             bigint_free: Vec::new(),
             bigint_bytes: 0,
             shapes: ShapeTable::new(),
+            private_elements: shape::IntMap::default(),
+            private_bytes: 0,
+            generators: Vec::new(),
+            generators_free: Vec::new(),
+            generator_bytes: 0,
+            maps: Vec::new(),
+            maps_free: Vec::new(),
+            sets: Vec::new(),
+            sets_free: Vec::new(),
+            weak_maps: Vec::new(),
+            weak_maps_free: Vec::new(),
+            weak_sets: Vec::new(),
+            weak_sets_free: Vec::new(),
+            collection_bytes: 0,
+            buffers: Vec::new(),
+            buffers_free: Vec::new(),
+            buffer_bytes: 0,
+            job_bytes: 0,
             since_gc: 0,
             threshold: 1 << 20,
             gc_pending: false,
@@ -526,6 +728,7 @@ impl Heap {
             description: Value::UNDEFINED,
             generation: 0,
             live: true,
+            registered: false,
         });
         for (which, name) in WELL_KNOWN_SYMBOLS {
             let description = heap.strings.intern_str(name);
@@ -537,6 +740,7 @@ impl Heap {
                 description: Value::string(heap.strings.atom_ref(description)),
                 generation: 0,
                 live: true,
+                registered: false,
             });
         }
         heap
@@ -571,6 +775,11 @@ impl Heap {
             + self.sparse.len() * 48
             + self.regexps.len() * 64
             + self.bigint_bytes
+            + self.private_bytes
+            + self.generator_bytes
+            + self.collection_bytes
+            + self.buffer_bytes
+            + self.job_bytes
     }
 
     /// Bytes of the heap's own free lists (reusable without growing).
@@ -601,6 +810,17 @@ impl Heap {
     pub(crate) fn past_hard_limit(&self) -> bool {
         let hard = self.limit.saturating_add(self.limit / 4);
         self.bytes() > hard.saturating_add(self.free_bytes())
+    }
+
+    /// Accounts `bytes` held outside the heap's tables for the heap (the
+    /// job queue). False, with the heap poisoned, when that is beyond the
+    /// limit.
+    pub(crate) fn reserve_outside(&mut self, bytes: usize) -> bool {
+        if !self.may_grow(bytes) {
+            return false;
+        }
+        self.charge(bytes);
+        true
     }
 
     // ----- object records -----
@@ -691,6 +911,25 @@ impl Heap {
             *slot = None;
             self.regexps_free.push(id);
         }
+        if rec.kind() == Kind::Generator
+            && let Some(id) = self.slots.get(rec.slots, 0).as_raw()
+            && let Some(slot) = self.generators.get_mut(id as usize)
+            && let Some(g) = slot.take()
+        {
+            self.generator_bytes = self
+                .generator_bytes
+                .saturating_sub(GENERATOR_BASE_BYTES + g.regs.capacity() * 8);
+            self.generators_free.push(id);
+        }
+        if matches!(
+            rec.kind(),
+            Kind::Map | Kind::Set | Kind::WeakMap | Kind::WeakSet
+        ) {
+            self.free_collection_object(rec.kind(), rec.slots);
+        }
+        if rec.kind() == Kind::ArrayBuffer {
+            self.free_buffer(rec.slots);
+        }
         self.slots.free(rec.slots, rec.class());
         if rec.has(F_SPARSE) {
             if let Some(table) = self.sparse.get_mut(rec.elems as usize) {
@@ -700,6 +939,13 @@ impl Heap {
         } else if rec.elems != 0 {
             let (_, class) = self.dense_header(rec.elems);
             self.slots.free(rec.elems, class);
+        }
+        if !self.private_elements.is_empty()
+            && let Some(entries) = self.private_elements.remove(&(index as u32))
+        {
+            self.private_bytes = self
+                .private_bytes
+                .saturating_sub(32 + entries.capacity() * 16);
         }
         let rec = &mut self.objects[index];
         rec.meta = u32::from(rec.generation().wrapping_add(1)) << GEN_SHIFT;
@@ -730,6 +976,220 @@ impl Heap {
         if let Some(slot) = self.regexps.get_mut(id as usize) {
             *slot = Some(regex);
         }
+    }
+
+    // ----- generators -----
+
+    /// Allocates a `Kind::Generator` object with `nslots` internal slots
+    /// and its side-table [`GeneratorData`] (slot 0 is the side-table id;
+    /// the suspended frame of an async function keeps its promise in slot
+    /// 1, an async generator its queue and state in slots 1 and 2).
+    pub(crate) fn alloc_generator_with(
+        &mut self,
+        proto: Value,
+        data: GeneratorData,
+        nslots: usize,
+    ) -> ObjRef {
+        let nslots = nslots.clamp(1, 8);
+        let shape = self.shapes.root(proto, nslots as u8);
+        let reg_bytes = data.regs.capacity() * 8;
+        let extra = GENERATOR_BASE_BYTES + reg_bytes;
+        if !self.may_grow(extra) {
+            return ObjRef::new(0, 0);
+        }
+        let obj = self.alloc_object(Kind::Generator, shape, nslots);
+        if obj.index == 0 {
+            return obj;
+        }
+        let id = if let Some(id) = self.generators_free.pop() {
+            self.generators[id as usize] = Some(data);
+            id
+        } else {
+            if self.generators.len() >= u32::MAX as usize || self.generators.try_reserve(1).is_err()
+            {
+                self.set_poison("out of memory");
+                return ObjRef::new(0, 0);
+            }
+            let id = self.generators.len() as u32;
+            self.generators.push(Some(data));
+            id
+        };
+        self.generator_bytes += extra;
+        self.charge(extra);
+        self.set_slot(obj, 0, Value::raw(id));
+        obj
+    }
+
+    #[inline]
+    pub(crate) fn generator_id(&self, obj: ObjRef) -> Option<u32> {
+        let i = self.idx(obj);
+        if self.objects[i].kind() != Kind::Generator {
+            return None;
+        }
+        self.slots.get(self.objects[i].slots, 0).as_raw()
+    }
+
+    #[inline]
+    pub(crate) fn generator(&self, id: u32) -> Option<&GeneratorData> {
+        self.generators.get(id as usize).and_then(|o| o.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn generator_mut(&mut self, id: u32) -> Option<&mut GeneratorData> {
+        self.generators
+            .get_mut(id as usize)
+            .and_then(|o| o.as_mut())
+    }
+
+    /// Saves `regs` into generator `id`'s register buffer, guarding capacity with `may_grow`/`try_reserve`.
+    pub(crate) fn save_generator_regs(&mut self, id: u32, regs: &[Value]) -> bool {
+        let old_cap = self
+            .generators
+            .get(id as usize)
+            .and_then(|o| o.as_ref())
+            .map_or(0, |g| g.regs.capacity());
+        if regs.len() > old_cap {
+            let need = (regs.len() - old_cap) * 8;
+            if !self.may_grow(need) {
+                return false;
+            }
+        }
+        let Some(Some(g)) = self.generators.get_mut(id as usize) else {
+            return false;
+        };
+        g.regs.clear();
+        if g.regs.capacity() < regs.len() && g.regs.try_reserve(regs.len()).is_err() {
+            self.set_poison("out of memory");
+            return false;
+        }
+        g.regs.extend_from_slice(regs);
+        let new_cap = g.regs.capacity();
+        if new_cap > old_cap {
+            let delta = (new_cap - old_cap) * 8;
+            self.generator_bytes += delta;
+            self.charge(delta);
+        }
+        true
+    }
+
+    /// Transitions a generator to `Completed` and releases its saved frame references and buffer.
+    pub(crate) fn complete_generator(&mut self, obj: ObjRef) {
+        let Some(id) = self.generator_id(obj) else {
+            return;
+        };
+        let Some(Some(g)) = self.generators.get_mut(id as usize) else {
+            return;
+        };
+        let cap_bytes = g.regs.capacity() * 8;
+        g.state = GenState::Completed;
+        g.env = Value::UNDEFINED;
+        g.callee = Value::UNDEFINED;
+        g.new_target = Value::UNDEFINED;
+        g.args = Value::UNDEFINED;
+        g.this = Value::UNDEFINED;
+        g.regs = Vec::new();
+        self.generator_bytes = self.generator_bytes.saturating_sub(cap_bytes);
+    }
+
+    // ----- private elements -----
+
+    pub(crate) fn has_private_element(&self, target: ObjRef, priv_name: ObjRef) -> bool {
+        let i = self.idx(target) as u32;
+        if i == 0 || self.private_elements.is_empty() {
+            return false;
+        }
+        self.private_elements
+            .get(&i)
+            .is_some_and(|list| list.iter().any(|&(p, _)| p == priv_name))
+    }
+
+    pub(crate) fn get_private_element(&self, target: ObjRef, priv_name: ObjRef) -> Option<Value> {
+        let i = self.idx(target) as u32;
+        if i == 0 || self.private_elements.is_empty() {
+            return None;
+        }
+        self.private_elements
+            .get(&i)
+            .and_then(|list| list.iter().find(|&&(p, _)| p == priv_name).map(|&(_, v)| v))
+    }
+
+    /// Updates an existing private field's value. Returns `false` if not present.
+    pub(crate) fn set_private_element(
+        &mut self,
+        target: ObjRef,
+        priv_name: ObjRef,
+        value: Value,
+    ) -> bool {
+        let i = self.idx(target) as u32;
+        if i == 0 || self.private_elements.is_empty() {
+            return false;
+        }
+        if let Some(list) = self.private_elements.get_mut(&i)
+            && let Some(entry) = list.iter_mut().find(|(p, _)| *p == priv_name)
+        {
+            entry.1 = value;
+            return true;
+        }
+        false
+    }
+
+    /// Adds `(priv_name, value)` to `target.[[PrivateElements]]`.
+    /// Returns `false` if `priv_name` is already present on `target`.
+    pub(crate) fn add_private_element(
+        &mut self,
+        target: ObjRef,
+        priv_name: ObjRef,
+        value: Value,
+    ) -> bool {
+        let i = self.idx(target) as u32;
+        if i == 0 {
+            return true;
+        }
+        if let Some(list) = self.private_elements.get(&i) {
+            if list.iter().any(|&(p, _)| p == priv_name) {
+                return false;
+            }
+            let old_cap = list.capacity();
+            let need_grow = list.len() == old_cap;
+            if need_grow && !self.may_grow(old_cap.max(4) * 16) {
+                return true;
+            }
+            let mut delta = 0;
+            let mut oom = false;
+            if let Some(list) = self.private_elements.get_mut(&i) {
+                if need_grow {
+                    if list.try_reserve(1).is_err() {
+                        oom = true;
+                    } else {
+                        delta = (list.capacity() - old_cap) * 16;
+                    }
+                }
+                if !oom {
+                    list.push((priv_name, value));
+                }
+            }
+            if oom {
+                self.set_poison("out of memory");
+            } else if delta > 0 {
+                self.private_bytes += delta;
+                self.charge(delta);
+            }
+            return true;
+        }
+        if !self.may_grow(64) {
+            return true;
+        }
+        let mut list = Vec::new();
+        if list.try_reserve(2).is_err() {
+            self.set_poison("out of memory");
+            return true;
+        }
+        list.push((priv_name, value));
+        let bytes = 32 + list.capacity() * 16;
+        self.private_elements.insert(i, list);
+        self.private_bytes += bytes;
+        self.charge(bytes);
+        true
     }
 
     // ----- slots -----
@@ -1048,6 +1508,7 @@ impl Heap {
             let rec = &mut self.symbols[index as usize];
             rec.description = description;
             rec.live = true;
+            rec.registered = false;
             return SymRef::new(index, rec.generation);
         }
         if self.symbols.len() >= (1 << 31) - 1 {
@@ -1058,8 +1519,19 @@ impl Heap {
             description,
             generation: 0,
             live: true,
+            registered: false,
         });
         SymRef::new((self.symbols.len() - 1) as u32, 0)
+    }
+
+    /// Marks a symbol as belonging to the GlobalSymbolRegistry (`Symbol.for`).
+    pub(crate) fn set_symbol_registered(&mut self, sym: SymRef) {
+        if let Some(rec) = self.symbols.get_mut(sym.index as usize)
+            && rec.live
+            && rec.generation == sym.generation
+        {
+            rec.registered = true;
+        }
     }
 
     /// The description of a symbol: a string or undefined.

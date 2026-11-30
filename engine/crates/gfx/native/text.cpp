@@ -46,13 +46,7 @@ bool same_name(const wchar_t* a, const wchar_t* b) {
 
 bool is_space(wchar_t c) { return c == L' ' || (c >= 0x09 && c <= 0x0D); }
 
-struct Match {
-    ComPtr<IDWriteFontFamily> family;
-    ComPtr<IDWriteFont> font;
-    std::shared_ptr<fg::FontSnapshot> snapshot;  // set when the family is a library's
-    DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL;
-    DWRITE_FONT_STRETCH stretch = DWRITE_FONT_STRETCH_NORMAL;
-    DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL;
+struct Match : fg::Matched {
     bool found = false;
 };
 
@@ -107,14 +101,20 @@ HRESULT find_in_library(const std::shared_ptr<fg::FontSnapshot>& snapshot, const
                         DWRITE_FONT_WEIGHT weight, DWRITE_FONT_STYLE style, Match* match) {
     const HRESULT hr =
         find_in_collection(snapshot->collection.Get(), name, weight, style, match);
-    if (SUCCEEDED(hr) && match->found) match->snapshot = snapshot;
+    if (SUCCEEDED(hr) && match->found) match->from_library = true;
     return hr;
 }
 
+// The installed fonts, as the cache has them.
+struct System {
+    IDWriteFontCollection* fonts;
+    IDWriteGdiInterop* gdi;
+};
+
 // Looks `name` up in the system fonts.
-HRESULT find_in_system(FgContext* ctx, const wchar_t* name, DWRITE_FONT_WEIGHT weight,
+HRESULT find_in_system(const System& system, const wchar_t* name, DWRITE_FONT_WEIGHT weight,
                        DWRITE_FONT_STYLE style, Match* match) {
-    HRESULT hr = find_in_collection(ctx->fonts.Get(), name, weight, style, match);
+    HRESULT hr = find_in_collection(system.fonts, name, weight, style, match);
     if (FAILED(hr) || match->found) return hr;
 
     // Then as GDI and most web pages name them, where "Arial Black" and
@@ -127,7 +127,7 @@ HRESULT find_in_system(FgContext* ctx, const wchar_t* name, DWRITE_FONT_WEIGHT w
     logfont.lfItalic = style != DWRITE_FONT_STYLE_NORMAL;
     logfont.lfCharSet = DEFAULT_CHARSET;
     ComPtr<IDWriteFont> font;
-    if (FAILED(ctx->gdi->CreateFontFromLOGFONT(&logfont, &font)) || !font) return S_OK;
+    if (FAILED(system.gdi->CreateFontFromLOGFONT(&logfont, &font)) || !font) return S_OK;
     bool matches = false;
     hr = has_gdi_name(font.Get(), name, &matches);
     if (FAILED(hr)) return hr;
@@ -141,6 +141,10 @@ HRESULT find_in_system(FgContext* ctx, const wchar_t* name, DWRITE_FONT_WEIGHT w
     match->found = true;
     return S_OK;
 }
+
+}  // namespace
+
+namespace fg {
 
 HRESULT family_display_name(IDWriteFontFamily* family, std::wstring* out) {
     ComPtr<IDWriteLocalizedStrings> names;
@@ -172,9 +176,59 @@ FgFontMetrics scaled_metrics(IDWriteFont* font, float size) {
     return out;
 }
 
-}  // namespace
+HRESULT match_font(const FontRequest& request, IDWriteFontCollection* system_fonts,
+                   IDWriteGdiInterop* gdi, Matched* out) {
+    const System system{system_fonts, gdi};
+    const DWRITE_FONT_WEIGHT weight = request.weight;
+    const DWRITE_FONT_STYLE style = request.style;
+    const std::shared_ptr<FontSnapshot>& loaded = request.library;
 
-namespace fg {
+    Match match;
+    HRESULT hr = S_OK;
+    for (size_t i = 0; i < request.families.size() && !match.found; ++i) {
+        const std::wstring& name = request.families[i];
+        if (name.empty()) continue;
+        const Generic* generic = nullptr;
+        for (const Generic& candidate : kGenerics) {
+            if (same_name(candidate.name, name.c_str())) generic = &candidate;
+        }
+        if (!generic) {
+            // A loaded font hides an installed one of the same name.
+            if (loaded) {
+                hr = find_in_library(loaded, name.c_str(), weight, style, &match);
+                if (FAILED(hr)) return hr;
+                if (match.found) break;
+            }
+            hr = find_in_system(system, name.c_str(), weight, style, &match);
+            if (FAILED(hr)) return hr;
+            continue;
+        }
+        // Generic names stand for installed fonts only.
+        for (const wchar_t* font : generic->fonts) {
+            if (!font || match.found) break;
+            hr = find_in_system(system, font, weight, style, &match);
+            if (FAILED(hr)) return hr;
+        }
+    }
+    for (const wchar_t* name : kLastResort) {
+        if (match.found) break;
+        hr = find_in_system(system, name, weight, style, &match);
+        if (FAILED(hr)) return hr;
+    }
+    if (!match.found) {
+        // Not even the fonts Windows ships with: take whatever is first.
+        if (system.fonts->GetFontFamilyCount() == 0) return DWRITE_E_NOFONT;
+        hr = system.fonts->GetFontFamily(0, &match.family);
+        if (FAILED(hr)) return hr;
+        hr = match.family->GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, style,
+                                                &match.font);
+        if (FAILED(hr)) return hr;
+        match.weight = weight;
+        match.style = style;
+    }
+    *out = static_cast<const Matched&>(match);
+    return S_OK;
+}
 
 std::wstring family_name(const FgStr& item) {
     if (!item.ptr || item.len == 0 || item.len > kMaxFamilyBytes) return {};
@@ -235,74 +289,20 @@ extern "C" FgStatus fg_font_create(FgContext* ctx, FgFontLibrary* library,
         FG_REQUIRE(desc->family_count == 0 || desc->families);
         FG_REQUIRE(std::isfinite(desc->size) && desc->size >= 0.0f);
 
-        const auto weight =
-            static_cast<DWRITE_FONT_WEIGHT>(std::clamp<int>(desc->weight, 1, 999));
-        const DWRITE_FONT_STYLE style =
-            desc->italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
-
-        std::shared_ptr<fg::FontSnapshot> loaded;
-        if (library) FG_HR(fg::library_snapshot(library, &loaded), FG_ERR_DWRITE);
-
-        Match match;
-        for (size_t i = 0; i < desc->family_count && !match.found; ++i) {
-            const std::wstring name = fg::family_name(desc->families[i]);
-            if (name.empty()) continue;
-            const Generic* generic = nullptr;
-            for (const Generic& candidate : kGenerics) {
-                if (same_name(candidate.name, name.c_str())) generic = &candidate;
-            }
-            if (!generic) {
-                // A loaded font hides an installed one of the same name.
-                if (loaded) {
-                    FG_HR(find_in_library(loaded, name.c_str(), weight, style, &match),
-                          FG_ERR_DWRITE);
-                    if (match.found) break;
-                }
-                FG_HR(find_in_system(ctx, name.c_str(), weight, style, &match), FG_ERR_DWRITE);
-                continue;
-            }
-            // Generic names stand for installed fonts only.
-            for (const wchar_t* font : generic->fonts) {
-                if (!font || match.found) break;
-                FG_HR(find_in_system(ctx, font, weight, style, &match), FG_ERR_DWRITE);
-            }
+        fg::FontRequest request;
+        request.weight = static_cast<DWRITE_FONT_WEIGHT>(std::clamp<int>(desc->weight, 1, 999));
+        request.style = desc->italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
+        request.size = desc->size;
+        if (library) FG_HR(fg::library_snapshot(library, &request.library), FG_ERR_DWRITE);
+        request.families.reserve(desc->family_count);
+        for (size_t i = 0; i < desc->family_count; ++i) {
+            request.families.push_back(fg::family_name(desc->families[i]));
         }
-        for (const wchar_t* name : kLastResort) {
-            if (match.found) break;
-            FG_HR(find_in_system(ctx, name, weight, style, &match), FG_ERR_DWRITE);
-        }
-        if (!match.found) {
-            // Not even the fonts Windows ships with: take whatever is first.
-            if (ctx->fonts->GetFontFamilyCount() == 0) {
-                return fg::fail(FG_ERR_DWRITE, DWRITE_E_NOFONT);
-            }
-            FG_HR(ctx->fonts->GetFontFamily(0, &match.family), FG_ERR_DWRITE);
-            FG_HR(match.family->GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, style,
-                                                     &match.font),
-                  FG_ERR_DWRITE);
-            match.weight = weight;
-            match.style = style;
-        }
-
-        std::wstring family;
-        FG_HR(family_display_name(match.family.Get(), &family), FG_ERR_DWRITE);
 
         auto font = std::make_unique<FgFont>();
         font->ctx = ctx;
-        font->family = fg::to_utf8(family);
-        font->snapshot = match.snapshot;
-        if (desc->size > 0.0f) {
-            // A null collection is the system's.
-            IDWriteFontCollection* collection =
-                match.snapshot ? match.snapshot->collection.Get() : nullptr;
-            FG_HR(ctx->dwrite->CreateTextFormat(family.c_str(), collection, match.weight,
-                                                match.style, match.stretch, desc->size,
-                                                fg::kLocale, &font->format),
-                  FG_ERR_DWRITE);
-            FG_HR(font->format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP), FG_ERR_DWRITE);
-            font->metrics = scaled_metrics(match.font.Get(), desc->size);
-        }
-
+        const FgStatus status = fg::cache_font(request, font.get());
+        if (status != FG_OK) return status;
         ++ctx->live;
         *out = font.release();
         return FG_OK;
@@ -312,6 +312,10 @@ extern "C" FgStatus fg_font_create(FgContext* ctx, FgFontLibrary* library,
 extern "C" void fg_font_destroy(FgFont* font) {
     if (!font) return;
     --font->ctx->live;
+    try {
+        fg::cache_font_released(font);
+    } catch (...) {
+    }
     delete font;
 }
 

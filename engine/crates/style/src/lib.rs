@@ -33,6 +33,7 @@ mod cascade;
 mod color;
 mod computed;
 mod hints;
+mod interaction;
 mod media;
 mod options;
 mod parse;
@@ -48,25 +49,34 @@ use feather_dom::Document;
 pub use cascade::SheetRef;
 pub use computed::{
     Border, BorderSide, ComputedStyle, CornerRadius, DEFAULT_FONT_SIZE,
-    DEFAULT_MONOSPACE_FONT_SIZE, Extra, ExtraValues, Flex, Font, Layout, Margin, Padding, Paint,
-    PaintExtra, Sizing, Text, TextExtra,
+    DEFAULT_MONOSPACE_FONT_SIZE, Extra, ExtraValues, Flex, Font, Grid, Layout, Margin, Padding,
+    Paint, PaintExtra, Sizing, Text, TextExtra,
 };
+pub use interaction::{ElementState, InteractionState, StateDependencies};
 pub use media::Viewport;
 pub use options::{FontMetrics, Options};
-pub use selector::{Selector, SelectorError, matches, query_selector, query_selector_all};
+pub use selector::{
+    Selector, SelectorError, matches, matches_with_state, query_selector, query_selector_all,
+    query_selector_all_with_state, query_selector_with_state,
+};
 pub use sheet::{DeclarationCounts, Import, Stats, imports};
 pub use styles::{Memory, Styles};
 pub use values::{
-    AlignContent, AlignItems, AspectRatio, BackgroundAttachment, BackgroundImage,
-    BackgroundPosition, BackgroundRepeat, BorderCollapse, BorderStyle, BoxSizing, CalcNode,
-    CaptionSide, Clear, Clip, ClipRect, Color, Content, ContentItem, CounterList, CounterValue,
-    Cursor, Direction, Display, Edges, EmptyCells, FlexBasis, FlexDirection, FlexWrap, Float,
-    FontFamily, FontStyle, FontVariantCaps, Gap, GenericFamily, JustifyContent, LengthPercentage,
-    LengthPercentageAuto, LineHeight, ListStyleImage, ListStylePosition, ListStyleType, MaxSize,
-    ObjectFit, OutlineStyle, Overflow, OverflowWrap, PageBreak, PageBreakInside, PointerEvents,
-    Position, Quotes, Rgba, Size, TableLayout, TextAlign, TextDecorationLine, TextDecorationStyle,
-    TextOverflow, TextTransform, UnicodeBidi, UserSelect, VerticalAlign, Visibility, WhiteSpace,
-    WordBreak, ZIndex,
+    AlignContent, AlignItems, AspectRatio, BackgroundAttachment, BackgroundBox, BackgroundImage,
+    BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderCollapse, BorderStyle, BoxShadow,
+    BoxShadowList, BoxSizing, CalcNode, CaptionSide, Clear, Clip, ClipRect, Color, ColorStop,
+    Content, ContentItem, CounterList, CounterValue, Cursor, Direction, Display, Edges, EmptyCells,
+    TextCombineUpright, TextOrientation, WritingMode,
+    FlexBasis, FlexDirection, FlexWrap, Float, FontFamily, FontStyle, FontVariantCaps, Gap,
+    GenericFamily, Gradient, GradientDirection, GridArea, GridAreasData, GridAutoFlow,
+    GridAutoTracks, GridLine, GridTemplateAreas, GridTrackList, GridTrackTemplate, JustifyContent,
+    LengthPercentage, LengthPercentageAuto, LineHeight, LinearGradient, ListStyleImage,
+    ListStylePosition, ListStyleType, MAX_GRID_REPEAT, MaxSize, ObjectFit, OutlineStyle, Overflow,
+    OverflowWrap, PageBreak, PageBreakInside, PointerEvents, Position, Quotes, RadialExtent,
+    RadialGradient, RadialShape, RadialSize, RepeatCount, Rgba, Size, TableLayout, TextAlign,
+    TextDecorationLine, TextDecorationStyle, TextOverflow, TextTransform, TrackBreadth,
+    TrackListItem, TrackRepeat, TrackSize, TransformList, TransformOp, TransformOrigin,
+    UnicodeBidi, UserSelect, VerticalAlign, Visibility, WhiteSpace, WordBreak, ZIndex,
 };
 
 /// Computes the style of every element and text node of `document`.
@@ -94,7 +104,7 @@ pub fn compute(document: &Document, sheets: &[SheetRef<'_>], viewport: &Viewport
         document_base: None,
         monospace_font_size: DEFAULT_FONT_SIZE,
     };
-    cascade::run(document, sheets, viewport, &options)
+    cascade::run(document, sheets, viewport, &options, None)
 }
 
 /// As [`compute`], with what a browser knows besides the document and its
@@ -149,7 +159,28 @@ pub fn compute_with(
     viewport: &Viewport,
     options: &Options<'_>,
 ) -> Styles {
-    cascade::run(document, sheets, viewport, options)
+    cascade::run(document, sheets, viewport, options, None)
+}
+
+/// As [`compute_with`], for a page somebody is using: `:hover` and
+/// `:active` match the element in `state` and its ancestors, `:focus` the
+/// focused element (`:focus-within` it and its ancestors, `:focus-visible`
+/// it when the focus came from the keyboard or it is a text field), and
+/// `:checked`, `:indeterminate`, `:disabled`, `:enabled`, `:read-only`,
+/// `:read-write`, `:valid`, `:invalid` and `:placeholder-shown` take the
+/// answers of [`InteractionState::elements`] before the attributes'.
+///
+/// With [`InteractionState::default`] the result is that of
+/// [`compute_with`]. Never panics, whatever the state names (a node of
+/// another document matches nothing).
+pub fn compute_with_state(
+    document: &Document,
+    sheets: &[SheetRef<'_>],
+    viewport: &Viewport,
+    options: &Options<'_>,
+    state: &InteractionState<'_>,
+) -> Styles {
+    cascade::run(document, sheets, viewport, options, Some(state))
 }
 
 /// Whether the media query list `query` (a `media` attribute, or the

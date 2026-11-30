@@ -1,0 +1,13 @@
+[package]
+name = "feather-security"
+description = "Feather engine: web-platform security policies (CSP Level 3, SRI, Referrer Policy, Mixed Content, SHA-2 digests from Windows CNG)"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "feather_security"
+
+[dependencies]
+feather-url = { path = "../url" }
+feather-wincrypto = { path = "../wincrypto" }

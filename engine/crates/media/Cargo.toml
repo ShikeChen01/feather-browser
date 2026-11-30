@@ -1,0 +1,9 @@
+[package]
+name = "feather-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Feather engine HTML5 audio and video decoding and playback controller over Windows Media Foundation"
+
+[build-dependencies]
+cc = "1"

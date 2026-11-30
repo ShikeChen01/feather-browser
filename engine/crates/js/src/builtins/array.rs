@@ -9,6 +9,7 @@ use crate::heap::shape::{ATTR_CONFIGURABLE, ATTR_DEFAULT, ATTR_HIDDEN};
 use crate::heap::{Kind, PropKey, WellKnown};
 use crate::value::{ObjRef, Value};
 use crate::vm::native::{Args, NativeSpec};
+use crate::vm::object::Prop;
 use crate::vm::{Cx, Intrinsic, JsResult, Termination, Thrown};
 use std::cmp::Ordering;
 
@@ -16,6 +17,7 @@ static CONSTRUCTOR: NativeSpec = NativeSpec::constructor("Array", 1, construct);
 
 static STATICS: &[NativeSpec] = &[
     NativeSpec::function("from", 1, from),
+    NativeSpec::function("fromAsync", 1, super::array_async::from_async),
     NativeSpec::function("isArray", 1, is_array),
     NativeSpec::function("of", 0, of),
 ];
@@ -86,12 +88,7 @@ const UNSCOPABLES: &[&str] = &[
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 static VALUES: NativeSpec = NativeSpec::function("values", 0, values);
-static ITERATOR_SELF: NativeSpec = NativeSpec::function("[Symbol.iterator]", 0, iterator_self);
 static ITERATOR_NEXT: &[NativeSpec] = &[NativeSpec::function("next", 0, iterator_next)];
-static ITERATOR_TAG_GET: NativeSpec =
-    NativeSpec::function("[Symbol.toStringTag]", 0, iterator_tag_get);
-static ITERATOR_TAG_SET: NativeSpec =
-    NativeSpec::function("[Symbol.toStringTag]", 1, iterator_tag_set);
 
 pub(super) fn create(cx: &mut Cx<'_>) {
     let object_proto = cx.intrinsic(Intrinsic::ObjectPrototype);
@@ -126,19 +123,19 @@ pub(super) fn create(cx: &mut Cx<'_>) {
 }
 
 pub(super) fn create_iterators(cx: &mut Cx<'_>) {
-    let iterator_proto = cx.new_object();
-    cx.define_function(iterator_proto, WellKnown::Iterator.key(), &ITERATOR_SELF);
-    cx.define_accessor(
-        iterator_proto,
-        WellKnown::ToStringTag.key(),
-        Some(&ITERATOR_TAG_GET),
-        Some(&ITERATOR_TAG_SET),
-    );
-    cx.set_intrinsic(Intrinsic::IteratorPrototype, iterator_proto);
+    let iterator_proto = cx.intrinsic(Intrinsic::IteratorPrototype);
     let array_iterator = cx.new_object_with_proto(Value::object(iterator_proto));
     cx.define_functions(array_iterator, ITERATOR_NEXT);
     define_tag(cx, array_iterator, "Array Iterator");
     cx.set_intrinsic(Intrinsic::ArrayIteratorPrototype, array_iterator);
+    // The original `next`, so that a native caller can tell when iterating
+    // an array is unobservable.
+    let next_key = PropKey::Key(cx.agent.names.next);
+    if let Some(Prop::Data { value, .. }) = cx.get_own_property_ordinary(array_iterator, next_key)
+        && let Some(next) = value.as_object()
+    {
+        cx.set_intrinsic(Intrinsic::ArrayIteratorNext, next);
+    }
     // The string iterator is made with `String`.
     let string_iterator = cx.new_object_with_proto(Value::object(iterator_proto));
     cx.set_intrinsic(Intrinsic::StringIteratorPrototype, string_iterator);
@@ -147,24 +144,6 @@ pub(super) fn create_iterators(cx: &mut Cx<'_>) {
 
 fn species(_cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
     Ok(this)
-}
-
-fn iterator_self(_cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
-    Ok(this)
-}
-
-/// 27.1.4.14 `get %Iterator.prototype% [ @@toStringTag ]`.
-fn iterator_tag_get(cx: &mut Cx<'_>, _this: Value, _args: Args) -> JsResult<Value> {
-    Ok(cx.string("Iterator"))
-}
-
-/// 27.1.4.14 `set %Iterator.prototype% [ @@toStringTag ]`.
-fn iterator_tag_set(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let home = cx.intrinsic(Intrinsic::IteratorPrototype);
-    let value = args.get(cx, 0);
-    let key = WellKnown::ToStringTag.key();
-    super::setter_that_ignores_prototype_properties(cx, this, home, key, value)?;
-    Ok(Value::UNDEFINED)
 }
 
 /// 23.1.1.1 Array ( ...values ).
@@ -206,7 +185,7 @@ fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
 }
 
 fn is_array(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
-    Ok(Value::boolean(cx.is_array(args.get(cx, 0))))
+    Ok(Value::boolean(cx.is_array(args.get(cx, 0))?))
 }
 
 fn of(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
@@ -434,7 +413,7 @@ fn close_iterator(cx: &mut Cx<'_>, record: Value, error: Thrown) -> Thrown {
 
 /// 23.1.3.2.1 ArraySpeciesCreate.
 fn array_species_create(cx: &mut Cx<'_>, original: ObjRef, length: u64) -> JsResult<ObjRef> {
-    if !cx.is_array(Value::object(original)) {
+    if !cx.is_array(Value::object(original))? {
         return array_create(cx, length);
     }
     let constructor_key = PropKey::Key(cx.agent.names.constructor);
@@ -442,7 +421,7 @@ fn array_species_create(cx: &mut Cx<'_>, original: ObjRef, length: u64) -> JsRes
     if let Some(c) = constructor.as_object() {
         if cx.is_constructor(constructor) {
             // The Array of another realm counts as no constructor at all.
-            let realm = cx.function_realm(c);
+            let realm = cx.function_realm(c)?;
             if realm != cx.current_realm().0 {
                 let theirs = cx.intrinsic_in(realm, Intrinsic::Array);
                 if theirs == c {
@@ -601,15 +580,20 @@ fn reverse(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
         } else {
             Value::UNDEFINED
         };
-        if upper_exists {
-            cx.set_or_throw(object, lower_key, upper_value)?;
-        } else {
-            cx.delete_or_throw(object, lower_key)?;
-        }
-        if lower_exists {
-            cx.set_or_throw(object, upper_key, lower_value)?;
-        } else if upper_exists {
-            cx.delete_or_throw(object, upper_key)?;
+        match (lower_exists, upper_exists) {
+            (true, true) => {
+                cx.set_or_throw(object, lower_key, upper_value)?;
+                cx.set_or_throw(object, upper_key, lower_value)?;
+            }
+            (false, true) => {
+                cx.set_or_throw(object, lower_key, upper_value)?;
+                cx.delete_or_throw(object, upper_key)?;
+            }
+            (true, false) => {
+                cx.delete_or_throw(object, lower_key)?;
+                cx.set_or_throw(object, upper_key, lower_value)?;
+            }
+            (false, false) => {}
         }
         cx.reset_roots(mark);
     }
@@ -691,7 +675,7 @@ fn is_concat_spreadable(cx: &mut Cx<'_>, value: Value) -> JsResult<bool> {
     if !spreadable.is_undefined() {
         return Ok(cx.to_boolean(spreadable));
     }
-    Ok(cx.is_array(value))
+    cx.is_array(value)
 }
 
 fn concat(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
@@ -1172,29 +1156,27 @@ fn flatten_into(
                     ],
                 )?;
             }
-            match element.as_object() {
-                Some(inner) if depth > 0.0 && cx.is_array(element) => {
-                    cx.root(element);
-                    let inner_length = cx.length_of(inner)?;
-                    // Infinity stays infinity.
-                    target_index = flatten_into(
-                        cx,
-                        target,
-                        inner,
-                        inner_length,
-                        target_index,
-                        depth - 1.0,
-                        None,
-                    )?;
+            let should_flatten = depth > 0.0 && cx.is_array(element)?;
+            if should_flatten && let Some(inner) = element.as_object() {
+                cx.root(element);
+                let inner_length = cx.length_of(inner)?;
+                // Infinity stays infinity.
+                target_index = flatten_into(
+                    cx,
+                    target,
+                    inner,
+                    inner_length,
+                    target_index,
+                    depth - 1.0,
+                    None,
+                )?;
+            } else {
+                if target_index >= MAX_SAFE_INTEGER {
+                    return Err(cx.type_error("Array length past 2^53 - 1"));
                 }
-                _ => {
-                    if target_index >= MAX_SAFE_INTEGER {
-                        return Err(cx.type_error("Array length past 2^53 - 1"));
-                    }
-                    let to = cx.index_key(target_index);
-                    cx.create_data_property_or_throw(target, to, element)?;
-                    target_index += 1;
-                }
+                let to = cx.index_key(target_index);
+                cx.create_data_property_or_throw(target, to, element)?;
+                target_index += 1;
             }
         }
         cx.reset_roots(mark);
@@ -1734,31 +1716,53 @@ fn iterator_next(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
         Some(o) if cx.agent.heap.kind(o) == Kind::ArrayIterator => o,
         _ => return Err(cx.type_error("next method called on an incompatible receiver")),
     };
+    match array_iterator_step(cx, iterator)? {
+        Some(value) => Ok(iter_result(cx, value, false)),
+        None => Ok(iter_result(cx, Value::UNDEFINED, true)),
+    }
+}
+
+/// One step of an array iterator: the value `next` would put in its
+/// result, or `None` when done. `Cx::iterator_step` calls it directly for
+/// the original `next`, which saves the result object (unobservable: a
+/// fresh result has only own data properties).
+pub(crate) fn array_iterator_step(cx: &mut Cx<'_>, iterator: ObjRef) -> JsResult<Option<Value>> {
     let heap = &cx.agent.heap;
     let target = heap.slot(iterator, 0);
     let Some(object) = target.as_object() else {
         // Exhausted earlier.
-        return Ok(iter_result(cx, Value::UNDEFINED, true));
+        return Ok(None);
     };
     let index = heap.slot(iterator, 1).as_number().unwrap_or(0.0) as u64;
     let kind = heap.slot(iterator, 2).as_int().unwrap_or(1);
-    let length = cx.length_of(object)?;
+    // 23.1.5.1 step 2.b.ii: a typed array's length, or an error when it
+    // is detached or out of bounds.
+    let length = if heap.kind(object) == Kind::TypedArray {
+        match cx.ta_length(object) {
+            Some(len) => len as u64,
+            None => {
+                return Err(cx.type_error("Cannot iterate a detached or out-of-bounds typed array"));
+            }
+        }
+    } else {
+        cx.length_of(object)?
+    };
     if index >= length {
         cx.agent.heap.set_slot(iterator, 0, Value::UNDEFINED);
-        return Ok(iter_result(cx, Value::UNDEFINED, true));
+        return Ok(None);
     }
     cx.agent
         .heap
         .set_slot(iterator, 1, Value::number((index + 1) as f64));
     let index_value = Value::number(index as f64);
     if kind == 0 {
-        return Ok(iter_result(cx, index_value, false));
+        return Ok(Some(index_value));
     }
     let key = cx.index_key(index);
     let element = cx.get(object, key, target)?;
     if kind == 1 {
-        return Ok(iter_result(cx, element, false));
+        return Ok(Some(element));
     }
     let pair = cx.array_from(&[index_value, element]);
-    Ok(iter_result(cx, Value::object(pair), false))
+    Ok(Some(Value::object(pair)))
 }

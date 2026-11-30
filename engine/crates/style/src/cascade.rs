@@ -14,6 +14,7 @@ use crate::apply::{self, Adjust, Context};
 use crate::calc::{LengthContext, SpecLen};
 use crate::computed::{ComputedStyle, DEFAULT_FONT_SIZE};
 use crate::hints;
+use crate::interaction::{Dynamic, InteractionState};
 use crate::media::{self, Viewport};
 use crate::options::{MetricsCache, Options};
 use crate::parse::{self, ParseContext};
@@ -265,12 +266,11 @@ impl Slots {
 
 /// The logical property that stands for physical property `id` in the
 /// given direction, if there is one.
-fn logical_for(id: PropertyId, rtl: bool) -> Option<PropertyId> {
-    PropertyId::ALL.iter().copied().find(|logical| {
-        logical
-            .physical()
-            .is_some_and(|(ltr, in_rtl)| if rtl { in_rtl == id } else { ltr == id })
-    })
+fn logical_for(id: PropertyId, mode: WritingMode, rtl: bool) -> Option<PropertyId> {
+    PropertyId::ALL
+        .iter()
+        .copied()
+        .find(|logical| logical.physical_in(mode, rtl) == Some(id))
 }
 
 /// Whether property `id` applies to the pseudo-element: CSS 2.1 sections
@@ -302,6 +302,9 @@ fn applies_to(pseudo: Pseudo, id: PropertyId) -> bool {
                 | P::BackgroundRepeat
                 | P::BackgroundAttachment
                 | P::BackgroundPosition
+                | P::BackgroundSize
+                | P::BackgroundOrigin
+                | P::BackgroundClip
                 | P::WordSpacing
                 | P::LetterSpacing
                 | P::TextDecorationLine
@@ -375,6 +378,12 @@ fn uses_font_metrics(spec: &Spec) -> bool {
         Spec::Len(length) => length.uses_font_metrics(),
         Spec::Pair(pair) => pair.0.uses_font_metrics() || pair.1.uses_font_metrics(),
         Spec::Rect(edges) => edges.iter().flatten().any(SpecLen::uses_font_metrics),
+        Spec::BgSize(size) => size.uses_font_metrics(),
+        Spec::Gradient(grad) => grad.uses_font_metrics(),
+        Spec::BoxShadows(shadows) => shadows.iter().any(|s| s.uses_font_metrics()),
+        Spec::Transforms(ops) => ops.iter().any(|op| op.uses_font_metrics()),
+        Spec::GridTracks(template) => template.uses_font_metrics(),
+        Spec::GridAutoTracks(tracks) => tracks.iter().any(|t| t.uses_font_metrics()),
         _ => false,
     }
 }
@@ -396,6 +405,31 @@ fn with_font_metrics(spec: &Spec, ex: f32, ch: f32) -> Spec {
             };
             Spec::Rect(Box::new([edge(top), edge(right), edge(bottom), edge(left)]))
         }
+        Spec::BgSize(size) => Spec::BgSize(Box::new(size.with_font_metrics(ex, ch))),
+        Spec::Gradient(grad) => Spec::Gradient(std::sync::Arc::new(grad.with_font_metrics(ex, ch))),
+        Spec::BoxShadows(shadows) => Spec::BoxShadows(
+            shadows
+                .iter()
+                .map(|s| s.with_font_metrics(ex, ch))
+                .collect::<Vec<_>>()
+                .into(),
+        ),
+        Spec::Transforms(ops) => Spec::Transforms(
+            ops.iter()
+                .map(|op| op.with_font_metrics(ex, ch))
+                .collect::<Vec<_>>()
+                .into(),
+        ),
+        Spec::GridTracks(template) => {
+            Spec::GridTracks(std::sync::Arc::new(template.with_font_metrics(ex, ch)))
+        }
+        Spec::GridAutoTracks(tracks) => Spec::GridAutoTracks(
+            tracks
+                .iter()
+                .map(|t| t.with_font_metrics(ex, ch))
+                .collect::<Vec<_>>()
+                .into(),
+        ),
         other => other.clone(),
     }
 }
@@ -447,12 +481,16 @@ struct Engine<'a> {
     attr_used: bool,
     // Scratch space, kept to avoid allocating per element.
     slots: Slots,
+    /// The writing mode of the element being styled, for `revert`.
+    mode: WritingMode,
     candidates: Vec<u32>,
     matched: [Vec<Matched>; Pseudo::COUNT],
     important_order: Vec<(u64, u32)>,
     customs: Vec<(Sym, u32, u32)>,
     hint_key: String,
     hint_out: Vec<(PropertyId, Spec)>,
+    /// The user's state, resolved against the document once.
+    dynamic: Option<Dynamic<'a>>,
 }
 
 /// The viewport with sizes that are finite and not negative.
@@ -469,12 +507,14 @@ pub(crate) fn media_matches(query: &str, viewport: &Viewport) -> bool {
     media::media_attribute_matches(query, &usable(viewport))
 }
 
-/// Computes the style of every element and text node of `doc`.
-pub(crate) fn run(
-    doc: &Document,
+/// Computes the style of every element and text node of `doc`, with the
+/// user's hover, press, focus and form state when `state` is given.
+pub(crate) fn run<'a>(
+    doc: &'a Document,
     sheets: &[SheetRef<'_>],
     viewport: &Viewport,
-    options: &Options<'_>,
+    options: &Options<'a>,
+    state: Option<&InteractionState<'a>>,
 ) -> Styles {
     let viewport = usable(viewport);
     let monospace_font_size =
@@ -553,14 +593,17 @@ pub(crate) fn run(
         resolved: FxMap::default(),
         attr_used: false,
         slots: Slots::new(),
+        mode: WritingMode::HorizontalTb,
         candidates: Vec::new(),
         matched: Default::default(),
         important_order: Vec::new(),
         customs: Vec::new(),
         hint_key: String::new(),
         hint_out: Vec::new(),
+        dynamic: state.map(|state| Dynamic::new(doc, state)),
     };
     engine.walk();
+    let state_used = engine.dynamic.as_ref().map_or(0, Dynamic::used);
     Styles::new(Parts {
         by_node: engine.by_node,
         interner: engine.interner,
@@ -571,6 +614,7 @@ pub(crate) fn run(
         stats: engine.set.stats,
         viewport,
         root_font_size: engine.root_font_size,
+        state_used,
     })
 }
 
@@ -760,6 +804,7 @@ impl Engine<'_> {
         self.candidates.extend_from_slice(&self.index.universal);
 
         let mut cx = MatchContext::new(doc, &self.names, Some(&self.table));
+        cx.dynamic = self.dynamic.as_ref();
         let mut hits = 0u64;
         for &candidate in &self.candidates {
             let Some(entry) = self.set.selectors.get(candidate as usize) else {
@@ -962,7 +1007,7 @@ impl Engine<'_> {
             for index in 0..self.slots.touched.len() {
                 let slot = self.slots.touched[index] as usize;
                 let applies = PropertyId::from_index(slot).is_some_and(|id| {
-                    applies_to(pseudo, id.physical().map_or(id, |sides| sides.0))
+                    applies_to(pseudo, id.syntax())
                 });
                 if !applies {
                     self.slots.decl[slot] = 0;
@@ -1022,13 +1067,28 @@ impl Engine<'_> {
                 &mut how,
             );
         }
+        if self.slots.decl[P::WritingMode as usize] != 0 {
+            self.apply_property(
+                P::WritingMode,
+                matched,
+                &mut style,
+                &cx,
+                false,
+                vars,
+                &mut how,
+            );
+        }
+        let mode = style.text.writing_mode;
+        self.mode = mode;
         let rtl = style.text.direction == Direction::Rtl;
         for index in 0..self.slots.touched.len() {
             let logical = self.slots.touched[index] as usize;
-            let Some((ltr, in_rtl)) = PropertyId::from_index(logical).and_then(P::physical) else {
+            let Some(physical) =
+                PropertyId::from_index(logical).and_then(|id| id.physical_in(mode, rtl))
+            else {
                 continue;
             };
-            let physical = (if rtl { in_rtl } else { ltr }) as usize;
+            let physical = physical as usize;
             if self.slots.decl[physical] == 0 {
                 self.slots.touched.push(physical as u8);
             } else if self.slots.seq[physical] > self.slots.seq[logical] {
@@ -1071,8 +1131,11 @@ impl Engine<'_> {
             let Some(id) = PropertyId::from_index(self.slots.touched[index] as usize) else {
                 continue;
             };
-            if id.physical().is_some()
-                || matches!(id, P::Direction | P::FontSize | P::LineHeight)
+            if id.is_logical()
+                || matches!(
+                    id,
+                    P::Direction | P::WritingMode | P::FontSize | P::LineHeight
+                )
                 || FONT_FIRST.contains(&id)
             {
                 continue;
@@ -1200,7 +1263,7 @@ impl Engine<'_> {
         layer_only: bool,
     ) -> Option<(u32, u32)> {
         let limit = matched.get(from as usize)?.key;
-        let logical = logical_for(id, rtl);
+        let logical = logical_for(id, self.mode, rtl);
         // Presentational hints are part of the author origin.
         let origin = |key: u64| u8::from(key >> ORIGIN_SHIFT != Origin::UserAgent as u64);
         let below = |key: u64| {
@@ -1426,14 +1489,29 @@ mod tests {
     #[test]
     fn logical_properties_have_one_physical_side() {
         assert_eq!(
-            logical_for(PropertyId::MarginLeft, false),
+            logical_for(PropertyId::MarginLeft, WritingMode::HorizontalTb, false),
             Some(PropertyId::MarginInlineStart)
         );
         assert_eq!(
-            logical_for(PropertyId::MarginLeft, true),
+            logical_for(PropertyId::MarginLeft, WritingMode::HorizontalTb, true),
             Some(PropertyId::MarginInlineEnd)
         );
-        assert_eq!(logical_for(PropertyId::MarginTop, false), None);
+        assert_eq!(
+            logical_for(PropertyId::MarginTop, WritingMode::HorizontalTb, false),
+            Some(PropertyId::MarginBlockStart)
+        );
+        assert_eq!(
+            logical_for(PropertyId::MarginTop, WritingMode::VerticalRl, false),
+            Some(PropertyId::MarginInlineStart)
+        );
+        assert_eq!(
+            PropertyId::BorderStartEndRadius.physical_in(WritingMode::VerticalRl, false),
+            Some(PropertyId::BorderBottomRightRadius)
+        );
+        assert_eq!(
+            PropertyId::InlineSize.physical_in(WritingMode::VerticalLr, false),
+            Some(PropertyId::Height)
+        );
         assert!(PropertyId::COUNT <= u8::MAX as usize);
     }
 }

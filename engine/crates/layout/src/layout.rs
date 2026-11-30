@@ -64,6 +64,11 @@ pub(crate) mod frag_flag {
     /// Draw this text fragment one character at a time so the shaping engine
     /// does not apply its own implicit bidi reordering over a CSS override.
     pub const CHAR_BY_CHAR: u8 = 8;
+    /// In a vertical line: the fragment is in page coordinates, its
+    /// `baseline` a page x, and its text is drawn turned a quarter.
+    pub const VERTICAL: u8 = 16;
+    /// In a `sideways-lr` line: turned the other way, reading upwards.
+    pub const UPWARD: u8 = 32;
 }
 
 /// A piece of inline content placed on a line.
@@ -86,6 +91,9 @@ pub(crate) struct Frag {
     pub adv: u32,
     /// Extra width given to every space by `text-align: justify`.
     pub justify: f32,
+    /// Text: one more than the index of the first of its joins in
+    /// `Tree::joins` (where the pieces it was made of start), or 0.
+    pub joins: u32,
 }
 
 /// Adjoining margins: the largest positive and the most negative.
@@ -210,6 +218,14 @@ pub(crate) struct PendingAbs {
     /// `from` is right-to-left: `sx` is where the right edge would be
     /// (10.3.7).
     pub rtl: bool,
+    /// When the box is an out-of-flow child of a flex or grid container, its
+    /// static position aligns within the container's content box or grid area
+    /// (Flexbox §4.1, Grid §9).
+    pub flex_static: Option<crate::flex::FlexStaticAlign>,
+    /// Override containing block rect `(x, y, w, h)` relative to `cb`'s border
+    /// box for an abspos child of a positioned grid container with grid-area
+    /// placement (CSS Grid §9.1).
+    pub grid_cb: Option<[f32; 4]>,
 }
 
 #[derive(Clone, Copy)]
@@ -254,6 +270,26 @@ pub(crate) fn snap_border(width: f32) -> f32 {
     }
 }
 
+/// `0` for `min-content`, `1` for `max-content`, `2` for `fit-content`.
+pub(crate) fn size_keyword(size: &Size) -> Option<u8> {
+    match size {
+        Size::MinContent => Some(0),
+        Size::MaxContent => Some(1),
+        Size::FitContent => Some(2),
+        _ => None,
+    }
+}
+
+/// [`size_keyword`] for `max-width` and `max-height`.
+pub(crate) fn max_keyword(size: &MaxSize) -> Option<u8> {
+    match size {
+        MaxSize::MinContent => Some(0),
+        MaxSize::MaxContent => Some(1),
+        MaxSize::FitContent => Some(2),
+        _ => None,
+    }
+}
+
 pub(crate) fn fin(value: f32) -> f32 {
     if value.is_finite() { value } else { 0.0 }
 }
@@ -272,6 +308,19 @@ pub(crate) struct Layout<'t> {
     pub laid_out: Vec<[f32; 2]>,
     pub scratch: crate::inline::Scratch,
     pub tables: crate::table::TableScratch,
+    /// Memoized probe measurements for flex items (`(box_id, w_bits, h_bits)`).
+    pub flex_cache: std::collections::HashMap<(BoxId, u32, u32), crate::flex::FlexMeasure>,
+    /// Non-zero while inside a probe-only measurement pass (prevents polluting
+    /// `laid_out` or draining abspos boxes).
+    pub probe_depth: u32,
+    /// While a grid item's column contributions are measured: the item and
+    /// the height of its grid area when its rows have fixed sizes, so that
+    /// percentages of its height (and its stretched height) are definite
+    /// for its contents (CSS Grid §11.5, §6.6); and whether it stretches
+    /// to that height.
+    pub grid_area: Option<(BoxId, f32, bool)>,
+    /// Writing modes of a page with vertical text (`vertical.rs`).
+    pub v: Option<Box<crate::vertical::State>>,
 }
 
 impl<'t> Layout<'t> {
@@ -295,6 +344,10 @@ impl<'t> Layout<'t> {
             laid_out: vec![[f32::NAN; 2]; count],
             scratch: crate::inline::Scratch::default(),
             tables: crate::table::TableScratch::default(),
+            flex_cache: std::collections::HashMap::new(),
+            probe_depth: 0,
+            grid_area: None,
+            v: None,
         }
     }
 
@@ -470,6 +523,82 @@ impl<'t> Layout<'t> {
         (width, min, max)
     }
 
+    /// As [`widths`](Self::widths), with the intrinsic size keywords of
+    /// CSS Sizing 3 (§3.2) resolved: `min-content` and `max-content` are
+    /// the box's preferred minimum and preferred widths, `fit-content`
+    /// shrinks to fit `available` (the content-box width there is room
+    /// for). Boxes that use no keyword cost nothing more than `widths`.
+    pub(crate) fn widths_sized(
+        &mut self,
+        id: BoxId,
+        cb_w: f32,
+        inset: f32,
+        available: f32,
+    ) -> (Option<f32>, f32, Option<f32>) {
+        let (mut width, mut min, mut max) = self.widths(id, cb_w, inset);
+        if width.is_none() && self.is_boundary(id) {
+            // An orthogonal flow root is as wide as its contents are long.
+            width = Some(self.content_intrinsic(id)[1]);
+        }
+        let (w_kw, min_kw, max_kw) = {
+            let size = &self.t.style(id).size;
+            (
+                size_keyword(&size.width),
+                size_keyword(&size.min_width),
+                max_keyword(&size.max_width),
+            )
+        };
+        if w_kw.is_none() && min_kw.is_none() && max_kw.is_none() {
+            return (width, min, max);
+        }
+        let [cmin, cmax] = self.content_intrinsic(id);
+        let pick = |keyword: u8| match keyword {
+            0 => cmin,
+            1 => cmax,
+            _ => cmin.max(available).min(cmax),
+        };
+        if let Some(keyword) = w_kw {
+            width = Some(pick(keyword));
+        }
+        if let Some(keyword) = min_kw {
+            min = pick(keyword);
+        }
+        if let Some(keyword) = max_kw {
+            max = Some(pick(keyword));
+        }
+        (width, min, max)
+    }
+
+    /// CSS Sizing 4 §3.1: the content height an `auto` height takes from
+    /// `aspect-ratio` at a content width, and whether the minimum height
+    /// is automatic (contents may make the box taller, §4.5).
+    pub(crate) fn ratio_height(
+        &self,
+        id: BoxId,
+        content_w: f32,
+        edges: &Edges,
+    ) -> Option<(f32, bool)> {
+        if self.t.boxes[id as usize].kind == Kind::Replaced {
+            return None;
+        }
+        let style = self.t.style(id);
+        let r = style.size.aspect_ratio.ratio.filter(|r| r.is_finite() && *r > 0.0)?;
+        if !style.size.height.is_auto() {
+            return None;
+        }
+        let h = if style.size.box_sizing == BoxSizing::BorderBox && !style.size.aspect_ratio.auto {
+            ((content_w + edges.h_inset()) / r - edges.v_inset()).max(0.0)
+        } else {
+            content_w / r
+        };
+        let min_auto = style.size.min_height.is_auto()
+            && matches!(
+                style.layout.overflow_y,
+                feather_style::Overflow::Visible | feather_style::Overflow::Clip
+            );
+        Some((fin(h).max(0.0), min_auto))
+    }
+
     pub(crate) fn heights(
         &self,
         id: BoxId,
@@ -494,7 +623,7 @@ impl<'t> Layout<'t> {
         value.max(min)
     }
 
-    fn is_rtl(&self, id: BoxId) -> bool {
+    pub(crate) fn is_rtl(&self, id: BoxId) -> bool {
         self.t.style(id).text.direction == Direction::Rtl
     }
 
@@ -552,13 +681,15 @@ impl<'t> Layout<'t> {
 
     /// 10.3.3 with the `min-width` and `max-width` rules of 10.4.
     pub(crate) fn block_width(
-        &self,
+        &mut self,
         id: BoxId,
         edges: &Edges,
         cb_w: f32,
         rtl: bool,
     ) -> (f32, f32, f32) {
-        let (width, min, max) = self.widths(id, cb_w, edges.h_inset());
+        let inset = edges.h_inset();
+        let available = cb_w - edges.m(LEFT) - edges.m(RIGHT) - inset;
+        let (width, min, max) = self.widths_sized(id, cb_w, inset, available);
         let mut solved = Self::solve_block_width(edges, width, cb_w, rtl);
         if let Some(max) = max
             && solved.2 > max
@@ -575,13 +706,11 @@ impl<'t> Layout<'t> {
     /// margins are zero; an `auto` width shrinks to fit.
     pub(crate) fn shrink_width(&mut self, id: BoxId, edges: &Edges, cb_w: f32) -> f32 {
         let inset = edges.h_inset();
-        let (width, min, max) = self.widths(id, cb_w, inset);
+        let available = cb_w - edges.m(LEFT) - edges.m(RIGHT) - inset;
+        let (width, min, max) = self.widths_sized(id, cb_w, inset, available);
         let width = match width {
             Some(width) => width,
-            None => {
-                let available = cb_w - edges.m(LEFT) - edges.m(RIGHT) - inset;
-                self.shrink_to_fit(id, available)
-            }
+            None => self.shrink_to_fit(id, available),
         };
         Self::clamp(width, min, max)
     }
@@ -604,7 +733,13 @@ impl<'t> Layout<'t> {
             Kind::Block if !self.t.boxes[id as usize].has(flag::BFC) => {
                 self.plain_block(id, cb, bfc)
             }
-            Kind::Block | Kind::Replaced | Kind::TableWrapper | Kind::Cell | Kind::Caption => {
+            Kind::Block
+            | Kind::Flex
+            | Kind::Grid
+            | Kind::Replaced
+            | Kind::TableWrapper
+            | Kind::Cell
+            | Kind::Caption => {
                 self.independent_block(id, cb, bfc);
                 BlockFlow::Solid
             }
@@ -1031,6 +1166,11 @@ impl<'t> Layout<'t> {
     /// The first and last baselines in a block container, from the top
     /// of its border box (`NAN`: none).
     fn baselines(&self, id: BoxId) -> (f32, f32) {
+        if self.is_boundary(id) {
+            // An orthogonal flow has no baseline in its parent's frame:
+            // one is made up from its border box where needed.
+            return (f32::NAN, f32::NAN);
+        }
         let b = &self.t.boxes[id as usize];
         if b.has(flag::INLINE_KIDS) {
             let (start, count) = b.lines;
@@ -1060,7 +1200,12 @@ impl<'t> Layout<'t> {
                             (c.first_baseline, c.last_baseline)
                         }
                     }
-                    Kind::Cell | Kind::Caption | Kind::TableWrapper | Kind::Table => {
+                    Kind::Flex
+                    | Kind::Grid
+                    | Kind::Cell
+                    | Kind::Caption
+                    | Kind::TableWrapper
+                    | Kind::Table => {
                         (c.first_baseline, c.last_baseline)
                     }
                     _ => (f32::NAN, f32::NAN),
@@ -1134,6 +1279,11 @@ impl<'t> Layout<'t> {
         content_w: f32,
         content_h: Option<f32>,
     ) -> f32 {
+        if self.v.is_some()
+            && let Some(h) = self.boundary_contents(id, content_w, content_h, 0.0, None)
+        {
+            return h;
+        }
         let (px, py) = {
             let b = &self.t.boxes[id as usize];
             (b.inset(LEFT), b.inset(TOP))
@@ -1193,7 +1343,10 @@ impl<'t> Layout<'t> {
         let (ml, _, w) = self.independent_width(id, kind, &inside, room, cb.w, cb.rtl);
         let definite_w = match kind {
             Kind::Replaced | Kind::TableWrapper => true,
-            _ => self.widths(id, cb.w, edges.h_inset()).0.is_some(),
+            _ => {
+                self.widths(id, cb.w, edges.h_inset()).0.is_some()
+                    || size_keyword(&self.style(id).size.width).is_some()
+            }
         };
         if !definite_w {
             let fits = high >= low - 0.005 && w <= room + 0.005;
@@ -1343,7 +1496,8 @@ impl<'t> Layout<'t> {
                 (ml, mr, w)
             }
             _ => {
-                let (width, min, max) = self.widths(id, cb_w, inset);
+                let available = room - edges.m(LEFT) - edges.m(RIGHT) - inset;
+                let (width, min, max) = self.widths_sized(id, cb_w, inset, available);
                 let mut solved = Self::solve_block_width(edges, width, room, rtl);
                 if let Some(max) = max
                     && solved.2 > max
@@ -1374,6 +1528,16 @@ impl<'t> Layout<'t> {
                 h + edges.v_inset()
             }
             Kind::TableWrapper => self.table_layout(id, border_w, cb.w, cb.h),
+            Kind::Flex => {
+                let content_w = (border_w - edges.h_inset()).max(0.0);
+                self.t.boxes[id as usize].w = border_w;
+                self.flex_in_box(id, edges, content_w, cb.h)
+            }
+            Kind::Grid => {
+                let content_w = (border_w - edges.h_inset()).max(0.0);
+                self.t.boxes[id as usize].w = border_w;
+                self.grid_in_box(id, edges, content_w, cb.h)
+            }
             _ => {
                 let content_w = (border_w - edges.h_inset()).max(0.0);
                 self.t.boxes[id as usize].w = border_w;
@@ -1393,6 +1557,12 @@ impl<'t> Layout<'t> {
         cb_h: Option<f32>,
     ) -> f32 {
         let (height, min_height, max_height) = self.heights(id, cb_h, edges.v_inset());
+        let ratio = if height.is_none() {
+            self.ratio_height(id, content_w, edges)
+        } else {
+            None
+        };
+        let height = height.or(ratio.map(|(h, _)| h));
         let definite = height.map(|h| Self::clamp(h, min_height, max_height));
         {
             let b = &mut self.t.boxes[id as usize];
@@ -1401,6 +1571,11 @@ impl<'t> Layout<'t> {
             b.w = content_w + edges.h_inset();
         }
         let auto_height = self.bfc_contents(id, content_w, definite);
+        let height = match ratio {
+            // An automatic minimum height: never shorter than the contents.
+            Some((h, true)) => Some(h.max(auto_height)),
+            _ => height,
+        };
         let used = Self::clamp(height.unwrap_or(auto_height), min_height, max_height);
         let border_h = used + edges.v_inset();
         self.finish_block(id, border_h);
@@ -1455,6 +1630,16 @@ impl<'t> Layout<'t> {
                 let w = self.table_width(id, available, cb.w);
                 let h = self.table_layout(id, w, cb.w, cb.h);
                 (w, h)
+            }
+            Kind::Flex => {
+                let content_w = self.shrink_width(id, edges, cb.w);
+                let border_h = self.flex_in_box(id, edges, content_w, cb.h);
+                (content_w + edges.h_inset(), border_h)
+            }
+            Kind::Grid => {
+                let content_w = self.shrink_width(id, edges, cb.w);
+                let border_h = self.grid_in_box(id, edges, content_w, cb.h);
+                (content_w + edges.h_inset(), border_h)
             }
             _ => {
                 let content_w = self.shrink_width(id, edges, cb.w);
@@ -1529,6 +1714,11 @@ impl<'t> Layout<'t> {
             return (0.0, 0.0);
         }
         let style = self.t.style(id);
+        if style.layout.position == feather_style::Position::Sticky {
+            // Sticky boxes stay at their normal-flow position during layout
+            // and are dynamically clamped against the scroll offset at paint time.
+            return (0.0, 0.0);
+        }
         let left = style.layout.left.resolve(cb_w);
         let right = style.layout.right.resolve(cb_w);
         let resolve_v = |value: &LengthPercentageAuto| match value {
@@ -1558,7 +1748,7 @@ impl<'t> Layout<'t> {
         (fin(dx), fin(dy))
     }
 
-    fn relative_offset(&mut self, id: BoxId, cb: &Cb) {
+    pub(crate) fn relative_offset(&mut self, id: BoxId, cb: &Cb) {
         if !self.t.boxes[id as usize].has(flag::REL) {
             return;
         }
@@ -1574,20 +1764,63 @@ impl<'t> Layout<'t> {
     /// (measured from the border box origin of `from`) until its
     /// containing block is known.
     pub(crate) fn note_abs(&mut self, id: BoxId, from: BoxId, sx: f32, sy: f32) {
+        self.note_abs_inner(id, from, sx, sy, None, None);
+    }
+
+    /// Like [`note_abs`](Self::note_abs), for an out-of-flow child of a flex
+    /// container whose static position aligns within the container's content
+    /// box (CSS Flexbox §4.1).
+    pub(crate) fn note_abs_flex(
+        &mut self,
+        id: BoxId,
+        from: BoxId,
+        sx: f32,
+        sy: f32,
+        flex_static: crate::flex::FlexStaticAlign,
+    ) {
+        self.note_abs_inner(id, from, sx, sy, Some(flex_static), None);
+    }
+
+    /// Like [`note_abs`](Self::note_abs), for an out-of-flow child of a grid
+    /// container with optional grid-area containing block (CSS Grid §9).
+    pub(crate) fn note_abs_grid(
+        &mut self,
+        id: BoxId,
+        from: BoxId,
+        sx: f32,
+        sy: f32,
+        static_align: crate::flex::FlexStaticAlign,
+        grid_cb: Option<[f32; 4]>,
+    ) {
+        self.note_abs_inner(id, from, sx, sy, Some(static_align), grid_cb);
+    }
+
+    fn note_abs_inner(
+        &mut self,
+        id: BoxId,
+        from: BoxId,
+        sx: f32,
+        sy: f32,
+        flex_static: Option<crate::flex::FlexStaticAlign>,
+        grid_cb: Option<[f32; 4]>,
+    ) {
         let fixed = self.t.boxes[id as usize].has(flag::FIXED);
         let mut cb = 0;
-        if !fixed {
-            let mut at = self.t.boxes[id as usize].parent;
-            let mut guard = self.t.boxes.len();
-            while at != NIL && guard > 0 {
-                let b = &self.t.boxes[at as usize];
-                if b.has(flag::REL | flag::ABS | flag::FIXED) {
-                    cb = at;
-                    break;
-                }
-                at = b.parent;
-                guard -= 1;
+        let mut at = self.t.boxes[id as usize].parent;
+        let mut guard = self.t.boxes.len();
+        while at != NIL && guard > 0 {
+            let b = &self.t.boxes[at as usize];
+            // CSS Transforms 1 §2: a transformable element with `transform != none`
+            // acts as a containing block for all positioned descendants (`absolute` and `fixed`).
+            let has_transform = b.kind != Kind::Inline
+                && (b.kind != Kind::Table || b.has(flag::ANON))
+                && !self.t.style(at).transform().is_none();
+            if has_transform || (!fixed && b.has(flag::REL | flag::ABS | flag::FIXED)) {
+                cb = at;
+                break;
             }
+            at = b.parent;
+            guard -= 1;
         }
         let drain = if self.t.boxes[cb as usize].kind == Kind::Inline {
             let parent = self.t.offset_parent(cb);
@@ -1596,6 +1829,7 @@ impl<'t> Layout<'t> {
             cb
         };
         let rtl = from != 0 && self.is_rtl(from);
+        let grid_cb = if !fixed && cb == from { grid_cb } else { None };
         self.pending_abs.push(PendingAbs {
             box_id: id,
             cb,
@@ -1604,6 +1838,8 @@ impl<'t> Layout<'t> {
             sx,
             sy,
             rtl,
+            flex_static,
+            grid_cb,
         });
     }
 
@@ -1701,7 +1937,9 @@ impl<'t> Layout<'t> {
 
     fn abs_box(&mut self, pending: &PendingAbs, holder: BoxId) {
         let id = pending.box_id;
-        let (cx, cy, cw, ch) = if pending.cb == 0 {
+        let (cx, cy, cw, ch) = if let Some([gx, gy, gw, gh]) = pending.grid_cb {
+            (gx, gy, gw, gh)
+        } else if pending.cb == 0 {
             let (vw, vh) = self.t.viewport;
             (0.0, 0.0, vw, vh)
         } else {
@@ -1735,11 +1973,39 @@ impl<'t> Layout<'t> {
                 (Some(w), 0.0, None)
             }
             Kind::TableWrapper => (None, 0.0, None),
-            _ => self.widths(id, cw, inset),
+            _ => {
+                let available = cw
+                    - edges.margin[LEFT].unwrap_or(0.0)
+                    - edges.margin[RIGHT].unwrap_or(0.0)
+                    - inset
+                    - left.unwrap_or(0.0)
+                    - right.unwrap_or(0.0);
+                self.widths_sized(id, cw, inset, available)
+            }
         };
         let solve = |this: &mut Self, width: Option<f32>| -> (f32, f32, f32, f32) {
             // Returns left, margin-left, content width, margin-right.
             let (ml, mr) = (edges.margin[LEFT], edges.margin[RIGHT]);
+            if left.is_none()
+                && right.is_none()
+                && let Some(fs) = pending.flex_static
+            {
+                let (ml, mr) = (ml.unwrap_or(0.0), mr.unwrap_or(0.0));
+                let w = match width {
+                    Some(w) => w,
+                    None => {
+                        let available = fs.cw - ml - mr - inset;
+                        this.abs_fit(id, kind, available, cw)
+                    }
+                };
+                let outer_w = ml + inset + w + mr;
+                let x = match fs.horiz {
+                    1 => static_x + (fs.cw - outer_w) / 2.0,
+                    2 => static_x + fs.cw - outer_w,
+                    _ => static_x,
+                };
+                return (x, ml, w, mr);
+            }
             match (left, width, right) {
                 (None, None, None) => {
                     let (ml, mr) = (ml.unwrap_or(0.0), mr.unwrap_or(0.0));
@@ -1849,6 +2115,22 @@ impl<'t> Layout<'t> {
                 self.t.boxes[id as usize].w = content_w;
                 self.table_layout(id, content_w, cw, Some(ch))
             }
+            Kind::Flex => {
+                {
+                    let b = &mut self.t.boxes[id as usize];
+                    b.w = content_w + inset;
+                }
+                let definite = height.or(stretched).map(|h| Self::clamp(h, min_h, max_h));
+                self.flex_contents(id, content_w, definite, min_h, max_h)
+            }
+            Kind::Grid => {
+                {
+                    let b = &mut self.t.boxes[id as usize];
+                    b.w = content_w + inset;
+                }
+                let definite = height.or(stretched).map(|h| Self::clamp(h, min_h, max_h));
+                self.grid_contents(id, content_w, definite, min_h, max_h)
+            }
             _ => {
                 {
                     let b = &mut self.t.boxes[id as usize];
@@ -1863,6 +2145,20 @@ impl<'t> Layout<'t> {
         let solve_v = |height: Option<f32>| -> (f32, f32, f32, f32) {
             // Returns top, margin-top, content height, margin-bottom.
             let (mt, mb) = (edges.margin[TOP], edges.margin[BOTTOM]);
+            if top.is_none()
+                && bottom.is_none()
+                && let Some(fs) = pending.flex_static
+            {
+                let (mt, mb) = (mt.unwrap_or(0.0), mb.unwrap_or(0.0));
+                let h = height.unwrap_or(auto_h);
+                let outer_h = mt + v_inset + h + mb;
+                let y = match fs.vert {
+                    1 => static_y + (fs.ch - outer_h) / 2.0,
+                    2 => static_y + fs.ch - outer_h,
+                    _ => static_y,
+                };
+                return (y, mt, h, mb);
+            }
             match (top, height, bottom) {
                 (None, None, None) => (static_y, mt.unwrap_or(0.0), auto_h, mb.unwrap_or(0.0)),
                 (Some(top), Some(h), Some(bottom)) => {
@@ -1930,7 +2226,10 @@ impl<'t> Layout<'t> {
             b.margin = [mt, mr, mb, ml];
             b.flags |= flag::PLACED;
         }
-        if kind == Kind::TableWrapper || kind == Kind::Replaced {
+        if matches!(
+            kind,
+            Kind::TableWrapper | Kind::Replaced | Kind::Flex | Kind::Grid
+        ) {
             self.t.boxes[id as usize].h = border_h;
         } else {
             self.finish_block(id, border_h);

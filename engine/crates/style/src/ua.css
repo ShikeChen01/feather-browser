@@ -583,3 +583,14 @@ input:is([type=checkbox i], [type=radio i]) {
   cursor: default;
 }
 select { cursor: default; }
+input[type=range i] {
+  border: none;
+  padding: 0;
+  margin: 2px;
+  background-color: transparent;
+  cursor: default;
+}
+
+/* The focus ring. Only a page somebody is using has a focused element
+   (compute_with_state); a text field shows it however it got focus. */
+:focus-visible { outline: 2px solid #005fcc; }

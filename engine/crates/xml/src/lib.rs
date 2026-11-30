@@ -136,5 +136,7 @@ pub fn parse_document(input: &str) -> Result<Document, XmlError> {
 /// is skipped. The XML declaration is checked but its `encoding` is not
 /// acted on.
 pub fn parse_document_with(input: &str, options: &ParseOptions) -> Parsed {
-    parser::parse(input, options)
+    let mut parsed = parser::parse(input, options);
+    parsed.document.shrink_to_fit();
+    parsed
 }

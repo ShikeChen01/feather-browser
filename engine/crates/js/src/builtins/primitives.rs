@@ -320,7 +320,9 @@ fn symbol_for(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
             return Ok(symbol);
         }
     }
-    let symbol = Value::symbol(cx.agent.heap.alloc_symbol(key));
+    let sym = cx.agent.heap.alloc_symbol(key);
+    cx.agent.heap.set_symbol_registered(sym);
+    let symbol = Value::symbol(sym);
     cx.agent.symbol_registry.push((key, symbol));
     Ok(symbol)
 }
@@ -460,7 +462,7 @@ fn reflect_get_own_property_descriptor(
 ) -> JsResult<Value> {
     let object = target(cx, args)?;
     let key = cx.to_property_key(args.get(cx, 1))?;
-    let prop = cx.get_own_property(object, key);
+    let prop = cx.get_own_property(object, key)?;
     Ok(super::object::from_property_descriptor(cx, prop))
 }
 

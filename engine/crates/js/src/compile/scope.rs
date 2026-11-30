@@ -16,9 +16,12 @@
 //! It also decides where each variable lives, which references need a
 //! temporal-dead-zone check, and where Annex B.3.3 applies.
 
-use crate::ast::{FuncId, FunctionFlags, NodeId, NodeKind, Program, VarKind as DeclKind};
+use crate::ast::{
+    FuncId, FunctionFlags, MethodKind, NodeId, NodeKind, NodeList, Program, VarKind as DeclKind,
+};
 use crate::atom::{Atom, atoms};
 use crate::heap::shape::IntMap;
+use crate::heap::{PRIV_ACCESSOR, PRIV_FIELD, PRIV_METHOD};
 
 pub(crate) const NONE: u32 = u32::MAX;
 
@@ -35,6 +38,9 @@ pub(crate) enum ScopeKind {
     /// Top level of eval code. Holds its lexical declarations and, in
     /// strict code, its `var`s.
     EvalTop,
+    /// Top level of a module: every declaration and import, all in the
+    /// module environment, which importers read.
+    Module,
     /// Parameters of a function and, unless the parameters contain
     /// expressions, its body's top-level declarations.
     Function,
@@ -49,6 +55,10 @@ pub(crate) enum ScopeKind {
     For,
     Switch,
     With,
+    /// Inner immutable lexical scope for a class's own name.
+    Class,
+    /// Private name scope of a class body (`Kind::PrivateEnv`).
+    ClassPrivate,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,10 +78,16 @@ pub(crate) enum VarKind {
     FuncName,
     /// The implicit `arguments` object.
     Arguments,
-    /// `this`, `new.target` of the nearest ordinary function, captured for
-    /// its arrow functions.
+    /// `this`, `new.target`, callee of the nearest ordinary function, captured for
+    /// its arrow functions and direct `eval`.
     This,
     NewTarget,
+    Callee,
+    /// A class private name (`#x`) in `ScopeKind::ClassPrivate`.
+    Private,
+    /// A binding made by an `import` declaration; its slot holds what it
+    /// stands for (`op::ImportDeref`).
+    Import,
 }
 
 impl VarKind {
@@ -110,6 +126,8 @@ pub(crate) struct VarData {
     pub decl_end: u32,
     /// For a parameter: its position. For others, unused.
     pub param_index: u32,
+    /// For `VarKind::Private`: `PRIV_FIELD`, `PRIV_METHOD`, or `PRIV_ACCESSOR`.
+    pub priv_kind: u8,
     /// Register, once the emitter has assigned one.
     pub reg: u32,
 }
@@ -149,6 +167,35 @@ pub(crate) enum Res {
     Dynamic,
 }
 
+/// Resolution of a `#private` reference.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PrivateRes {
+    None,
+    /// Resolved to `VarData` id in an enclosing `ScopeKind::ClassPrivate`.
+    Var(u32),
+    /// Direct `eval` referencing a private name from outside the eval code.
+    Dynamic,
+}
+
+/// Compiler-synthesised function unit (not backed by a `FuncId` in the AST).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SynthUnit {
+    DefaultBaseCtor {
+        class_node: NodeId,
+    },
+    DefaultDerivedCtor {
+        class_node: NodeId,
+    },
+    FieldInit {
+        expr: NodeId,
+        computed: bool,
+        key: NodeId,
+    },
+    StaticBlock {
+        body: NodeList,
+    },
+}
+
 /// Declarations the run time instantiates by name before the code of a
 /// script or of sloppy eval code runs (16.1.7, 19.2.1.3).
 #[derive(Clone, Debug, Default)]
@@ -178,23 +225,34 @@ pub(crate) struct FuncInfo {
     pub has_eval: bool,
     /// The implicit `arguments` variable, if it is needed.
     pub arguments: u32,
-    /// Captured `this` / `new.target` (for nested arrows), if any.
+    /// Captured `this` / `new.target` / callee (for nested arrows & direct eval), if any.
     pub this_var: u32,
     pub new_target_var: u32,
+    pub callee_var: u32,
     /// The self-name variable of a named function expression.
     pub name_var: u32,
     /// Enclosing unit.
     pub parent: u32,
+    /// True for class field initializers and static blocks (forbids implicit `arguments`).
+    pub is_field_init: bool,
+    /// Present for compiler-synthesised units (default constructors, field inits, static blocks).
+    pub synth: Option<SynthUnit>,
     pub decls: TopDecls,
 }
 
 pub(crate) struct Analysis {
     pub scopes: Vec<ScopeData>,
     pub vars: Vec<VarData>,
-    /// Unit 0 is the top level; unit `i + 1` is `FuncId` `i`.
+    /// Unit 0 is the top level; unit `i + 1` is `FuncId` `i`; synthetic units follow.
     pub funcs: Vec<FuncInfo>,
     /// Scope created by a node (block, loop, catch, switch, with).
     pub node_scope: IntMap<u32, u32>,
+    /// Synthetic unit created for a node (class default ctor, field init, static block).
+    pub node_unit: IntMap<u32, u32>,
+    /// Class node -> `(class_scope, inner_name_var, private_scope)` (any may be `NONE`).
+    pub class_scopes: IntMap<u32, (u32, u32, u32)>,
+    /// Resolution of `#private` references (`PrivateMember`, `PrivateIn`, private members).
+    pub private_res: IntMap<u32, PrivateRes>,
     /// Resolution of `Ident`, `BindingIdent`, `This` and `NewTarget`
     /// nodes, by node index.
     res: Vec<Res>,
@@ -210,6 +268,14 @@ impl Analysis {
     #[inline]
     pub(crate) fn res(&self, node: NodeId) -> Res {
         self.res.get(node.index()).copied().unwrap_or(Res::None)
+    }
+
+    #[inline]
+    pub(crate) fn private_res(&self, node: NodeId) -> PrivateRes {
+        self.private_res
+            .get(&(node.index() as u32))
+            .copied()
+            .unwrap_or(PrivateRes::None)
     }
 
     #[inline]
@@ -245,6 +311,7 @@ pub(crate) enum TopKind {
     Script,
     /// Direct or indirect eval; `strict` is the strictness of the eval code.
     Eval,
+    Module,
 }
 
 struct Reference {
@@ -253,6 +320,12 @@ struct Reference {
     func: u32,
     name: Atom,
     pos: u32,
+}
+
+struct PrivateRef {
+    node: u32,
+    scope: u32,
+    name: Atom,
 }
 
 struct AnnexCandidate {
@@ -269,6 +342,7 @@ struct Walker<'p> {
     func: u32,
     strict: bool,
     refs: Vec<Reference>,
+    private_refs: Vec<PrivateRef>,
     annex: Vec<AnnexCandidate>,
     /// Address of a local of the entry frame, to measure recursion.
     stack_base: usize,
@@ -293,6 +367,9 @@ pub(crate) fn analyse(p: &Program, top: TopKind, stack_limit: usize) -> Result<A
             vars: Vec::new(),
             funcs: Vec::with_capacity(p.functions().len() + 1),
             node_scope: IntMap::default(),
+            node_unit: IntMap::default(),
+            class_scopes: IntMap::default(),
+            private_res: IntMap::default(),
             res: vec![Res::None; nodes],
             assigns: vec![0; nodes.div_ceil(64)],
             annex_b: IntMap::default(),
@@ -301,6 +378,7 @@ pub(crate) fn analyse(p: &Program, top: TopKind, stack_limit: usize) -> Result<A
         func: 0,
         strict: p.strict,
         refs: Vec::new(),
+        private_refs: Vec::new(),
         annex: Vec::new(),
         stack_base: stack_pointer(),
         stack_limit,
@@ -315,16 +393,27 @@ pub(crate) fn analyse(p: &Program, top: TopKind, stack_limit: usize) -> Result<A
         arguments: NONE,
         this_var: NONE,
         new_target_var: NONE,
+        callee_var: NONE,
         name_var: NONE,
         parent: NONE,
+        is_field_init: false,
+        synth: None,
         decls: TopDecls::default(),
     };
     w.a.funcs = vec![placeholder; p.functions().len() + 1];
     let kind = match top {
         TopKind::Script => ScopeKind::Global,
         TopKind::Eval => ScopeKind::EvalTop,
+        TopKind::Module => ScopeKind::Module,
     };
+    if top == TopKind::Module {
+        w.strict = true;
+    }
     let scope = w.push_scope(kind);
+    if top == TopKind::Module {
+        w.a.scopes[scope as usize].force_env = true;
+        w.a.funcs[0].flags.insert(FunctionFlags::STRICT);
+    }
     w.a.funcs[0].scope = scope;
     w.a.funcs[0].outer_scope = scope;
     if p.strict {
@@ -338,6 +427,7 @@ pub(crate) fn analyse(p: &Program, top: TopKind, stack_limit: usize) -> Result<A
         return Err(());
     }
     w.resolve_all();
+    w.resolve_private_all();
     w.assign_storage();
     Ok(w.a)
 }
@@ -410,6 +500,7 @@ impl Walker<'_> {
             has_tdz,
             decl_end,
             param_index: NONE,
+            priv_kind: 0,
             reg: NONE,
         });
         self.a.scopes[scope as usize].vars.push(id);
@@ -424,6 +515,7 @@ impl Walker<'_> {
                 data.kind,
                 ScopeKind::Global
                     | ScopeKind::EvalTop
+                    | ScopeKind::Module
                     | ScopeKind::Function
                     | ScopeKind::FunctionBody
             ) {
@@ -854,7 +946,10 @@ impl Walker<'_> {
                     ScopeKind::EvalTop if !self.strict => {
                         self.top_decls().functions.push((name, id));
                     }
-                    ScopeKind::EvalTop | ScopeKind::Function | ScopeKind::FunctionBody => {
+                    ScopeKind::EvalTop
+                    | ScopeKind::Module
+                    | ScopeKind::Function
+                    | ScopeKind::FunctionBody => {
                         self.declare_in(self.scope, name, VarKind::Function, 0);
                     }
                     _ => {
@@ -870,20 +965,12 @@ impl Walker<'_> {
                 }
                 self.function(id, false);
             }
-            NodeKind::ClassDecl { .. } => {
-                // Classes are a later stage: the emitter stops the script
-                // here. The name is still a lexical declaration.
-                if let NodeKind::ClassDecl {
-                    name: Some(name), ..
-                } = p.kind(node)
-                    && let NodeKind::BindingIdent(atom) = p.kind(name)
-                {
-                    if self.a.scopes[self.scope as usize].kind == ScopeKind::Global {
-                        self.top_decls().lexical.push((atom, false));
-                    } else {
-                        self.declare_in(self.scope, atom, VarKind::Let, p.span(node).end);
-                    }
-                }
+            NodeKind::ClassDecl {
+                name,
+                superclass,
+                body,
+            } => {
+                self.class_def(node, name, superclass, body, true);
             }
             NodeKind::Empty | NodeKind::Debugger => {}
             NodeKind::Block { body } => {
@@ -1015,14 +1102,272 @@ impl Walker<'_> {
                 self.stmt(body);
                 self.pop_scope();
             }
-            // Module syntax never reaches the interpreter in stage 1.
-            NodeKind::ImportDecl { .. }
-            | NodeKind::ExportNamed { .. }
-            | NodeKind::ExportAll { .. }
-            | NodeKind::ExportDecl { .. }
-            | NodeKind::ExportDefault { .. } => {}
+            NodeKind::ImportDecl { specifiers, .. } => {
+                for &spec in p.list(specifiers) {
+                    let local = match p.kind(spec) {
+                        NodeKind::ImportDefault { local }
+                        | NodeKind::ImportNamespace { local }
+                        | NodeKind::ImportNamed { local, .. } => local,
+                        _ => continue,
+                    };
+                    self.declare_in(self.scope, local, VarKind::Import, 0);
+                }
+            }
+            NodeKind::ExportDecl { declaration } => self.stmt(declaration),
+            NodeKind::ExportDefault { declaration } => match p.kind(declaration) {
+                NodeKind::FunctionDecl(_) | NodeKind::ClassDecl { name: Some(_), .. } => {
+                    self.stmt(declaration);
+                }
+                NodeKind::ClassDecl { name: None, .. } => {
+                    let end = p.span(declaration).end;
+                    self.declare_in(self.scope, atoms::STAR_DEFAULT, VarKind::Const, end);
+                    self.stmt(declaration);
+                }
+                _ => {
+                    let end = p.span(node).end;
+                    self.declare_in(self.scope, atoms::STAR_DEFAULT, VarKind::Const, end);
+                    self.expr(declaration);
+                }
+            },
+            NodeKind::ExportNamed { .. } | NodeKind::ExportAll { .. } => {}
             _ => self.expr(node),
         }
+    }
+
+    /// Allocates a synthetic function unit (default ctor, field initializer, static block).
+    fn alloc_synth(
+        &mut self,
+        synth: SynthUnit,
+        flags: FunctionFlags,
+        is_field_init: bool,
+    ) -> u32 {
+        let unit = self.a.funcs.len() as u32;
+        self.a.funcs.push(FuncInfo {
+            outer_scope: NONE,
+            scope: NONE,
+            body_scope: NONE,
+            flags,
+            has_eval: false,
+            arguments: NONE,
+            this_var: NONE,
+            new_target_var: NONE,
+            callee_var: NONE,
+            name_var: NONE,
+            parent: self.func,
+            is_field_init,
+            synth: Some(synth),
+            decls: TopDecls::default(),
+        });
+        unit
+    }
+
+    fn private_reference(&mut self, node: NodeId, name: Atom) {
+        self.private_refs.push(PrivateRef {
+            node: node.index() as u32,
+            scope: self.scope,
+            name,
+        });
+    }
+
+    /// Analyses a class declaration or expression (ECMA-262 15.7.14).
+    fn class_def(
+        &mut self,
+        node: NodeId,
+        name: Option<NodeId>,
+        superclass: Option<NodeId>,
+        body: NodeId,
+        is_decl: bool,
+    ) {
+        if !self.enter() {
+            return;
+        }
+        let p = self.p;
+        // 1. Outer mutable lexical binding for ClassDecl.
+        if is_decl
+            && let Some(name_node) = name
+            && let NodeKind::BindingIdent(atom) = p.kind(name_node)
+        {
+            if self.a.scopes[self.scope as usize].kind == ScopeKind::Global {
+                let decls = self.top_decls();
+                if !decls.lexical.iter().any(|(n, _)| *n == atom) {
+                    decls.lexical.push((atom, false));
+                }
+                self.a.res[name_node.index()] = Res::Global;
+            } else {
+                let var = self.declare_in(self.scope, atom, VarKind::Let, p.span(node).end);
+                self.a.res[name_node.index()] = Res::Var {
+                    id: var,
+                    check: false,
+                };
+            }
+        }
+
+        // All of a class (heritage + body) is strict mode.
+        let saved_strict = self.strict;
+        self.strict = true;
+
+        // 2. Inner immutable classScope for the class's own name (both decls and named exprs).
+        let (class_scope, inner_var) = if let Some(name_node) = name
+            && let NodeKind::BindingIdent(atom) = p.kind(name_node)
+        {
+            let scope = self.push_scope(ScopeKind::Class);
+            // Uninitialized until step 30 (after heritage & computed keys).
+            let var = self.declare_in(scope, atom, VarKind::Const, p.span(body).end);
+            (scope, var)
+        } else {
+            (NONE, NONE)
+        };
+
+        // 3. Heritage is evaluated inside classScope, outside classPrivateScope.
+        if let Some(sc) = superclass {
+            self.expr(sc);
+        }
+
+        // 4. Collect declared private names in ClassBody and enter ClassPrivate scope.
+        let members = match p.kind(body) {
+            NodeKind::ClassBody { members } => p.list(members).to_vec(),
+            _ => Vec::new(),
+        };
+        let mut private_decls: Vec<(Atom, u8)> = Vec::new();
+        let mut has_constructor = false;
+        for &member in &members {
+            match p.kind(member) {
+                NodeKind::ClassMethod {
+                    key,
+                    kind,
+                    computed,
+                    ..
+                } => {
+                    if kind == MethodKind::Constructor {
+                        has_constructor = true;
+                    }
+                    if !computed && let NodeKind::PrivateName(atom) = p.kind(key) {
+                        let pk = match kind {
+                            MethodKind::Method => PRIV_METHOD as u8,
+                            MethodKind::Get | MethodKind::Set => PRIV_ACCESSOR as u8,
+                            MethodKind::Constructor => PRIV_METHOD as u8,
+                        };
+                        if !private_decls.iter().any(|(a, _)| *a == atom) {
+                            private_decls.push((atom, pk));
+                        }
+                    }
+                }
+                NodeKind::ClassField { key, computed, .. } => {
+                    if !computed
+                        && let NodeKind::PrivateName(atom) = p.kind(key)
+                        && !private_decls.iter().any(|(a, _)| *a == atom)
+                    {
+                        private_decls.push((atom, PRIV_FIELD as u8));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let private_scope = if !private_decls.is_empty() {
+            let scope = self.push_scope(ScopeKind::ClassPrivate);
+            for (atom, pk) in private_decls {
+                let var = self.declare_in(scope, atom, VarKind::Private, 0);
+                self.a.vars[var as usize].priv_kind = pk;
+                self.a.vars[var as usize].captured = true;
+            }
+            scope
+        } else {
+            NONE
+        };
+        self.a
+            .class_scopes
+            .insert(node.index() as u32, (class_scope, inner_var, private_scope));
+
+        // 5. Synthesise default constructor unit if none is explicit.
+        if !has_constructor {
+            let mut flags =
+                FunctionFlags::STRICT | FunctionFlags::METHOD | FunctionFlags::CLASS_CONSTRUCTOR;
+            let synth = if superclass.is_some() {
+                flags.insert(FunctionFlags::DERIVED_CONSTRUCTOR);
+                SynthUnit::DefaultDerivedCtor { class_node: node }
+            } else {
+                SynthUnit::DefaultBaseCtor { class_node: node }
+            };
+            let unit = self.alloc_synth(synth, flags, false);
+            self.a.node_unit.insert(node.index() as u32, unit);
+        }
+
+        // 6. Walk class members in source order.
+        for member in members {
+            match p.kind(member) {
+                NodeKind::ClassMethod {
+                    key,
+                    value,
+                    computed,
+                    ..
+                } => {
+                    if computed {
+                        self.expr(key);
+                    } else if let NodeKind::PrivateName(atom) = p.kind(key) {
+                        self.private_reference(member, atom);
+                    }
+                    if let NodeKind::Function(id) = p.kind(value) {
+                        self.function(id, false);
+                    }
+                }
+                NodeKind::ClassField {
+                    key,
+                    value,
+                    computed,
+                    ..
+                } => {
+                    if computed {
+                        self.expr(key);
+                    } else if let NodeKind::PrivateName(atom) = p.kind(key) {
+                        self.private_reference(member, atom);
+                    }
+                    if let Some(init_expr) = value {
+                        let flags = FunctionFlags::STRICT | FunctionFlags::METHOD;
+                        let synth = SynthUnit::FieldInit {
+                            expr: init_expr,
+                            computed,
+                            key,
+                        };
+                        let unit = self.alloc_synth(synth, flags, true);
+                        self.a.node_unit.insert(member.index() as u32, unit);
+                        let saved = (self.scope, self.func, self.strict);
+                        self.func = unit;
+                        self.strict = true;
+                        let scope = self.push_scope(ScopeKind::Function);
+                        self.a.funcs[unit as usize].outer_scope = scope;
+                        self.a.funcs[unit as usize].scope = scope;
+                        self.expr(init_expr);
+                        (self.scope, self.func, self.strict) = saved;
+                    }
+                }
+                NodeKind::StaticBlock { body: block_body } => {
+                    let flags = FunctionFlags::STRICT | FunctionFlags::METHOD;
+                    let synth = SynthUnit::StaticBlock { body: block_body };
+                    let unit = self.alloc_synth(synth, flags, true);
+                    self.a.node_unit.insert(member.index() as u32, unit);
+                    let saved = (self.scope, self.func, self.strict);
+                    self.func = unit;
+                    self.strict = true;
+                    let scope = self.push_scope(ScopeKind::Function);
+                    self.a.funcs[unit as usize].outer_scope = scope;
+                    self.a.funcs[unit as usize].scope = scope;
+                    for &stmt in p.list(block_body) {
+                        self.stmt(stmt);
+                    }
+                    self.finish_function_annex(unit);
+                    (self.scope, self.func, self.strict) = saved;
+                }
+                _ => {}
+            }
+        }
+
+        if private_scope != NONE {
+            self.pop_scope();
+        }
+        if class_scope != NONE {
+            self.pop_scope();
+        }
+        self.strict = saved_strict;
     }
 
     /// Every variable of `scope` and of the scopes around it must be
@@ -1085,6 +1430,9 @@ impl Walker<'_> {
                     self.expr(index);
                     self.inherit(parent, index);
                 }
+                NodeKind::PrivateMember { name, .. } => {
+                    self.private_reference(parent, name);
+                }
                 NodeKind::Call {
                     callee, arguments, ..
                 } => {
@@ -1125,9 +1473,25 @@ impl Walker<'_> {
             let target = self.var_scope(self.scope);
             self.a.scopes[target as usize].dynamic = true;
         }
-        // The eval code may use `this`, `new.target` and `arguments`.
-        self.pseudo_reference(atoms::THIS);
-        self.pseudo_reference(atoms::NEW);
+        let owner = self.this_unit();
+        let top_is_global =
+            owner == 0 && self.a.scopes[self.a.funcs[0].scope as usize].kind == ScopeKind::Global;
+        if !top_is_global {
+            if owner != self.func {
+                // Direct eval inside an arrow: capture `this`, `new.target`, and `callee`.
+                self.ensure_this_var(owner);
+                self.ensure_new_target_var(owner);
+                self.ensure_callee_var(owner);
+            } else if owner != 0
+                && self.a.funcs[owner as usize]
+                    .flags
+                    .contains(FunctionFlags::DERIVED_CONSTRUCTOR)
+            {
+                // Direct eval directly in a derived constructor: `eval("super()")` must
+                // mutate the constructor's `this` binding in place.
+                self.ensure_this_var(owner);
+            }
+        }
         self.implicit_arguments_for_eval();
     }
 
@@ -1145,6 +1509,48 @@ impl Walker<'_> {
         unit
     }
 
+    fn ensure_this_var(&mut self, owner: u32) -> u32 {
+        let existing = self.a.funcs[owner as usize].this_var;
+        let var = if existing != NONE {
+            existing
+        } else {
+            let scope = self.a.funcs[owner as usize].scope;
+            let var = self.declare_in(scope, atoms::THIS, VarKind::This, 0);
+            self.a.funcs[owner as usize].this_var = var;
+            var
+        };
+        self.a.vars[var as usize].captured = true;
+        var
+    }
+
+    fn ensure_new_target_var(&mut self, owner: u32) -> u32 {
+        let existing = self.a.funcs[owner as usize].new_target_var;
+        let var = if existing != NONE {
+            existing
+        } else {
+            let scope = self.a.funcs[owner as usize].scope;
+            let var = self.declare_in(scope, atoms::NEW, VarKind::NewTarget, 0);
+            self.a.funcs[owner as usize].new_target_var = var;
+            var
+        };
+        self.a.vars[var as usize].captured = true;
+        var
+    }
+
+    fn ensure_callee_var(&mut self, owner: u32) -> u32 {
+        let existing = self.a.funcs[owner as usize].callee_var;
+        let var = if existing != NONE {
+            existing
+        } else {
+            let scope = self.a.funcs[owner as usize].scope;
+            let var = self.declare_in(scope, atoms::SUPER, VarKind::Callee, 0);
+            self.a.funcs[owner as usize].callee_var = var;
+            var
+        };
+        self.a.vars[var as usize].captured = true;
+        var
+    }
+
     /// Makes `this` (or `new.target`) of the enclosing ordinary function
     /// a captured variable, when the current code is an arrow function.
     /// Returns the variable.
@@ -1159,39 +1565,41 @@ impl Walker<'_> {
             // `new.target` cannot occur.
             return None;
         }
-        let info = &self.a.funcs[owner as usize];
-        let existing = if name == atoms::THIS {
-            info.this_var
+        let var = if name == atoms::THIS {
+            self.ensure_this_var(owner)
         } else {
-            info.new_target_var
+            self.ensure_new_target_var(owner)
         };
-        let var = if existing != NONE {
-            existing
-        } else {
-            let scope = info.scope;
-            let kind = if name == atoms::THIS {
-                VarKind::This
-            } else {
-                VarKind::NewTarget
-            };
-            let var = self.declare_in(scope, name, kind, 0);
-            let info = &mut self.a.funcs[owner as usize];
-            if name == atoms::THIS {
-                info.this_var = var;
-            } else {
-                info.new_target_var = var;
-            }
-            var
-        };
-        self.a.vars[var as usize].captured = true;
         Some(var)
     }
 
+    /// Records a `super` use: if inside an arrow function, captures `this`,
+    /// `callee` (for `[[HomeObject]]` / `GetSuperConstructor`), and `new.target`.
+    fn super_reference(&mut self) {
+        let owner = self.this_unit();
+        if owner == self.func {
+            return;
+        }
+        let top_kind = self.a.scopes[self.a.funcs[owner as usize].scope as usize].kind;
+        if owner == 0 && top_kind == ScopeKind::Global {
+            return;
+        }
+        self.ensure_this_var(owner);
+        self.ensure_callee_var(owner);
+        if owner == 0
+            || self.a.funcs[owner as usize]
+                .flags
+                .contains(FunctionFlags::DERIVED_CONSTRUCTOR)
+        {
+            self.ensure_new_target_var(owner);
+        }
+    }
+
     /// A function with a direct eval must have its `arguments` object at
-    /// hand, by name.
+    /// hand, by name (except in class field initializers and static blocks).
     fn implicit_arguments_for_eval(&mut self) {
         let owner = self.this_unit();
-        if owner == 0 {
+        if owner == 0 || self.a.funcs[owner as usize].is_field_init {
             return;
         }
         self.ensure_arguments(owner);
@@ -1241,8 +1649,10 @@ impl Walker<'_> {
                     };
                 }
             }
-            NodeKind::Super
-            | NodeKind::ImportMeta
+            NodeKind::Super => {
+                self.super_reference();
+            }
+            NodeKind::ImportMeta
             | NodeKind::Null
             | NodeKind::Bool(_)
             | NodeKind::Number(_)
@@ -1281,8 +1691,14 @@ impl Walker<'_> {
             }
             NodeKind::Function(id) => self.function(id, true),
             NodeKind::Arrow(id) => self.function(id, false),
-            // Classes are a later stage; their bodies are not analysed.
-            NodeKind::Class { .. } => {}
+            NodeKind::Class {
+                name,
+                superclass,
+                body,
+            } => {
+                self.class_def(node, name, superclass, body, false);
+                self.mark_assign(node);
+            }
             NodeKind::Unary { argument, .. } => {
                 self.expr(argument);
                 self.inherit(node, argument);
@@ -1314,7 +1730,8 @@ impl Walker<'_> {
                     self.inherit(node, argument);
                 }
             }
-            NodeKind::PrivateIn { object, .. } => {
+            NodeKind::PrivateIn { name, object } => {
+                self.private_reference(node, name);
                 self.expr(object);
                 self.inherit(node, object);
             }
@@ -1373,12 +1790,20 @@ impl Walker<'_> {
             let data = &self.a.scopes[scope as usize];
             let (kind, parent, is_dynamic, func) =
                 (data.kind, data.parent, data.dynamic, data.func);
+            if kind == ScopeKind::ClassPrivate {
+                if parent == NONE {
+                    return Res::Dynamic;
+                }
+                scope = parent;
+                continue;
+            }
             let mut found = self.find_in_scope(scope, r.name);
             if r.name == atoms::ARGUMENTS
                 && kind == ScopeKind::Function
                 && !self.a.funcs[func as usize]
                     .flags
                     .contains(FunctionFlags::ARROW)
+                && !self.a.funcs[func as usize].is_field_init
                 && found.is_none_or(|v| self.a.vars[v as usize].kind == VarKind::Var)
             {
                 // Also `var arguments`, which names the arguments object.
@@ -1406,7 +1831,7 @@ impl Walker<'_> {
                 dynamic = true;
             }
             match kind {
-                ScopeKind::Global => {
+                ScopeKind::Global | ScopeKind::Module => {
                     return if dynamic { Res::Dynamic } else { Res::Global };
                 }
                 // Outside eval code everything is found by name.
@@ -1418,6 +1843,33 @@ impl Walker<'_> {
             }
             scope = parent;
         }
+    }
+
+    fn resolve_private_all(&mut self) {
+        let refs = std::mem::take(&mut self.private_refs);
+        for pr in &refs {
+            let res = self.resolve_private(pr);
+            self.a.private_res.insert(pr.node, res);
+        }
+    }
+
+    fn resolve_private(&mut self, pr: &PrivateRef) -> PrivateRes {
+        let mut scope = pr.scope;
+        while scope != NONE {
+            let data = &self.a.scopes[scope as usize];
+            let (kind, parent) = (data.kind, data.parent);
+            if kind == ScopeKind::ClassPrivate
+                && let Some(id) = self.find_in_scope(scope, pr.name)
+            {
+                self.a.vars[id as usize].captured = true;
+                return PrivateRes::Var(id);
+            }
+            if kind == ScopeKind::EvalTop {
+                return PrivateRes::Dynamic;
+            }
+            scope = parent;
+        }
+        PrivateRes::Dynamic
     }
 
     // ----- storage -----
@@ -1441,7 +1893,17 @@ impl Walker<'_> {
                 && unit.arguments != NONE
                 && !unit.flags.contains(FunctionFlags::STRICT)
                 && unit.flags.contains(FunctionFlags::SIMPLE_PARAMS);
-            let mut force = data.force_env;
+            // Derived constructor with captured `this`: reserve env slot 0 for `this_var`
+            // so `BindDerivedThisEnv` / `SuperCall` / `Return` always find it at heap slot 1.
+            let derived_this = if data.kind == ScopeKind::Function
+                && unit.flags.contains(FunctionFlags::DERIVED_CONSTRUCTOR)
+                && unit.this_var != NONE
+            {
+                unit.this_var
+            } else {
+                NONE
+            };
+            let mut force = data.force_env || data.kind == ScopeKind::ClassPrivate;
             let own: u32 = data
                 .vars
                 .iter()
@@ -1451,9 +1913,13 @@ impl Walker<'_> {
                 force = true;
             }
             let vars = data.vars.clone();
-            let mut slots = 0;
+            let mut slots = if derived_this != NONE { 1 } else { 0 };
             let mut registers = 0;
             for id in vars {
+                if id == derived_this {
+                    self.a.vars[id as usize].storage = Storage::Env(0);
+                    continue;
+                }
                 let var = &mut self.a.vars[id as usize];
                 let in_env = force || var.captured || (mapped && var.kind == VarKind::Param);
                 if in_env {
@@ -1471,8 +1937,9 @@ impl Walker<'_> {
             // sloppy eval may add variables to needs a record to add them
             // to. The global scope's record is the realm's.
             data.has_env = match data.kind {
-                ScopeKind::With => true,
+                ScopeKind::With | ScopeKind::Module => true,
                 ScopeKind::Global => false,
+                ScopeKind::ClassPrivate => slots > 0,
                 _ => slots > 0 || data.dynamic,
             };
             register_vars[scope] = inherited + registers;

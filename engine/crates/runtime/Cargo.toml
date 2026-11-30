@@ -1,0 +1,19 @@
+[package]
+name = "feather-runtime"
+description = "Feather engine: runs JavaScript in pages. DOM bindings over feather-dom and feather-webcore for feather-js, script loading in the HTML parser, the event loop, timers and animation frames"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "feather_runtime"
+
+[dependencies]
+feather-css = { path = "../css" }
+feather-dom = { path = "../dom" }
+feather-forms = { path = "../forms" }
+feather-html = { path = "../html" }
+feather-js = { path = "../js" }
+feather-style = { path = "../style" }
+feather-url = { path = "../url" }
+feather-webcore = { path = "../webcore" }

@@ -5,18 +5,59 @@
 
 use std::collections::HashMap;
 
+use feather_dom::NodeId;
 use feather_gfx::{Font, FontDesc, FontLibrary, Image};
 use feather_style::{ComputedStyle, FontFamily, FontStyle};
 
 use crate::Images;
+use crate::paint::{Cmd, DisplayList};
 use crate::tree::{BgInfo, FontInfo, ImageInfo};
 
 /// No picture.
 pub(crate) const NO_IMAGE: u32 = u32::MAX;
 
+/// Maximum rasterized device-pixel edge requested for a vector (SVG) picture.
+const MAX_VECTOR_DIM: u32 = 8192;
+
+/// Largest pre-tiled background bitmap, in pixels (four bytes each): keeps a
+/// narrow repeating strip from inflating memory.
+const MAX_TILE_PIXELS: u64 = 1024 * 1024;
+
 /// Words longer than this many bytes are measured each time: they do not
 /// repeat often enough to be worth keeping.
 const MAX_CACHED_WORD: usize = 48;
+
+/// The most bytes of words (text and advances) kept while laying out. A
+/// page with more distinct words than fit starts the cache again empty, so
+/// it holds at most this much however long the page is.
+const MAX_WORD_CACHE_BYTES: usize = 4 << 20;
+
+enum ImageSpec {
+    /// A picture from [`Images`] at `address`, with probed intrinsic size.
+    Source {
+        address: String,
+        width: u32,
+        height: u32,
+        vector: bool,
+    },
+    /// An inline `<svg>` element rasterized on demand via [`Images::inline_svg_scaled`].
+    InlineSvg { node: NodeId },
+    /// A `<canvas>` element whose backing bitmap (`width` by `height`
+    /// pixels, already capped) is asked for with [`Images::canvas_bitmap`]
+    /// when it is drawn. A canvas without one is transparent.
+    Canvas {
+        node: NodeId,
+        width: u32,
+        height: u32,
+    },
+    /// A repeating background made of `copies_x` by `copies_y` copies of
+    /// `source` (an index into `image_specs`, always a [`ImageSpec::Source`]).
+    Tile {
+        source: u32,
+        copies_x: u32,
+        copies_y: u32,
+    },
+}
 
 pub(crate) struct Resources<'a> {
     library: &'a FontLibrary,
@@ -28,9 +69,10 @@ pub(crate) struct Resources<'a> {
     /// By the address of the style's font group: styles that share the
     /// group share the font without building a description.
     by_group: HashMap<usize, u32>,
-    pub images: Vec<Image>,
     pub image_infos: Vec<ImageInfo>,
+    image_specs: Vec<ImageSpec>,
     image_ids: HashMap<String, u32>,
+    inline_svg_ids: HashMap<NodeId, u32>,
     /// Pictures made of copies of a small one, by picture and by which
     /// way it repeats.
     tiles: HashMap<(u32, bool, bool), u32>,
@@ -72,9 +114,10 @@ impl<'a> Resources<'a> {
             infos: Vec::new(),
             by_desc: HashMap::new(),
             by_group: HashMap::new(),
-            images: Vec::new(),
             image_infos: Vec::new(),
+            image_specs: Vec::new(),
             image_ids: HashMap::new(),
+            inline_svg_ids: HashMap::new(),
             tiles: HashMap::new(),
             words: HashMap::new(),
             word_text: String::new(),
@@ -156,24 +199,72 @@ impl<'a> Resources<'a> {
     }
 
     /// The picture at an address as the page wrote it, or [`NO_IMAGE`].
+    /// Only probes its intrinsic size; pixels are decoded later, at the size
+    /// the display list draws them.
     pub(crate) fn image(&mut self, address: &str) -> u32 {
         let address = address.trim();
         if let Some(&id) = self.image_ids.get(address) {
             return id;
         }
-        let id = match self.images_source.image(address) {
-            Some(image) if image.width() > 0 && image.height() > 0 => {
-                let id = self.images.len() as u32;
+        let id = match self.images_source.image_size(address) {
+            Some((width, height)) if width > 0 && height > 0 => {
+                let id = self.image_specs.len() as u32;
+                let vector = self.images_source.is_vector(address);
                 self.image_infos.push(ImageInfo {
-                    width: image.width() as f32,
-                    height: image.height() as f32,
+                    width: width as f32,
+                    height: height as f32,
                 });
-                self.images.push(image.clone());
+                self.image_specs.push(ImageSpec::Source {
+                    address: address.to_string(),
+                    width,
+                    height,
+                    vector,
+                });
                 id
             }
             _ => NO_IMAGE,
         };
         self.image_ids.insert(address.to_string(), id);
+        id
+    }
+
+    /// An inline `<svg>` element probed via [`Images::inline_svg_size`], or
+    /// [`NO_IMAGE`] if not rasterizable.
+    pub(crate) fn inline_svg(&mut self, node: NodeId) -> u32 {
+        if let Some(&id) = self.inline_svg_ids.get(&node) {
+            return id;
+        }
+        let id = match self.images_source.inline_svg_size(node) {
+            Some((width, height)) if width > 0 && height > 0 => {
+                let id = self.image_specs.len() as u32;
+                self.image_infos.push(ImageInfo {
+                    width: width as f32,
+                    height: height as f32,
+                });
+                self.image_specs.push(ImageSpec::InlineSvg { node });
+                id
+            }
+            _ => NO_IMAGE,
+        };
+        self.inline_svg_ids.insert(node, id);
+        id
+    }
+
+    /// A `<canvas>` element whose intrinsic size is `width` by `height` CSS
+    /// pixels. Its backing bitmap is capped to [`MAX_CANVAS_PIXELS`]
+    /// (keeping its shape) and only asked for if the canvas is drawn.
+    pub(crate) fn canvas(&mut self, node: NodeId, width: u32, height: u32) -> u32 {
+        let id = self.image_specs.len() as u32;
+        self.image_infos.push(ImageInfo {
+            width: width as f32,
+            height: height as f32,
+        });
+        let (width, height) = canvas_bitmap_size(width, height);
+        self.image_specs.push(ImageSpec::Canvas {
+            node,
+            width,
+            height,
+        });
         id
     }
 
@@ -193,6 +284,7 @@ impl<'a> Resources<'a> {
         let info = *self.image_infos.get(image as usize)?;
         let mut bg = BgInfo {
             image,
+            raw_image: image,
             w: info.width,
             h: info.height,
             tile_w: info.width,
@@ -215,9 +307,30 @@ impl<'a> Resources<'a> {
         let tile = match self.tiles.get(&key) {
             Some(&tile) => tile,
             None => {
-                let tile = self.make_tile(image, copies_x, copies_y).unwrap_or(image);
-                self.tiles.insert(key, tile);
-                tile
+                let (w, h) = match self.image_specs.get(image as usize) {
+                    Some(&ImageSpec::Source { width, height, .. }) => (width, height),
+                    _ => return Some(bg),
+                };
+                let (Some(tile_w), Some(tile_h)) =
+                    (w.checked_mul(copies_x), h.checked_mul(copies_y))
+                else {
+                    return Some(bg);
+                };
+                if u64::from(tile_w) * u64::from(tile_h) > MAX_TILE_PIXELS {
+                    return Some(bg);
+                }
+                let id = self.image_specs.len() as u32;
+                self.image_infos.push(ImageInfo {
+                    width: tile_w as f32,
+                    height: tile_h as f32,
+                });
+                self.image_specs.push(ImageSpec::Tile {
+                    source: image,
+                    copies_x,
+                    copies_y,
+                });
+                self.tiles.insert(key, id);
+                id
             }
         };
         if tile != image
@@ -230,29 +343,207 @@ impl<'a> Resources<'a> {
         Some(bg)
     }
 
-    fn make_tile(&mut self, image: u32, copies_x: u32, copies_y: u32) -> Option<u32> {
-        let source = self.images.get(image as usize)?;
-        let (w, h) = (source.width() as usize, source.height() as usize);
-        let pixels = source.to_rgba().ok()?;
-        if pixels.len() != w * h * 4 {
-            return None;
+    /// Decodes only the pictures actually referenced by painted commands in
+    /// `list`, each at the largest device-pixel dimensions needed across the
+    /// page at `scale`, builds any needed pre-tiled background bitmaps, and
+    /// remaps image indices in `list` to the returned compact table.
+    pub(crate) fn resolve_images(&self, list: &mut DisplayList, scale: f32) -> Vec<Image> {
+        let count = self.image_specs.len();
+        if count == 0 {
+            return Vec::new();
         }
-        let (tile_w, tile_h) = (w * copies_x as usize, h * copies_y as usize);
-        let mut tile = Vec::with_capacity(tile_w * tile_h * 4);
-        for y in 0..tile_h {
-            let row = &pixels[(y % h) * w * 4..(y % h + 1) * w * 4];
-            for _ in 0..copies_x {
-                tile.extend_from_slice(row);
+        let mut needed: Vec<Option<(u32, u32)>> = vec![None; count];
+        let mut zero_clip = 0u32;
+        for cmd in &list.cmds {
+            match *cmd {
+                Cmd::PushClip { w, h, .. } => {
+                    if zero_clip > 0 || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+                        zero_clip += 1;
+                    }
+                }
+                Cmd::PopClip => {
+                    zero_clip = zero_clip.saturating_sub(1);
+                }
+                Cmd::PushRoundedClip(index) => {
+                    let empty = list
+                        .rounded_clips
+                        .get(index as usize)
+                        .is_none_or(|c| {
+                            !c.rect[2].is_finite()
+                                || !c.rect[3].is_finite()
+                                || c.rect[2] <= 0.0
+                                || c.rect[3] <= 0.0
+                        });
+                    if zero_clip > 0 || empty {
+                        zero_clip += 1;
+                    }
+                }
+                Cmd::PopRoundedClip => {
+                    zero_clip = zero_clip.saturating_sub(1);
+                }
+                _ if zero_clip > 0 => {}
+                Cmd::Image { image, w, h, .. } => {
+                    if w > 0.0 && h > 0.0 {
+                        let target = match self.image_specs.get(image as usize) {
+                            Some(&ImageSpec::Source {
+                                width,
+                                height,
+                                vector: false,
+                                ..
+                            }) => Some((target_dim(w, scale, width), target_dim(h, scale, height))),
+                            Some(&ImageSpec::Source { vector: true, .. })
+                            | Some(&ImageSpec::InlineSvg { .. }) => {
+                                Some((target_vector_dim(w, scale), target_vector_dim(h, scale)))
+                            }
+                            Some(&ImageSpec::Canvas { width, height, .. }) => Some((width, height)),
+                            _ => None,
+                        };
+                        if let Some((tw, th)) = target {
+                            let slot = &mut needed[image as usize];
+                            *slot = Some(match *slot {
+                                Some((pw, ph)) => (pw.max(tw), ph.max(th)),
+                                None => (tw, th),
+                            });
+                        }
+                    }
+                }
+                Cmd::Tile(index) => {
+                    let Some(tile) = list.tiles.get(index as usize) else {
+                        continue;
+                    };
+                    if tile.size[0] <= 0.0 || tile.size[1] <= 0.0 {
+                        continue;
+                    }
+                    match self.image_specs.get(tile.image as usize) {
+                        Some(&ImageSpec::Source {
+                            width,
+                            height,
+                            vector,
+                            ..
+                        }) => {
+                            let (tw, th) = if vector {
+                                (
+                                    target_vector_dim(tile.size[0], scale),
+                                    target_vector_dim(tile.size[1], scale),
+                                )
+                            } else {
+                                (
+                                    target_dim(tile.size[0], scale, width),
+                                    target_dim(tile.size[1], scale, height),
+                                )
+                            };
+                            let slot = &mut needed[tile.image as usize];
+                            *slot = Some(match *slot {
+                                Some((pw, ph)) => (pw.max(tw), ph.max(th)),
+                                None => (tw, th),
+                            });
+                        }
+                        Some(&ImageSpec::Tile { .. }) => {
+                            needed[tile.image as usize] = Some((1, 1));
+                        }
+                        Some(&ImageSpec::InlineSvg { .. } | &ImageSpec::Canvas { .. }) | None => {}
+                    }
+                }
+                _ => {}
             }
         }
-        let made = Image::from_rgba(tile_w as u32, tile_h as u32, &tile).ok()?;
-        let id = self.images.len() as u32;
-        self.image_infos.push(ImageInfo {
-            width: tile_w as f32,
-            height: tile_h as f32,
-        });
-        self.images.push(made);
-        Some(id)
+
+        let mut resolved: Vec<Option<Image>> = vec![None; count];
+        for (index, spec) in self.image_specs.iter().enumerate() {
+            match spec {
+                ImageSpec::Source { address, .. } => {
+                    if let Some((tw, th)) = needed[index] {
+                        resolved[index] = self.images_source.image_scaled(address, tw, th);
+                    }
+                }
+                ImageSpec::InlineSvg { node } => {
+                    if let Some((tw, th)) = needed[index] {
+                        resolved[index] = self.images_source.inline_svg_scaled(*node, tw, th);
+                    }
+                }
+                ImageSpec::Canvas {
+                    node,
+                    width,
+                    height,
+                } => {
+                    if needed[index].is_some() && *width > 0 && *height > 0 {
+                        resolved[index] = self
+                            .images_source
+                            .canvas_bitmap(*node, *width, *height)
+                            .filter(|image| image.width() > 0 && image.height() > 0);
+                    }
+                }
+                ImageSpec::Tile { .. } => {}
+            }
+        }
+
+        let mut tile_fallback: Vec<Option<(u32, f32, f32)>> = vec![None; count];
+        for (index, spec) in self.image_specs.iter().enumerate() {
+            if let &ImageSpec::Tile {
+                source,
+                copies_x,
+                copies_y,
+            } = spec
+                && needed[index].is_some()
+                && let Some(ImageSpec::Source {
+                    address,
+                    width: sw,
+                    height: sh,
+                    ..
+                }) = self.image_specs.get(source as usize)
+            {
+                let (sw, sh) = (*sw, *sh);
+                let src_img = match resolved.get(source as usize).and_then(Option::as_ref) {
+                    Some(img) if img.width() == sw && img.height() == sh => Some(img.clone()),
+                    _ => self.images_source.image_scaled(address, sw, sh),
+                };
+                if let Some(src_img) = src_img {
+                    if let Some(tiled) = make_tile_image(&src_img, copies_x, copies_y) {
+                        resolved[index] = Some(tiled);
+                    } else {
+                        tile_fallback[index] = Some((source, sw as f32, sh as f32));
+                        resolved[source as usize] = Some(src_img);
+                    }
+                }
+            }
+        }
+
+        let mut images = Vec::new();
+        let mut remap = vec![NO_IMAGE; count];
+        for (index, slot) in resolved.into_iter().enumerate() {
+            if let Some(image) = slot {
+                remap[index] = images.len() as u32;
+                images.push(image);
+            }
+        }
+
+        for cmd in &mut list.cmds {
+            if let Cmd::Image { image, .. } = cmd {
+                *image = remap.get(*image as usize).copied().unwrap_or(NO_IMAGE);
+            }
+        }
+        for tile in &mut list.tiles {
+            if let Some((source, sw, sh)) = tile_fallback
+                .get(tile.image as usize)
+                .copied()
+                .flatten()
+            {
+                tile.image = remap.get(source as usize).copied().unwrap_or(NO_IMAGE);
+                tile.size = [sw, sh];
+            } else {
+                tile.image = remap.get(tile.image as usize).copied().unwrap_or(NO_IMAGE);
+            }
+        }
+
+        images
+    }
+
+    /// Lets go of the measured words: nothing is measured once the box
+    /// tree is made.
+    pub(crate) fn forget_words(&mut self) {
+        self.words = HashMap::new();
+        self.word_text = String::new();
+        self.word_advances = Vec::new();
     }
 
     /// Appends to `out` the advance of every `char` of `text` in the font.
@@ -313,6 +604,14 @@ impl<'a> Resources<'a> {
             _ => out.extend(std::iter::repeat_n(0.0, count)),
         }
         if cacheable && !self.words.contains_key(&key) {
+            let bytes = self.word_text.len()
+                + self.word_advances.len() * std::mem::size_of::<f32>()
+                + self.words.len() * (std::mem::size_of::<(u64, CachedWord)>() + 8);
+            if bytes > MAX_WORD_CACHE_BYTES {
+                self.words.clear();
+                self.word_text.clear();
+                self.word_advances.clear();
+            }
             let cached = CachedWord {
                 font,
                 text: self.word_text.len() as u32,
@@ -324,4 +623,86 @@ impl<'a> Resources<'a> {
             self.words.insert(key, cached);
         }
     }
+}
+
+/// The most pixels a canvas's backing bitmap has (four bytes each: 64 MiB).
+pub(crate) const MAX_CANVAS_PIXELS: u64 = 4096 * 4096;
+
+/// The size of the backing bitmap of a canvas `width` by `height` CSS
+/// pixels: the same, scaled down to keep its shape within
+/// [`MAX_CANVAS_PIXELS`]; 0 by 0 for an empty canvas.
+pub(crate) fn canvas_bitmap_size(width: u32, height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (0, 0);
+    }
+    let area = u64::from(width) * u64::from(height);
+    if area <= MAX_CANVAS_PIXELS {
+        return (width, height);
+    }
+    let k = (MAX_CANVAS_PIXELS as f64 / area as f64).sqrt();
+    let scale = |side: u32| ((f64::from(side) * k).floor() as u32).max(1);
+    (scale(width), scale(height))
+}
+
+/// Device-pixel dimension for drawing `css` CSS pixels at `scale`, clamped to
+/// `[1, intrinsic]`.
+fn target_dim(css: f32, scale: f32, intrinsic: u32) -> u32 {
+    if !css.is_finite() || css <= 0.0 {
+        return 1;
+    }
+    let scaled = (css * scale).ceil();
+    if !scaled.is_finite() || scaled >= intrinsic as f32 {
+        intrinsic
+    } else if scaled <= 1.0 {
+        1
+    } else {
+        (scaled as u32).clamp(1, intrinsic)
+    }
+}
+
+/// Device-pixel dimension for rasterizing a resolution-independent vector
+/// picture (`css` CSS pixels at `scale`), clamped to `[1, MAX_VECTOR_DIM]`.
+fn target_vector_dim(css: f32, scale: f32) -> u32 {
+    if !css.is_finite() || css <= 0.0 {
+        return 1;
+    }
+    let scaled = (css * scale).ceil();
+    if !scaled.is_finite() || scaled >= MAX_VECTOR_DIM as f32 {
+        MAX_VECTOR_DIM
+    } else if scaled <= 1.0 {
+        1
+    } else {
+        (scaled as u32).clamp(1, MAX_VECTOR_DIM)
+    }
+}
+
+/// Builds a bitmap of `copies_x` by `copies_y` copies of `source` laid side by
+/// side, returning `None` if arithmetic overflows or allocation fails.
+fn make_tile_image(source: &Image, copies_x: u32, copies_y: u32) -> Option<Image> {
+    let w = usize::try_from(source.width()).ok()?;
+    let h = usize::try_from(source.height()).ok()?;
+    let row_bytes = w.checked_mul(4)?;
+    let expected = row_bytes.checked_mul(h)?;
+    let pixels = source.to_rgba().ok()?;
+    if pixels.len() != expected {
+        return None;
+    }
+    let tile_w = w.checked_mul(usize::try_from(copies_x).ok()?)?;
+    let tile_h = h.checked_mul(usize::try_from(copies_y).ok()?)?;
+    let total = tile_w.checked_mul(tile_h)?.checked_mul(4)?;
+    let mut tile = Vec::new();
+    tile.try_reserve_exact(total).ok()?;
+    for y in 0..tile_h {
+        let row_y = y % h;
+        let row = &pixels[row_y * row_bytes..(row_y + 1) * row_bytes];
+        for _ in 0..copies_x {
+            tile.extend_from_slice(row);
+        }
+    }
+    Image::from_rgba(
+        u32::try_from(tile_w).ok()?,
+        u32::try_from(tile_h).ok()?,
+        &tile,
+    )
+    .ok()
 }

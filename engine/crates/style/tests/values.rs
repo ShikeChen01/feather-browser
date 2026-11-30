@@ -412,8 +412,13 @@ fn background_shorthand() {
         BackgroundImage::Url("x.png".into())
     );
     let style = styled("background: linear-gradient(to right, red, blue), url(second.png) green");
-    assert_eq!(style.paint.background_image, BackgroundImage::Other);
+    assert!(matches!(
+        style.paint.background_image,
+        BackgroundImage::Gradient(_)
+    ));
     assert_eq!(style.background_color(), GREEN);
+    let style = styled("background: conic-gradient(red, blue)");
+    assert_eq!(style.paint.background_image, BackgroundImage::Other);
     let style = styled("background: red; background: none");
     assert_eq!(style.background_color(), Rgba::TRANSPARENT);
     let style = styled("background-color: rgb(0 128 0 / 50%); background-image: url(a.gif)");

@@ -56,7 +56,7 @@ How to read this:
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `search_url` | Google | Search engine; `{}` is replaced by the query. |
-| `suspend_after_secs` | `30` | Background time before a tab is frozen. |
+| `suspend_after_secs` | `30` | Background time before a tab is frozen. `0` turns it off. |
 | `discard_after_secs` | `600` | Background time before a tab is unloaded. `0` turns it off. |
 | `memory_budget_mb` | `1200` | Total budget that triggers unloading. `0` turns it off. |
 | `block_trackers` | `true` | Tracker blocking at start-up (the shield button toggles it). |
@@ -72,7 +72,7 @@ To block more, put a `blocklist.txt` next to `config.json`: one domain per line,
 
 Create an `extensions` folder next to `config.json` and put unpacked Chrome extensions in it, one folder each. Feather installs new or changed folders when the first page loads and removes an extension when its folder is deleted. As in Chrome, a newly installed extension only reaches pages loaded after it. There is no install page yet, no Chrome Web Store install, and no toolbar button or popup for an extension.
 
-Extensions run in the profile the tabs use. The toolbar has a profile of its own, so an extension can neither see nor script it.
+Extensions run in the profile the tabs use. The toolbar has a profile of its own, so an extension can neither see nor script it. When `remote_debugging_port` is non-zero, the toolbar also runs in its own isolated WebView2 environment (`ui-profile`, without debugging or extensions), so DevTools Protocol clients cannot see or script Feather's interface; when `remote_debugging_port` is `0`, everything shares one environment with no extra process overhead.
 
 Known gaps:
 
@@ -81,7 +81,6 @@ Known gaps:
 - `chrome.identity.getAuthToken` (Google account tokens) is not available.
 - Tabs opened through the DevTools Protocol appear as separate windows, not Feather tabs.
 - A popup opened by a page is not reported to automation tools as belonging to that page.
-- The debugging port lists every page in the browser, Feather's toolbar included. Treat the port as a developer switch.
 
 ## Tests against outside standards
 
@@ -95,7 +94,7 @@ Measured on 2026-11-24 (WebView2 runtime 158); raw results are in `docs/results`
 
 - **Playwright page tests.** Of Feather's 46 failures, 35 are the popup gap above (every test that waits for a `popup` event), 3 are key presses lost right after a navigation (about one keyboard test in ten loses its first key; cause unknown), 2 are a mouse press that never arrives on `<frameset>` pages and a file picker that opens for real in a visible browser, and the other 6 come from the harness or are expected (`navigator.webdriver`, uploads over 50 MB, storage shared between tests, one timeout that did not repeat). Feather skips 35 more tests than the baseline, 30 of them by Playwright's own rules for a visible browser. The breakdown is in `docs/results/2026-11-24-playwright-full-triage.md`.
 - **Extension API probe.** `tools/probe-extension` reports which `chrome.*` calls answer sensibly; that is weaker than matching Chrome in every detail. The one check that differs between the two browsers is `chrome.tabs.create`. Two checks fail in both.
-- **DevTools Protocol probe.** The check Feather fails is the exposed toolbar.
+- **DevTools Protocol probe.** The single failure in the 2026-11-24 run was the exposed toolbar, which is now isolated into its own WebView2 environment when `remote_debugging_port` is set.
 
 To run them (the browser needs `remote_debugging_port` set and one tab open):
 
@@ -145,4 +144,4 @@ Middle-click a tab to close it.
 | `tests/playwright/` | TS/JS | Harness that runs Playwright's page tests against Feather. |
 | `assets/blocklist.txt` | text | Built-in blocklist (compiled into the binary). |
 
-`cargo test` runs the unit tests for URL handling, shortcut mapping, the blocker, the memory counter, extension change detection and window placement.
+`cargo test` runs the unit tests for URL handling, shortcut mapping, tab memory state transitions, environment isolation planning, the blocker, the memory counter, extension change detection and window placement.

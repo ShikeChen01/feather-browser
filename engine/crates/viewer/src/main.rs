@@ -1,20 +1,23 @@
-//! `feather-viewer [--size 1024x768] [--scale 1] [--png picture.png] <address>...`
-//! loads each page, prints what was found, draws it, and with `--png` saves
-//! the picture (of the last page, if there are several).
+//! `feather-viewer [--size 1024x768] [--scale 1] [--png picture.png] [--no-script] <address>...`
+//! loads each page, runs its scripts (unless `--no-script`), prints what
+//! was found, draws it, and with `--png` saves the picture (of the last
+//! page, if there are several).
 //!
-//! `feather-viewer --window [--size 1024x768] <address>` shows the page in a
+//! `feather-viewer --window [--size 1024x768] [--no-script] <address>` shows the page in a
 //! window instead: the wheel, the arrow keys, Page Up, Page Down, Home, End
 //! and the space bar scroll, F5 loads the page again, Escape closes.
 
 use feather_dom::NodeKind;
 use feather_viewer::{
-    RenderOptions, SheetSource, WindowOptions, descendants, load, render, show, title,
+    RenderOptions, Scripting, SheetSource, WindowOptions, descendants, load, load_scripted, render,
+    show, start_cdp_server, title,
 };
 
 fn usage() -> ! {
     eprintln!(
-        "usage: feather-viewer [--size 1024x768] [--scale 1] [--png picture.png] <address>...
-                feather-viewer --window [--size 1024x768] <address>"
+        "usage: feather-viewer [--size 1024x768] [--scale 1] [--png picture.png] [--no-script] <address>...
+                feather-viewer --window [--size 1024x768] [--no-script] <address>
+                feather-viewer --remote-debugging-port <port> [address]"
     );
     std::process::exit(2);
 }
@@ -25,12 +28,25 @@ fn main() {
     let mut png: Option<String> = None;
     let mut window = false;
     let mut close_after = None;
+    let mut remote_debugging_port: Option<u16> = None;
+    let mut scripting = true;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--png" => png = Some(arguments.next().unwrap_or_else(|| usage())),
             "--window" => window = true,
-            // For tests: the window closes by itself.
+            "--no-script" => scripting = false,
+            "--remote-debugging-port" => match arguments.next().and_then(|p| p.parse().ok()) {
+                Some(port) => remote_debugging_port = Some(port),
+                None => usage(),
+            },
+            arg if arg.starts_with("--remote-debugging-port=") => {
+                match arg["--remote-debugging-port=".len()..].parse() {
+                    Ok(port) => remote_debugging_port = Some(port),
+                    Err(_) => usage(),
+                }
+            }
+            // For tests: the window or CDP server closes by itself.
             "--close-after-ms" => match arguments.next().and_then(|time| time.parse().ok()) {
                 Some(milliseconds) => {
                     close_after = Some(std::time::Duration::from_millis(milliseconds));
@@ -61,6 +77,32 @@ fn main() {
             },
         }
     }
+    if let Some(port) = remote_debugging_port {
+        if addresses.len() > 1 {
+            usage();
+        }
+        let initial_url = addresses.first().map(String::as_str);
+        let handle = match start_cdp_server(port, initial_url) {
+            Ok(handle) => handle,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        };
+        println!("DevTools listening on {}", handle.ws_browser_url());
+        println!("HTTP discovery at {}/json/version", handle.http_url());
+        let deadline = close_after.map(|after| std::time::Instant::now() + after);
+        while !handle.is_closed() {
+            if let Some(limit) = deadline
+                && std::time::Instant::now() >= limit
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        handle.shutdown();
+        return;
+    }
     if addresses.is_empty() {
         usage();
     }
@@ -87,6 +129,7 @@ fn main() {
             height: options.height,
             position,
             close_after,
+            scripting,
         };
         if let Err(error) = show(&client, address, &options) {
             eprintln!("{error}");
@@ -95,13 +138,35 @@ fn main() {
         return;
     }
     for address in addresses {
-        let page = match load(&client, &address) {
+        let loaded = if scripting {
+            let settings = Scripting {
+                viewport: (options.width, options.height),
+                ..Scripting::default()
+            };
+            load_scripted(&client, &address, &settings)
+        } else {
+            load(&client, &address)
+        };
+        let mut page = match loaded {
             Ok(page) => page,
             Err(error) => {
                 println!("{address}\n  FAILED: {error}");
                 continue;
             }
         };
+        if let Some(script) = page.script.as_mut() {
+            let stats = script.stats();
+            println!(
+                "  scripts: {} run, {} wrappers, {} KB of script heap, {} uncaught errors",
+                stats.scripts_run,
+                stats.wrappers,
+                stats.heap_bytes / 1024,
+                script.errors().len()
+            );
+            for message in script.take_console().iter().take(20) {
+                println!("    console.{}: {}", message.level.as_str(), message.text);
+            }
+        }
         let document = &page.document;
         let (mut elements, mut text_bytes) = (0usize, 0usize);
         for node in descendants(document, document.root()) {

@@ -94,27 +94,88 @@ impl<T: Copy> Sides<T> {
     }
 }
 
+/// One colour stop in a linear or radial gradient.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GradientStop {
+    pub offset: f32,
+    pub color: Color,
+}
+
+impl GradientStop {
+    pub const fn new(offset: f32, color: Color) -> GradientStop {
+        GradientStop { offset, color }
+    }
+}
+
+/// What a surface's opacity groups have cost since it was made
+/// ([`Surface::layer_stats`]).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LayerStats {
+    /// Opacity groups pushed.
+    pub groups: u64,
+    /// Groups given a bitmap of their own.
+    pub layers: u64,
+    /// Groups that ended with one item, drawn directly at their opacity.
+    pub single_items: u64,
+    /// Groups into which nothing visible was drawn.
+    pub empty: u64,
+    /// Groups drawn without a bitmap because the budget was spent.
+    pub over_budget: u64,
+    /// Drawing calls skipped because they lay outside every clip.
+    pub culled_items: u64,
+    /// Bitmap bytes alive now.
+    pub layer_bytes: u64,
+    /// The most bitmap bytes alive at once.
+    pub peak_layer_bytes: u64,
+    /// The largest single group bitmap, in bytes.
+    pub largest_layer_bytes: u64,
+    /// The cap on `layer_bytes`.
+    pub layer_budget: u64,
+}
+
 /// One drawing command. A display list is a slice of these, drawn in order by
 /// [`Surface::draw`]; each variant does what the `Surface` method of the same
 /// name does.
 ///
-/// Items borrow their font, text and image, so a list costs nothing to build
-/// from a layout tree that outlives it.
+/// Items borrow their font, text, image and gradient stops, so a list costs
+/// nothing to build from a layout tree that outlives it.
 #[derive(Clone, Copy, Debug)]
 pub enum DisplayItem<'a> {
     /// [`Surface::clear`]
     Clear(Color),
     /// [`Surface::fill_rect`]
     FillRect { rect: Rect, color: Color },
+    /// [`Surface::fill_rounded_rect`]
+    FillRoundedRect {
+        rect: Rect,
+        radii: [f32; 4],
+        color: Color,
+    },
     /// [`Surface::stroke_rect`]
     StrokeRect {
         rect: Rect,
         width: f32,
         color: Color,
     },
+    /// [`Surface::stroke_rounded_rect`]
+    StrokeRoundedRect {
+        rect: Rect,
+        radii: [f32; 4],
+        width: f32,
+        color: Color,
+    },
     /// [`Surface::draw_border`]
     Border {
         rect: Rect,
+        widths: Sides<f32>,
+        colors: Sides<Color>,
+    },
+    /// [`Surface::draw_rounded_border`]
+    RoundedBorder {
+        rect: Rect,
+        radii: [f32; 4],
         widths: Sides<f32>,
         colors: Sides<Color>,
     },
@@ -132,6 +193,53 @@ pub enum DisplayItem<'a> {
     PushClip(Rect),
     /// [`Surface::pop_clip`]
     PopClip,
+    /// [`Surface::push_rounded_clip`]
+    PushRoundedClip { rect: Rect, radii: [f32; 4] },
+    /// [`Surface::pop_rounded_clip`]
+    PopRoundedClip,
+    /// [`Surface::fill_linear_gradient`]
+    FillLinearGradient {
+        rect: Rect,
+        radii: [f32; 4],
+        start: (f32, f32),
+        end: (f32, f32),
+        stops: &'a [GradientStop],
+        repeating: bool,
+    },
+    /// [`Surface::fill_radial_gradient`]
+    FillRadialGradient {
+        rect: Rect,
+        radii: [f32; 4],
+        center: (f32, f32),
+        radius: (f32, f32),
+        stops: &'a [GradientStop],
+        repeating: bool,
+    },
+    /// [`Surface::push_opacity`]
+    PushOpacity(f32),
+    /// [`Surface::pop_opacity`]
+    PopOpacity,
+    /// [`Surface::push_transform`]
+    PushTransform([f32; 6]),
+    /// [`Surface::pop_transform`]
+    PopTransform,
+    /// [`Surface::draw_box_shadow`]
+    DrawBoxShadow {
+        rect: Rect,
+        radii: [f32; 4],
+        offset: (f32, f32),
+        blur: f32,
+        spread: f32,
+        color: Color,
+        inset: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LayerKind {
+    Clip,
+    RoundedClip,
+    Opacity,
 }
 
 /// An off-screen bitmap to draw on, in system memory.
@@ -145,7 +253,8 @@ pub struct Surface {
     width: u32,
     height: u32,
     scale: f32,
-    clip_depth: usize,
+    layers: Vec<LayerKind>,
+    transform_depth: usize,
     // Declared last so that it outlives `raw` while this value is dropped.
     _ctx: Rc<ContextInner>,
 }
@@ -179,7 +288,8 @@ impl Surface {
             width,
             height,
             scale,
-            clip_depth: 0,
+            layers: Vec::new(),
+            transform_depth: 0,
             _ctx: ctx,
         })
     }
@@ -212,11 +322,41 @@ impl Surface {
         check(unsafe { ffi::fg_surface_fill_rect(self.raw.as_ptr(), rect, color) })
     }
 
+    /// Fills a rectangle with rounded corners (`[tl, tr, br, bl]`).
+    /// Overlapping radii are clamped proportionally per CSS Backgrounds 3 §5.5.
+    pub fn fill_rounded_rect(&mut self, rect: Rect, radii: [f32; 4], color: Color) -> Result<()> {
+        // SAFETY: `raw` is a live surface; `radii` holds four `f32` entries.
+        check(unsafe {
+            ffi::fg_surface_fill_rounded_rect(self.raw.as_ptr(), rect, radii.as_ptr(), color)
+        })
+    }
+
     /// Outlines a rectangle with a solid band `width` wide lying just inside
     /// its edges, like a uniform CSS border.
     pub fn stroke_rect(&mut self, rect: Rect, width: f32, color: Color) -> Result<()> {
         // SAFETY: `raw` is a live surface owned by `self`.
         check(unsafe { ffi::fg_surface_stroke_rect(self.raw.as_ptr(), rect, width, color) })
+    }
+
+    /// Outlines a rounded rectangle with a solid band `width` wide just inside
+    /// its edges.
+    pub fn stroke_rounded_rect(
+        &mut self,
+        rect: Rect,
+        radii: [f32; 4],
+        width: f32,
+        color: Color,
+    ) -> Result<()> {
+        // SAFETY: `raw` is a live surface; `radii` holds four `f32` entries.
+        check(unsafe {
+            ffi::fg_surface_stroke_rounded_rect(
+                self.raw.as_ptr(),
+                rect,
+                radii.as_ptr(),
+                width,
+                color,
+            )
+        })
     }
 
     /// Draws solid borders just inside the edges of `rect`, each side with its
@@ -233,6 +373,27 @@ impl Surface {
         // SAFETY: `raw` is a live surface; both arrays hold the four entries the call reads.
         check(unsafe {
             ffi::fg_surface_draw_border(self.raw.as_ptr(), rect, widths.as_ptr(), colors.as_ptr())
+        })
+    }
+
+    /// Like [`Surface::draw_border`], with rounded corners (`[tl, tr, br, bl]`).
+    pub fn draw_rounded_border(
+        &mut self,
+        rect: Rect,
+        radii: [f32; 4],
+        widths: Sides<f32>,
+        colors: Sides<Color>,
+    ) -> Result<()> {
+        let (widths, colors) = (widths.to_array(), colors.to_array());
+        // SAFETY: `raw` is a live surface; all three arrays hold four entries.
+        check(unsafe {
+            ffi::fg_surface_draw_rounded_border(
+                self.raw.as_ptr(),
+                rect,
+                radii.as_ptr(),
+                widths.as_ptr(),
+                colors.as_ptr(),
+            )
         })
     }
 
@@ -278,7 +439,7 @@ impl Surface {
     pub fn push_clip(&mut self, rect: Rect) -> Result<()> {
         // SAFETY: `raw` is a live surface owned by `self`.
         check(unsafe { ffi::fg_surface_push_clip(self.raw.as_ptr(), rect) })?;
-        self.clip_depth += 1;
+        self.layers.push(LayerKind::Clip);
         Ok(())
     }
 
@@ -287,39 +448,250 @@ impl Surface {
     pub fn pop_clip(&mut self) -> Result<()> {
         // SAFETY: `raw` is a live surface owned by `self`.
         check(unsafe { ffi::fg_surface_pop_clip(self.raw.as_ptr()) })?;
-        self.clip_depth -= 1;
+        self.layers.pop();
         Ok(())
+    }
+
+    /// Restricts drawing to the rounded rectangle `(rect, radii)` until the
+    /// matching [`Surface::pop_rounded_clip`].
+    pub fn push_rounded_clip(&mut self, rect: Rect, radii: [f32; 4]) -> Result<()> {
+        // SAFETY: `raw` is a live surface; `radii` holds four `f32` entries.
+        check(unsafe {
+            ffi::fg_surface_push_rounded_clip(self.raw.as_ptr(), rect, radii.as_ptr())
+        })?;
+        self.layers.push(LayerKind::RoundedClip);
+        Ok(())
+    }
+
+    /// Removes the rounded clip most recently pushed. Fails with
+    /// [`ErrorKind::ClipStack`] if the top of the clip/layer stack is not a
+    /// rounded clip.
+    pub fn pop_rounded_clip(&mut self) -> Result<()> {
+        // SAFETY: `raw` is a live surface owned by `self`.
+        check(unsafe { ffi::fg_surface_pop_rounded_clip(self.raw.as_ptr()) })?;
+        self.layers.pop();
+        Ok(())
+    }
+
+    /// Fills `(rect, radii)` with a linear gradient from `start` to `end`.
+    pub fn fill_linear_gradient(
+        &mut self,
+        rect: Rect,
+        radii: [f32; 4],
+        start: (f32, f32),
+        end: (f32, f32),
+        stops: &[GradientStop],
+        repeating: bool,
+    ) -> Result<()> {
+        // SAFETY: `raw` is a live surface; `radii` has four entries; `stops` is readable for `stops.len()` items.
+        check(unsafe {
+            ffi::fg_surface_fill_linear_gradient(
+                self.raw.as_ptr(),
+                rect,
+                radii.as_ptr(),
+                start.0,
+                start.1,
+                end.0,
+                end.1,
+                stops.as_ptr(),
+                stops.len(),
+                u8::from(repeating),
+            )
+        })
+    }
+
+    /// Fills `(rect, radii)` with a radial gradient centred at `center` with
+    /// semi-axes `radius`.
+    pub fn fill_radial_gradient(
+        &mut self,
+        rect: Rect,
+        radii: [f32; 4],
+        center: (f32, f32),
+        radius: (f32, f32),
+        stops: &[GradientStop],
+        repeating: bool,
+    ) -> Result<()> {
+        // SAFETY: `raw` is a live surface; `radii` has four entries; `stops` is readable for `stops.len()` items.
+        check(unsafe {
+            ffi::fg_surface_fill_radial_gradient(
+                self.raw.as_ptr(),
+                rect,
+                radii.as_ptr(),
+                center.0,
+                center.1,
+                radius.0,
+                radius.1,
+                stops.as_ptr(),
+                stops.len(),
+                u8::from(repeating),
+            )
+        })
+    }
+
+    /// Composites subsequent drawing at `opacity` (clamped to `0.0..=1.0`)
+    /// until the matching [`Surface::pop_opacity`].
+    ///
+    /// A group costs nothing until something visible is drawn into it. Then
+    /// it gets a bitmap of the part of the surface its clips leave, cut
+    /// further by an axis-aligned clip pushed first inside it (its bounds),
+    /// which is given back at the pop. A group whose only content is one
+    /// drawing call draws it directly at the opacity, with the same result.
+    /// A group that would take the live bitmap bytes past
+    /// [`LayerStats::layer_budget`] is drawn without a bitmap, its opacity
+    /// applied to each item: exact where its items do not overlap, too dark
+    /// where they do. See [`Surface::layer_stats`].
+    pub fn push_opacity(&mut self, opacity: f32) -> Result<()> {
+        // SAFETY: `raw` is a live surface owned by `self`.
+        check(unsafe { ffi::fg_surface_push_opacity(self.raw.as_ptr(), opacity) })?;
+        self.layers.push(LayerKind::Opacity);
+        Ok(())
+    }
+
+    /// Composites and pops the opacity layer most recently pushed. Fails with
+    /// [`ErrorKind::ClipStack`] if the top of the clip/layer stack is not an
+    /// opacity layer.
+    pub fn pop_opacity(&mut self) -> Result<()> {
+        // SAFETY: `raw` is a live surface owned by `self`.
+        check(unsafe { ffi::fg_surface_pop_opacity(self.raw.as_ptr()) })?;
+        self.layers.pop();
+        Ok(())
+    }
+
+    /// What the opacity groups drawn on this surface have cost since it was
+    /// made.
+    pub fn layer_stats(&self) -> LayerStats {
+        let mut stats = LayerStats::default();
+        // SAFETY: `raw` is a live surface; `stats` is a writable `FgLayerStats`.
+        let status = unsafe { ffi::fg_surface_layer_stats(self.raw.as_ptr(), &mut stats) };
+        if check(status).is_err() {
+            return LayerStats::default();
+        }
+        stats
+    }
+
+    /// Sets the cap on the bytes of opacity-group bitmaps alive at once
+    /// (default: 64 MiB or twice the surface's own pixels, whichever is
+    /// more). Groups beyond it are drawn without a bitmap.
+    pub fn set_layer_budget(&mut self, bytes: u64) -> Result<()> {
+        // SAFETY: `raw` is a live surface owned by `self`.
+        check(unsafe { ffi::fg_surface_set_layer_budget(self.raw.as_ptr(), bytes) })
+    }
+
+    /// Post-multiplies a 2D affine matrix `[a, b, c, d, e, f]` into the
+    /// surface's current transform (`x' = a*x + c*y + e`, `y' = b*x + d*y + f`),
+    /// restoring the saved matrix on [`Surface::pop_transform`].
+    pub fn push_transform(&mut self, matrix: [f32; 6]) -> Result<()> {
+        // SAFETY: `raw` is a live surface; `matrix` holds six `f32` entries.
+        check(unsafe { ffi::fg_surface_push_transform(self.raw.as_ptr(), matrix.as_ptr()) })?;
+        self.transform_depth += 1;
+        Ok(())
+    }
+
+    /// Restores the transform saved by the matching [`Surface::push_transform`].
+    /// Fails with [`ErrorKind::ClipStack`] if none was pushed.
+    pub fn pop_transform(&mut self) -> Result<()> {
+        // SAFETY: `raw` is a live surface owned by `self`.
+        check(unsafe { ffi::fg_surface_pop_transform(self.raw.as_ptr()) })?;
+        self.transform_depth -= 1;
+        Ok(())
+    }
+
+    /// Draws an outer (`inset == false`) or inset (`inset == true`) CSS box
+    /// shadow for `(rect, radii)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_box_shadow(
+        &mut self,
+        rect: Rect,
+        radii: [f32; 4],
+        offset: (f32, f32),
+        blur: f32,
+        spread: f32,
+        color: Color,
+        inset: bool,
+    ) -> Result<()> {
+        // SAFETY: `raw` is a live surface; `radii` holds four `f32` entries.
+        check(unsafe {
+            ffi::fg_surface_draw_box_shadow(
+                self.raw.as_ptr(),
+                rect,
+                radii.as_ptr(),
+                offset.0,
+                offset.1,
+                blur,
+                spread,
+                color,
+                u8::from(inset),
+            )
+        })
     }
 
     /// Draws a display list in order.
     ///
     /// Stops at the first item that fails and returns its error. Either way
-    /// the clip stack is left as it was found: clips the list pushed and did
-    /// not pop are popped, and a `PopClip` that would remove a clip pushed
-    /// before the call fails with [`ErrorKind::ClipStack`].
+    /// the clip, layer and transform stacks are left as they were found:
+    /// anything the list pushed and did not pop is popped, and a pop that
+    /// would remove something pushed before the call fails with
+    /// [`ErrorKind::ClipStack`].
     pub fn draw(&mut self, items: &[DisplayItem<'_>]) -> Result<()> {
-        let base = self.clip_depth;
-        let drawn = items.iter().try_for_each(|item| self.draw_item(item, base));
+        let base_layers = self.layers.len();
+        let base_transforms = self.transform_depth;
+        let drawn = items
+            .iter()
+            .try_for_each(|item| self.draw_item(item, base_layers, base_transforms));
         let mut restored = Ok(());
-        while self.clip_depth > base {
-            restored = self.pop_clip();
+        while self.layers.len() > base_layers {
+            restored = match self.layers.last().copied() {
+                Some(LayerKind::Clip) => self.pop_clip(),
+                Some(LayerKind::RoundedClip) => self.pop_rounded_clip(),
+                Some(LayerKind::Opacity) => self.pop_opacity(),
+                None => break,
+            };
             if restored.is_err() {
+                break;
+            }
+        }
+        while self.transform_depth > base_transforms {
+            let res = self.pop_transform();
+            if restored.is_ok() {
+                restored = res;
+            }
+            if res.is_err() {
                 break;
             }
         }
         drawn.and(restored)
     }
 
-    fn draw_item(&mut self, item: &DisplayItem<'_>, base_depth: usize) -> Result<()> {
+    fn draw_item(
+        &mut self,
+        item: &DisplayItem<'_>,
+        base_layers: usize,
+        base_transforms: usize,
+    ) -> Result<()> {
         match *item {
             DisplayItem::Clear(color) => self.clear(color),
             DisplayItem::FillRect { rect, color } => self.fill_rect(rect, color),
+            DisplayItem::FillRoundedRect { rect, radii, color } => {
+                self.fill_rounded_rect(rect, radii, color)
+            }
             DisplayItem::StrokeRect { rect, width, color } => self.stroke_rect(rect, width, color),
+            DisplayItem::StrokeRoundedRect {
+                rect,
+                radii,
+                width,
+                color,
+            } => self.stroke_rounded_rect(rect, radii, width, color),
             DisplayItem::Border {
                 rect,
                 widths,
                 colors,
             } => self.draw_border(rect, widths, colors),
+            DisplayItem::RoundedBorder {
+                rect,
+                radii,
+                widths,
+                colors,
+            } => self.draw_rounded_border(rect, radii, widths, colors),
             DisplayItem::Text {
                 font,
                 text,
@@ -329,8 +701,59 @@ impl Surface {
             } => self.draw_text(font, text, x, baseline, color),
             DisplayItem::Image { image, dest } => self.draw_image(image, dest),
             DisplayItem::PushClip(rect) => self.push_clip(rect),
-            DisplayItem::PopClip if self.clip_depth > base_depth => self.pop_clip(),
+            DisplayItem::PopClip
+                if self.layers.len() > base_layers
+                    && self.layers.last() == Some(&LayerKind::Clip) =>
+            {
+                self.pop_clip()
+            }
             DisplayItem::PopClip => Err(Error::new(ErrorKind::ClipStack)),
+            DisplayItem::PushRoundedClip { rect, radii } => self.push_rounded_clip(rect, radii),
+            DisplayItem::PopRoundedClip
+                if self.layers.len() > base_layers
+                    && self.layers.last() == Some(&LayerKind::RoundedClip) =>
+            {
+                self.pop_rounded_clip()
+            }
+            DisplayItem::PopRoundedClip => Err(Error::new(ErrorKind::ClipStack)),
+            DisplayItem::FillLinearGradient {
+                rect,
+                radii,
+                start,
+                end,
+                stops,
+                repeating,
+            } => self.fill_linear_gradient(rect, radii, start, end, stops, repeating),
+            DisplayItem::FillRadialGradient {
+                rect,
+                radii,
+                center,
+                radius,
+                stops,
+                repeating,
+            } => self.fill_radial_gradient(rect, radii, center, radius, stops, repeating),
+            DisplayItem::PushOpacity(opacity) => self.push_opacity(opacity),
+            DisplayItem::PopOpacity
+                if self.layers.len() > base_layers
+                    && self.layers.last() == Some(&LayerKind::Opacity) =>
+            {
+                self.pop_opacity()
+            }
+            DisplayItem::PopOpacity => Err(Error::new(ErrorKind::ClipStack)),
+            DisplayItem::PushTransform(matrix) => self.push_transform(matrix),
+            DisplayItem::PopTransform if self.transform_depth > base_transforms => {
+                self.pop_transform()
+            }
+            DisplayItem::PopTransform => Err(Error::new(ErrorKind::ClipStack)),
+            DisplayItem::DrawBoxShadow {
+                rect,
+                radii,
+                offset,
+                blur,
+                spread,
+                color,
+                inset,
+            } => self.draw_box_shadow(rect, radii, offset, blur, spread, color, inset),
         }
     }
 

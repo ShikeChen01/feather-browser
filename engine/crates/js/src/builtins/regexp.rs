@@ -452,6 +452,8 @@ fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     } else {
         (pattern, flags)
     };
+    cx.root(p);
+    cx.root(f);
     let obj = regexp_alloc(cx, new_target)?;
     regexp_initialize(cx, obj, p, f)
 }

@@ -7,10 +7,12 @@ version.workspace = true
 
 [dependencies]
 feather-dom = { path = "../dom" }
+feather-forms = { path = "../forms" }
 feather-gfx = { path = "../gfx" }
 feather-style = { path = "../style" }
 
 [dev-dependencies]
+feather-html = { path = "../html" }
 feather-net = { path = "../net" }
 feather-reftest = { path = "../reftest" }
 feather-viewer = { path = "../viewer" }

@@ -46,13 +46,56 @@ impl TestResult {
     }
 }
 
+/// Why a reference test was not run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotRun {
+    /// It has a `<script>` or waits for one (`reftest-wait`): it is run
+    /// once pages have JavaScript.
+    NeedsScript,
+    /// A flag says it needs a person, a printer, a user stylesheet and the
+    /// like ([`Test::UNSUITABLE_FLAGS`]).
+    Unsuitable,
+}
+
+impl NotRun {
+    /// Why `test` is not run, or `None` if it is.
+    pub fn of(test: &Test) -> Option<NotRun> {
+        if test.needs_script {
+            Some(NotRun::NeedsScript)
+        } else if !test.is_static() {
+            Some(NotRun::Unsuitable)
+        } else {
+            None
+        }
+    }
+
+    /// Its word in the status file.
+    pub fn word(self) -> &'static str {
+        match self {
+            NotRun::NeedsScript => "NEEDSJS",
+            NotRun::Unsuitable => "SKIP",
+        }
+    }
+}
+
 /// The results of a run, in the order the tests were given.
 #[derive(Debug, Default)]
 pub struct Run {
     pub results: Vec<TestResult>,
+    /// Tests that were found and not run, with the reason. They are
+    /// neither passes nor failures, but are listed so that none is lost.
+    pub not_run: Vec<(String, NotRun)>,
 }
 
 impl Run {
+    /// Tests not run for that reason.
+    pub fn not_run(&self, reason: NotRun) -> usize {
+        self.not_run
+            .iter()
+            .filter(|(_, why)| *why == reason)
+            .count()
+    }
+
     /// Tests that passed by drawing something ([`TestResult::counts`]).
     pub fn passed(&self) -> usize {
         self.results.iter().filter(|result| result.counts()).count()
@@ -79,8 +122,7 @@ impl Run {
     pub fn by_group(&self) -> BTreeMap<String, (usize, usize)> {
         let mut groups: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         for result in &self.results {
-            let group = result.path.split('/').next().unwrap_or("");
-            let entry = groups.entry(group.to_string()).or_default();
+            let entry = groups.entry(crate::group_of(&result.path)).or_default();
             entry.0 += usize::from(result.counts());
             entry.1 += 1;
         }
@@ -89,7 +131,8 @@ impl Run {
 
     /// One line per test, sorted by path: `PASS`, `FLAT` (matches, but the
     /// picture is one flat colour, so it does not count), `FAIL` or `ERROR`,
-    /// then the path. A file to keep and to compare the next run against.
+    /// or for a test not run `NEEDSJS` or `SKIP` ([`NotRun`]), then the
+    /// path. A file to keep and to compare the next run against.
     pub fn status_text(&self) -> String {
         let mut lines: Vec<(&str, &str)> = self
             .results
@@ -103,6 +146,11 @@ impl Run {
                 };
                 (result.path.as_str(), word)
             })
+            .chain(
+                self.not_run
+                    .iter()
+                    .map(|(path, why)| (path.as_str(), why.word())),
+            )
             .collect();
         lines.sort();
         lines
@@ -500,8 +548,18 @@ mod tests {
         assert_eq!(groups["chain"], (2, 4));
         assert_eq!(groups["loop"], (3, 3));
 
+        let mut run = run;
+        run.not_run = vec![
+            ("box/a-scripted.html".into(), NotRun::NeedsScript),
+            ("box/zz-printed.html".into(), NotRun::Unsuitable),
+        ];
+        assert_eq!(run.not_run(NotRun::NeedsScript), 1);
+        assert_eq!(run.passed(), 10, "tests not run are not counted");
         let status = run.status_text();
-        let first_two = "ERROR box/broken-reference.html
+        assert!(status.contains("NEEDSJS box/a-scripted.html\n"), "{status}");
+        assert!(status.contains("SKIP box/zz-printed.html\n"), "{status}");
+        let first_two = "NEEDSJS box/a-scripted.html
+ERROR box/broken-reference.html
 ERROR box/broken.html
 ";
         assert!(status.starts_with(first_two), "{status}");

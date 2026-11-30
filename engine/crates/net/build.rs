@@ -2,6 +2,7 @@ fn main() {
     cc::Build::new()
         .cpp(true)
         .std("c++20")
+        .flag_if_supported("/EHsc")
         .file("native/winhttp_fetch.cpp")
         .include("native")
         .warnings(true)

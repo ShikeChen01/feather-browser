@@ -212,6 +212,11 @@ pub fn parse_document_with(input: &str, options: &ParseOptions) -> ParseOutput;
 pub struct ParseOptions { pub scripting: bool, pub iframe_srcdoc: bool, pub collect_errors: bool }
 pub struct ParseOutput { pub document: Document, pub errors: Vec<ParseError> }
 
+// Scripts: the parser stops after each </script> and asks the hook to run it; text the
+// hook returns (document.write) is parsed next, before the rest of the input.
+pub trait ScriptHook { fn script_end_tag(&mut self, document: &mut Document, script: NodeId) -> Option<String>; }
+pub fn parse_document_scripted(input: &str, options: &ParseOptions, hook: &mut dyn ScriptHook) -> ParseOutput;
+
 // The fragment parsing algorithm.
 pub fn parse_fragment(input: &str, context: &FragmentContext) -> ParsedFragment;
 pub fn parse_fragment_with(input: &str, context: &FragmentContext, options: &ParseOptions) -> ParsedFragment;

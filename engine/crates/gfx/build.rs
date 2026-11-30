@@ -15,8 +15,10 @@ fn main() {
         .file("native/context.cpp")
         .file("native/text.cpp")
         .file("native/fonts.cpp")
+        .file("native/cache.cpp")
         .file("native/surface.cpp")
         .file("native/image.cpp")
+        .file("native/outline.cpp")
         .include("native")
         .define("UNICODE", None)
         .define("_UNICODE", None)
@@ -31,6 +33,7 @@ fn main() {
         "ole32",
         "user32",
         "gdi32",
+        "bcrypt",
     ] {
         println!("cargo:rustc-link-lib={lib}");
     }

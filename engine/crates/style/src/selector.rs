@@ -11,6 +11,8 @@ use feather_css as css;
 use feather_css::CssArena;
 use feather_dom::{Atom, AttrNamespace, Document, Namespace, NodeId, NodeKind, QuirksMode, atom};
 
+use crate::interaction::{Dynamic, ElementState, InteractionState};
+
 /// An interned id or class name. 0 is "no name".
 pub(crate) type Sym = u32;
 
@@ -343,7 +345,17 @@ enum Simple {
     Not(Box<[Complex]>),
     Has(Box<[Relative]>),
     Link,
+    /// The pseudo-classes of user action: they match only against an
+    /// [`InteractionState`](crate::InteractionState).
+    Hover,
+    Active,
+    Focus,
+    FocusWithin,
+    FocusVisible,
     Checked,
+    Indeterminate,
+    Valid,
+    Invalid,
     Disabled,
     Enabled,
     Required,
@@ -718,7 +730,15 @@ impl Compiler<'_> {
                 "last-of-type" => Simple::LastOfType,
                 "only-of-type" => Simple::OnlyOfType,
                 "link" | "any-link" => Simple::Link,
+                "hover" => Simple::Hover,
+                "active" => Simple::Active,
+                "focus" => Simple::Focus,
+                "focus-within" => Simple::FocusWithin,
+                "focus-visible" => Simple::FocusVisible,
                 "checked" => Simple::Checked,
+                "indeterminate" => Simple::Indeterminate,
+                "valid" => Simple::Valid,
+                "invalid" => Simple::Invalid,
                 "disabled" => Simple::Disabled,
                 "enabled" => Simple::Enabled,
                 "required" => Simple::Required,
@@ -923,6 +943,9 @@ pub(crate) struct MatchContext<'a> {
     pub table: Option<&'a ElementTable>,
     /// What `:scope` matches; `None` means the root element.
     pub scope: Option<NodeId>,
+    /// The user's hover, press, focus and form state; `None`: a page
+    /// nobody touches.
+    pub dynamic: Option<&'a Dynamic<'a>>,
     anchor: Option<NodeId>,
     quirks: bool,
 }
@@ -938,8 +961,22 @@ impl<'a> MatchContext<'a> {
             names,
             table,
             scope: None,
+            dynamic: None,
             anchor: None,
             quirks: doc.quirks_mode() == QuirksMode::Quirks,
+        }
+    }
+
+    /// The live form state, if any.
+    fn elements(&self) -> Option<&'a dyn ElementState> {
+        self.dynamic.and_then(|dynamic| dynamic.elements)
+    }
+
+    /// HTML's "actually disabled", with the live state's answer first.
+    fn disabled(&self, node: NodeId) -> bool {
+        match self.elements().and_then(|elements| elements.is_disabled(node)) {
+            Some(disabled) => disabled,
+            None => is_disabled(self.doc, node),
         }
     }
 }
@@ -1107,18 +1144,53 @@ fn matches_simple(simple: &Simple, node: NodeId, cx: &mut MatchContext) -> bool 
             matches!(html_name(doc, node), Some(atom::A | atom::AREA))
                 && doc.has_attribute(node, atom::HREF)
         }
-        Simple::Checked => match html_name(doc, node) {
-            Some(atom::INPUT) => {
-                doc.has_attribute(node, atom::CHECKED)
-                    && doc.attribute(node, atom::TYPE).is_some_and(|ty| {
-                        ty.eq_ignore_ascii_case("checkbox") || ty.eq_ignore_ascii_case("radio")
-                    })
+        Simple::Hover => cx.dynamic.is_some_and(|dynamic| dynamic.is_hovered(node)),
+        Simple::Active => cx.dynamic.is_some_and(|dynamic| dynamic.is_active(node)),
+        Simple::Focus => cx
+            .dynamic
+            .is_some_and(|dynamic| dynamic.focused() == Some(node)),
+        Simple::FocusWithin => cx
+            .dynamic
+            .is_some_and(|dynamic| dynamic.has_focus_within(node)),
+        Simple::FocusVisible => cx.dynamic.is_some_and(|dynamic| {
+            dynamic.focused() == Some(node) && (dynamic.focus_visible || is_text_field(doc, node))
+        }),
+        Simple::Checked => {
+            if let Some(checked) = cx.elements().and_then(|elements| elements.is_checked(node)) {
+                return checked;
             }
-            Some(atom::OPTION) => doc.has_attribute(node, atom::SELECTED),
-            _ => false,
-        },
-        Simple::Disabled => is_disabled(doc, node),
-        Simple::Enabled => can_be_disabled(doc, node) && !is_disabled(doc, node),
+            match html_name(doc, node) {
+                Some(atom::INPUT) => {
+                    doc.has_attribute(node, atom::CHECKED)
+                        && doc.attribute(node, atom::TYPE).is_some_and(|ty| {
+                            ty.eq_ignore_ascii_case("checkbox") || ty.eq_ignore_ascii_case("radio")
+                        })
+                }
+                Some(atom::OPTION) => doc.has_attribute(node, atom::SELECTED),
+                _ => false,
+            }
+        }
+        Simple::Indeterminate => {
+            if let Some(indeterminate) = cx
+                .elements()
+                .and_then(|elements| elements.is_indeterminate(node))
+            {
+                return indeterminate;
+            }
+            // The one case attributes decide: a progress bar without a
+            // value.
+            html_name(doc, node) == Some(atom::PROGRESS) && !doc.has_attribute(node, atom::VALUE)
+        }
+        Simple::Valid => cx
+            .elements()
+            .and_then(|elements| elements.is_valid(node))
+            .is_some_and(|valid| valid),
+        Simple::Invalid => cx
+            .elements()
+            .and_then(|elements| elements.is_valid(node))
+            .is_some_and(|valid| !valid),
+        Simple::Disabled => cx.disabled(node),
+        Simple::Enabled => can_be_disabled(doc, node) && !cx.disabled(node),
         Simple::Required => {
             matches!(
                 html_name(doc, node),
@@ -1131,21 +1203,29 @@ fn matches_simple(simple: &Simple, node: NodeId, cx: &mut MatchContext) -> bool 
                 Some(atom::INPUT | atom::SELECT | atom::TEXTAREA)
             ) && !doc.has_attribute(node, atom::REQUIRED)
         }
-        Simple::ReadWrite => is_read_write(doc, node),
-        Simple::ReadOnly => !is_read_write(doc, node),
-        Simple::PlaceholderShown => match html_name(doc, node) {
-            Some(atom::INPUT) => {
-                doc.has_attribute(node, atom::PLACEHOLDER)
-                    && doc.attribute(node, atom::VALUE).is_none_or(str::is_empty)
+        Simple::ReadWrite => is_read_write(doc, node, cx.disabled(node)),
+        Simple::ReadOnly => !is_read_write(doc, node, cx.disabled(node)),
+        Simple::PlaceholderShown => {
+            if let Some(shown) = cx
+                .elements()
+                .and_then(|elements| elements.is_placeholder_shown(node))
+            {
+                return shown;
             }
-            Some(atom::TEXTAREA) => {
-                doc.has_attribute(node, atom::PLACEHOLDER)
-                    && doc
-                        .children(node)
-                        .all(|child| doc.text(child).is_none_or(str::is_empty))
+            match html_name(doc, node) {
+                Some(atom::INPUT) => {
+                    doc.has_attribute(node, atom::PLACEHOLDER)
+                        && doc.attribute(node, atom::VALUE).is_none_or(str::is_empty)
+                }
+                Some(atom::TEXTAREA) => {
+                    doc.has_attribute(node, atom::PLACEHOLDER)
+                        && doc
+                            .children(node)
+                            .all(|child| doc.text(child).is_none_or(str::is_empty))
+                }
+                _ => false,
             }
-            _ => false,
-        },
+        }
         Simple::Defined => true,
         Simple::Open => {
             matches!(html_name(doc, node), Some(atom::DETAILS | atom::DIALOG))
@@ -1460,7 +1540,36 @@ fn is_disabled(doc: &Document, node: NodeId) -> bool {
     }
 }
 
-fn is_read_write(doc: &Document, node: NodeId) -> bool {
+/// A text field: `textarea`, or an `input` of a type that edits text (an
+/// unknown type is a text field). These match `:focus-visible` whenever
+/// they have focus, however it came.
+fn is_text_field(doc: &Document, node: NodeId) -> bool {
+    match html_name(doc, node) {
+        Some(atom::TEXTAREA) => true,
+        Some(atom::INPUT) => {
+            let ty = doc.attribute(node, atom::TYPE).unwrap_or("text");
+            let mut buffer = [0u8; 16];
+            !matches!(
+                crate::calc::lowercase(ty, &mut buffer),
+                Some(
+                    "hidden"
+                        | "checkbox"
+                        | "radio"
+                        | "file"
+                        | "button"
+                        | "submit"
+                        | "reset"
+                        | "image"
+                        | "range"
+                        | "color"
+                )
+            )
+        }
+        _ => false,
+    }
+}
+
+fn is_read_write(doc: &Document, node: NodeId, disabled: bool) -> bool {
     match html_name(doc, node) {
         Some(atom::INPUT) => {
             let ty = doc.attribute(node, atom::TYPE).unwrap_or("text");
@@ -1482,9 +1591,9 @@ fn is_read_write(doc: &Document, node: NodeId) -> bool {
                         | "color"
                 )
             );
-            applies && !doc.has_attribute(node, atom::READONLY) && !is_disabled(doc, node)
+            applies && !doc.has_attribute(node, atom::READONLY) && !disabled
         }
-        Some(atom::TEXTAREA) => !doc.has_attribute(node, atom::READONLY) && !is_disabled(doc, node),
+        Some(atom::TEXTAREA) => !doc.has_attribute(node, atom::READONLY) && !disabled,
         Some(_) => {
             // An editing host, or inside one.
             let mut at = Some(node);
@@ -1699,11 +1808,45 @@ impl Selector {
         self.matches_in(&mut cx, element)
     }
 
+    /// As [`matches`](Self::matches), with the user's hover, press, focus
+    /// and form state.
+    pub fn matches_with_state(
+        &self,
+        document: &Document,
+        element: NodeId,
+        state: &InteractionState<'_>,
+    ) -> bool {
+        if document.kind(element) != NodeKind::Element {
+            return false;
+        }
+        let dynamic = Dynamic::new(document, state);
+        let mut cx = MatchContext::new(document, &self.names, None);
+        cx.scope = Some(element);
+        cx.dynamic = Some(&dynamic);
+        self.matches_in(&mut cx, element)
+    }
+
     /// `querySelectorAll()`: the elements below `root` that match, in tree
     /// order. `:scope` stands for `root` when `root` is an element.
     pub fn query_all(&self, document: &Document, root: NodeId) -> Vec<NodeId> {
         let mut found = Vec::new();
-        self.query(document, root, |node| {
+        self.query(document, root, None, |node| {
+            found.push(node);
+            false
+        });
+        found
+    }
+
+    /// As [`query_all`](Self::query_all), with the user's state.
+    pub fn query_all_with_state(
+        &self,
+        document: &Document,
+        root: NodeId,
+        state: &InteractionState<'_>,
+    ) -> Vec<NodeId> {
+        let dynamic = Dynamic::new(document, state);
+        let mut found = Vec::new();
+        self.query(document, root, Some(&dynamic), |node| {
             found.push(node);
             false
         });
@@ -1713,15 +1856,38 @@ impl Selector {
     /// `querySelector()`: the first element below `root` that matches.
     pub fn query_first(&self, document: &Document, root: NodeId) -> Option<NodeId> {
         let mut first = None;
-        self.query(document, root, |node| {
+        self.query(document, root, None, |node| {
             first = Some(node);
             true
         });
         first
     }
 
-    fn query(&self, document: &Document, root: NodeId, mut visit: impl FnMut(NodeId) -> bool) {
+    /// As [`query_first`](Self::query_first), with the user's state.
+    pub fn query_first_with_state(
+        &self,
+        document: &Document,
+        root: NodeId,
+        state: &InteractionState<'_>,
+    ) -> Option<NodeId> {
+        let dynamic = Dynamic::new(document, state);
+        let mut first = None;
+        self.query(document, root, Some(&dynamic), |node| {
+            first = Some(node);
+            true
+        });
+        first
+    }
+
+    fn query(
+        &self,
+        document: &Document,
+        root: NodeId,
+        dynamic: Option<&Dynamic<'_>>,
+        mut visit: impl FnMut(NodeId) -> bool,
+    ) {
         let mut cx = MatchContext::new(document, &self.names, None);
+        cx.dynamic = dynamic;
         if document.kind(root) == NodeKind::Element {
             cx.scope = Some(root);
         }
@@ -1764,6 +1930,38 @@ pub fn matches(
     selector: &str,
 ) -> Result<bool, SelectorError> {
     Ok(Selector::parse(document, selector)?.matches(document, element))
+}
+
+/// `element.matches(selector)` on a page being used: `:hover`, `:focus`
+/// and the like match against `state`, and the form pseudo-classes take
+/// its live form state first.
+pub fn matches_with_state(
+    document: &Document,
+    element: NodeId,
+    selector: &str,
+    state: &InteractionState<'_>,
+) -> Result<bool, SelectorError> {
+    Ok(Selector::parse(document, selector)?.matches_with_state(document, element, state))
+}
+
+/// `root.querySelector(selector)` on a page being used.
+pub fn query_selector_with_state(
+    document: &Document,
+    root: NodeId,
+    selector: &str,
+    state: &InteractionState<'_>,
+) -> Result<Option<NodeId>, SelectorError> {
+    Ok(Selector::parse(document, selector)?.query_first_with_state(document, root, state))
+}
+
+/// `root.querySelectorAll(selector)` on a page being used.
+pub fn query_selector_all_with_state(
+    document: &Document,
+    root: NodeId,
+    selector: &str,
+    state: &InteractionState<'_>,
+) -> Result<Vec<NodeId>, SelectorError> {
+    Ok(Selector::parse(document, selector)?.query_all_with_state(document, root, state))
 }
 
 #[cfg(test)]

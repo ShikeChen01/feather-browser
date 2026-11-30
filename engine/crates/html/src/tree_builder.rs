@@ -482,6 +482,9 @@ fn quirks_mode_for(doctype: &tokenizer::Doctype) -> QuirksMode {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct BuilderOptions {
     pub scripting: bool,
+    /// Stop after the end tag of each HTML `script` element
+    /// ([`TreeBuilder::take_pending_script`]).
+    pub pause_at_scripts: bool,
     pub iframe_srcdoc: bool,
     pub collect_errors: bool,
 }
@@ -523,6 +526,9 @@ pub(crate) struct TreeBuilder<'d> {
     /// The `select` elements with `selectedcontent` descendants; see
     /// [`select`].
     selects: select::Selects,
+    /// A `script` element whose end tag was just processed, waiting for
+    /// the embedder to run it.
+    pending_script: Option<NodeId>,
 }
 
 impl<'d> TreeBuilder<'d> {
@@ -550,7 +556,18 @@ impl<'d> TreeBuilder<'d> {
             offset: 0,
             errors: Vec::new(),
             selects: select::Selects::new(),
+            pending_script: None,
         }
+    }
+
+    /// The script element the parser stopped for, if any.
+    pub(crate) fn take_pending_script(&mut self) -> Option<NodeId> {
+        self.pending_script.take()
+    }
+
+    /// The document being built.
+    pub(crate) fn document_mut(&mut self) -> &mut Document {
+        self.doc
     }
 
     /// Sets the parser up for the fragment case (13.4, "initialize an HTML
@@ -1322,6 +1339,11 @@ impl<'d> TreeBuilder<'d> {
 }
 
 impl TokenSink for TreeBuilder<'_> {
+    #[inline]
+    fn pause_requested(&self) -> bool {
+        self.pending_script.is_some()
+    }
+
     fn process_token(&mut self, token: Token<'_>, offset: usize) -> SinkResult {
         self.offset = offset;
         self.switch_to = None;

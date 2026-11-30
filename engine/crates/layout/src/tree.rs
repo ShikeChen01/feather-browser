@@ -6,6 +6,7 @@
 //! each line are made by layout and live in their own arenas
 //! ([`crate::inline`]).
 
+use feather_dom::NodeId;
 use feather_style::ComputedStyle;
 
 /// Index of a box in [`Tree::boxes`].
@@ -23,6 +24,12 @@ pub(crate) enum Kind {
     /// A block container: block-level, or inline-level (`inline-block`)
     /// when [`flag::INLINE_LEVEL`] is set.
     Block,
+    /// A flex container: block-level (`flex`), or inline-level (`inline-flex`)
+    /// when [`flag::INLINE_LEVEL`] is set.
+    Flex,
+    /// A grid container: block-level (`grid`), or inline-level (`inline-grid`)
+    /// when [`flag::INLINE_LEVEL`] is set.
+    Grid,
     /// An inline box (a `span`).
     Inline,
     /// A run of text, or a forced line break.
@@ -65,6 +72,8 @@ impl Kind {
         match self {
             Kind::Viewport => "viewport",
             Kind::Block => "block",
+            Kind::Flex => "flex",
+            Kind::Grid => "grid",
             Kind::Inline => "inline",
             Kind::Text => "text",
             Kind::Replaced => "replaced",
@@ -170,8 +179,8 @@ pub(crate) struct LBox {
     pub last_child: BoxId,
     pub prev: BoxId,
     pub next: BoxId,
-    /// The node's id (`NodeId::get`), or 0 for an anonymous box.
-    pub node: u32,
+    /// The DOM node this box came from, or `None` for an anonymous box.
+    pub node: Option<NodeId>,
     /// Index into [`Tree::styles`].
     pub style: u32,
     pub kind: Kind,
@@ -210,7 +219,7 @@ pub(crate) const BOTTOM: usize = 2;
 pub(crate) const LEFT: usize = 3;
 
 impl LBox {
-    pub(crate) fn new(kind: Kind, node: u32, style: u32, flags: u32) -> LBox {
+    pub(crate) fn new(kind: Kind, node: Option<NodeId>, style: u32, flags: u32) -> LBox {
         LBox {
             parent: NIL,
             first_child: NIL,
@@ -332,9 +341,11 @@ pub(crate) struct ImageInfo {
 /// The background picture of a style.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BgInfo {
-    /// The picture to draw: the page's, or for a small picture that
-    /// repeats one made of several copies of it (fewer to draw).
+    /// The picture to draw when unscaled: the page's, or for a small picture
+    /// that repeats one made of several copies of it (fewer to draw).
     pub image: u32,
+    /// The original un-tiled source picture (used when `background-size` scales it).
+    pub raw_image: u32,
     /// The size of the page's picture.
     pub w: f32,
     pub h: f32,
@@ -375,9 +386,33 @@ pub(crate) struct Tree {
     /// `(orig_text_box, styled_text_box)` sorted by `orig_text_box`, giving
     /// the `::first-line`-inherited replacement box for text on line 0.
     pub first_line_text: Vec<(BoxId, BoxId)>,
+    /// Form controls drawn as replaced boxes (`LBox::b` minus
+    /// [`CONTROL_BASE`](crate::controls::CONTROL_BASE)).
+    pub controls: Vec<crate::controls::Control>,
+    /// Where the pieces of joined text fragments start (see `words.rs`).
+    pub joins: Vec<crate::words::Join>,
+    /// The page has vertical text (`vertical.rs`): fonts of vertical
+    /// styles are set on their central baseline.
+    pub vertical: bool,
+    /// Vertical pages: the horizontal advance of every upright character,
+    /// by its index in `advances` (which then holds its vertical one).
+    pub upright: std::collections::HashMap<u32, f32>,
+    /// Vertical pages: the horizontal width of text set with
+    /// `text-combine-upright`, by the index of its first advance.
+    pub combined: std::collections::HashMap<u32, f32>,
 }
 
 impl Tree {
+    /// The form control a replaced box draws, if it is one.
+    pub(crate) fn control(&self, id: BoxId) -> Option<&crate::controls::Control> {
+        let b = self.boxes.get(id as usize)?;
+        if b.kind != Kind::Replaced || b.a != crate::fonts::NO_IMAGE {
+            return None;
+        }
+        let index = b.b.checked_sub(crate::controls::CONTROL_BASE)?;
+        self.controls.get(index as usize)
+    }
+
     pub(crate) fn first_line_boxes_of(&self, block: BoxId) -> Vec<BoxId> {
         if self.first_line_boxes.is_empty() {
             return Vec::new();
@@ -411,8 +446,23 @@ impl Tree {
         &self.styles[index.min(self.styles.len() - 1)]
     }
 
+    /// The metrics of a box's font as layout uses them: in vertical text
+    /// set on the central baseline, ascent and descent are each half the
+    /// em box (CSS Inline 3, `dominant-baseline: central`).
     #[inline]
     pub(crate) fn font(&self, id: BoxId) -> FontInfo {
+        let mut info = self.font_raw(id);
+        if self.vertical && crate::vertical::central(self.style(id)) {
+            let half = (info.ascent + info.descent) / 2.0;
+            info.ascent = half;
+            info.descent = half;
+        }
+        info
+    }
+
+    /// The metrics of a box's font, as the font has them.
+    #[inline]
+    pub(crate) fn font_raw(&self, id: BoxId) -> FontInfo {
         let style = self.boxes[id as usize].style as usize;
         let font = self.style_font.get(style).copied().unwrap_or(0) as usize;
         self.fonts.get(font).copied().unwrap_or_default()

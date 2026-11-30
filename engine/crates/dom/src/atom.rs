@@ -172,6 +172,13 @@ impl Interner {
         }
     }
 
+    /// Gives back unused capacity of the name buffer and span table (the
+    /// lookup table keeps its size: it is sized for its load factor).
+    pub fn shrink_to_fit(&mut self) {
+        self.buf.shrink_to_fit();
+        self.spans.shrink_to_fit();
+    }
+
     /// Number of dynamically interned names.
     pub fn dynamic_len(&self) -> usize {
         self.spans.len()

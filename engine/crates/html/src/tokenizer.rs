@@ -265,6 +265,13 @@ pub trait TokenSink {
     }
 
     fn parse_error(&mut self, _error: ParseError) {}
+
+    /// Asked after each step: true stops [`Tokenizer::run`] where it is, so
+    /// that the embedder can run a script; `run` again continues.
+    #[inline]
+    fn pause_requested(&self) -> bool {
+        false
+    }
 }
 
 /// Character tokens buffered above this many bytes are passed on even if
@@ -351,12 +358,21 @@ impl<'i> Tokenizer<'i> {
         self.pos
     }
 
-    /// Tokenizes the whole input, ending with [`Token::Eof`].
+    /// Tokenizes the whole input, ending with [`Token::Eof`], or until the
+    /// sink asks for a pause ([`TokenSink::pause_requested`]).
     pub fn run<S: TokenSink>(&mut self, sink: &mut S) {
         self.report_errors = sink.wants_parse_errors();
         while !self.done {
             self.step(sink);
+            if sink.pause_requested() {
+                return;
+            }
         }
+    }
+
+    /// True once [`Token::Eof`] was emitted.
+    pub fn is_done(&self) -> bool {
+        self.done
     }
 
     // ----- input -----
