@@ -17,9 +17,12 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 /// The interpreter. With `stress` the collector runs at every instruction
-/// boundary that follows an allocation.
+/// boundary that follows an allocation; with `incremental` too, each of
+/// those runs is a tiny slice of incremental marking (which tests the
+/// write barrier).
 pub struct Interp {
     pub stress: bool,
+    pub incremental: bool,
 }
 
 /// What the host functions need: what was printed; where the test file
@@ -156,7 +159,9 @@ fn failed(cx: &mut Cx<'_>, failure: Failure, context: &str) -> Outcome {
 
 impl Engine for Interp {
     fn name(&self) -> &'static str {
-        if self.stress {
+        if self.incremental {
+            "interp-istress"
+        } else if self.stress {
             "interp-stress"
         } else {
             "interp"
@@ -195,6 +200,9 @@ impl Engine for Interp {
         });
         agent.set_deadline(Some(Instant::now() + scenario.limits.time));
         agent.set_gc_stress(self.stress);
+        if self.incremental {
+            agent.set_gc_stress_incremental(true);
+        }
         agent.set_can_block(scenario.can_block);
         let mut test_host = TestHost {
             printed: Vec::new(),

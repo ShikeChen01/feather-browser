@@ -40,17 +40,21 @@ let posted = client.send(
 - `Request` supports `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `PATCH`, `OPTIONS`, or any validated RFC 9110 HTTP method token, plus custom request headers and an optional request body. Supplying an `Accept` header replaces the default `Accept` header instead of duplicating it.
 - Response body chunks stream straight from `WinHttpReadData` into the final Rust `Vec<u8>` via a C callback with fallible `try_reserve_exact`, keeping peak memory at ~1x the response size.
 - A 404 or 500 is a `Response`. `Error` is for no response at all: `InvalidUrl`, `InvalidRequest`, `Connect`, `Insecure` (certificate not accepted), `Transfer`, `TooLarge`, `System`.
-- Bodies are capped at 64 MB unless `with_max_body` says otherwise.
+- Bodies are capped at 64 MB unless `with_max_body` (or `set_max_body`) says otherwise.
+- `Response::status_text` is the reason phrase of the status line (`Not Found`; empty when the server sent none).
+- **WebSockets** (`src/websocket.rs`, `native/winhttp_websocket.cpp`, RFC 6455 over WinHTTP's WebSocket API): `WebSocket::connect(url, protocols, origin, user_agent)` does the opening handshake (`ws:` / `wss:`, `Origin`, `Sec-WebSocket-Protocol`; `protocol()` is what the server chose); `send_text` / `send_binary` send whole messages; `receive()` blocks for the next whole message (`Text`, `Binary`, or the server's `Close { code, reason }`), joining fragments up to 16 MiB; `close(code, reason)` starts the closing handshake; `abort()` drops the connection from any thread and ends a blocked `receive`. One thread may receive while another sends.
 
-The C++ is `native/winhttp_fetch.cpp` behind the C interface in `native/feather_net.h`; `src/lib.rs` is the safe wrapper.
+The C++ is `native/winhttp_fetch.cpp` and `native/winhttp_websocket.cpp` behind the C interface in `native/feather_net.h`; `src/lib.rs` is the safe wrapper.
 
 ## Tests
 
 ```
-cargo test -p feather-net --target-dir target/net -j 2 -- --test-threads=4   # 22 local server + 4 unit tests
+cargo test -p feather-net --target-dir target/net -j 2 -- --test-threads=4   # 22 local server + 5 WebSocket + 4 unit tests
 cargo test -p feather-net --target-dir target/net -- --ignored    # 2 tests that need the internet
 cargo run  -p feather-net --target-dir target/net --example fetch -- https://example.com/
 ```
+
+`tests/websocket.rs` runs a small RFC 6455 echo server in the test (its own SHA-1 for the handshake): protocol negotiation, text and a 70 KB binary message, the client's and the server's closing handshakes, `abort` ending a blocked receive, bad URLs and refused connections.
 
 The local tests cover GET/HEAD/POST/PUT/DELETE/PATCH/OPTIONS and custom methods, request bodies (including binary and >1 MiB multi-chunk uploads), custom headers (including `Accept` replacement and CR/LF/NUL rejection), redirects followed and returned (`Redirects::Manual`, each 3xx status, POST not re-sent), the caller-header leak of followed redirects to another site, gzip, chunked bodies, error and 204 statuses, exact size caps, bad addresses, a dead port, and one client shared by several threads. One of them downloads 16 MiB, plain and gzipped, and prints the speed (about 400 MiB/s plain in a release build on this PC).
 

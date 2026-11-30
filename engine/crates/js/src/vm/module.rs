@@ -226,8 +226,7 @@ impl Cx<'_> {
             .map(|&(spec, kind)| (text(spec), (kind != NONE_NAME).then(|| text(kind))))
             .collect();
         let Some(desc) = code
-            .functions
-            .first()
+            .function(0)
             .and_then(|f| f.scopes.get(info.env_scope as usize))
         else {
             return Err(self.internal("module without its scope"));

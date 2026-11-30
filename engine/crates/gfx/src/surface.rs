@@ -235,6 +235,17 @@ pub enum DisplayItem<'a> {
     },
 }
 
+/// How a picture drawn at another size than its own is sampled.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+pub enum Sampling {
+    /// Bilinear filtering (CSS `image-rendering: auto`).
+    #[default]
+    Linear,
+    /// Each device pixel takes the nearest picture pixel, so enlarged
+    /// pixels stay sharp-edged squares (`pixelated`, `crisp-edges`).
+    Nearest,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LayerKind {
     Clip,
@@ -248,11 +259,21 @@ enum LayerKind {
 /// depend on the graphics card. Shapes are anti-aliased; ones whose edges
 /// fall on device pixel boundaries come out exact. A `Surface` belongs to the
 /// thread that created it.
+///
+/// A surface can also be without pixels: one made by [`Surface::probe`], or
+/// one whose pixels were given back by [`Surface::release_pixels`]. It keeps
+/// its size and scale, its clips, layers and transforms work as ever, but
+/// drawing on it draws nothing: a picture drawn on it is only marked as
+/// wanted ([`Image::take_drawn`]), and a deferred one is not decoded.
 pub struct Surface {
+    /// The native surface: `width` by `height`, or 1 by 1 when `pixels` is
+    /// false (it keeps the clip, layer and transform stacks).
     raw: NonNull<ffi::FgSurface>,
     width: u32,
     height: u32,
     scale: f32,
+    /// Whether the surface has its pixels.
+    pixels: bool,
     layers: Vec<LayerKind>,
     transform_depth: usize,
     // Declared last so that it outlives `raw` while this value is dropped.
@@ -279,19 +300,102 @@ impl Surface {
     /// and 1.0 otherwise.
     pub fn new(width: u32, height: u32, scale: f32) -> Result<Surface> {
         let ctx = context::current()?;
-        let mut raw = ptr::null_mut();
-        // SAFETY: `raw` is a live local for the surface pointer to be written to.
-        check(unsafe { ffi::fg_surface_create(ctx.raw(), width, height, scale, &mut raw) })?;
-        let raw = NonNull::new(raw).ok_or(Error::new(ErrorKind::Internal))?;
+        let raw = Self::create_native(&ctx, width, height, scale)?;
         Ok(Surface {
             raw,
             width,
             height,
             scale,
+            pixels: true,
             layers: Vec::new(),
             transform_depth: 0,
             _ctx: ctx,
         })
+    }
+
+    /// A surface of `width` by `height` device pixels at `scale` without
+    /// pixels: drawing a display list on it finds out which pictures would
+    /// be drawn in that area ([`Image::take_drawn`]) without drawing,
+    /// decoding or holding anything. Sizes are checked as by
+    /// [`Surface::new`].
+    pub fn probe(width: u32, height: u32, scale: f32) -> Result<Surface> {
+        if width == 0
+            || height == 0
+            || width > Self::MAX_SIDE
+            || height > Self::MAX_SIDE
+            || !scale.is_finite()
+            || scale <= 0.0
+        {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        }
+        let ctx = context::current()?;
+        let raw = Self::create_native(&ctx, 1, 1, scale)?;
+        Ok(Surface {
+            raw,
+            width,
+            height,
+            scale,
+            pixels: false,
+            layers: Vec::new(),
+            transform_depth: 0,
+            _ctx: ctx,
+        })
+    }
+
+    fn create_native(
+        ctx: &Rc<ContextInner>,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> Result<NonNull<ffi::FgSurface>> {
+        let mut raw = ptr::null_mut();
+        // SAFETY: `raw` is a live local for the surface pointer to be written to.
+        check(unsafe { ffi::fg_surface_create(ctx.raw(), width, height, scale, &mut raw) })?;
+        NonNull::new(raw).ok_or(Error::new(ErrorKind::Internal))
+    }
+
+    /// Whether the surface has its pixels (see [`Surface::release_pixels`]).
+    pub fn has_pixels(&self) -> bool {
+        self.pixels
+    }
+
+    /// Gives back the surface's pixels, keeping its size and scale, and
+    /// says how many bytes that was: for a window nobody can see. Drawing
+    /// draws nothing until [`Surface::restore_pixels`]. Only between
+    /// drawings: a surface with clips, layers or transforms pushed keeps
+    /// its pixels (0).
+    pub fn release_pixels(&mut self) -> usize {
+        if !self.pixels || !self.layers.is_empty() || self.transform_depth != 0 {
+            return 0;
+        }
+        let Ok(small) = Self::create_native(&self._ctx, 1, 1, self.scale) else {
+            return 0;
+        };
+        // SAFETY: `raw` came from `fg_surface_create`, nothing is pushed on
+        // it, and it is replaced at once, so it is destroyed exactly once.
+        unsafe { ffi::fg_surface_destroy(self.raw.as_ptr()) };
+        self.raw = small;
+        self.pixels = false;
+        self.width as usize * self.height as usize * 4
+    }
+
+    /// Makes the surface's pixels again after [`Surface::release_pixels`]
+    /// (transparent, to be drawn anew). Does nothing to a surface with
+    /// pixels, or while something is pushed on it.
+    pub fn restore_pixels(&mut self) -> Result<()> {
+        if self.pixels {
+            return Ok(());
+        }
+        if !self.layers.is_empty() || self.transform_depth != 0 {
+            return Err(Error::new(ErrorKind::ClipStack));
+        }
+        let full = Self::create_native(&self._ctx, self.width, self.height, self.scale)?;
+        // SAFETY: `raw` came from `fg_surface_create`, nothing is pushed on
+        // it, and it is replaced at once, so it is destroyed exactly once.
+        unsafe { ffi::fg_surface_destroy(self.raw.as_ptr()) };
+        self.raw = full;
+        self.pixels = true;
+        Ok(())
     }
 
     /// Width in device pixels.
@@ -312,12 +416,18 @@ impl Surface {
     /// Sets every pixel inside the current clip to `color`, replacing what
     /// was there rather than blending over it.
     pub fn clear(&mut self, color: Color) -> Result<()> {
+        if !self.pixels {
+            return Ok(());
+        }
         // SAFETY: `raw` is a live surface owned by `self`.
         check(unsafe { ffi::fg_surface_clear(self.raw.as_ptr(), color) })
     }
 
     /// Fills a rectangle. A rectangle with no area draws nothing.
     pub fn fill_rect(&mut self, rect: Rect, color: Color) -> Result<()> {
+        if !self.pixels {
+            return Ok(());
+        }
         // SAFETY: `raw` is a live surface owned by `self`.
         check(unsafe { ffi::fg_surface_fill_rect(self.raw.as_ptr(), rect, color) })
     }
@@ -325,6 +435,9 @@ impl Surface {
     /// Fills a rectangle with rounded corners (`[tl, tr, br, bl]`).
     /// Overlapping radii are clamped proportionally per CSS Backgrounds 3 §5.5.
     pub fn fill_rounded_rect(&mut self, rect: Rect, radii: [f32; 4], color: Color) -> Result<()> {
+        if !self.pixels {
+            return Ok(());
+        }
         // SAFETY: `raw` is a live surface; `radii` holds four `f32` entries.
         check(unsafe {
             ffi::fg_surface_fill_rounded_rect(self.raw.as_ptr(), rect, radii.as_ptr(), color)
@@ -334,6 +447,9 @@ impl Surface {
     /// Outlines a rectangle with a solid band `width` wide lying just inside
     /// its edges, like a uniform CSS border.
     pub fn stroke_rect(&mut self, rect: Rect, width: f32, color: Color) -> Result<()> {
+        if !self.pixels {
+            return Ok(());
+        }
         // SAFETY: `raw` is a live surface owned by `self`.
         check(unsafe { ffi::fg_surface_stroke_rect(self.raw.as_ptr(), rect, width, color) })
     }
@@ -347,6 +463,9 @@ impl Surface {
         width: f32,
         color: Color,
     ) -> Result<()> {
+        if !self.pixels {
+            return Ok(());
+        }
         // SAFETY: `raw` is a live surface; `radii` holds four `f32` entries.
         check(unsafe {
             ffi::fg_surface_stroke_rounded_rect(
@@ -369,6 +488,9 @@ impl Surface {
         widths: Sides<f32>,
         colors: Sides<Color>,
     ) -> Result<()> {
+        if !self.pixels {
+            return Ok(());
+        }
         let (widths, colors) = (widths.to_array(), colors.to_array());
         // SAFETY: `raw` is a live surface; both arrays hold the four entries the call reads.
         check(unsafe {
@@ -384,6 +506,9 @@ impl Surface {
         widths: Sides<f32>,
         colors: Sides<Color>,
     ) -> Result<()> {
+        if !self.pixels {
+            return Ok(());
+        }
         let (widths, colors) = (widths.to_array(), colors.to_array());
         // SAFETY: `raw` is a live surface; all three arrays hold four entries.
         check(unsafe {
@@ -413,6 +538,9 @@ impl Surface {
         baseline: f32,
         color: Color,
     ) -> Result<()> {
+        if !self.pixels {
+            return Ok(());
+        }
         // SAFETY: `raw` and `font` are live; `text` is readable for `text.len()` bytes.
         check(unsafe {
             ffi::fg_surface_draw_text(
@@ -427,10 +555,73 @@ impl Surface {
         })
     }
 
+    /// Draws a run of upright text in vertical writing (CSS Writing Modes 3
+    /// `text-orientation`), top to bottom from `top`: each character's
+    /// glyphs centred on `center_x`, in a cell `advance` long (the glyph's
+    /// own advance height when `advance` is not positive). A glyph the face
+    /// has a vertical form for (the OpenType `vert` / `vrt2` substitution,
+    /// as for the ideographic comma and full stop and brackets) is drawn as
+    /// that form; it, and any glyph of a face with vertical metrics
+    /// (`vmtx`), is placed by its vertical origin. Any other glyph has its
+    /// baseline `baseline` below the top of its cell, where horizontal text
+    /// centred in the cell would have it. Fallback is as in
+    /// [`Surface::draw_text`]; colour glyphs are drawn in `color`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_upright(
+        &mut self,
+        font: &Font,
+        text: &str,
+        center_x: f32,
+        top: f32,
+        advance: f32,
+        baseline: f32,
+        color: Color,
+    ) -> Result<()> {
+        if !self.pixels {
+            return Ok(());
+        }
+        // SAFETY: `raw` and `font` are live; `text` is readable for `text.len()` bytes.
+        check(unsafe {
+            ffi::fg_surface_draw_text_upright(
+                self.raw.as_ptr(),
+                font.raw(),
+                text.as_ptr(),
+                text.len(),
+                center_x,
+                top,
+                advance,
+                baseline,
+                color,
+            )
+        })
+    }
+
     /// Draws the whole image scaled to fill `dest`, with bilinear filtering.
+    ///
+    /// A deferred image ([`Image::deferred`]) gets its pixels here; if they
+    /// cannot be made, nothing is drawn.
     pub fn draw_image(&mut self, image: &Image, dest: Rect) -> Result<()> {
-        // SAFETY: `raw` and `image` are live objects of this thread's context.
-        check(unsafe { ffi::fg_surface_draw_image(self.raw.as_ptr(), image.raw(), dest) })
+        self.draw_image_with(image, dest, Sampling::Linear)
+    }
+
+    /// Like [`Surface::draw_image`], choosing how the image is sampled when
+    /// it is drawn at another size: [`Sampling::Nearest`] for CSS
+    /// `image-rendering: pixelated` and `crisp-edges`.
+    pub fn draw_image_with(&mut self, image: &Image, dest: Rect, sampling: Sampling) -> Result<()> {
+        image.note_drawn();
+        if !self.pixels {
+            return Ok(());
+        }
+        let Ok(pixels) = image.resolved() else {
+            return Ok(());
+        };
+        let Some(raw) = pixels.raw() else {
+            return Ok(());
+        };
+        let nearest = u8::from(sampling == Sampling::Nearest);
+        // SAFETY: `raw` and the surface are live objects of this thread's
+        // context; `pixels` keeps the image alive for the call.
+        check(unsafe { ffi::fg_surface_draw_image_sampled(self.raw.as_ptr(), raw, dest, nearest) })
     }
 
     /// Restricts drawing to `rect`, intersected with any clip already in
@@ -483,6 +674,9 @@ impl Surface {
         stops: &[GradientStop],
         repeating: bool,
     ) -> Result<()> {
+        if !self.pixels {
+            return Ok(());
+        }
         // SAFETY: `raw` is a live surface; `radii` has four entries; `stops` is readable for `stops.len()` items.
         check(unsafe {
             ffi::fg_surface_fill_linear_gradient(
@@ -511,6 +705,9 @@ impl Surface {
         stops: &[GradientStop],
         repeating: bool,
     ) -> Result<()> {
+        if !self.pixels {
+            return Ok(());
+        }
         // SAFETY: `raw` is a live surface; `radii` has four entries; `stops` is readable for `stops.len()` items.
         check(unsafe {
             ffi::fg_surface_fill_radial_gradient(
@@ -609,6 +806,9 @@ impl Surface {
         color: Color,
         inset: bool,
     ) -> Result<()> {
+        if !self.pixels {
+            return Ok(());
+        }
         // SAFETY: `raw` is a live surface; `radii` holds four `f32` entries.
         check(unsafe {
             ffi::fg_surface_draw_box_shadow(
@@ -761,6 +961,9 @@ impl Surface {
     /// top to bottom, so device pixel `(x, y)` starts at
     /// `(y * width + x) * 4`.
     pub fn read_pixels(&self) -> Result<Vec<u8>> {
+        if !self.pixels {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        }
         let mut out = vec![0u8; self.width as usize * self.height as usize * 4];
         // SAFETY: `raw` is a live surface; `out` is writable for the `out.len()` bytes passed.
         check(unsafe {
@@ -772,6 +975,9 @@ impl Surface {
     /// Writes the surface to a PNG file with an alpha channel, replacing the
     /// file if it exists.
     pub fn save_png(&self, path: impl AsRef<Path>) -> Result<()> {
+        if !self.pixels {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        }
         let mut wide: Vec<u16> = path.as_ref().as_os_str().encode_wide().collect();
         if wide.contains(&0) {
             return Err(Error::new(ErrorKind::InvalidArgument));
@@ -788,7 +994,12 @@ impl Surface {
     /// the surface to an opaque colour first. The window's update region is
     /// not validated: inside `WM_PAINT`, either call `ValidateRect` afterwards
     /// or use [`Surface::present_dc`] with the `HDC` from `BeginPaint`.
+    ///
+    /// A surface without pixels shows nothing (and is not an error).
     pub fn present(&self, hwnd: isize, x: i32, y: i32) -> Result<()> {
+        if !self.pixels {
+            return Ok(());
+        }
         let hwnd = hwnd as *mut c_void;
         // SAFETY: `raw` is a live surface; the native side verifies that `hwnd` is a window.
         check(unsafe { ffi::fg_surface_present(self.raw.as_ptr(), hwnd, x, y) })
@@ -797,6 +1008,9 @@ impl Surface {
     /// Like [`Surface::present`], into any GDI device context. `hdc` is the
     /// `HDC` as an integer.
     pub fn present_dc(&self, hdc: isize, x: i32, y: i32) -> Result<()> {
+        if !self.pixels {
+            return Ok(());
+        }
         let hdc = hdc as *mut c_void;
         // SAFETY: `raw` is a live surface; the native side verifies that `hdc` is a GDI object.
         check(unsafe { ffi::fg_surface_blit_dc(self.raw.as_ptr(), hdc, x, y) })
@@ -809,6 +1023,7 @@ impl fmt::Debug for Surface {
             .field("width", &self.width)
             .field("height", &self.height)
             .field("scale", &self.scale)
+            .field("pixels", &self.pixels)
             .finish()
     }
 }

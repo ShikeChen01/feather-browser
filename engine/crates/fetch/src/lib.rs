@@ -30,6 +30,7 @@ pub mod psl;
 mod psl_data;
 
 use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use feather_net::Redirects;
 use feather_security::{
@@ -283,6 +284,9 @@ pub struct FetchResponse {
     /// Final URL of the response (after any redirects).
     pub url: String,
     pub status: u16,
+    /// The reason phrase (`OK`); for a cached response, the standard one
+    /// for its status.
+    pub status_text: String,
     /// Response headers visible to the caller (filtered for cross-origin CORS/NoCors responses).
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -292,15 +296,33 @@ pub struct FetchResponse {
     pub revalidated: bool,
     /// `true` for cross-origin [`RequestMode::NoCors`] opaque filtered responses.
     pub opaque: bool,
+    /// `true` for a CORS filtered response (a CORS request that left the
+    /// initiator's origin): only the safelisted and exposed headers remain.
+    pub cors: bool,
     /// Every URL fetched, in order, without fragments: the request URL, then
     /// each redirect target. The last one is [`FetchResponse::url`].
     pub url_list: Vec<String>,
     /// `true` for the opaque-redirect response of [`RedirectMode::Manual`]
     /// outside navigations (status 0, no headers, no body).
     pub opaque_redirect: bool,
+    /// The headers of the internal response behind an opaque one (which
+    /// shows none), for the caller's own checks: `Cross-Origin-Resource-Policy`,
+    /// `Content-Type` and `X-Content-Type-Options` for ORB and nosniff.
+    /// Empty otherwise.
+    pub internal_headers: Vec<(String, String)>,
 }
 
 impl FetchResponse {
+    /// A header of the response, or of the internal response behind an
+    /// opaque one.
+    pub fn internal_header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .chain(self.internal_headers.iter())
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
     /// Whether at least one redirect was followed.
     pub fn redirected(&self) -> bool {
         self.url_list.len() > 1
@@ -403,13 +425,53 @@ impl From<feather_net::Error> for FetchError {
     }
 }
 
+/// Sends one HTTP request and returns its response, never following a
+/// redirect (the [`Fetcher`] follows them itself, hop by hop).
+///
+/// [`feather_net::Client`] is the transport of a browser; a test harness
+/// may give the fetcher another one (an in-process server), so that the
+/// same redirect, CORS, cookie and cache code is what it measures.
+pub trait Transport: Send + Sync {
+    fn send(&self, request: &feather_net::Request<'_>) -> Result<feather_net::Response, feather_net::Error>;
+}
+
+impl Transport for feather_net::Client {
+    fn send(&self, request: &feather_net::Request<'_>) -> Result<feather_net::Response, feather_net::Error> {
+        self.send_with_redirects(request, Redirects::Manual)
+    }
+}
+
+/// Locks a mutex, taking the data of a poisoned one as it is (a thread
+/// that panicked while holding it left the jar or cache consistent at
+/// every step that could panic).
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct Shared {
+    client: Arc<feather_net::Client>,
+    transport: Option<Arc<dyn Transport>>,
+    cookies: Mutex<CookieJar>,
+    cache: Mutex<HttpCache>,
+    preflight_cache: Mutex<PreflightCache>,
+}
+
 /// High-level browser fetch orchestrator combining [`feather_net::Client`],
 /// [`CookieJar`], [`HttpCache`], and CORS preflight/response enforcement.
+///
+/// A `Fetcher` is a handle: clones share one cookie jar, HTTP cache,
+/// preflight cache and connection pool, and may fetch from several threads
+/// at once (`Send + Sync`). The jar and the caches are locked only while
+/// they are read or updated, never while a request is on the network.
+#[derive(Clone)]
 pub struct Fetcher {
-    client: feather_net::Client,
-    cookies: CookieJar,
-    cache: HttpCache,
-    preflight_cache: PreflightCache,
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for Fetcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Fetcher").finish_non_exhaustive()
+    }
 }
 
 impl Fetcher {
@@ -417,88 +479,151 @@ impl Fetcher {
     /// and CORS preflight cache using default Feather memory limits.
     pub fn new(user_agent: &str) -> Result<Self, FetchError> {
         let client = feather_net::Client::new(user_agent)?;
-        Ok(Self {
-            client,
-            cookies: CookieJar::new(),
-            cache: HttpCache::new(),
-            preflight_cache: PreflightCache::new(),
-        })
+        Ok(Self::from_client(client))
     }
 
     /// Creates a [`Fetcher`] wrapping an existing [`feather_net::Client`].
     pub fn from_client(client: feather_net::Client) -> Self {
         Self {
-            client,
-            cookies: CookieJar::new(),
-            cache: HttpCache::new(),
-            preflight_cache: PreflightCache::new(),
+            shared: Arc::new(Shared {
+                client: Arc::new(client),
+                transport: None,
+                cookies: Mutex::new(CookieJar::new()),
+                cache: Mutex::new(HttpCache::new()),
+                preflight_cache: Mutex::new(PreflightCache::new()),
+            }),
         }
+    }
+
+    /// The shared state, made this handle's own first if other handles
+    /// share it (builder methods are meant for a fetcher not yet cloned).
+    fn shared_mut(&mut self) -> Option<&mut Shared> {
+        if Arc::get_mut(&mut self.shared).is_none() {
+            let s = &self.shared;
+            let copy = Shared {
+                client: Arc::clone(&s.client),
+                transport: s.transport.clone(),
+                cookies: Mutex::new(lock(&s.cookies).clone()),
+                cache: Mutex::new(lock(&s.cache).clone()),
+                preflight_cache: Mutex::new(lock(&s.preflight_cache).clone()),
+            };
+            self.shared = Arc::new(copy);
+        }
+        Arc::get_mut(&mut self.shared)
     }
 
     /// Configures a maximum response body byte limit on the underlying [`feather_net::Client`].
     pub fn with_max_body(mut self, bytes: usize) -> Self {
-        self.client = self.client.with_max_body(bytes);
+        if let Some(shared) = self.shared_mut()
+            && let Some(client) = Arc::get_mut(&mut shared.client)
+        {
+            client.set_max_body(bytes);
+        }
+        self
+    }
+
+    /// Sends every request through `transport` instead of the WinHTTP
+    /// client (a test harness's in-process server).
+    pub fn with_transport(mut self, transport: Arc<dyn Transport>) -> Self {
+        if let Some(shared) = self.shared_mut() {
+            shared.transport = Some(transport);
+        }
         self
     }
 
     /// Replaces the [`HttpCache`] (e.g., to customize memory limits).
     pub fn with_cache(mut self, cache: HttpCache) -> Self {
-        self.cache = cache;
+        if let Some(shared) = self.shared_mut() {
+            shared.cache = Mutex::new(cache);
+        }
         self
     }
 
     /// Replaces the [`CookieJar`] (e.g., to customize cookie limits).
     pub fn with_cookies(mut self, cookies: CookieJar) -> Self {
-        self.cookies = cookies;
+        if let Some(shared) = self.shared_mut() {
+            shared.cookies = Mutex::new(cookies);
+        }
         self
     }
 
     /// Replaces the [`PreflightCache`].
     pub fn with_preflight_cache(mut self, preflight_cache: PreflightCache) -> Self {
-        self.preflight_cache = preflight_cache;
+        if let Some(shared) = self.shared_mut() {
+            shared.preflight_cache = Mutex::new(preflight_cache);
+        }
         self
     }
 
     pub fn client(&self) -> &feather_net::Client {
-        &self.client
+        &self.shared.client
     }
 
-    pub fn cookies(&self) -> &CookieJar {
-        &self.cookies
+    /// Where requests go: the transport given, or the client.
+    fn transport(&self) -> &dyn Transport {
+        match &self.shared.transport {
+            Some(t) => t.as_ref(),
+            None => self.shared.client.as_ref(),
+        }
     }
 
-    pub fn cookies_mut(&mut self) -> &mut CookieJar {
-        &mut self.cookies
+    /// The cookie jar, locked while the guard lives.
+    pub fn cookies(&self) -> MutexGuard<'_, CookieJar> {
+        lock(&self.shared.cookies)
     }
 
-    pub fn cache(&self) -> &HttpCache {
-        &self.cache
+    pub fn cookies_mut(&mut self) -> MutexGuard<'_, CookieJar> {
+        lock(&self.shared.cookies)
     }
 
-    pub fn cache_mut(&mut self) -> &mut HttpCache {
-        &mut self.cache
+    /// The HTTP cache, locked while the guard lives.
+    pub fn cache(&self) -> MutexGuard<'_, HttpCache> {
+        lock(&self.shared.cache)
     }
 
-    pub fn preflight_cache(&self) -> &PreflightCache {
-        &self.preflight_cache
+    pub fn cache_mut(&mut self) -> MutexGuard<'_, HttpCache> {
+        lock(&self.shared.cache)
     }
 
-    pub fn preflight_cache_mut(&mut self) -> &mut PreflightCache {
-        &mut self.preflight_cache
+    pub fn preflight_cache(&self) -> MutexGuard<'_, PreflightCache> {
+        lock(&self.shared.preflight_cache)
+    }
+
+    pub fn preflight_cache_mut(&mut self) -> MutexGuard<'_, PreflightCache> {
+        lock(&self.shared.preflight_cache)
+    }
+
+    /// `document.cookie` for a document at `url` (no `HttpOnly` cookies).
+    pub fn document_cookie(&self, url: &Url, now: u64) -> String {
+        lock(&self.shared.cookies).document_cookie(url, now)
+    }
+
+    /// Sets a cookie from script (`document.cookie = ...`); `HttpOnly`
+    /// cookies can be neither made nor replaced this way. Returns whether
+    /// the jar took it.
+    pub fn set_document_cookie(&self, url: &Url, value: &str, now: u64) -> bool {
+        lock(&self.shared.cookies).set_document_cookie(url, value, now)
     }
 
     /// Reclaims memory across the HTTP cache, cookie jar, and preflight cache.
     pub fn trim_memory(&mut self, cache_target_bytes: usize, now: u64) {
-        self.cache.trim_to(cache_target_bytes);
-        self.cache.shrink_to_fit();
-        self.cookies.purge_expired(now);
-        self.cookies.shrink_to_fit();
-        self.preflight_cache.purge_expired(now);
-        self.preflight_cache.shrink_to_fit();
+        {
+            let mut cache = lock(&self.shared.cache);
+            cache.trim_to(cache_target_bytes);
+            cache.shrink_to_fit();
+        }
+        {
+            let mut cookies = lock(&self.shared.cookies);
+            cookies.purge_expired(now);
+            cookies.shrink_to_fit();
+        }
+        let mut preflight = lock(&self.shared.preflight_cache);
+        preflight.purge_expired(now);
+        preflight.shrink_to_fit();
     }
 
     /// Executes `req` using the current system Unix timestamp.
-    pub fn fetch(&mut self, req: &FetchRequest) -> Result<FetchResponse, FetchError> {
+    pub fn fetch(&self, req: &FetchRequest) -> Result<FetchResponse, FetchError> {
         let now = date::current_unix_seconds();
         self.fetch_at(req, now)
     }
@@ -516,7 +641,7 @@ impl Fetcher {
     /// the `Cookie` header from the jar for that URL, the `Referer` under the
     /// current referrer policy, and the cache. `Set-Cookie` on every hop,
     /// redirects included, is stored against that hop's URL.
-    pub fn fetch_at(&mut self, req: &FetchRequest, now: u64) -> Result<FetchResponse, FetchError> {
+    pub fn fetch_at(&self, req: &FetchRequest, now: u64) -> Result<FetchResponse, FetchError> {
         // 1. Parse and validate target URL.
         let mut url = Url::parse(&req.url, None)?;
         if !matches!(url.scheme(), "http" | "https") {
@@ -676,7 +801,7 @@ impl Fetcher {
     /// preflight, one network request with redirects off, the CORS check,
     /// cookies, and cache upkeep. Returns the response for this URL alone.
     fn fetch_hop(
-        &mut self,
+        &self,
         req: &FetchRequest,
         flow: &mut Flow<'_>,
         url: &Url,
@@ -810,14 +935,14 @@ impl Fetcher {
         {
             if req.cache_mode == CacheMode::ForceCache {
                 if let Some((_, entry)) =
-                    self.cache
+                    lock(&self.shared.cache)
                         .lookup_force_cache(&method, url, &request_headers)
                     && cors_ok(&entry.headers)
                 {
                     return Ok(Hop::cached(entry, &method, false));
                 }
             } else {
-                match self.cache.lookup(&method, url, &request_headers, now) {
+                match lock(&self.shared.cache).lookup(&method, url, &request_headers, now) {
                     CacheLookup::Fresh { id, entry } => {
                         if req.cache_mode == CacheMode::NoCache {
                             if entry.has_validator() {
@@ -851,7 +976,7 @@ impl Fetcher {
             && cors::needs_preflight(&method, &flow.headers)
         {
             let unsafe_headers = cors::cors_unsafe_request_header_names(&flow.headers);
-            if !self.preflight_cache.is_allowed(
+            if !lock(&self.shared.preflight_cache).is_allowed(
                 req_origin,
                 url,
                 req.credentials,
@@ -865,7 +990,7 @@ impl Fetcher {
                     net_pre = net_pre.header(k.as_str(), v.as_str());
                 }
                 // A redirected preflight is not an ok status: it fails.
-                let pre_resp = self.client.send_with_redirects(&net_pre, Redirects::Manual)?;
+                let pre_resp = self.transport().send(&net_pre)?;
                 let validated = cors::validate_preflight_response(
                     req_origin,
                     req.credentials,
@@ -874,7 +999,7 @@ impl Fetcher {
                     pre_resp.status,
                     &pre_resp.headers,
                 )?;
-                self.preflight_cache
+                lock(&self.shared.preflight_cache)
                     .store(req_origin, url, req.credentials, &validated, now);
             }
         }
@@ -893,7 +1018,7 @@ impl Fetcher {
         }
         if send_credentials
             && !caller_had_cookie
-            && let Some(cookie_val) = self.cookies.cookie_header(url, same_site_context, now)
+            && let Some(cookie_val) = lock(&self.shared.cookies).cookie_header(url, same_site_context, now)
         {
             wire_headers.push(("Cookie".to_owned(), cookie_val));
         }
@@ -906,20 +1031,20 @@ impl Fetcher {
         if let Some(body) = flow.body {
             net_req = net_req.body(body);
         }
-        let net_resp = self.client.send_with_redirects(&net_req, Redirects::Manual)?;
+        let net_resp = self.transport().send(&net_req)?;
 
         // `304 Not Modified` conditional cache revalidation.
         if net_resp.status == 304
             && !caller_had_conditional
             && let Some((entry_id, _, _)) = revalidation
         {
-            let refreshed = match self
-                .cache
+            let refreshed = match lock(&self.shared.cache)
                 .revalidate_304(entry_id, &net_resp.headers, now, now)
             {
                 RevalidateOutcome::Refreshed(entry) => Some(Hop::cached(entry, &method, true)),
                 RevalidateOutcome::Evicted(entry) => Some(Hop {
                     status: entry.status,
+                    status_text: reason_phrase(entry.status).to_owned(),
                     body: if method == "HEAD" { Vec::new() } else { entry.body },
                     headers: entry.headers,
                     from_cache: true,
@@ -932,7 +1057,7 @@ impl Fetcher {
                     cors::validate_cors_response(req_origin, req.credentials, &refreshed.headers)?;
                 }
                 if send_credentials {
-                    ingest_set_cookies(&mut self.cookies, url, &net_resp.headers, now);
+                    ingest_set_cookies(&mut lock(&self.shared.cookies), url, &net_resp.headers, now);
                 }
                 return Ok(refreshed);
             }
@@ -945,25 +1070,25 @@ impl Fetcher {
 
         // `Set-Cookie` on this hop belongs to this hop's URL.
         if send_credentials {
-            ingest_set_cookies(&mut self.cookies, url, &net_resp.headers, now);
+            ingest_set_cookies(&mut lock(&self.shared.cookies), url, &net_resp.headers, now);
         }
 
         // Cache invalidation (unsafe methods) or cache store (GET/HEAD).
         if !cache::is_safe_method(&method) {
             if (200..400).contains(&net_resp.status) {
-                self.cache.invalidate(url);
+                lock(&self.shared.cache).invalidate(url);
                 // RFC 9111 §4.4: also invalidate same-origin Location / Content-Location.
                 for header_name in ["location", "content-location"] {
                     if let Some(raw_loc) = net_resp.header(header_name)
                         && let Ok(loc_url) = url.join(raw_loc)
                         && cors::is_same_origin_url(url, &loc_url)
                     {
-                        self.cache.invalidate(&loc_url);
+                        lock(&self.shared.cache).invalidate(&loc_url);
                     }
                 }
             }
         } else if req.cache_mode != CacheMode::NoStore && matches!(method.as_str(), "GET" | "HEAD") {
-            self.cache.store(
+            lock(&self.shared.cache).store(
                 &method,
                 url,
                 url,
@@ -978,6 +1103,7 @@ impl Fetcher {
 
         Ok(Hop {
             status: net_resp.status,
+            status_text: net_resp.status_text,
             headers: net_resp.headers,
             body: net_resp.body,
             from_cache: false,
@@ -1014,6 +1140,7 @@ struct Flow<'r> {
 /// The response for one URL of the chain.
 struct Hop {
     status: u16,
+    status_text: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     from_cache: bool,
@@ -1024,6 +1151,7 @@ impl Hop {
     fn cached(entry: &CachedResponse, method: &str, revalidated: bool) -> Self {
         Self {
             status: entry.status,
+            status_text: reason_phrase(entry.status).to_owned(),
             headers: entry.headers.clone(),
             body: if method == "HEAD" {
                 Vec::new()
@@ -1100,6 +1228,7 @@ fn finish(req: &FetchRequest, flow: Flow<'_>, url: &Url, hop: Hop) -> FetchRespo
     build_fetch_response(
         url.href_without_fragment().to_owned(),
         hop.status,
+        hop.status_text,
         &hop.headers,
         hop.body,
         flow.tainting,
@@ -1119,13 +1248,16 @@ fn manual_redirect(req: &FetchRequest, flow: Flow<'_>, url: &Url, hop: Hop) -> F
     FetchResponse {
         url: url.href_without_fragment().to_owned(),
         status: 0,
+        status_text: String::new(),
         headers: Vec::new(),
         body: Vec::new(),
         from_cache: hop.from_cache,
         revalidated: hop.revalidated,
         opaque: false,
+        cors: false,
         url_list: flow.url_list,
         opaque_redirect: true,
+        internal_headers: Vec::new(),
     }
 }
 
@@ -1146,6 +1278,7 @@ fn ingest_set_cookies(
 fn build_fetch_response(
     url: String,
     status: u16,
+    status_text: String,
     raw_headers: &[(String, String)],
     body: Vec<u8>,
     tainting: Tainting,
@@ -1154,6 +1287,7 @@ fn build_fetch_response(
     revalidated: bool,
     url_list: Vec<String>,
 ) -> FetchResponse {
+    let internal_headers = if tainting == Tainting::Opaque { raw_headers.to_vec() } else { Vec::new() };
     let (headers, opaque) = match tainting {
         Tainting::Cors => (
             cors::filter_exposed_response_headers(raw_headers, credentials),
@@ -1165,13 +1299,66 @@ fn build_fetch_response(
     FetchResponse {
         url,
         status,
+        status_text,
         headers,
         body,
         from_cache,
         revalidated,
         opaque,
+        cors: tainting == Tainting::Cors,
         url_list,
         opaque_redirect: false,
+        internal_headers,
+    }
+}
+
+/// The reason phrase RFC 9110 gives a status, for responses that come
+/// from the cache (which does not keep the one the server sent).
+pub fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        203 => "Non-Authoritative Information",
+        204 => "No Content",
+        205 => "Reset Content",
+        206 => "Partial Content",
+        300 => "Multiple Choices",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Content Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Content",
+        426 => "Upgrade Required",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        _ => "",
     }
 }
 
@@ -1213,7 +1400,7 @@ mod tests {
 
     #[test]
     fn request_validation_rejects_bad_schemes_methods_headers_and_same_origin() {
-        let mut fetcher = Fetcher::new("FeatherFetchUnitTest/1.0").unwrap();
+        let fetcher = Fetcher::new("FeatherFetchUnitTest/1.0").unwrap();
 
         // Unsupported scheme
         assert!(matches!(

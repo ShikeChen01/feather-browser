@@ -6,6 +6,7 @@
 
 #include <windows.h>
 #include <windowsx.h>
+#include <dwmapi.h>
 
 #include <deque>
 #include <new>
@@ -220,6 +221,14 @@ extern "C" void fv_window_client_size(FvWindow* window, int* width, int* height)
   if (window && window->hwnd) GetClientRect(window->hwnd, &client);
   if (width) *width = client.right;
   if (height) *height = client.bottom;
+}
+
+extern "C" int fv_window_hidden(FvWindow* window) {
+  if (!window || !window->hwnd) return 1;
+  if (IsIconic(window->hwnd) || !IsWindowVisible(window->hwnd)) return 1;
+  DWORD cloaked = 0;
+  if (SUCCEEDED(DwmGetWindowAttribute(window->hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return 1;
+  return 0;
 }
 
 extern "C" unsigned fv_window_dpi(FvWindow* window) {

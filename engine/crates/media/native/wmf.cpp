@@ -92,6 +92,105 @@ FmStatus guarded(Body&& body) noexcept {
     }
 }
 
+// Media Foundation and the memory stream are loaded on first use, not
+// linked: a process that never plays media (most pages) never maps
+// mfplat.dll, mfreadwrite.dll or shlwapi.dll, which keeps its idle memory
+// what it was. Each entry point is looked up once.
+struct MfApi {
+    decltype(&::MFStartup) startup = nullptr;
+    decltype(&::MFShutdown) shutdown = nullptr;
+    decltype(&::MFCreateMediaType) create_media_type = nullptr;
+    decltype(&::MFCreateAttributes) create_attributes = nullptr;
+    decltype(&::MFCreateMFByteStreamOnStream) byte_stream_on_stream = nullptr;
+    decltype(&::MFGetStrideForBitmapInfoHeader) stride_for_bitmap = nullptr;
+    decltype(&::MFCreateSourceReaderFromByteStream) reader_from_byte_stream = nullptr;
+    decltype(&::MFCreateSourceReaderFromURL) reader_from_url = nullptr;
+    decltype(&::SHCreateMemStream) create_mem_stream = nullptr;
+    bool ok = false;
+};
+
+template <typename F>
+void bind_proc(F& out, HMODULE module, const char* name) noexcept {
+    if (module != nullptr && out == nullptr) {
+        out = reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(module, name)));
+    }
+}
+
+const MfApi& mf_api() noexcept {
+    static const MfApi api = [] {
+        MfApi a;
+        const DWORD flags = LOAD_LIBRARY_SEARCH_SYSTEM32;
+        HMODULE plat = LoadLibraryExW(L"mfplat.dll", nullptr, flags);
+        HMODULE rw = LoadLibraryExW(L"mfreadwrite.dll", nullptr, flags);
+        HMODULE shl = LoadLibraryExW(L"shlwapi.dll", nullptr, flags);
+        bind_proc(a.startup, plat, "MFStartup");
+        bind_proc(a.shutdown, plat, "MFShutdown");
+        bind_proc(a.create_media_type, plat, "MFCreateMediaType");
+        bind_proc(a.create_attributes, plat, "MFCreateAttributes");
+        bind_proc(a.byte_stream_on_stream, plat, "MFCreateMFByteStreamOnStream");
+        bind_proc(a.stride_for_bitmap, plat, "MFGetStrideForBitmapInfoHeader");
+        if (a.stride_for_bitmap == nullptr) {
+            bind_proc(a.stride_for_bitmap, LoadLibraryExW(L"evr.dll", nullptr, flags),
+                      "MFGetStrideForBitmapInfoHeader");
+        }
+        bind_proc(a.reader_from_byte_stream, rw, "MFCreateSourceReaderFromByteStream");
+        bind_proc(a.reader_from_url, rw, "MFCreateSourceReaderFromURL");
+        bind_proc(a.create_mem_stream, shl, "SHCreateMemStream");
+        a.ok = a.startup != nullptr && a.shutdown != nullptr && a.create_media_type != nullptr &&
+               a.create_attributes != nullptr && a.byte_stream_on_stream != nullptr &&
+               a.reader_from_byte_stream != nullptr && a.reader_from_url != nullptr &&
+               a.create_mem_stream != nullptr;
+        return a;
+    }();
+    return api;
+}
+
+HRESULT dyn_MFStartup(ULONG version) noexcept {
+    const MfApi& a = mf_api();
+    return a.ok ? a.startup(version, MFSTARTUP_FULL) : HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+}
+
+HRESULT dyn_MFShutdown() noexcept {
+    const MfApi& a = mf_api();
+    return a.ok ? a.shutdown() : S_OK;
+}
+
+HRESULT dyn_MFCreateMediaType(IMFMediaType** out) noexcept {
+    const MfApi& a = mf_api();
+    return a.ok ? a.create_media_type(out) : HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+}
+
+HRESULT dyn_MFCreateAttributes(IMFAttributes** out, UINT32 size) noexcept {
+    const MfApi& a = mf_api();
+    return a.ok ? a.create_attributes(out, size) : HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+}
+
+HRESULT dyn_MFCreateMFByteStreamOnStream(IStream* stream, IMFByteStream** out) noexcept {
+    const MfApi& a = mf_api();
+    return a.ok ? a.byte_stream_on_stream(stream, out) : HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+}
+
+HRESULT dyn_MFGetStrideForBitmapInfoHeader(DWORD format, DWORD width, LONG* stride) noexcept {
+    const MfApi& a = mf_api();
+    return a.stride_for_bitmap != nullptr ? a.stride_for_bitmap(format, width, stride) : E_NOTIMPL;
+}
+
+HRESULT dyn_MFCreateSourceReaderFromByteStream(IMFByteStream* stream, IMFAttributes* attrs,
+                                               IMFSourceReader** out) noexcept {
+    const MfApi& a = mf_api();
+    return a.ok ? a.reader_from_byte_stream(stream, attrs, out) : HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+}
+
+HRESULT dyn_MFCreateSourceReaderFromURL(LPCWSTR url, IMFAttributes* attrs, IMFSourceReader** out) noexcept {
+    const MfApi& a = mf_api();
+    return a.ok ? a.reader_from_url(url, attrs, out) : HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+}
+
+IStream* dyn_SHCreateMemStream(const BYTE* bytes, UINT len) noexcept {
+    const MfApi& a = mf_api();
+    return a.ok ? a.create_mem_stream(bytes, len) : nullptr;
+}
+
 // Process-wide, mutex-serialized Media Foundation lifetime manager.
 // Intentionally heap-allocated without static destruction so concurrent
 // teardown at process exit never races with an active decoder.
@@ -107,7 +206,7 @@ struct MfRuntime {
     HRESULT acquire() noexcept {
         std::lock_guard<std::mutex> lock(mu);
         if (ref_count == 0) {
-            const HRESULT hr = MFStartup(MF_VERSION);
+            const HRESULT hr = dyn_MFStartup(MF_VERSION);
             if (FAILED(hr)) {
                 return hr;
             }
@@ -123,7 +222,7 @@ struct MfRuntime {
         }
         --ref_count;
         if (ref_count == 0) {
-            (void)MFShutdown();
+            (void)dyn_MFShutdown();
         }
     }
 };
@@ -267,7 +366,7 @@ FmStatus parse_video_geometry(IMFMediaType* media_type, double fallback_fps, Vid
         stride = static_cast<int32_t>(stride_raw);
     } else {
         LONG computed = 0;
-        if (SUCCEEDED(MFGetStrideForBitmapInfoHeader(
+        if (SUCCEEDED(dyn_MFGetStrideForBitmapInfoHeader(
                 MFVideoFormat_RGB32.Data1, width, &computed))) {
             stride = static_cast<int32_t>(computed);
         } else {
@@ -513,7 +612,7 @@ struct FmDecoder {
             }
 
             ComPtr<IMFMediaType> rgb32_type;
-            HRESULT hr = MFCreateMediaType(&rgb32_type);
+            HRESULT hr = dyn_MFCreateMediaType(&rgb32_type);
             if (FAILED(hr)) {
                 return fail_hr(hr, FM_ERR_MF);
             }
@@ -571,7 +670,7 @@ struct FmDecoder {
             // Prefer 32-bit IEEE float PCM; fall back to 16-bit integer PCM
             // (and finally unconstrained PCM) if the codec cannot output float.
             ComPtr<IMFMediaType> float_type;
-            HRESULT hr = MFCreateMediaType(&float_type);
+            HRESULT hr = dyn_MFCreateMediaType(&float_type);
             if (FAILED(hr)) {
                 return fail_hr(hr, FM_ERR_MF);
             }
@@ -586,7 +685,7 @@ struct FmDecoder {
 
             if (FAILED(hr)) {
                 ComPtr<IMFMediaType> pcm16_type;
-                hr = MFCreateMediaType(&pcm16_type);
+                hr = dyn_MFCreateMediaType(&pcm16_type);
                 if (SUCCEEDED(hr)) {
                     hr = pcm16_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
                 }
@@ -604,7 +703,7 @@ struct FmDecoder {
 
             if (FAILED(hr)) {
                 ComPtr<IMFMediaType> pcm_any;
-                hr = MFCreateMediaType(&pcm_any);
+                hr = dyn_MFCreateMediaType(&pcm_any);
                 if (SUCCEEDED(hr)) {
                     hr = pcm_any->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
                 }
@@ -665,7 +764,7 @@ namespace {
 
 FmStatus create_reader_attributes(ComPtr<IMFAttributes>* out) noexcept {
     ComPtr<IMFAttributes> attrs;
-    HRESULT hr = MFCreateAttributes(&attrs, 2u);
+    HRESULT hr = dyn_MFCreateAttributes(&attrs, 2u);
     if (FAILED(hr)) {
         return fail_hr(hr, FM_ERR_MF);
     }
@@ -953,13 +1052,13 @@ extern "C" FmStatus fm_decoder_open_memory(
             return rt_status;
         }
 
-        IStream* raw_stream = SHCreateMemStream(bytes, static_cast<UINT>(len));
+        IStream* raw_stream = dyn_SHCreateMemStream(bytes, static_cast<UINT>(len));
         if (!raw_stream) {
             return fail(FM_ERR_OUT_OF_MEMORY, E_OUTOFMEMORY);
         }
         decoder->mem_stream.Attach(raw_stream);
 
-        HRESULT hr = MFCreateMFByteStreamOnStream(
+        HRESULT hr = dyn_MFCreateMFByteStreamOnStream(
             decoder->mem_stream.Get(), &decoder->byte_stream);
         if (FAILED(hr)) {
             return fail_hr(hr, FM_ERR_MF);
@@ -987,7 +1086,7 @@ extern "C" FmStatus fm_decoder_open_memory(
             return attr_status;
         }
 
-        hr = MFCreateSourceReaderFromByteStream(
+        hr = dyn_MFCreateSourceReaderFromByteStream(
             decoder->byte_stream.Get(), reader_attrs.Get(), &decoder->reader);
         if (FAILED(hr)) {
             return fail_hr(hr, FM_ERR_BAD_MEDIA);
@@ -1025,7 +1124,7 @@ extern "C" FmStatus fm_decoder_open_file(const uint16_t* path, FmDecoder** out) 
             return attr_status;
         }
 
-        const HRESULT hr = MFCreateSourceReaderFromURL(
+        const HRESULT hr = dyn_MFCreateSourceReaderFromURL(
             reinterpret_cast<LPCWSTR>(path), reader_attrs.Get(), &decoder->reader);
         if (FAILED(hr)) {
             return fail_hr(hr, FM_ERR_BAD_MEDIA);

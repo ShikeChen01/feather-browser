@@ -3,20 +3,28 @@
 //! them.
 
 use std::cell::{OnceCell, RefCell};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use std::sync::Arc;
 
+use feather_css::{Rule, RuleItem, Stylesheet, parse_stylesheet};
 use feather_dom::{AttrNamespace, Document, Namespace, NodeId, atom};
-use feather_gfx::Image;
+use feather_gfx::{FontLibrary, Image};
 use feather_net::Client;
 use feather_security::{CspViolation, MixedContentKind, ReferrerPolicy, ResourceKind};
-use feather_style::{BackgroundImage, Content, ContentItem, ListStyleImage, Styles};
-use feather_svg::SvgDocument;
+use feather_style::{
+    BackgroundImage, Content, ContentItem, FontFamily, FontStyle, ListStyleImage, Selector, Styles,
+    Viewport, Visibility,
+};
+use feather_svg::paint::serialize_component_values;
+use feather_svg::{ExternalImage, ImageSource, SvgDocument};
 use feather_url::Url;
 
 use crate::resource::ResourceFetcher;
 use crate::security::{PageSecurity, compute_subresource_referrer, evaluate_subresource_url};
-use crate::{Resource, elements};
+use crate::{Resource, Sheet, descendants, elements};
 
 /// Pictures beyond this many are not fetched.
 pub const MAX_IMAGES: usize = 256;
@@ -27,6 +35,39 @@ pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum number of URLs retained in a [`RenderCache`](crate::RenderCache)'s
 /// probed-file map across resizes.
 const MAX_CACHED_IMAGES: usize = MAX_IMAGES * 4;
+
+/// Most bytes of the page's style sheet text handed to one inline `<svg>`.
+const MAX_HOST_CSS_BYTES: usize = 1024 * 1024;
+
+/// Most style rules of the page considered for inline `<svg>`s.
+const MAX_HOST_RULES: usize = 8192;
+
+/// Most selector match attempts spent, per page, choosing the page's rules
+/// that reach inline `<svg>`s. Rules met after that are handed over as
+/// written (the SVG engine matches them within the `<svg>` alone).
+const MAX_HOST_MATCHES: usize = 4_000_000;
+
+/// Most nested `@media` / `@supports` / `@layer` blocks followed.
+const MAX_HOST_BLOCK_DEPTH: usize = 8;
+
+/// Most pixels of a raster picture handed to an inline `<svg>`'s `<image>`
+/// (the SVG engine's own limit).
+const MAX_SVG_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
+
+/// What an inline `<svg>` takes from the page around it: the page's author
+/// style sheets (SVG 2 styles an inline `<svg>` with the document's
+/// sheets), the window they are matched for, and the page's web fonts for
+/// `<text>`. An SVG document used as a picture (`<img>`, CSS) gets none
+/// of this: it is its own document, styled by its own sheets, and loads
+/// nothing from outside (`data:` URLs only).
+#[derive(Default)]
+pub(crate) struct SvgHost<'a> {
+    pub(crate) sheets: &'a [Sheet],
+    pub(crate) viewport: Viewport,
+    pub(crate) fonts: Option<Rc<FontLibrary>>,
+    /// Device pixels per CSS pixel (0 is taken as 1).
+    pub(crate) scale: f32,
+}
 
 /// The result of fetching and header-probing one image URL, reusable across
 /// re-renders without fetching over the network again.
@@ -58,7 +99,9 @@ struct ImageEntry {
 }
 
 struct InlineSvgEntry {
-    /// Synthetic cache key for reusing rasterized bitmaps across resizes.
+    /// Synthetic cache key for reusing rasterized bitmaps across resizes:
+    /// the node and a hash of its markup and the page CSS it was given, so
+    /// a changed `<svg>` or page sheet is drawn again.
     key: String,
     doc: Arc<SvgDocument>,
     width: u32,
@@ -80,9 +123,16 @@ pub struct PageImages {
     by_address: HashMap<String, u32>,
     /// Top-level inline `<svg>` elements parsed from the document DOM.
     inline_svgs: HashMap<NodeId, InlineSvgEntry>,
+    /// The page's web fonts, for the `<text>` of inline `<svg>`s.
+    svg_fonts: Option<Rc<FontLibrary>>,
+    /// Device pixels per CSS pixel, for the viewport of an inline `<svg>`
+    /// without a `viewBox`.
+    svg_scale: f32,
     /// Decoded bitmaps carried over from the previous render so unchanged
     /// pictures do not re-decode on resize. Cleared once layout finishes.
     previous_decoded: HashMap<(String, u32, u32), Image>,
+    /// The pixels of the page's canvases and videos, from its script.
+    bitmaps: HashMap<NodeId, feather_runtime::CanvasFrame>,
     /// Pictures that could not be had: address and reason.
     pub failed: Vec<(String, String)>,
     /// CSP violations (enforced and report-only) observed while loading pictures.
@@ -92,6 +142,12 @@ pub struct PageImages {
 }
 
 impl PageImages {
+    /// What the page's canvases and videos show, for
+    /// [`canvas_bitmap`](feather_layout::Images::canvas_bitmap).
+    pub(crate) fn set_bitmaps(&mut self, bitmaps: HashMap<NodeId, feather_runtime::CanvasFrame>) {
+        self.bitmaps = bitmaps;
+    }
+
     /// How many different pictures were loaded (their headers read).
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -185,6 +241,7 @@ impl PageImages {
             base,
             base,
             &security,
+            &SvgHost::default(),
             &mut cache,
             HashMap::new(),
         )
@@ -201,20 +258,32 @@ impl PageImages {
         page_url: &Url,
         base: &Url,
         security: &PageSecurity,
+        host: &SvgHost<'_>,
         cache: &mut HashMap<String, ProbedFile>,
         previous_decoded: HashMap<(String, u32, u32), Image>,
     ) -> PageImages {
         let mut loaded = PageImages {
             previous_decoded,
+            svg_fonts: host.fonts.clone(),
+            svg_scale: if host.scale.is_finite() && host.scale > 0.0 {
+                host.scale
+            } else {
+                1.0
+            },
             ..PageImages::default()
         };
+        // Inline `<svg>`s first: the pictures their `<image>` elements name
+        // are fetched with the page's.
+        let svg_images = loaded.parse_inline_svgs(document, styles, host);
+        let mut found = addresses(document, styles);
+        found.extend(svg_images.into_iter().map(|address| (address, None)));
         // The addresses as written, each with the file it means: one file
         // may be named in several ways.
         let mut wanted: Vec<(String, usize)> = Vec::new();
         let mut files: Vec<(String, Url, Option<String>)> = Vec::new();
         let mut by_url: HashMap<String, usize> = HashMap::new();
         let mut seen: HashSet<String> = HashSet::new();
-        for (address, element_referrer_policy) in addresses(document, styles) {
+        for (address, element_referrer_policy) in found {
             if !seen.insert(address.clone()) {
                 continue;
             }
@@ -336,9 +405,25 @@ impl PageImages {
             }
         }
 
-        // Parse top-level inline `<svg>` elements directly from the DOM.
+        loaded
+    }
+
+    /// Parses the top-level inline `<svg>` elements of `document`, each
+    /// with the page's style rules that reach it and the inherited
+    /// properties of the element around it, and returns the addresses
+    /// their `<image>` elements name (not `data:` URLs), to be fetched
+    /// like the page's other pictures.
+    fn parse_inline_svgs(
+        &mut self,
+        document: &Document,
+        styles: &Styles,
+        host: &SvgHost<'_>,
+    ) -> Vec<String> {
+        let mut hrefs: Vec<String> = Vec::new();
+        let mut rules: Option<Vec<HostRule>> = None;
+        let mut budget = MAX_HOST_MATCHES;
         for node in elements(document) {
-            if loaded.inline_svgs.len() >= MAX_IMAGES {
+            if self.inline_svgs.len() >= MAX_IMAGES {
                 break;
             }
             if !is_inline_svg_root(document, node) {
@@ -347,13 +432,29 @@ impl PageImages {
             let Some(markup) = serialize_inline_svg(document, node) else {
                 continue;
             };
-            if let Ok(doc) = SvgDocument::parse_str(&markup) {
+            let rules = rules.get_or_insert_with(|| host_rules(document, host));
+            let inherited = inherited_rule(document, styles, node);
+            let page_css = rules_for_svg(document, node, rules, &mut budget);
+            let box_rule = box_rule(document, styles, node);
+            let mut hasher = DefaultHasher::new();
+            markup.hash(&mut hasher);
+            inherited.hash(&mut hasher);
+            page_css.hash(&mut hasher);
+            box_rule.hash(&mut hasher);
+            self.svg_scale.to_bits().hash(&mut hasher);
+            let sheets = [inherited.as_str(), page_css.as_str(), box_rule.as_str()];
+            if let Ok(doc) = SvgDocument::parse_with_stylesheets(markup.as_bytes(), &sheets) {
                 let (width, height) = doc.intrinsic_size();
                 if width > 0 && height > 0 {
-                    loaded.inline_svgs.insert(
+                    for href in doc.image_hrefs() {
+                        if !hrefs.iter().any(|seen| seen == href) {
+                            hrefs.push(href.to_string());
+                        }
+                    }
+                    self.inline_svgs.insert(
                         node,
                         InlineSvgEntry {
-                            key: format!("inline-svg:{}", node.get()),
+                            key: format!("inline-svg:{}:{:016x}", node.get(), hasher.finish()),
                             doc: Arc::new(doc),
                             width,
                             height,
@@ -363,8 +464,34 @@ impl PageImages {
                 }
             }
         }
+        hrefs
+    }
 
-        loaded
+    /// The loaded picture `address` names, as written in the page.
+    fn entry(&self, address: &str) -> Option<&ImageEntry> {
+        let index = *self.by_address.get(address.trim())?;
+        self.entries.get(index as usize)
+    }
+
+    /// Draws an inline `<svg>` with the page's fonts and pictures, at
+    /// `width` by `height` device pixels (its layout box), telling the SVG
+    /// engine the box's CSS size: without a `viewBox` its user units are
+    /// CSS pixels and the box is its viewport, and its `transform`
+    /// attribute applies to the box.
+    fn render_inline_svg(&self, doc: &SvgDocument, width: u32, height: u32) -> Option<Image> {
+        let (w, h) = clamp_svg_target(width, height);
+        let source = PagePictures { images: self };
+        let scale = f64::from(self.svg_scale.max(f32::MIN_POSITIVE));
+        let options = feather_svg::RenderOptions {
+            fonts: self.svg_fonts.as_deref(),
+            images: Some(&source),
+            viewport: Some((
+                f64::from(width.max(1)) / scale,
+                f64::from(height.max(1)) / scale,
+            )),
+        };
+        let rgba = doc.render_rgba_with(w, h, &options).ok()?;
+        Image::from_rgba(w, h, &rgba).ok()
     }
 
     /// Exports only the decoded bitmaps used by this render (so a subsequent
@@ -715,10 +842,420 @@ impl feather_layout::Images for PageImages {
             *entry.decoded.borrow_mut() = Some(prev.clone());
             return Some(prev.clone());
         }
-        let image = render_svg_image(&entry.doc, target_w, target_h)?;
+        let image = self.render_inline_svg(&entry.doc, width, height)?;
         *entry.decoded.borrow_mut() = Some(image.clone());
         Some(image)
     }
+
+    fn canvas_bitmap(&self, node: NodeId, _width: u32, _height: u32) -> Option<Image> {
+        // What script drew (or the video's frame), made a picture only when
+        // the element is painted.
+        let frame = self.bitmaps.get(&node)?;
+        Image::from_rgba(frame.width, frame.height, &frame.rgba).ok()
+    }
+
+    fn video_size(&self, node: NodeId) -> Option<(u32, u32)> {
+        self.bitmaps.get(&node).map(|frame| (frame.width, frame.height))
+    }
+}
+
+/// The pictures an inline `<svg>`'s `<image>` elements name: those the page
+/// fetched for it (through the page's fetcher, with its Content Security
+/// Policy `img-src` and mixed-content checks), by the address as written.
+/// A picture that was refused or failed is not there, and is not drawn.
+struct PagePictures<'a> {
+    images: &'a PageImages,
+}
+
+impl ImageSource for PagePictures<'_> {
+    fn image(&self, href: &str) -> Option<ExternalImage> {
+        let entry = self.images.entry(href)?;
+        if let Some(svg) = &entry.svg {
+            // A picture: styled by its own sheets only, and it loads nothing
+            // by URL (its addresses are not the page's, so this source has
+            // none of them).
+            return Some(ExternalImage::Svg(Arc::clone(svg)));
+        }
+        // Decoded only for this drawing, at most as large as the SVG
+        // engine takes; the pixels go when the drawing is done.
+        let (mut w, mut h) = (entry.width.max(1), entry.height.max(1));
+        let pixels = u64::from(w) * u64::from(h);
+        if pixels > MAX_SVG_IMAGE_PIXELS {
+            let scale = (MAX_SVG_IMAGE_PIXELS as f64 / pixels as f64).sqrt();
+            w = ((f64::from(w) * scale).floor() as u32).max(1);
+            h = ((f64::from(h) * scale).floor() as u32).max(1);
+        }
+        let native = (w, h) == (entry.width, entry.height);
+        let held = entry
+            .decoded
+            .borrow()
+            .as_ref()
+            .filter(|image| native && (image.width(), image.height()) == (w, h))
+            .cloned()
+            .or_else(|| entry.full.get().filter(|_| native).cloned());
+        let image = match held {
+            Some(image) => image,
+            None => Image::decode_scaled(&entry.bytes, w, h).ok()?,
+        };
+        let rgba = image.to_rgba().ok()?;
+        Some(ExternalImage::Rgba {
+            width: image.width(),
+            height: image.height(),
+            rgba,
+        })
+    }
+}
+
+/// One style rule of the page, for inline `<svg>`s: its selectors, each
+/// compiled against the page, and its declarations.
+struct HostRule {
+    pieces: Vec<(String, Option<Selector>)>,
+    block: String,
+}
+
+/// The page's style rules that apply in this window, in cascade order, with
+/// the blocks of `@media`, `@supports`, `@layer` and the like that hold
+/// opened up. A sheet reached through `<link media>` or `@import ... media`
+/// is left out unless all its conditions hold.
+fn host_rules(document: &Document, host: &SvgHost<'_>) -> Vec<HostRule> {
+    let mut rules = Vec::new();
+    let mut bytes = 0usize;
+    for sheet in host.sheets {
+        if sheet.style_ref(&host.viewport).is_none() {
+            continue;
+        }
+        if let Some(media) = &sheet.media
+            && !feather_style::media_matches(media, &host.viewport)
+        {
+            continue;
+        }
+        collect_rules(
+            document,
+            &sheet.sheet,
+            &host.viewport,
+            0,
+            &mut rules,
+            &mut bytes,
+        );
+    }
+    rules
+}
+
+fn collect_rules(
+    document: &Document,
+    sheet: &Stylesheet,
+    viewport: &Viewport,
+    depth: usize,
+    out: &mut Vec<HostRule>,
+    bytes: &mut usize,
+) {
+    let arena = &sheet.arena;
+    for item in &sheet.rules {
+        if out.len() >= MAX_HOST_RULES || *bytes >= MAX_HOST_CSS_BYTES {
+            return;
+        }
+        let RuleItem::Rule(rule) = item else {
+            continue;
+        };
+        match rule {
+            Rule::Qualified(rule) => {
+                let prelude = serialize_component_values(arena.values(rule.prelude), arena);
+                let block = serialize_component_values(arena.values(rule.block), arena);
+                if block.trim().is_empty() {
+                    continue;
+                }
+                *bytes = bytes.saturating_add(prelude.len() + block.len());
+                let pieces = split_selector_list(&prelude)
+                    .into_iter()
+                    .map(|piece| {
+                        let selector = Selector::parse(document, piece).ok();
+                        (piece.to_string(), selector)
+                    })
+                    .collect();
+                out.push(HostRule { pieces, block });
+            }
+            Rule::At(at) => {
+                if depth >= MAX_HOST_BLOCK_DEPTH {
+                    continue;
+                }
+                let Some(block) = at.block else {
+                    continue;
+                };
+                let name = arena.str(at.name).to_ascii_lowercase();
+                let prelude = serialize_component_values(arena.values(at.prelude), arena);
+                let holds = match name.as_str() {
+                    "media" => feather_style::media_matches(prelude.trim(), viewport),
+                    "supports" => feather_style::supports(prelude.trim()),
+                    "layer" | "scope" | "container" => true,
+                    _ => false,
+                };
+                if holds {
+                    let body = serialize_component_values(arena.values(block), arena);
+                    let nested = parse_stylesheet(&body);
+                    collect_rules(document, &nested, viewport, depth + 1, out, bytes);
+                }
+            }
+        }
+    }
+}
+
+/// The page's rules that reach the inline `<svg>` at `root`, as CSS text
+/// for the SVG engine, which matches selectors within the `<svg>` alone.
+///
+/// Each selector is matched against the page first: one that matches
+/// nothing in this `<svg>` (`:root`, `body > p`) is left out, so it cannot
+/// match wrongly in there. One that does but leans on elements outside
+/// (`body rect`, `.wrapper circle`) is handed over as `:is(S, P)`, where
+/// `S` is the shortest tail of `P` that matches the same elements of the
+/// `<svg>`: it matches without the outside, and keeps `P`'s specificity.
+fn rules_for_svg(
+    document: &Document,
+    root: NodeId,
+    rules: &[HostRule],
+    budget: &mut usize,
+) -> String {
+    let subtree: Vec<NodeId> = std::iter::once(root)
+        .chain(descendants(document, root))
+        .filter(|&node| document.kind(node) == feather_dom::NodeKind::Element)
+        .collect();
+    let matched = |selector: &Selector, budget: &mut usize| -> Option<Vec<bool>> {
+        if *budget < subtree.len() {
+            return None;
+        }
+        *budget -= subtree.len();
+        Some(
+            subtree
+                .iter()
+                .map(|&node| selector.matches(document, node))
+                .collect(),
+        )
+    };
+    let mut css = String::new();
+    for rule in rules {
+        let mut kept: Vec<String> = Vec::new();
+        for (piece, selector) in &rule.pieces {
+            let Some(selector) = selector else {
+                continue;
+            };
+            let Some(hits) = matched(selector, budget) else {
+                // Out of budget: as written.
+                kept.push(piece.clone());
+                continue;
+            };
+            if !hits.iter().any(|&hit| hit) {
+                continue;
+            }
+            let mut chosen: Option<&str> = None;
+            for tail in selector_tails(piece) {
+                let Ok(tail_selector) = Selector::parse(document, tail) else {
+                    continue;
+                };
+                match matched(&tail_selector, budget) {
+                    Some(tail_hits) if tail_hits == hits => {
+                        chosen = Some(tail);
+                        break;
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            match chosen {
+                Some(tail) => kept.push(format!(":is({tail}, {piece})")),
+                None => kept.push(piece.clone()),
+            }
+        }
+        if kept.is_empty() {
+            continue;
+        }
+        css.push_str(&kept.join(", "));
+        css.push('{');
+        css.push_str(&rule.block);
+        css.push_str("}\n");
+    }
+    css
+}
+
+/// The tails of a complex selector, shortest first, the whole selector left
+/// out: for `body > div rect` they are `rect` and `div rect`.
+fn selector_tails(piece: &str) -> Vec<&str> {
+    let mut starts: Vec<usize> = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut in_combinator = false;
+    for (i, c) in piece.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        let combinator = c.is_whitespace() || matches!(c, '>' | '+' | '~');
+        if depth == 0 && combinator {
+            in_combinator = true;
+            continue;
+        }
+        if depth == 0 && in_combinator {
+            starts.push(i);
+            in_combinator = false;
+        }
+        match c {
+            '\\' => escaped = true,
+            '"' | '\'' => quote = Some(c),
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    starts.iter().rev().map(|&start| &piece[start..]).collect()
+}
+
+/// Splits a selector list at its top-level commas.
+fn split_selector_list(list: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut start = 0usize;
+    let mut escaped = false;
+    for (i, c) in list.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                let piece = list[start..i].trim();
+                if !piece.is_empty() {
+                    out.push(piece);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let piece = list[start..].trim();
+    if !piece.is_empty() {
+        out.push(piece);
+    }
+    out
+}
+
+/// What layout already does for the box of the inline `<svg>` at `node`,
+/// taken back from the SVG engine so it is not done twice: layout applies
+/// the CSS `transform` and `opacity` of the root (from the page's rules or
+/// its `style` attribute) to the box, so the SVG engine gets only the
+/// `transform` and `opacity` attributes, which layout does not read, and
+/// only where CSS does not override them. The `:not(#a#b#c#d#e)` (never
+/// false) makes it outweigh the page's `!important` rules.
+fn box_rule(document: &Document, styles: &Styles, node: NodeId) -> String {
+    let attribute = |name: &str| {
+        document
+            .attributes(node)
+            .iter()
+            .find(|attr| attr.ns == AttrNamespace::None && document.atom_str(attr.name) == name)
+            .map(|attr| {
+                document
+                    .attr_value(attr)
+                    .chars()
+                    .filter(|c| !matches!(c, '{' | '}' | ';' | '!' | '<' | '\\'))
+                    .collect::<String>()
+            })
+            .filter(|value| !value.trim().is_empty())
+    };
+    let style = styles.get(node);
+    let transform = match style.transform().is_none() {
+        true => attribute("transform").unwrap_or_else(|| "none".into()),
+        false => "none".into(),
+    };
+    let opacity = match style.paint.opacity >= 1.0 {
+        true => attribute("opacity").unwrap_or_else(|| "1".into()),
+        false => "1".into(),
+    };
+    format!(
+        ":root:not(#a#b#c#d#e){{transform:{transform} !important;opacity:{opacity} !important}}"
+    )
+}
+
+/// What the inline `<svg>` at `node` inherits from the element around it
+/// (`color`, the font, `visibility`), as a rule for its root that every
+/// other rule and attribute overrides: `:where(:root)` has no specificity
+/// and comes first, and a property the root sets as an attribute is left
+/// out (a sheet rule would beat a presentation attribute).
+fn inherited_rule(document: &Document, styles: &Styles, node: NodeId) -> String {
+    let Some(parent) = document
+        .parent(node)
+        .filter(|&parent| document.kind(parent) == feather_dom::NodeKind::Element)
+    else {
+        return String::new();
+    };
+    let style = styles.get(parent);
+    let has_attribute = |name: &str| {
+        document
+            .attributes(node)
+            .iter()
+            .any(|attr| attr.ns == AttrNamespace::None && document.atom_str(attr.name) == name)
+    };
+    let mut out = String::from(":where(:root){");
+    if !has_attribute("color") {
+        let c = style.text.color;
+        out.push_str(&format!(
+            "color:rgba({},{},{},{});",
+            c.r,
+            c.g,
+            c.b,
+            f32::from(c.a) / 255.0
+        ));
+    }
+    if !has_attribute("font-family") {
+        let families: Vec<String> = style
+            .font
+            .family
+            .iter()
+            .map(|family| match family {
+                FontFamily::Named(name) => format!("\"{}\"", name.replace(['\\', '"'], "")),
+                FontFamily::Generic(generic) => generic.as_css().to_string(),
+            })
+            .collect();
+        if !families.is_empty() {
+            out.push_str("font-family:");
+            out.push_str(&families.join(","));
+            out.push(';');
+        }
+    }
+    let size = style.font.size;
+    if !has_attribute("font-size") && size.is_finite() && size >= 0.0 {
+        out.push_str(&format!("font-size:{size}px;"));
+    }
+    if !has_attribute("font-weight") {
+        out.push_str(&format!("font-weight:{};", style.font.weight));
+    }
+    if !has_attribute("font-style") && style.font.style != FontStyle::Normal {
+        out.push_str(&format!("font-style:{};", style.font.style.as_css()));
+    }
+    if !has_attribute("visibility") && style.text.visibility != Visibility::Visible {
+        out.push_str(&format!("visibility:{};", style.text.visibility.as_css()));
+    }
+    out.push('}');
+    out
 }
 
 /// Every address at which the page expects a picture, as written, in the

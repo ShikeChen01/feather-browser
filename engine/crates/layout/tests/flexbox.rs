@@ -942,3 +942,61 @@ fn aspect_ratio_items_and_containers() {
     // Its height comes from its width and stops at max-height.
     same(p.at("r"), [0.0, 300.0, 100.0, 100.0]);
 }
+
+#[test]
+fn table_items_with_percentages() {
+    let p = page(
+        "",
+        "<div style='display:flex;width:300px'>\
+           <div id=a><div style='display:table;table-layout:fixed;width:100%;height:30px'></div></div>\
+           <div id=b><div style='display:table;table-layout:fixed;width:100%;height:30px'></div></div>\
+         </div>\
+         <div style='display:flex;width:100px;align-items:flex-start'>\
+           <table id=t style='flex:1 0 auto;font-size:10px' cellpadding=0 cellspacing=0><tr>\
+             <td style='width:100%'>X</td><td>X</td></tr></table>\
+         </div>",
+    );
+    // A fixed-layout table with a percentage width wants all the room
+    // there is: the items share the line as two `width: 100%` boxes would.
+    same(p.at("a"), [0.0, 0.0, 150.0, 30.0]);
+    same(p.at("b"), [150.0, 0.0, 150.0, 30.0]);
+    // A 100% cell does not make the item's basis millions of pixels.
+    same(p.at("t"), [0.0, 30.0, 100.0, 10.0]);
+}
+
+#[test]
+fn aspect_ratio_width_from_a_definite_height() {
+    let p = page(
+        "",
+        "<div id=i style='display:inline-block;vertical-align:top'><div id=b style='height:20px;aspect-ratio:1/1'></div></div>\
+         <div style='display:block'>\
+           <div id=f style='display:inline-flex;vertical-align:top'><div id=fi style='height:20px;aspect-ratio:1/1;font-size:10px'>XXX X</div></div>\
+         </div>\
+         <div id=w style='height:20px;aspect-ratio:2/1'></div>\
+         <div id=k style='height:20px;aspect-ratio:1/1;width:max-content;font-size:10px'>XXX X</div>",
+    );
+    // An inline-block shrinks to the ratio's width, not the contents'.
+    same(p.at("i"), [0.0, 0.0, 20.0, 20.0]);
+    same(p.at("b"), [0.0, 0.0, 20.0, 20.0]);
+    // Never below the min-content width (30px of "XXX").
+    same(p.at("fi"), [0.0, 20.0, 30.0, 20.0]);
+    // A block with a definite height takes its width from the ratio.
+    same(p.at("w"), [0.0, 40.0, 40.0, 20.0]);
+    same(p.at("k"), [0.0, 60.0, 30.0, 20.0]);
+}
+
+#[test]
+fn baseline_of_a_clipping_block_inside_an_item() {
+    // A block with `overflow: hidden` inside a flex item keeps its first
+    // baseline for baseline alignment (only an inline-block's last
+    // baseline is its bottom margin edge).
+    let p = page(
+        "",
+        "<div style='display:flex;align-items:baseline'>\
+           <span id=s>XX</span>\
+           <div id=d><div style='overflow:hidden;height:40px'>YY</div></div>\
+         </div>",
+    );
+    same(p.at("s"), [0.0, 0.0, 40.0, 20.0]);
+    same(p.at("d"), [40.0, 0.0, 40.0, 40.0]);
+}

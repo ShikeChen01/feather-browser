@@ -10,7 +10,7 @@ use feather_layout::Input;
 use feather_net::Client;
 use feather_style::{FontFamily, Options, SheetRef, Styles, Viewport};
 
-use crate::images::ProbedFile;
+use crate::images::{ProbedFile, SvgHost};
 use crate::interact::{FormElements, Interaction};
 use crate::resource::ResourceFetcher;
 use crate::{LoadedFont, Page, PageImages, Slant};
@@ -102,12 +102,43 @@ pub struct RenderCache {
     fonts: Option<CachedFonts>,
     images: HashMap<String, ProbedFile>,
     decoded: HashMap<(String, u32, u32), Image>,
+    /// The page's CSS animations and transitions (empty for a static page).
+    pub(crate) animations: feather_style::Animations,
+    /// When the animation timeline's time was 0; `None` keeps it at 0 (a
+    /// still picture: the first frame, as the reftests take it).
+    animation_clock: Option<Instant>,
 }
 
 impl RenderCache {
     /// An empty cache.
     pub fn new() -> RenderCache {
         RenderCache::default()
+    }
+
+    /// Makes the page's animations run on the wall clock from now.
+    pub(crate) fn start_animation_clock(&mut self) {
+        self.animation_clock.get_or_insert_with(Instant::now);
+    }
+
+    /// Moves the animation timeline to the wall clock's time; true if some
+    /// element's animated style changed.
+    pub(crate) fn tick_animations(&mut self) -> bool {
+        match self.animation_clock {
+            Some(clock) => {
+                let now = clock.elapsed().as_secs_f64() * 1000.0;
+                !self.animations.tick(now).changed.is_empty()
+            }
+            None => false,
+        }
+    }
+
+    /// How long until the animations change something, if they will.
+    pub(crate) fn animation_wakeup(&self) -> Option<Duration> {
+        let next = self.animations.next_change()?;
+        let now = self.animation_clock?.elapsed().as_secs_f64() * 1000.0;
+        // At most about 60 frames a second.
+        let wait = (next - now).clamp(16.0, 86_400_000.0);
+        wait.is_finite().then(|| Duration::from_secs_f64(wait / 1000.0))
     }
 
     /// What the cache holds: picture files (count, bytes) and decoded
@@ -211,6 +242,39 @@ impl feather_style::FontMetrics for Measured<'_> {
         let font = Font::with_library(&desc, self.fonts).ok()?;
         Some((font.metrics().x_height, font.width("0").ok()?))
     }
+
+    /// Upright in vertical text, a "0" advances by the font's em box as
+    /// layout sets it: the rounded ascent plus the rounded descent.
+    fn upright_zero_advance(
+        &self,
+        families: &[FontFamily],
+        size: f32,
+        weight: u16,
+        style: feather_style::FontStyle,
+    ) -> Option<f32> {
+        if !size.is_finite() {
+            return None;
+        }
+        let names: Vec<&str> = families
+            .iter()
+            .map(|family| match family {
+                FontFamily::Named(name) => &**name,
+                FontFamily::Generic(generic) => generic.as_css(),
+            })
+            .collect();
+        let desc = FontDesc::new(&names, size.clamp(0.0, 10_000.0))
+            .weight(weight.clamp(1, 999))
+            .italic(style != feather_style::FontStyle::Normal);
+        let metrics = Font::with_library(&desc, self.fonts).ok()?.metrics();
+        let clean = |value: f32| {
+            if value.is_finite() {
+                value.max(0.0).round()
+            } else {
+                0.0
+            }
+        };
+        Some(clean(metrics.ascent) + clean(metrics.descent))
+    }
 }
 
 /// Styles, lays out and paints `page`, fetching its pictures with `client`
@@ -255,6 +319,7 @@ fn compute_styles(
     fonts: &FontLibrary,
     options: &RenderOptions,
     state: Option<&Interaction>,
+    animations: &mut feather_style::Animations,
 ) -> Styles {
     let window = Viewport::new(options.width as f32, options.height as f32);
     let sheets: Vec<SheetRef<'_>> = page
@@ -272,15 +337,23 @@ fn compute_styles(
                 document: &page.document,
                 forms: &state.forms,
             };
-            feather_style::compute_with_state(
+            feather_style::compute_animated(
                 &page.document,
                 &sheets,
                 &window,
                 &style_options,
-                &state.style_state(&elements),
+                Some(&state.style_state(&elements)),
+                animations,
             )
         }
-        None => feather_style::compute_with(&page.document, &sheets, &window, &style_options),
+        None => feather_style::compute_animated(
+            &page.document,
+            &sheets,
+            &window,
+            &style_options,
+            None,
+            animations,
+        ),
     }
 }
 
@@ -293,7 +366,8 @@ pub(crate) fn restyle(
     state: &Interaction,
 ) -> feather_gfx::Result<Styles> {
     let (fonts, _) = cache.fonts_for(&page.fonts, &page.url.origin())?;
-    Ok(compute_styles(page, &fonts, options, Some(state)))
+    cache.tick_animations();
+    Ok(compute_styles(page, &fonts, options, Some(state), &mut cache.animations))
 }
 
 /// Styles (unless `styles` already are), lays out and paints `page`, with
@@ -317,7 +391,10 @@ pub(crate) fn render_state(
     let started = Instant::now();
     let styles = match styles {
         Some(styles) => styles,
-        None => compute_styles(page, &fonts, options, state),
+        None => {
+            cache.tick_animations();
+            compute_styles(page, &fonts, options, state, &mut cache.animations)
+        }
     };
     timing.style = started.elapsed();
 
@@ -330,9 +407,18 @@ pub(crate) fn render_state(
         &page.url,
         &page.base,
         &page.security,
+        &SvgHost {
+            sheets: &page.sheets,
+            viewport: Viewport::new(options.width as f32, options.height as f32),
+            fonts: Some(Rc::clone(&fonts)),
+            scale: options.scale,
+        },
         &mut cache.images,
         previous_decoded,
     );
+    if let Some(script) = page.script.as_ref() {
+        images.set_bitmaps(script.bitmaps());
+    }
     timing.images = started.elapsed();
 
     let started = Instant::now();
@@ -345,6 +431,7 @@ pub(crate) fn render_state(
             images: &images,
             forms: state.map(|state| &state.forms),
             focus: state.and_then(Interaction::focused),
+            keep_text: false,
         },
         options.scale,
     );
@@ -353,7 +440,7 @@ pub(crate) fn render_state(
 
     let started = Instant::now();
     let mut surface = Surface::new(options.width, options.height, options.scale)?;
-    layout.paint(&mut surface, (0.0, 0.0))?;
+    layout.paint_document(&page.document, &mut surface, (0.0, 0.0))?;
     timing.paint = started.elapsed();
 
     Ok(Rendered {

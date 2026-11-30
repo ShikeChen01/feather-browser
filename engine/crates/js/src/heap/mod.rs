@@ -23,8 +23,11 @@
 pub(crate) mod buffer;
 pub(crate) mod collection;
 pub(crate) mod gc;
+pub(crate) mod intl;
+pub(crate) mod objtable;
 pub(crate) mod shape;
 pub(crate) mod string;
+pub(crate) mod weak;
 
 use crate::value::{BigRef, ObjRef, StrRef, SymRef, Value};
 use feather_bigint::BigInt;
@@ -145,6 +148,20 @@ pub(crate) enum Kind {
     /// `DataView` (25.3). Slots: the buffer object, flags (`Value::raw`),
     /// byte offset, byte length.
     DataView,
+    /// `WeakRef` (26.1). Slot 0: the id of its target in `Heap::weak_refs`
+    /// (`Value::raw`; `heap::weak`).
+    WeakRef,
+    /// `FinalizationRegistry` (26.2). Slots: the id of its cells in
+    /// `Heap::registries` (`Value::raw`), the cleanup callback.
+    FinalizationRegistry,
+    /// An `Intl` service object (ECMA-402: `Intl.Collator`, ...). Slot 0:
+    /// the id of its Rust state (which owns the ICU handles) in
+    /// `Heap::intl` (`Value::raw`; `heap::intl`); further slots belong to
+    /// `builtins::intl`. The collector drops the state with the object.
+    Intl,
+    /// A `Temporal` object (`builtins::temporal`); its slots hold every
+    /// internal field.
+    Temporal,
 }
 
 pub(crate) const PRIV_FIELD: i32 = 0;
@@ -227,7 +244,7 @@ const GENERATOR_BASE_BYTES: usize = 96;
 
 impl Kind {
     fn from_bits(bits: u32) -> Kind {
-        const ALL: [Kind; 46] = [
+        const ALL: [Kind; 50] = [
             Kind::Free,
             Kind::Ordinary,
             Kind::Array,
@@ -274,6 +291,10 @@ impl Kind {
             Kind::ArrayBuffer,
             Kind::TypedArray,
             Kind::DataView,
+            Kind::WeakRef,
+            Kind::FinalizationRegistry,
+            Kind::Intl,
+            Kind::Temporal,
         ];
         ALL.get(bits as usize).copied().unwrap_or(Kind::Free)
     }
@@ -283,6 +304,19 @@ impl Kind {
     pub(crate) fn is_function(self) -> bool {
         matches!(self, Kind::Closure | Kind::Native | Kind::Bound)
     }
+}
+
+/// One frame of an error's stack: where a function of a script was.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StackFrame {
+    pub script: u32,
+    pub func: u32,
+    pub pc: u32,
+}
+
+/// What the recorded stack of an error is charged.
+pub(crate) fn stack_bytes(frames: usize) -> usize {
+    32 + frames * std::mem::size_of::<StackFrame>()
 }
 
 /// [[Extensible]] is false.
@@ -343,6 +377,14 @@ impl ObjRec {
         self.meta = (self.meta & !mask) | (u32::from(class) << CLASS_SHIFT);
     }
 
+    /// The kind, as an inline cache compares it (`vm::ic`): 64 or more
+    /// for a record whose properties are not all made yet (`F_LAZY`),
+    /// which no cache entry matches.
+    #[inline]
+    pub(crate) fn ic_kind(&self) -> u32 {
+        self.meta & (((1 << KIND_BITS) - 1) | (F_LAZY << FLAG_SHIFT))
+    }
+
     #[inline]
     pub(crate) fn has(&self, flag: u32) -> bool {
         self.meta & (flag << FLAG_SHIFT) != 0
@@ -399,6 +441,10 @@ pub(crate) struct SlotStore {
     free: [u32; 32],
     /// Slots on the free lists.
     pub(crate) free_slots: usize,
+    /// An incremental collection is marking (`Heap::marking`): every value
+    /// stored is kept in `shaded` for it to mark (the write barrier).
+    pub(crate) marking: bool,
+    pub(crate) shaded: Vec<Value>,
 }
 
 impl SlotStore {
@@ -408,6 +454,8 @@ impl SlotStore {
             data: vec![Value::UNDEFINED],
             free: [0; 32],
             free_slots: 0,
+            marking: false,
+            shaded: Vec::new(),
         }
     }
 
@@ -462,10 +510,26 @@ impl SlotStore {
 
     #[inline]
     pub(crate) fn set(&mut self, offset: u32, index: usize, value: Value) {
+        if self.marking {
+            self.shade(value);
+        }
         if let Some(slot) = self.data.get_mut(offset as usize + index) {
             *slot = value;
         }
     }
+
+    #[cold]
+    #[inline(never)]
+    fn shade(&mut self, value: Value) {
+        if value.is_cell() {
+            self.shaded.push(value);
+        }
+    }
+}
+
+#[inline]
+fn block_parts(b: u64) -> (u32, usize, bool) {
+    ((b >> 32) as u32, ((b & 0xFFFF_FFFF) >> 1) as usize, b & 1 != 0)
 }
 
 /// An element outside the dense block: its value (for an accessor, a
@@ -598,15 +662,24 @@ pub enum PropKey {
 
 /// Bytes charged for one record of each table, for the heap accounting.
 const OBJECT_BYTES: usize = 16;
+/// What one entry of a sparse table is counted as (a B-tree entry: key,
+/// value, attributes, and the tree's share).
+const SPARSE_ENTRY_BYTES: usize = 32;
 const STRING_BYTES: usize = 40;
 const SHAPE_BYTES: usize = 72;
 
 pub(crate) struct Heap {
-    pub(crate) objects: Vec<ObjRec>,
+    pub(crate) objects: objtable::ObjTable,
     obj_free: u32,
+    /// Generation of records pushed anew (see `StringTable`'s field of the
+    /// same name): bumped whenever free records are cut off the end.
+    obj_fresh_generation: u16,
     pub(crate) slots: SlotStore,
     pub(crate) sparse: Vec<SparseElems>,
     sparse_free: Vec<u32>,
+    /// Bytes of the entries of the sparse tables: counted exactly at every
+    /// collection, and charged per entry added in between.
+    pub(crate) sparse_bytes: usize,
     pub(crate) regexps: Vec<Option<Arc<feather_regexp::Regex>>>,
     regexps_free: Vec<u32>,
     pub(crate) strings: StringTable,
@@ -618,6 +691,10 @@ pub(crate) struct Heap {
     pub(crate) shapes: ShapeTable,
     /// Per-object `[[PrivateElements]]`, keyed by object index.
     pub(crate) private_elements: shape::IntMap<u32, Vec<(ObjRef, Value)>>,
+    /// The frames an error object was made in (by object index), for
+    /// `Error.prototype.stack`; they keep their scripts alive.
+    pub(crate) error_stacks: shape::IntMap<u32, Box<[StackFrame]>>,
+    pub(crate) stack_bytes: usize,
     pub(crate) private_bytes: usize,
     pub(crate) generators: Vec<Option<GeneratorData>>,
     generators_free: Vec<u32>,
@@ -631,10 +708,21 @@ pub(crate) struct Heap {
     pub(crate) weak_sets: Vec<Option<collection::WeakSetData>>,
     weak_sets_free: Vec<u32>,
     pub(crate) collection_bytes: usize,
+    /// `WeakRef` targets (`heap::weak`).
+    pub(crate) weak_refs: Vec<Value>,
+    weak_refs_free: Vec<u32>,
+    /// `FinalizationRegistry` cells.
+    pub(crate) registries: Vec<Option<weak::Registry>>,
+    registries_free: Vec<u32>,
+    pub(crate) weak_bytes: usize,
     /// The bytes of array buffers (`buffer.rs`).
     pub(crate) buffers: Vec<Option<buffer::BufferData>>,
     buffers_free: Vec<u32>,
     pub(crate) buffer_bytes: usize,
+    /// The Rust state of `Intl` objects (`intl.rs`).
+    pub(crate) intl: Vec<Option<intl::IntlState>>,
+    intl_free: Vec<u32>,
+    pub(crate) intl_bytes: usize,
     /// Bytes of the agent's job queue (`vm::jobs`), which lives outside the
     /// heap but counts against its limit.
     pub(crate) job_bytes: usize,
@@ -652,6 +740,24 @@ pub(crate) struct Heap {
     pub(crate) epoch: u32,
     /// Collect at every safepoint.
     pub(crate) stress: bool,
+    /// Some realm is disposed: marking a native function marks its realm.
+    pub(crate) track_realms: bool,
+    /// An incremental collection is under way (`gc.rs`, "incremental
+    /// marking"): between its slices the program runs, and whatever it
+    /// stores into the heap is marked too (the write barrier: `shade`,
+    /// `retrace`, `SlotStore::set`), so that nothing it links to a record
+    /// already traced is lost.
+    pub(crate) marking: bool,
+    /// Under stress, collections are tiny slices of incremental marking.
+    pub(crate) stress_incremental: bool,
+    /// The sweep gives back every page of records with none live (a
+    /// collection the host asked for); otherwise only those the program
+    /// did not allocate into since the last collection.
+    pub(crate) give_back: bool,
+    /// The lowest object record still on the free list when the sweep
+    /// began (or the table's end): allocation since the last collection
+    /// used the records below it.
+    obj_reach: usize,
     /// Soft limit on the heap's size in bytes: checked at safepoints, after
     /// a collection.
     pub(crate) limit: usize,
@@ -669,11 +775,13 @@ const DUMMY: usize = 0;
 impl Heap {
     pub(crate) fn new(limit: usize) -> Heap {
         let mut heap = Heap {
-            objects: Vec::new(),
+            objects: objtable::ObjTable::new(),
             obj_free: 0,
+            obj_fresh_generation: 0,
             slots: SlotStore::new(),
             sparse: Vec::new(),
             sparse_free: Vec::new(),
+            sparse_bytes: 0,
             regexps: Vec::new(),
             regexps_free: Vec::new(),
             strings: StringTable::new(),
@@ -688,6 +796,8 @@ impl Heap {
             bigint_bytes: 0,
             shapes: ShapeTable::new(),
             private_elements: shape::IntMap::default(),
+            error_stacks: shape::IntMap::default(),
+            stack_bytes: 0,
             private_bytes: 0,
             generators: Vec::new(),
             generators_free: Vec::new(),
@@ -701,15 +811,28 @@ impl Heap {
             weak_sets: Vec::new(),
             weak_sets_free: Vec::new(),
             collection_bytes: 0,
+            weak_refs: Vec::new(),
+            weak_refs_free: Vec::new(),
+            registries: Vec::new(),
+            registries_free: Vec::new(),
+            weak_bytes: 0,
             buffers: Vec::new(),
             buffers_free: Vec::new(),
             buffer_bytes: 0,
+            intl: Vec::new(),
+            intl_free: Vec::new(),
+            intl_bytes: 0,
             job_bytes: 0,
             since_gc: 0,
             threshold: 1 << 20,
             gc_pending: false,
             epoch: 1,
             stress: false,
+            track_realms: false,
+            marking: false,
+            stress_incremental: false,
+            give_back: false,
+            obj_reach: 0,
             limit,
             poison: Cell::new(None),
             collections: 0,
@@ -717,12 +840,15 @@ impl Heap {
         };
         // Record 0: the dummy. Ordinary, null prototype, never collected.
         let shape = heap.shapes.root(Value::NULL, 0);
-        heap.objects.push(ObjRec {
+        let dummy = ObjRec {
             shape,
             slots: 0,
             elems: 0,
             meta: Kind::Ordinary as u32,
-        });
+        };
+        if !heap.objects.push(dummy) {
+            heap.set_poison("out of memory");
+        }
         // Symbol 0 is unused, so that a symbol key is never 0.
         heap.symbols.push(SymRec {
             description: Value::UNDEFINED,
@@ -767,19 +893,54 @@ impl Heap {
 
     /// Bytes the heap holds: live data and garbage not yet collected.
     pub(crate) fn bytes(&self) -> usize {
-        self.objects.len() * OBJECT_BYTES
+        self.objects.resident_records() * OBJECT_BYTES
+            + self.objects.directory_bytes()
             + self.slots.data.len() * 8
             + self.strings.bytes()
-            + self.strings.len() * STRING_BYTES
+            + self.strings.resident_records() * STRING_BYTES
             + self.shapes.len() * SHAPE_BYTES
             + self.sparse.len() * 48
+            + self.sparse_bytes
             + self.regexps.len() * 64
             + self.bigint_bytes
             + self.private_bytes
             + self.generator_bytes
             + self.collection_bytes
+            + self.weak_bytes
+            + self.stack_bytes
             + self.buffer_bytes
+            + self.intl_bytes
             + self.job_bytes
+    }
+
+    /// What `bytes` is made of, one `name bytes` pair per line.
+    pub(crate) fn report(&self) -> String {
+        let parts = [
+            (
+                "object records",
+                self.objects.resident_records() * OBJECT_BYTES + self.objects.directory_bytes(),
+            ),
+            ("slots", self.slots.data.len() * 8),
+            ("  of which free", self.slots.free_slots * 8),
+            ("string data", self.strings.bytes()),
+            ("string records", self.strings.resident_records() * STRING_BYTES),
+            ("shapes", self.shapes.len() * SHAPE_BYTES),
+            ("sparse tables", self.sparse.len() * 48 + self.sparse_bytes),
+            ("regexps", self.regexps.len() * 64),
+            ("bigints", self.bigint_bytes),
+            ("private elements", self.private_bytes),
+            ("generators", self.generator_bytes),
+            ("collections", self.collection_bytes),
+            ("buffers", self.buffer_bytes),
+            ("intl", self.intl_bytes),
+            ("jobs", self.job_bytes),
+        ];
+        let mut out = String::new();
+        for (name, bytes) in parts {
+            out.push_str(&format!("{name} {bytes}
+"));
+        }
+        out
     }
 
     /// Bytes of the heap's own free lists (reusable without growing).
@@ -877,18 +1038,14 @@ impl Heap {
             self.obj_free = self.objects[index as usize].shape;
             index
         } else {
-            if self.objects.len() >= u32::MAX as usize || self.objects.try_reserve(1).is_err() {
-                self.slots.free(slots, class);
-                self.set_poison("out of memory");
-                return ObjRef::new(0, 0);
+            match self.new_record() {
+                Some(index) => index,
+                None => {
+                    self.slots.free(slots, class);
+                    self.set_poison("out of memory");
+                    return ObjRef::new(0, 0);
+                }
             }
-            self.objects.push(ObjRec {
-                shape: 0,
-                slots: 0,
-                elems: 0,
-                meta: 0,
-            });
-            (self.objects.len() - 1) as u32
         };
         let rec = &mut self.objects[index as usize];
         let generation = rec.generation();
@@ -898,6 +1055,48 @@ impl Heap {
         rec.meta = (u32::from(generation) << GEN_SHIFT) | kind as u32;
         rec.set_class(class);
         ObjRef::new(index, generation)
+    }
+
+    /// A record for a new object when the free list is empty: one of a
+    /// page given back, made present again, or one pushed at the end.
+    #[inline(never)]
+    fn new_record(&mut self) -> Option<u32> {
+        if self.objects.has_absent_page() {
+            self.restore_object_page();
+            if self.obj_free != 0 {
+                let index = self.obj_free;
+                self.obj_free = self.objects[index as usize].shape;
+                return Some(index);
+            }
+        }
+        let fresh = ObjRec {
+            shape: 0,
+            slots: 0,
+            elems: 0,
+            meta: u32::from(self.obj_fresh_generation) << GEN_SHIFT,
+        };
+        if !self.objects.can_push() || !self.objects.push(fresh) {
+            return None;
+        }
+        Some((self.objects.len() - 1) as u32)
+    }
+
+    /// Makes the lowest page of records given back present again and puts
+    /// its records on the free list, lowest first.
+    #[cold]
+    fn restore_object_page(&mut self) {
+        let Some(page) = self.objects.first_absent_page() else {
+            return;
+        };
+        if !self.objects.restore(page) {
+            return;
+        }
+        let start = (page << objtable::PAGE_BITS).max(1);
+        let end = ((page + 1) << objtable::PAGE_BITS).min(self.objects.len());
+        for index in (start..end).rev() {
+            self.objects[index].shape = self.obj_free;
+            self.obj_free = index as u32;
+        }
     }
 
     /// Frees the record at `index` and everything it owns. Collector only.
@@ -929,6 +1128,18 @@ impl Heap {
         }
         if rec.kind() == Kind::ArrayBuffer {
             self.free_buffer(rec.slots);
+        }
+        if rec.kind() == Kind::Intl {
+            self.free_intl(rec.slots);
+        }
+        if matches!(rec.kind(), Kind::WeakRef | Kind::FinalizationRegistry) {
+            self.free_weak_object(rec.kind(), rec.slots);
+        }
+        if rec.kind() == Kind::Error
+            && !self.error_stacks.is_empty()
+            && let Some(frames) = self.error_stacks.remove(&(index as u32))
+        {
+            self.stack_bytes = self.stack_bytes.saturating_sub(stack_bytes(frames.len()));
         }
         self.slots.free(rec.slots, rec.class());
         if rec.has(F_SPARSE) {
@@ -1036,6 +1247,7 @@ impl Heap {
 
     #[inline]
     pub(crate) fn generator_mut(&mut self, id: u32) -> Option<&mut GeneratorData> {
+        self.shade_generator(id);
         self.generators
             .get_mut(id as usize)
             .and_then(|o| o.as_mut())
@@ -1043,6 +1255,7 @@ impl Heap {
 
     /// Saves `regs` into generator `id`'s register buffer, guarding capacity with `may_grow`/`try_reserve`.
     pub(crate) fn save_generator_regs(&mut self, id: u32, regs: &[Value]) -> bool {
+        self.shade_generator(id);
         let old_cap = self
             .generators
             .get(id as usize)
@@ -1120,6 +1333,8 @@ impl Heap {
         priv_name: ObjRef,
         value: Value,
     ) -> bool {
+        self.shade(value);
+        self.shade(Value::object(priv_name));
         let i = self.idx(target) as u32;
         if i == 0 || self.private_elements.is_empty() {
             return false;
@@ -1141,6 +1356,8 @@ impl Heap {
         priv_name: ObjRef,
         value: Value,
     ) -> bool {
+        self.shade(value);
+        self.shade(Value::object(priv_name));
         let i = self.idx(target) as u32;
         if i == 0 {
             return true;
@@ -1251,6 +1468,154 @@ impl Heap {
         true
     }
 
+    // ----- compaction -----
+
+    /// After a sweep: cuts free records off the end of the record table,
+    /// gives back the pages of records that hold no live one
+    /// (`objtable`), and orders the free list lowest first.
+    pub(crate) fn trim_objects(&mut self) {
+        let mut end = self.objects.len();
+        while end > 1 {
+            let page = (end - 1) >> objtable::PAGE_BITS;
+            if !self.objects.page_present(page) {
+                end = (page << objtable::PAGE_BITS).max(1);
+                continue;
+            }
+            if self.objects[end - 1].kind_bits() != 0 {
+                break;
+            }
+            end -= 1;
+        }
+        if end < self.objects.len() {
+            let highest = self.objects.highest_generation_from(end);
+            self.obj_fresh_generation = self.obj_fresh_generation.max(highest).wrapping_add(1);
+            self.objects.truncate(end);
+        }
+        // Pages with no live record are given back, but for the lowest,
+        // which allocation fills next: an eighth of the pages in use.
+        // The sweep counted the live records of each page.
+        let pages = self.objects.page_count();
+        let live = std::mem::take(&mut self.marks.page_live);
+        if live.len() >= pages {
+            let used = live.iter().take(pages).filter(|&&n| n > 0).count();
+            // A page below where allocation reached is part of what the
+            // program uses in a cycle: it is kept, or the next cycle would
+            // only make it present again.
+            let reach = if self.give_back { 0 } else { self.obj_reach };
+            let empty = (1..pages.saturating_sub(1)).filter(|&page| {
+                live[page] == 0
+                    && page << objtable::PAGE_BITS >= reach
+                    && self.objects.page_present(page)
+            });
+            let release: Vec<usize> = empty.skip(used / 8).collect();
+            self.objects.release_pages(&release);
+        }
+        self.marks.page_live = live;
+        let mut head = 0;
+        for page in (0..pages).rev() {
+            let Some(count) = self.objects.page(page).map(<[ObjRec]>::len) else {
+                continue;
+            };
+            let base = page << objtable::PAGE_BITS;
+            for index in (base.max(1)..base + count).rev() {
+                let rec = &mut self.objects[index];
+                if rec.kind_bits() == 0 {
+                    rec.shape = head;
+                    head = index as u32;
+                }
+            }
+        }
+        self.obj_free = head;
+    }
+
+    /// Slides the live slot blocks together when most of the slot store is
+    /// on free lists, so that the store can shrink: a block has exactly one
+    /// owner, so moving it means updating one record. Dense element blocks
+    /// far larger than their elements are cut down on the way. Collector
+    /// only (no offset is held anywhere else across a collection).
+    pub(crate) fn compact_slots(&mut self) -> bool {
+        let len = self.slots.data.len();
+        if self.slots.free_slots < 1 << 12 || self.slots.free_slots * 2 < len {
+            return false;
+        }
+        if self.objects.len() >= 1 << 31 {
+            return false;
+        }
+        // (offset << 32) | (record << 1) | is-elements, sorted by offset.
+        // Made and dropped here: compaction is rare, and a scratch vector
+        // kept for it would be as large as the live heap's block count.
+        let mut blocks: Vec<u64> = Vec::new();
+        if blocks.try_reserve(self.objects.len()).is_err() {
+            return false;
+        }
+        for (index, rec) in self.objects.iter_present().skip(1) {
+            if rec.kind_bits() == 0 {
+                continue;
+            }
+            if rec.slots != 0 && rec.class() != 0 {
+                blocks.push((u64::from(rec.slots) << 32) | ((index as u64) << 1));
+            }
+            if rec.elems != 0 && !rec.has(F_SPARSE) {
+                blocks.push((u64::from(rec.elems) << 32) | ((index as u64) << 1) | 1);
+            }
+        }
+        blocks.sort_unstable();
+        // Every block must lie in the store and none may overlap another;
+        // if that does not hold, nothing is moved.
+        let mut end = 1usize;
+        for &b in &blocks {
+            let (offset, index, elems) = block_parts(b);
+            let cap = if elems {
+                class_capacity(self.dense_header(offset).1)
+            } else {
+                class_capacity(self.objects[index].class())
+            };
+            if (offset as usize) < end || offset as usize + cap > len {
+                return false;
+            }
+            end = offset as usize + cap;
+        }
+        let mut cursor = 1usize;
+        for &b in &blocks {
+            let (offset, index, elems) = block_parts(b);
+            let from = offset as usize;
+            if elems {
+                let (count, class) = self.dense_header(offset);
+                let need = class_for(count as usize + 1);
+                let new_class = if class_capacity(class) > 4 * class_capacity(need) {
+                    need
+                } else {
+                    class
+                };
+                let cap = class_capacity(new_class);
+                let used = count as usize + 1;
+                self.slots.data.copy_within(from..from + used, cursor);
+                if let Some(rest) = self.slots.data.get_mut(cursor + used..cursor + cap) {
+                    rest.fill(Value::HOLE);
+                }
+                self.objects[index].elems = cursor as u32;
+                self.set_dense_header(cursor as u32, count, new_class);
+                cursor += cap;
+            } else {
+                let cap = class_capacity(self.objects[index].class());
+                if from != cursor {
+                    self.slots.data.copy_within(from..from + cap, cursor);
+                }
+                self.objects[index].slots = cursor as u32;
+                cursor += cap;
+            }
+        }
+        self.slots.data.truncate(cursor);
+        // Room for what may be allocated before the next collection stays.
+        let keep = cursor + self.threshold / 8;
+        if self.slots.data.capacity() > 2 * keep {
+            self.slots.data.shrink_to(keep);
+        }
+        self.slots.free = [0; 32];
+        self.slots.free_slots = 0;
+        true
+    }
+
     // ----- dense elements -----
     //
     // A dense block is a header slot, then the elements. The header holds
@@ -1297,6 +1662,7 @@ impl Heap {
 
     #[inline]
     pub(crate) fn dense_mut(&mut self, i: usize) -> &mut [Value] {
+        self.retrace(i);
         let rec = self.objects[i];
         if rec.elems == 0 || rec.has(F_SPARSE) {
             return &mut [];
@@ -1437,6 +1803,7 @@ impl Heap {
 
     #[inline]
     pub(crate) fn sparse_of_mut(&mut self, i: usize) -> Option<&mut SparseElems> {
+        self.retrace(i);
         let rec = self.objects[i];
         if rec.has(F_SPARSE) {
             self.sparse.get_mut(rec.elems as usize)
@@ -1463,7 +1830,8 @@ impl Heap {
                     );
                 }
             }
-            self.charge(48 + table.map.len() * 32);
+            self.charge(48 + table.map.len() * SPARSE_ENTRY_BYTES);
+            self.sparse_bytes += table.map.len() * SPARSE_ENTRY_BYTES;
             let old = self.objects[i].elems;
             if old != 0 {
                 let (_, class) = self.dense_header(old);
@@ -1497,7 +1865,71 @@ impl Heap {
 
     /// Charges the accounting for one more sparse element.
     pub(crate) fn charge_sparse_entry(&mut self) {
-        self.charge(32);
+        self.charge(SPARSE_ENTRY_BYTES);
+        self.sparse_bytes += SPARSE_ENTRY_BYTES;
+    }
+
+    /// After marking: counts the sparse tables' entries again, and turns
+    /// the sparse elements of an array back into a dense block when they
+    /// have become dense (at least half of the length present, every one
+    /// a plain data element, a length the dense form allows). An array is
+    /// made sparse by a write far past its end, and filling it afterwards
+    /// (`a = []; a[n - 1] = x; for (...) a[i] = ...`) leaves it dense in
+    /// all but form.
+    pub(crate) fn densify_sparse(&mut self) {
+        let mut entries = 0usize;
+        if self.sparse.len() <= self.sparse_free.len() {
+            self.sparse_bytes = 0;
+            return;
+        }
+        let mut page = 0;
+        let mut range = 0..0;
+        loop {
+            let Some(index) = range.next() else {
+                if page >= self.objects.page_count() {
+                    break;
+                }
+                if let Some((start, end)) = self.objects.page_range(page) {
+                    range = start.max(1)..end;
+                }
+                page += 1;
+                continue;
+            };
+            let rec = self.objects[index];
+            if !rec.has(F_SPARSE) {
+                continue;
+            }
+            let Some(table) = self.sparse.get(rec.elems as usize) else {
+                continue;
+            };
+            let count = table.map.len();
+            let length = table.length;
+            let convert = rec.kind() == Kind::Array
+                && rec.meta >> FLAG_SHIFT & ((1 << 5) - 1) == F_SPARSE
+                && length <= 1 << 18
+                && count * 2 >= length as usize
+                && table.map.values().all(|p| p.attrs == shape::ATTR_DEFAULT)
+                && table.map.keys().next_back().is_none_or(|&k| k < length);
+            if !convert {
+                entries += count;
+                continue;
+            }
+            let class = class_for(length as usize + 1);
+            let Some(block) = self.slots.alloc(class, Value::HOLE) else {
+                entries += count;
+                continue;
+            };
+            let table = std::mem::take(&mut self.sparse[rec.elems as usize]);
+            for (&k, p) in &table.map {
+                self.slots.set(block, k as usize + 1, p.value);
+            }
+            self.sparse_free.push(rec.elems);
+            let r = &mut self.objects[index];
+            r.clear_flag(F_SPARSE);
+            r.elems = block;
+            self.set_dense_header(block, length, class);
+        }
+        self.sparse_bytes = entries * SPARSE_ENTRY_BYTES;
     }
 
     // ----- symbols -----

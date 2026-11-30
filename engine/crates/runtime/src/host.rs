@@ -11,7 +11,7 @@ use feather_dom::{Document, NodeId};
 use feather_js::{Host, Liveness, ObjRef, Value, WeakTracer};
 use feather_url::Url;
 use feather_dom::Atom;
-use feather_webcore::{EventLoop, LiveRanges, MutationObserverId, MutationObservers, RangeId, StorageArea};
+use feather_webcore::{EventLoop, LiveRanges, MutationObserverId, MutationObservers, RangeId};
 
 use crate::binding::RealmData;
 use crate::collections::{AttrState, Collection};
@@ -35,6 +35,10 @@ pub(crate) const TAG_PARAMS: u64 = 11;
 pub(crate) const TAG_PLAIN: u64 = 12;
 pub(crate) const TAG_ATTR: u64 = 13;
 pub(crate) const TAG_VALIDITY: u64 = 14;
+/// A `DOMImplementation`: the id of its document.
+pub(crate) const TAG_IMPL: u64 = 15;
+/// `DOMParser` and `XMLSerializer` objects.
+pub(crate) const TAG_PARSER: u64 = 16;
 
 /// An input's checkedness (see `forms::is_checked`).
 #[derive(Clone, Copy)]
@@ -97,6 +101,21 @@ pub(crate) enum Task {
     Message(u32),
     /// A `hashchange` event (from `pending_hashchange`).
     HashChange,
+    /// A frame's navigation (its `src` or `srcdoc`).
+    FrameLoad(u32),
+    /// A network answer for script (`net::deliver`).
+    Net(u32),
+    /// The next socket event (`net::deliver_socket`).
+    Socket,
+    /// The next `securitypolicyviolation` event.
+    Violation,
+    /// The next `storage` event.
+    Storage,
+    /// An image's fetch, then its `load` or `error` event.
+    ImageLoad(NodeId),
+    /// A media element's task (for the load with that generation, or 0
+    /// for any).
+    Media(NodeId, u32, crate::media::MediaJob),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -166,8 +185,6 @@ pub(crate) struct HostState {
     pub current_script: Option<NodeId>,
     pub ready_state: ReadyState,
     pub start: Instant,
-    pub local_storage: StorageArea,
-    pub session_storage: StorageArea,
     /// The parser is running (scripts may `document.write`).
     pub parsing: bool,
     /// Errors that `window.onerror` did not handle, with a message.
@@ -227,6 +244,9 @@ pub(crate) struct HostState {
     pub loader: Option<Box<dyn ScriptLoader>>,
     /// The resolved address of each external script.
     pub script_urls: HashMap<NodeId, String>,
+    /// External scripts' `integrity` attributes as they were when the
+    /// script was prepared.
+    pub script_integrity: HashMap<NodeId, String>,
     pub viewport: (u32, u32),
     pub window_name: String,
     pub history_state: Value,
@@ -237,6 +257,74 @@ pub(crate) struct HostState {
     pub scripts_run: usize,
     /// `window.event`: the event whose listener is running.
     pub window_event: Value,
+    /// Documents other than the page's own (`createHTMLDocument`,
+    /// `DOMParser`, frames), by the id of their document node. Their trees
+    /// live in the same arena as the page's.
+    pub docs: IdMap<u32, crate::docs::DocData>,
+    /// The node document of every node that belongs to one of `docs`
+    /// (nodes not in this table belong to the page's document).
+    pub owners: IdMap<u32, NodeId>,
+    /// Frames (`iframe`, `frame`), alive or discarded, by index.
+    pub frame_list: Vec<crate::frames::Frame>,
+    /// The live frame of each frame element.
+    pub frame_of: HashMap<NodeId, u32>,
+    /// Frame elements just inserted whose frame is not made yet (the
+    /// scripts before them run first).
+    pub pending_frames: Vec<NodeId>,
+    /// Frame realms (indices) to dispose of once nothing of theirs runs.
+    pub dispose_pending: Vec<usize>,
+    /// The embedder's layout (CSSOM View).
+    pub layout: Option<Box<dyn crate::PageLayout>>,
+    /// The page's styles as script last needed them, and the sheets of
+    /// its `<link>` elements as fetched.
+    pub styles: Option<crate::cssom::StyleCache>,
+    pub sheet_texts: HashMap<String, Option<std::rc::Rc<feather_css::Stylesheet>>>,
+    /// Bumps with each new styling or viewport (for the layout).
+    pub style_generation: u64,
+    /// Scroll positions script gave elements.
+    pub element_scroll: HashMap<NodeId, (f64, f64)>,
+    /// Where script scrolled the page, for the embedder.
+    pub scroll_request: Option<(f64, f64)>,
+    /// Documents opened by `document.open()` (or a `write` after
+    /// loading): what was written to each, and how many of its scripts ran.
+    pub open_writes: HashMap<NodeId, (String, usize)>,
+    pub flushing_writes: bool,
+    /// Every realm of the runtime (the page's first) and, but for the
+    /// active one, whose data is `realm`, their data.
+    pub realm_ids: Vec<feather_js::RealmId>,
+    pub parked: Vec<RealmData>,
+    /// Which realm's data `realm` holds.
+    pub realm_index: usize,
+    /// `fetch`, `XMLHttpRequest`, sockets.
+    pub net: crate::net::NetState,
+    /// The page's Content Security Policy.
+    pub csp: crate::csp::CspState,
+    /// The document's referrer policy (``: the default).
+    pub referrer_policy: String,
+    /// `storage` events waiting for their task: (window realm index, key,
+    /// old value, new value, url, local).
+    pub storage_events: std::collections::VecDeque<crate::storage::StorageEvent>,
+    /// Shared `localStorage` / `sessionStorage` of the session, if the
+    /// embedder gave them.
+    pub shared_local: Option<crate::SharedStorage>,
+    pub shared_session: Option<crate::SharedStorage>,
+    /// Canvas contexts, gradients, patterns, paths and bitmaps.
+    pub canvas: crate::canvas::CanvasState,
+    /// Pictures decoded for script.
+    pub images: crate::images::ImageState,
+    /// `<video>` and `<audio>` elements and their players.
+    pub media: crate::media::MediaState,
+    /// The CSSOM sheet model's state, made when script first touches it.
+    pub cssom: Option<Box<crate::sheets::CssomState>>,
+    /// The document timeline styling runs CSS animations on (holds
+    /// nothing until an element declares one).
+    pub animations: feather_style::Animations,
+    /// Events styling made, to dispatch at the next rendering update.
+    pub anim_events: Vec<feather_style::AnimationEvent>,
+    /// The host renders and gives the events of its own timeline.
+    pub anim_external: bool,
+    /// The script half of animations, once used.
+    pub anim: Option<Box<crate::anim::AnimState>>,
 }
 
 impl HostState {
@@ -272,8 +360,6 @@ impl HostState {
             current_script: None,
             ready_state: ReadyState::Loading,
             start: Instant::now(),
-            local_storage: StorageArea::new(),
-            session_storage: StorageArea::new(),
             parsing: false,
             errors: Vec::new(),
             gc_groups: None,
@@ -306,6 +392,7 @@ impl HostState {
             params: Vec::new(),
             loader: None,
             script_urls: HashMap::new(),
+            script_integrity: HashMap::new(),
             viewport: (1280, 720),
             window_name: String::new(),
             history_state: Value::NULL,
@@ -317,6 +404,37 @@ impl HostState {
             pending_hashchange: Vec::new(),
             scripts_run: 0,
             window_event: Value::UNDEFINED,
+            docs: IdMap::default(),
+            owners: IdMap::default(),
+            frame_list: Vec::new(),
+            frame_of: HashMap::new(),
+            pending_frames: Vec::new(),
+            dispose_pending: Vec::new(),
+            layout: None,
+            styles: None,
+            sheet_texts: HashMap::new(),
+            style_generation: 0,
+            element_scroll: HashMap::new(),
+            scroll_request: None,
+            open_writes: HashMap::new(),
+            flushing_writes: false,
+            realm_ids: Vec::new(),
+            parked: Vec::new(),
+            realm_index: 0,
+            net: crate::net::NetState::default(),
+            csp: crate::csp::CspState::default(),
+            referrer_policy: String::new(),
+            storage_events: std::collections::VecDeque::new(),
+            shared_local: None,
+            shared_session: None,
+            canvas: crate::canvas::CanvasState::default(),
+            images: crate::images::ImageState::default(),
+            media: crate::media::MediaState::default(),
+            cssom: None,
+            animations: feather_style::Animations::new(),
+            anim_events: Vec::new(),
+            anim_external: false,
+            anim: None,
         }
     }
 
@@ -382,7 +500,7 @@ impl HostState {
     /// Whether `node`'s wrapper must live whatever script holds: its node
     /// is in the document.
     fn node_is_held(&self, node: NodeId) -> bool {
-        node == self.doc.root() || self.doc.is_connected(node)
+        node == self.doc.root() || self.doc.is_connected(node) || self.media.keeps_alive(node)
     }
 
     /// The wrapper of an event target, if it has one.
@@ -444,8 +562,25 @@ impl Host for HostState {
         self
     }
 
+    fn ensure_can_compile_strings(&mut self, realm: feather_js::RealmId, _parameters: &str, _body: &str, _direct: bool) -> Result<(), String> {
+        self.sync_realm(realm);
+        // A frame's document from an address has a policy of its own,
+        // which is not modelled: only the page's (and what an
+        // `about:` frame inherits from it) gates `eval`.
+        if self.realm.frame.is_some()
+            && let Some(d) = self.realm.doc
+            && self.document_url(d).scheme() != "about"
+        {
+            return Ok(());
+        }
+        crate::csp::ensure_can_compile(self)
+    }
+
     fn trace(&mut self, mark: &mut dyn FnMut(Value)) {
         self.realm.trace(mark);
+        for r in &self.parked {
+            r.trace(mark);
+        }
         for (&raw, &object) in &self.wrappers {
             if let Some(node) = NodeId::from_raw(raw)
                 && self.node_is_held(node)
@@ -460,6 +595,7 @@ impl Host for HostState {
                 }
             }
         }
+        self.media.trace(mark);
         for callback in self.callbacks.iter().flatten() {
             mark(callback.function);
             for &value in &callback.args {
@@ -473,11 +609,34 @@ impl Host for HostState {
         }
         mark(self.history_state);
         mark(self.window_event);
+        if let Some(c) = &self.cssom {
+            c.trace(mark);
+        }
+        if let Some(a) = &self.anim {
+            a.trace(mark);
+        }
+        for f in &self.frame_list {
+            if f.alive {
+                mark(f.opaque);
+            }
+        }
+        self.net.trace(mark);
     }
 
     fn trace_weak(&mut self, tracer: &mut WeakTracer<'_>) {
         if self.gc_groups.is_none() {
             self.gc_groups = Some(self.build_groups());
+        }
+        // A live node of another document keeps that document's wrapper
+        // (its `ownerDocument`) alive.
+        if !self.owners.is_empty() {
+            for (raw, owner) in &self.owners {
+                if let (Some(w), Some(d)) = (self.wrappers.get(raw), self.wrappers.get(&owner.get()))
+                    && tracer.is_marked(Value::object(*w))
+                {
+                    tracer.mark(Value::object(*d));
+                }
+            }
         }
         if let Some(groups) = &self.gc_groups {
             for group in groups {
@@ -485,6 +644,18 @@ impl Host for HostState {
                     for &value in group {
                         tracer.mark(value);
                     }
+                }
+            }
+        }
+        // A rule's declaration block keeps its rule (`parentRule`).
+        if let Some(c) = &self.cssom {
+            for entry in self.collections.iter().flatten() {
+                if let crate::collections::CollectionKind::Block(b) = entry.kind
+                    && let Some(proxy) = entry.proxy
+                    && tracer.is_marked(Value::object(proxy))
+                    && let Some(Some(block)) = c.blocks.get(b as usize)
+                {
+                    tracer.mark(block.owner);
                 }
             }
         }
@@ -543,6 +714,14 @@ impl Host for HostState {
             if let Some(collection) = entry
                 && collection.proxy.is_some_and(|o| !live.is_live(Value::object(o)))
             {
+                if let crate::collections::CollectionKind::Block(b) = collection.kind
+                    && let Some(c) = self.cssom.as_mut()
+                    && let Some(e) = c.blocks.get_mut(b as usize)
+                    && e.is_some()
+                {
+                    *e = None;
+                    c.block_free.push(b);
+                }
                 *entry = None;
                 self.collection_free.push(slot as u32);
             }
@@ -581,5 +760,34 @@ impl Host for HostState {
                 self.iterators.free.push(slot as u32);
             }
         }
+        for d in self.docs.values_mut() {
+            if dead(d.implementation) {
+                d.implementation = None;
+            }
+        }
+        if !self.docs.is_empty() {
+            crate::docs::free_unreachable(self, &doc_wanted);
+        }
+        self.canvas.after_collection(&|o| live.is_live(Value::object(o)));
+        let wrappers = &self.wrappers;
+        let doc = &self.doc;
+        self.images
+            .retain(&|n| doc.is_connected(n) || wrappers.contains_key(&n.get()));
+        self.media
+            .retain(&|n| doc.is_connected(n) || wrappers.contains_key(&n.get()));
     }
+}
+
+/// Whether document `d` (not the page's) must be kept after a collection:
+/// its wrapper lives, or a live collection, range or iterator is in it.
+fn doc_wanted(h: &HostState, d: NodeId) -> bool {
+    if h.wrappers.contains_key(&d.get()) || h.docs.get(&d.get()).is_some_and(|data| data.frame.is_some()) {
+        return true;
+    }
+    let in_doc = |n: NodeId| h.node_document(n) == d;
+    h.collections.iter().flatten().any(|c| in_doc(c.root))
+        || h.iterators.list.iter().flatten().any(|t| in_doc(t.root))
+        || h.range_slots.iter().flatten().any(|(id, _)| {
+            h.ranges.get(*id).is_some_and(|r| in_doc(r.start_container()) || in_doc(r.end_container()))
+        })
 }

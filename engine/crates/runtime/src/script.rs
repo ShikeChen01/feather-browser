@@ -100,7 +100,7 @@ pub(crate) fn prepare(cx: &mut Cx<'_>, node: NodeId, parser_inserted: bool) -> J
         if !has_src && source.is_empty() {
             return Ok(());
         }
-        if !doc.is_connected(node) {
+        if !h.in_browsing_context(node) {
             return Ok(());
         }
         let kind = script_kind(doc, node);
@@ -132,6 +132,9 @@ pub(crate) fn prepare(cx: &mut Cx<'_>, node: NodeId, parser_inserted: bool) -> J
                 }
                 Some(url) => {
                     h.script_urls.insert(node, url.clone());
+                    if let Some(i) = doc.lookup_atom("integrity").and_then(|a| doc.attribute(node, a)) {
+                        h.script_integrity.insert(node, i.to_string());
+                    }
                     let is_async = doc.has_attribute(node, atom::ASYNC);
                     let is_defer = doc.has_attribute(node, atom::DEFER);
                     if parser_inserted && is_defer && !is_async {
@@ -153,7 +156,12 @@ pub(crate) fn prepare(cx: &mut Cx<'_>, node: NodeId, parser_inserted: bool) -> J
         h.started.contains(&node) && h.doc.has_attribute(node, atom::SRC) && !h.script_urls.contains_key(&node)
     });
     match plan {
-        Plan::Inline(source) => execute(cx, node, &source, false, None),
+        Plan::Inline(source) => {
+            if !crate::csp::allow_inline_script(cx, node, &source) {
+                return Ok(());
+            }
+            execute(cx, node, &source, false, None)
+        }
         Plan::Blocking(url) => fetch_and_execute(cx, node, &url),
         Plan::Nothing => {
             if src_failed {
@@ -166,12 +174,14 @@ pub(crate) fn prepare(cx: &mut Cx<'_>, node: NodeId, parser_inserted: bool) -> J
 
 /// Fetches an external script and runs it (or fires `error`).
 pub(crate) fn fetch_and_execute(cx: &mut Cx<'_>, node: NodeId, url: &str) -> JsResult<()> {
-    let fetched = match host_opt(cx) {
-        Some(h) => match h.loader.as_mut() {
-            Some(loader) => loader.fetch(url),
-            None => Err("no script loader".to_string()),
-        },
-        None => return Ok(()),
+    let parser_inserted = host_opt(cx).is_some_and(|h| h.parser_inserted.contains(&node));
+    let fetched = if crate::csp::allow_script_url(cx, node, url, parser_inserted) {
+        match host_opt(cx) {
+            Some(h) => fetch_script(h, node, url),
+            None => return Ok(()),
+        }
+    } else {
+        Err("refused by the Content Security Policy".to_string())
     };
     match fetched {
         Ok(source) => execute(cx, node, &source, true, Some(url)),
@@ -183,6 +193,159 @@ pub(crate) fn fetch_and_execute(cx: &mut Cx<'_>, node: NodeId, url: &str) -> JsR
             Ok(())
         }
     }
+}
+
+/// Fetches a classic script: through the session's fetcher when there is
+/// one (its cookies and cache; `no-cors`, or `cors` with a `crossorigin`
+/// attribute; SRI with an `integrity` attribute), else the loader.
+fn fetch_script(h: &mut crate::host::HostState, node: NodeId, url: &str) -> Result<String, String> {
+    let doc = &h.doc;
+    let integrity = h.script_integrity.get(&node).cloned();
+    let crossorigin = doc.lookup_atom("crossorigin").and_then(|a| doc.attribute(node, a)).map(str::to_ascii_lowercase);
+    let referrer_policy = doc.lookup_atom("referrerpolicy").and_then(|a| doc.attribute(node, a)).map(str::to_string);
+    let Some(fetcher) = h.net.fetcher.clone() else {
+        let source = match h.loader.as_mut() {
+            Some(loader) => loader.fetch(url)?,
+            None => return Err("no script loader".to_string()),
+        };
+        if let Some(i) = integrity.as_deref()
+            && !feather_security::sri::IntegrityMetadata::parse(i).verify(source.as_bytes())
+        {
+            return Err("the integrity check failed".into());
+        }
+        return Ok(source);
+    };
+    let page = match h.realm.doc {
+        Some(d) => h.document_url(d).clone(),
+        None => h.url.clone(),
+    };
+    let mut request = feather_fetch::FetchRequest::get(url);
+    request.origin = Some(feather_fetch::Origin::from_url(&page));
+    request.referrer = Some(page.href().to_string());
+    let policy = referrer_policy.unwrap_or_else(|| h.referrer_policy.clone());
+    if let Some(p) = feather_fetch::ReferrerPolicy::parse_token(&policy) {
+        request.referrer_policy = p;
+    }
+    match crossorigin.as_deref() {
+        None => request.mode = feather_fetch::RequestMode::NoCors,
+        Some("use-credentials") => {
+            request.mode = feather_fetch::RequestMode::Cors;
+            request.credentials = feather_fetch::CredentialsMode::Include;
+        }
+        Some(_) => request.mode = feather_fetch::RequestMode::Cors,
+    }
+    request.headers.push(("Accept".into(), "*/*".into()));
+    let response = fetcher.fetch(&request).map_err(|e| e.to_string())?;
+    if !(200..300).contains(&response.status) && !response.opaque {
+        return Err(format!("status {}", response.status));
+    }
+    if crate::net::corp_blocks(&page, &response) {
+        return Err("blocked by Cross-Origin-Resource-Policy".into());
+    }
+    // Fetch's "should response to request be blocked due to its MIME type"
+    // and nosniff (Fetch §3.5); an opaque HTML, XML or JSON answer is a
+    // network error (ORB).
+    let essence = response
+        .internal_header("content-type")
+        .map(|t| t.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if essence.starts_with("image/") || essence.starts_with("audio/") || essence.starts_with("video/") || essence == "text/csv" {
+        return Err(format!("a script cannot be {essence}"));
+    }
+    let nosniff = response
+        .internal_header("x-content-type-options")
+        .is_some_and(|v| v.split(',').next().unwrap_or("").trim().eq_ignore_ascii_case("nosniff"));
+    if nosniff && !is_javascript_mime(&essence) {
+        return Err(format!("nosniff: {essence} is not JavaScript"));
+    }
+    if response.opaque
+        && (essence == "text/html"
+            || essence == "text/xml"
+            || essence == "application/xml"
+            || essence.ends_with("+xml")
+            || essence.ends_with("json")
+            || (nosniff && essence == "text/plain")
+            || orb_blocklisted(&essence)
+            || json_security_prefix(&response.body))
+    {
+        return Err(format!("blocked by ORB: an opaque {essence} response"));
+    }
+    if let Some(i) = integrity.as_deref() {
+        let meta = feather_security::sri::IntegrityMetadata::parse(i);
+        if !meta.is_empty() && (response.opaque || !meta.verify(&response.body)) {
+            return Err("the integrity check failed".into());
+        }
+    }
+    let charset = doc_charset(h, node, response.charset());
+    let body = &response.body;
+    let text = match feather_encoding::byte_order_mark(body) {
+        Some((e, n)) => e.decode_without_mark(&body[n..]),
+        None => feather_encoding::Encoding::for_label(&charset)
+            .unwrap_or_else(feather_encoding::Encoding::utf8)
+            .decode_without_mark(body),
+    };
+    Ok(text)
+}
+
+/// ORB's opaque-blocklisted MIME types (never script).
+fn orb_blocklisted(essence: &str) -> bool {
+    matches!(
+        essence,
+        "application/pdf"
+            | "application/zip"
+            | "application/gzip"
+            | "application/x-gzip"
+            | "application/x-protobuf"
+            | "application/msword"
+            | "application/dash+xml"
+            | "text/event-stream"
+            | "application/vnd.apple.mpegurl"
+            | "audio/mpegurl"
+    ) || essence.starts_with("multipart/")
+        || essence.starts_with("application/vnd.ms-")
+        || essence.starts_with("application/vnd.openxmlformats")
+}
+
+/// A body that starts with a JSON security prefix (ORB sniffing).
+fn json_security_prefix(body: &[u8]) -> bool {
+    let start = body.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(body.len());
+    let rest = &body[start..];
+    rest.starts_with(b")]}'") || rest.starts_with(b"{}&&") || rest.starts_with(b"{} &&")
+}
+
+/// A JavaScript MIME type essence (MIME Sniffing §4.6).
+fn is_javascript_mime(essence: &str) -> bool {
+    matches!(
+        essence,
+        "application/ecmascript"
+            | "application/javascript"
+            | "application/x-ecmascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "text/javascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/x-ecmascript"
+            | "text/x-javascript"
+    )
+}
+
+/// A script's encoding: the response's `charset`, else the element's
+/// `charset` attribute, else the document's.
+fn doc_charset(h: &crate::host::HostState, node: NodeId, from_response: Option<String>) -> String {
+    if let Some(c) = from_response {
+        return c;
+    }
+    if let Some(c) = h.doc.lookup_atom("charset").and_then(|a| h.doc.attribute(node, a)) {
+        return c.to_string();
+    }
+    h.character_set.clone()
 }
 
 /// Runs a queued (async or script-inserted) external script.
@@ -209,18 +372,48 @@ pub(crate) fn execute(
         }
         None => return Ok(()),
     };
-    let realm = cx.current_realm();
-    let result = cx.eval_script_nested(source, realm);
+    let realm = host_opt(cx).and_then(|h| h.script_realm(node)).unwrap_or_else(|| cx.current_realm());
+    // Named by its address (an inline script by the document's), for
+    // the stack traces of its errors. A script that does not compile is
+    // given to `eval_script_nested`, which throws its SyntaxError.
+    let result = match feather_js::compile_script(source) {
+        Ok(script) => {
+            let name = match url {
+                Some(u) => u.to_string(),
+                None => host_opt(cx).map_or_else(String::new, |h| {
+                    let d = h.node_document(node);
+                    h.document_url(d).href().to_string()
+                }),
+            };
+            script.set_file_name(&name);
+            // Nested: a script inserted by script runs inside that
+            // script's run, whose end (`finish`) the caller owns.
+            match cx.run_script_nested(&script, realm) {
+                Ok(_) => Ok(()),
+                Err(Thrown::Exception) => {
+                    let e = cx.take_exception();
+                    report_exception(cx, e);
+                    Ok(())
+                }
+                Err(Thrown::Terminate) => Err(Thrown::Terminate),
+            }
+        }
+        Err(_) => match cx.eval_script_nested(source, realm) {
+            Ok(_) => Ok(()),
+            Err(Thrown::Exception) => {
+                let e = cx.take_exception();
+                report_exception(cx, e);
+                Ok(())
+            }
+            Err(Thrown::Terminate) => Err(Thrown::Terminate),
+        },
+    };
     if let Some(h) = host_opt(cx) {
         h.current_script = old;
     }
     match result {
-        Ok(_) => {}
-        Err(Thrown::Exception) => {
-            let e = cx.take_exception();
-            report_exception(cx, e);
-        }
-        Err(Thrown::Terminate) => {
+        Ok(()) => {}
+        Err(_) => {
             if let Some(h) = host_opt(cx) {
                 let what = url.unwrap_or("an inline script");
                 h.log(ConsoleLevel::Error, format!("{what} was stopped (time or memory limit)"));
@@ -243,14 +436,36 @@ pub(crate) fn after_insert(cx: &mut Cx<'_>, nodes: &[NodeId]) -> JsResult<()> {
         let Some(h) = host_opt(cx) else {
             return Ok(());
         };
+        // Media elements: made by a fragment parse, or given a `<source>`.
+        crate::media::scan_new(h);
+        for &n in nodes {
+            if h.doc.is_html_element(n, feather_dom::atom::SOURCE) {
+                crate::media::source_inserted(h, n);
+            }
+        }
+        // Adopting: what went into another document's tree is that
+        // document's now.
+        if !h.docs.is_empty() || !h.owners.is_empty() {
+            for &n in nodes {
+                if let Some(p) = h.doc.parent(n) {
+                    crate::docs::adopt_into(h, n, p);
+                }
+            }
+        }
         let doc = &h.doc;
         let mut out = Vec::new();
+        // Scripts and frame elements, in tree order: their
+        // post-connection steps run in that order.
+        let frame = |c: NodeId| {
+            (doc.is_html_element(c, feather_dom::atom::IFRAME) || doc.is_html_element(c, feather_dom::atom::FRAME))
+                && !h.frame_of.contains_key(&c)
+        };
         for &n in nodes {
-            if !doc.is_connected(n) {
+            if !h.in_browsing_context(n) {
                 // A text child added to a connected script.
                 if let Some(p) = doc.parent(n)
                     && is_script(doc, p)
-                    && doc.is_connected(p)
+                    && h.in_browsing_context(p)
                     && !h.started.contains(&p)
                     && !out.contains(&p)
                 {
@@ -267,12 +482,12 @@ pub(crate) fn after_insert(cx: &mut Cx<'_>, nodes: &[NodeId]) -> JsResult<()> {
                 out.push(p);
                 continue;
             }
-            if is_script(doc, n) && !h.started.contains(&n) {
+            if (is_script(doc, n) && !h.started.contains(&n)) || frame(n) {
                 out.push(n);
             }
             let mut at = doc.first_child(n);
             while let Some(c) = at {
-                if is_script(doc, c) && !h.started.contains(&c) {
+                if (is_script(doc, c) && !h.started.contains(&c)) || frame(c) {
                     out.push(c);
                 }
                 at = next_in_tree(doc, n, c);
@@ -280,8 +495,28 @@ pub(crate) fn after_insert(cx: &mut Cx<'_>, nodes: &[NodeId]) -> JsResult<()> {
         }
         out
     };
+    if let Some(h) = host_opt(cx) {
+        h.pending_frames.extend(scripts.iter().copied().filter(|s| !is_script(&h.doc, *s)));
+    }
     for s in scripts {
-        prepare(cx, s, false)?;
+        let script = match host_opt(cx) {
+            Some(h) => {
+                h.pending_frames.retain(|p| *p != s);
+                is_script(&h.doc, s)
+            }
+            None => false,
+        };
+        let result = if script {
+            prepare(cx, s, false)
+        } else {
+            crate::frames::ensure_frame(cx, s, true).map(|_| ())
+        };
+        if result.is_err() {
+            if let Some(h) = host_opt(cx) {
+                h.pending_frames.clear();
+            }
+            return result;
+        }
     }
     Ok(())
 }
@@ -299,6 +534,25 @@ pub(crate) fn attribute_changed(cx: &mut Cx<'_>, element: NodeId, name: &str) ->
             h.listeners.set_handler(key, kind, None);
         }
         return Ok(());
+    }
+    if lower == "width" || lower == "height" {
+        if let Some(h) = host_opt(cx) {
+            crate::canvas::dimensions_changed(h, element);
+        }
+        return Ok(());
+    }
+    if (lower == "src" || lower == "srcset" || lower == "loop")
+        && let Some(h) = host_opt(cx)
+    {
+        if lower != "loop" {
+            crate::images::src_changed(h, element);
+        }
+        crate::media::attribute_changed(h, element, &lower);
+    }
+    if (lower == "src" || lower == "srcdoc")
+        && host_opt(cx).is_some_and(|h| h.frame_of.contains_key(&element))
+    {
+        return crate::frames::attribute_changed(cx, element, &lower);
     }
     if lower == "src" {
         let ready = host_opt(cx).is_some_and(|h| {

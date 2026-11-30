@@ -150,6 +150,14 @@ unsafe extern "C" {
         out_count: *mut usize,
         out_width: *mut f32,
     ) -> FgStatus;
+    pub fn fg_font_upright_advances(
+        font: *const FgFont,
+        utf8: *const u8,
+        len: usize,
+        advances: *mut f32,
+        cap: usize,
+        out_count: *mut usize,
+    ) -> FgStatus;
     pub fn fg_font_shape_run(
         font: *const FgFont,
         utf8: *const u8,
@@ -271,10 +279,23 @@ unsafe extern "C" {
         baseline: f32,
         color: Color,
     ) -> FgStatus;
-    pub fn fg_surface_draw_image(
+    #[allow(clippy::too_many_arguments)]
+    pub fn fg_surface_draw_text_upright(
+        surface: *mut FgSurface,
+        font: *const FgFont,
+        utf8: *const u8,
+        len: usize,
+        center_x: f32,
+        top: f32,
+        advance: f32,
+        baseline: f32,
+        color: Color,
+    ) -> FgStatus;
+    pub fn fg_surface_draw_image_sampled(
         surface: *mut FgSurface,
         image: *const FgImage,
         dest: Rect,
+        nearest: u8,
     ) -> FgStatus;
     pub fn fg_surface_push_clip(surface: *mut FgSurface, rect: Rect) -> FgStatus;
     pub fn fg_surface_pop_clip(surface: *mut FgSurface) -> FgStatus;

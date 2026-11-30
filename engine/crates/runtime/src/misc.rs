@@ -10,8 +10,8 @@ use feather_webcore::{
     UrlSearchParams,
 };
 
-use crate::binding::{
-    Iface, Interface, host, host_opt, method, node_of, proto_for_new, proto_of, ro, rw,
+use crate::binding::{op, 
+    Iface, Interface, host, host_opt, node_of, proto_for_new, proto_of, ro, rw,
     this_tagged, wrap, wrap_opt,
 };
 use crate::event::{TargetKey, report_exception, target_key, target_value};
@@ -210,9 +210,9 @@ fn mo_take_records(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 pub(crate) static MUTATION_OBSERVER: Interface = Interface {
     ctor: Some(NativeSpec::constructor("MutationObserver", 1, mo_ctor)),
     methods: &[
-        method("observe", 1, mo_observe),
-        method("disconnect", 0, mo_disconnect),
-        method("takeRecords", 0, mo_take_records),
+        op!("observe", 1, mo_observe),
+        op!("disconnect", 0, mo_disconnect),
+        op!("takeRecords", 0, mo_take_records),
     ],
     ..Interface::new("MutationObserver", None)
 };
@@ -250,11 +250,18 @@ fn wrap_range(cx: &mut Cx<'_>, id: RangeId, proto: Value) -> JsResult<Value> {
     Ok(Value::object(object))
 }
 
-/// `document.createRange()`.
-pub(crate) fn new_range(cx: &mut Cx<'_>) -> JsResult<Value> {
+/// `document.createRange()` of document `d`: collapsed at (d, 0).
+pub(crate) fn new_range_at(cx: &mut Cx<'_>, d: NodeId) -> JsResult<Value> {
     let id = {
         let h = host!(cx);
-        h.ranges.create(&h.doc)
+        if d == h.doc.root() {
+            h.ranges.create(&h.doc)
+        } else {
+            match feather_webcore::Range::collapsed_at(&h.doc, d, 0) {
+                Ok(r) => h.ranges.insert(r),
+                Err(_) => h.ranges.create(&h.doc),
+            }
+        }
     };
     let proto = proto_of(cx, Iface::Range);
     wrap_range(cx, id, proto)
@@ -573,14 +580,25 @@ fn r_contextual_fragment(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<V
     Ok(wrap(cx, fragment))
 }
 
+/// The nodes a range selects whose parents it does not (CSSOM View
+/// 6.1): their boxes are the range's.
+fn range_top_nodes(cx: &mut Cx<'_>, this: Value) -> JsResult<Vec<NodeId>> {
+    let id = this_range(cx, this)?;
+    let h = host!(cx);
+    Ok(h.ranges
+        .get(id)
+        .and_then(|r| r.contained_top_level_nodes(&h.doc).ok())
+        .unwrap_or_default())
+}
+
 fn r_rect(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_range(cx, this)?;
-    crate::window::empty_rect(cx)
+    let nodes = range_top_nodes(cx, this)?;
+    crate::cssom::nodes_bounding_rect(cx, &nodes)
 }
 
 fn r_rects(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_range(cx, this)?;
-    Ok(Value::object(cx.new_array(0)))
+    let nodes = range_top_nodes(cx, this)?;
+    crate::cssom::nodes_client_rects(cx, &nodes)
 }
 
 pub(crate) static ABSTRACT_RANGE: Interface = Interface::new("AbstractRange", None);
@@ -598,30 +616,30 @@ pub(crate) static RANGE: Interface = Interface {
     ctor: Some(NativeSpec::constructor("Range", 0, range_ctor)),
     attrs: RANGE_ATTRS,
     methods: &[
-        method("setStart", 2, r_set_start),
-        method("setEnd", 2, r_set_end),
-        method("setStartBefore", 1, r_set_start_before),
-        method("setStartAfter", 1, r_set_start_after),
-        method("setEndBefore", 1, r_set_end_before),
-        method("setEndAfter", 1, r_set_end_after),
-        method("collapse", 0, r_collapse),
-        method("selectNode", 1, r_select_node),
-        method("selectNodeContents", 1, r_select_node_contents),
-        method("compareBoundaryPoints", 2, r_compare_boundary_points),
-        method("deleteContents", 0, r_delete_contents),
-        method("extractContents", 0, r_extract_contents),
-        method("cloneContents", 0, r_clone_contents),
-        method("insertNode", 1, r_insert_node),
-        method("surroundContents", 1, r_surround_contents),
-        method("cloneRange", 0, r_clone_range),
-        method("detach", 0, r_detach),
-        method("isPointInRange", 2, r_is_point_in_range),
-        method("comparePoint", 2, r_compare_point),
-        method("intersectsNode", 1, r_intersects_node),
-        method("toString", 0, r_to_string),
-        method("createContextualFragment", 1, r_contextual_fragment),
-        method("getBoundingClientRect", 0, r_rect),
-        method("getClientRects", 0, r_rects),
+        op!("setStart", 2, r_set_start),
+        op!("setEnd", 2, r_set_end),
+        op!("setStartBefore", 1, r_set_start_before),
+        op!("setStartAfter", 1, r_set_start_after),
+        op!("setEndBefore", 1, r_set_end_before),
+        op!("setEndAfter", 1, r_set_end_after),
+        op!("collapse", 0, r_collapse),
+        op!("selectNode", 1, r_select_node),
+        op!("selectNodeContents", 1, r_select_node_contents),
+        op!("compareBoundaryPoints", 2, r_compare_boundary_points),
+        op!("deleteContents", 0, r_delete_contents),
+        op!("extractContents", 0, r_extract_contents),
+        op!("cloneContents", 0, r_clone_contents),
+        op!("insertNode", 1, r_insert_node),
+        op!("surroundContents", 1, r_surround_contents),
+        op!("cloneRange", 0, r_clone_range),
+        op!("detach", 0, r_detach),
+        op!("isPointInRange", 2, r_is_point_in_range),
+        op!("comparePoint", 2, r_compare_point),
+        op!("intersectsNode", 1, r_intersects_node),
+        op!("toString", 0, r_to_string),
+        op!("createContextualFragment", 1, r_contextual_fragment),
+        op!("getBoundingClientRect", 0, r_rect),
+        op!("getClientRects", 0, r_rects),
     ],
     consts: &[
         ("START_TO_START", 0.0),
@@ -976,9 +994,9 @@ pub(crate) static NODE_ITERATOR: Interface = Interface {
         ro("pointerBeforeReferenceNode", ni_pointer),
     ],
     methods: &[
-        method("nextNode", 0, ni_next),
-        method("previousNode", 0, ni_previous),
-        method("detach", 0, ni_detach),
+        op!("nextNode", 0, ni_next),
+        op!("previousNode", 0, ni_previous),
+        op!("detach", 0, ni_detach),
     ],
     ..Interface::new("NodeIterator", None)
 };
@@ -1202,13 +1220,13 @@ fn tw_next_node(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 pub(crate) static TREE_WALKER: Interface = Interface {
     attrs: &[rw("currentNode", tw_current, tw_set_current)],
     methods: &[
-        method("parentNode", 0, tw_parent),
-        method("firstChild", 0, tw_first_child),
-        method("lastChild", 0, tw_last_child),
-        method("previousSibling", 0, tw_previous_sibling),
-        method("nextSibling", 0, tw_next_sibling),
-        method("previousNode", 0, tw_previous_node),
-        method("nextNode", 0, tw_next_node),
+        op!("parentNode", 0, tw_parent),
+        op!("firstChild", 0, tw_first_child),
+        op!("lastChild", 0, tw_last_child),
+        op!("previousSibling", 0, tw_previous_sibling),
+        op!("nextSibling", 0, tw_next_sibling),
+        op!("previousNode", 0, tw_previous_node),
+        op!("nextNode", 0, tw_next_node),
     ],
     ..Interface::new("TreeWalker", None)
 };
@@ -1526,8 +1544,8 @@ fn url_to_json(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 pub(crate) static URL: Interface = Interface {
     ctor: Some(NativeSpec::constructor("URL", 1, url_ctor)),
     attrs: &[ro("searchParams", url_search_params)],
-    methods: &[method("toJSON", 0, url_to_json), method("toString", 0, url_to_json)],
-    statics: &[method("canParse", 1, url_can_parse), method("parse", 1, url_parse)],
+    methods: &[op!("toJSON", 0, url_to_json), op!("toString", 0, url_to_json)],
+    statics: &[op!("canParse", 1, url_can_parse), op!("parse", 1, url_parse)],
     ..Interface::new("URL", None)
 };
 
@@ -1796,15 +1814,15 @@ pub(crate) static URL_SEARCH_PARAMS: Interface = Interface {
     ctor: Some(NativeSpec::constructor("URLSearchParams", 0, params_ctor)),
     attrs: &[ro("size", p_size)],
     methods: &[
-        method("append", 2, p_append),
-        method("delete", 1, p_delete),
-        method("get", 1, p_get),
-        method("getAll", 1, p_get_all),
-        method("has", 1, p_has),
-        method("set", 2, p_set),
-        method("sort", 0, p_sort),
-        method("toString", 0, p_to_string),
-        method("forEach", 1, p_for_each),
+        op!("append", 2, p_append),
+        op!("delete", 1, p_delete),
+        op!("get", 1, p_get),
+        op!("getAll", 1, p_get_all),
+        op!("has", 1, p_has),
+        op!("set", 2, p_set),
+        op!("sort", 0, p_sort),
+        op!("toString", 0, p_to_string),
+        op!("forEach", 1, p_for_each),
     ],
     ..Interface::new("URLSearchParams", None)
 };

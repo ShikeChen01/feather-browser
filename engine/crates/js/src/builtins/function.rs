@@ -115,6 +115,7 @@ pub(super) fn create_dynamic_function(
             params.push_str(&text);
         }
     }
+    cx.ensure_can_compile_strings(&params, &body, false)?;
     let script = match crate::compile::compile_dynamic_function(&params, &body, kind) {
         Ok(script) => script,
         Err(error) => return Err(cx.compile_error(&error)),
@@ -204,7 +205,7 @@ fn to_string(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
             let mut text = None;
             if let Some((script, func)) = heap.slot(function, 0).as_code()
                 && let Some(Some(linked)) = cx.agent.scripts.get(script as usize)
-                && let Some(code) = linked.code.functions.get(func as usize)
+                && let Some(code) = linked.code.head(func)
             {
                 let (start, end) = (code.span.0 as usize, code.span.1 as usize);
                 text = linked.code.source.get(start..end).map(str::to_string);

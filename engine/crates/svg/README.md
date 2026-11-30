@@ -1,19 +1,25 @@
 # `feather-svg`
 
-Pure-Rust, `#![forbid(unsafe_code)]` SVG parser, intrinsic sizing engine, and anti-aliased scaled RGBA rasterizer for the Feather browser engine.
-
-Zero third-party dependencies — built strictly on `feather-xml`, `feather-dom`, `feather-css`, and `std`.
+Feather's SVG engine: it parses an SVG document, styles it with CSS, and
+draws it to RGBA. Pure Rust, `#![forbid(unsafe_code)]`, no third-party
+crates. It uses `feather-xml` and `feather-dom` (parsing), `feather-css` and
+`feather-style` (values and selector matching), `feather-gfx` (fonts, glyph
+outlines, raster image decoding) and `feather-canvas` (its scan converter,
+stroker, blur and blend modes, through `feather_canvas::scan`). There is
+one rasterizer in the engine: canvas and SVG share it.
 
 ## Public API
 
 ```rust
 pub const MAX_RENDER_PIXELS: usize = 64 * 1024 * 1024;
-
 pub fn probe(bytes: &[u8]) -> Result<(u32, u32), SvgError>;
 
 impl SvgDocument {
     pub fn parse(bytes: &[u8]) -> Result<SvgDocument, SvgError>;
     pub fn parse_str(input: &str) -> Result<SvgDocument, SvgError>;
+    /// With the page's style sheets (for an inline `<svg>`), applied before
+    /// the document's own `<style>` elements.
+    pub fn parse_with_stylesheets(bytes: &[u8], sheets: &[&str]) -> Result<SvgDocument, SvgError>;
 
     pub fn width(&self) -> u32;
     pub fn height(&self) -> u32;
@@ -21,65 +27,137 @@ impl SvgDocument {
     pub fn view_box(&self) -> Option<ViewBox>;
     pub fn preserve_aspect_ratio(&self) -> PreserveAspectRatio;
     pub fn node_count(&self) -> usize;
+    /// The `href`s of `<image>` elements that are not `data:` URLs, for a
+    /// host to fetch before rendering.
+    pub fn image_hrefs(&self) -> Vec<&str>;
 
-    /// Straight-alpha RGBA8 (`width * height * 4`), directly consumable by
-    /// `feather_gfx::Image::from_rgba(width, height, &rgba)`.
+    /// Straight-alpha RGBA8, `width * height * 4` bytes.
     pub fn render_rgba(&self, width: u32, height: u32) -> Result<Vec<u8>, SvgError>;
+    pub fn render_rgba_with(&self, width: u32, height: u32, options: &RenderOptions<'_>)
+        -> Result<Vec<u8>, SvgError>;
 }
+
+pub struct RenderOptions<'a> {
+    pub fonts: Option<&'a FontLibrary>,
+    pub images: Option<&'a dyn ImageSource>,
+    /// The host box's size in CSS pixels (an inline `<svg>`).
+    pub viewport: Option<(f64, f64)>,
+}
+pub trait ImageSource { fn image(&self, href: &str) -> Option<ExternalImage>; }
+pub enum ExternalImage { Rgba { width: u32, height: u32, rgba: Vec<u8> }, Svg(Arc<SvgDocument>) }
 ```
 
-## Architecture & Module Layout
+`render_rgba` uses the system fonts and loads only `data:` images. A host
+that wants page style sheets, its own fonts, or images by URL (same-document
+rasters, fetched files) parses with `parse_with_stylesheets`, fetches
+`image_hrefs()`, and renders with `render_rgba_with` and an `ImageSource`.
+The viewer does this for inline `<svg>` (see `crates/viewer/src/images.rs`);
+an SVG used as a picture gets no image source, as SVG's secure mode wants.
+
+`RenderOptions::viewport` (added by the viewer's `svgwire` task) is the CSS
+size of the box a host draws the document in: a root without a `viewBox`
+then has CSS pixels as user units and the box as its viewport (instead of
+its intrinsic size stretched to the target), the root's `transform` applies
+to the box in CSS pixels about its centre, outside the `viewBox`, and
+`vector-effect: non-scaling-stroke` strokes in the box's CSS pixels after
+that transform. SVG images inside never use it.
+
+## Layout
 
 ```text
-src/lib.rs        SvgDocument arena (flat Vec<SvgNode>, u32 links, zero Rc/RefCell),
-                  iterative DOM->SVG builder, intrinsic sizing, viewBox, preserveAspectRatio
-src/path.rs       All 20 SVG path commands, compact grammar quirks, W3C F.6.5–F.6.6
-                  elliptical arc -> cubic Bezier conversion, basic shapes, bounded De Casteljau
-src/transform.rs  2D affine Transform([f64; 6]), composition, inversion, SVG/CSS transform parser
-src/paint.rs      Colors via feather-css (including Color 4 spaces & currentColor),
-                  linear/radial gradients, presentation attributes + inline style="..." inheritance
-src/raster.rs     8x vertical sub-scanline + exact horizontal coverage anti-aliased rasterizer,
-                  polyline stroke expansion, Porter-Duff source-over compositing,
-                  offscreen group opacity layers, and <clipPath> alpha masking
-tests/svg_suite.rs  24 unit, pixel-probe rasterization, real-world icon, and hostile/fuzz tests
+src/lib.rs        SvgDocument: a flat arena of nodes built iteratively from the DOM,
+                  intrinsic size, viewBox, preserveAspectRatio, element definitions
+                  (shapes, text, image, marker, mask, pattern, filter, clipPath, switch)
+src/css.rs        <style> sheets: parsing, selector matching via feather-style,
+                  the cascade (attributes < sheet < inline, then !important)
+src/paint.rs      properties: colours, paints (incl. context-fill/-stroke), lengths,
+                  inheritance, currentColor, the CSS geometry properties (x, r, d, ...)
+src/path.rs       path data, arcs to cubics, flattening, bounding boxes
+src/transform.rs  2D affine transforms and the transform attribute/property parser
+src/raster.rs     the renderer: an explicit op stack (no native recursion), layers for
+                  opacity/mask/filter/mix-blend-mode/isolation, clip masks, gradients,
+                  patterns, markers, images, text painting, all memory budgets
+src/text.rs       <text>/<tspan>/<textPath> layout: per-glyph positions, anchors,
+                  baselines, glyph outlines from feather-gfx
+src/filter.rs     filter effects on f32 premultiplied buffers
+tests/svg_suite.rs  24 tests (parsing, rasterization, hostile input)
+tests/features.rs   21 tests (CSS, masks, patterns, markers, filters, text, images, ...)
+examples/wpt_svg.rs development aid: renders WPT svg/ tests whose reference is an .svg
+                    straight through this crate and compares the pictures
 ```
 
-## What Is Implemented
+## What is implemented
 
-- **Parsing & Intrinsic Sizing:**
-  - UTF-8 and UTF-16LE/BE (BOM) decoding via `feather-xml` (bounded entity expansion & depth).
-  - Root `<svg>` `width`/`height` (`px`, `pt`, `pc`, `in`, `cm`, `mm`, `em`/`rem` at 16px, `ex`, `%` fallback), `viewBox`, and `preserveAspectRatio` (`none`, all 9 alignments, `meet`/`slice`), defaulting to `300x150` when neither explicit dimensions nor `viewBox` supply one.
-  - Compact arena representation for `<svg>` (including nested `<svg>`), `<g>`, `<a>`, `<defs>`, `<symbol>`, `<use>` (`href` & `xlink:href`), `<clipPath>`, `<linearGradient>`, `<radialGradient>`, `<stop>`, `<path>`, `<rect>` (including `rx`/`ry` rounded corners), `<circle>`, `<ellipse>`, `<line>`, `<polyline>`, `<polygon>`; `<title>`/`<desc>`/`<metadata>` skipped cleanly.
-  - Presentation attributes + inline `style="..."` via `feather-css` (inline styles take precedence; `inherit` resets to parent), with full property inheritance and `currentColor` resolution down `<g>`/`<use>` subtrees.
-- **Path Engine (`src/path.rs`):**
-  - All 20 path commands (`M/m`, `L/l`, `H/h`, `V/v`, `C/c`, `S/s`, `Q/q`, `T/t`, `A/a`, `Z/z`), implicit repeated commands, sign-separated numbers (`-10-20`), decimal-separated numbers (`.5.5`), compact arc flags (`a10,10 0 0110,10`), smooth reflection rules, W3C F.6.5–F.6.6 elliptical arcs, and iterative bounded De Casteljau flattening.
-- **Rasterizer (`src/raster.rs` & `src/paint.rs`):**
-  - Anti-aliased 8× vertical sub-scanline × continuous horizontal coverage scanline rasterizer supporting both `nonzero` and `evenodd` fill rules.
-  - Solid paints, `currentColor`, `linearGradient` and `radialGradient` (with `userSpaceOnUse` / `objectBoundingBox`, `pad` / `reflect` / `repeat`, `gradientTransform`, `href` inheritance, focal points `fx`/`fy`/`fr`, and paint fallback colors).
-  - Polyline stroke expansion with `stroke-width`, `stroke-linecap` (`butt`, `round`, `square`), `stroke-linejoin` (`miter` + `stroke-miterlimit`, `round`, `bevel`), `stroke-dasharray`, and `stroke-dashoffset`.
-  - Premultiplied Porter-Duff `source-over` compositing converted in place to straight-alpha RGBA8, offscreen group `opacity` isolation layers (allocated only when `< 1.0`), and `<clipPath>` alpha masking (`userSpaceOnUse`, `objectBoundingBox`, multi-shape union, nested intersection).
-- **Attack Hardening & Memory Safety:**
-  - `#![forbid(unsafe_code)]`; iterative heap stacks for both DOM parsing and scene-graph rendering (tested at 5,000 nested `<g>` levels with zero native stack recursion).
-  - Cycle detection + depth cap (`MAX_USE_DEPTH = 32`) + global render visit budget (`MAX_RENDER_NODES = 100_000`) neutralizing recursive `<use>` and billion-laughs `<use>` bombs.
-  - Hard output cap (`MAX_RENDER_PIXELS = 64M`) and `try_reserve_exact` on all pixel/mask allocations so huge dimensions return `SvgError::TooLarge` / `SvgError::OutOfMemory` without panicking.
+- **Structure:** `svg` (nested, with viewport clipping and overflow), `g`,
+  `a`, `defs`, `symbol`, `use` (with sizing for `svg`/`symbol`), `switch`
+  (`requiredExtensions`, `systemLanguage`), all basic shapes and `path`.
+  `transform`, `transform-origin` and `transform-box`; `pathLength`.
+- **CSS:** `<style>` elements and host sheets, type/class/id/attribute and
+  combinator selectors, presentation attributes, inline `style`,
+  `!important`, inheritance, `inherit`, `currentColor`. Geometry properties
+  in CSS (`x`, `y`, `width`, `height`, `cx`, `cy`, `r`, `rx`, `ry` incl.
+  `auto`, and `d: path(...)`). Markup that was serialized as HTML (void
+  elements left open) is accepted.
+- **Painting:** solid colours, linear and radial gradients, patterns
+  (`patternUnits`, `patternContentUnits`, `patternTransform`, `viewBox`,
+  `href` chains), `context-fill` / `context-stroke` (from `use` and
+  markers), fallbacks; strokes with dashes, caps, joins and
+  `vector-effect: non-scaling-stroke`; `paint-order`.
+- **Markers:** start/mid/end and the `marker` shorthand, `orient` (angle,
+  `auto`, `auto-start-reverse`), `markerUnits`, `viewBox`, overflow.
+- **Clipping and masking:** `clip-path` (shapes, text, `use`, nested and
+  clipped clipPaths, both unit systems), `mask` (luminance and alpha,
+  `mask-type`, mask and content units).
+- **Compositing:** `opacity`, `mix-blend-mode` (all separable and
+  non-separable modes), `isolation`.
+- **Text:** `text`, `tspan`, `textPath` (`startOffset`, `pathLength`, `path`
+  or `href`), `x`/`y`/`dx`/`dy`/`rotate` lists, `text-anchor` by chunk,
+  `dominant-baseline` and `alignment-baseline` basics, `baseline-shift`,
+  fill and stroke of glyph outlines.
+- **Images:** `data:` URLs (base64 and percent-encoded; raster formats via
+  `feather_gfx::Image`, and SVG rendered at device resolution, up to three
+  images deep), other URLs through the host's `ImageSource`;
+  `preserveAspectRatio`, which replaces an SVG image's own.
+- **Filters:** `feGaussianBlur`, `feOffset`, `feFlood`, `feBlend`,
+  `feColorMatrix`, `feComposite` (incl. `arithmetic`), `feMerge`,
+  `feDropShadow`, `feComponentTransfer`, `feTile`, `feMorphology`; filter
+  region, `filterUnits`, `primitiveUnits`, primitive subregions,
+  `result`/`in` chaining, `color-interpolation-filters`. Results are freed
+  after their last use.
+- **Limits (no input can exhaust memory, panic or recurse on the native
+  stack):** 500k nodes, 200k rendered nodes, 384 MiB of live offscreen
+  buffers, 256M pixels of offscreen work, 16 nested layers and clips, 6
+  nested mask/pattern walks, pattern tiles of 2048 px a side and 4M pixels,
+  20k markers, 16M-pixel images, filters of 64 primitives, 4M pixels and
+  256 MiB, 4096 CSS rules.
 
 ## Verification
 
-Run from `engine/` (serialized via `target/.cargo_mutex.lock` on low-memory hosts):
+From `engine/`, through the build-slot lock:
 
-```powershell
-cargo clippy -p feather-svg --all-targets --target-dir target/svg -j 1 -- -D warnings
-cargo test -p feather-svg --target-dir target/svg -j 1 -- --test-threads=2
+```sh
+bash target/cargo-locked.sh test -p feather-svg --target-dir target/svg -j 2 -- --test-threads=4
+bash target/cargo-locked.sh clippy -p feather-svg --target-dir target/svg -j 2 --all-targets -- -D warnings
+bash target/cargo-locked.sh run --release -p feather-reftest --target-dir target/reftest -j 2 -- run --suite svg --threads 4
+bash target/cargo-locked.sh run --release -p feather-svg --target-dir target/svg -j 2 --example wpt_svg -- conformance/wpt-features/svg
 ```
 
-Observed results:
-- `cargo clippy --all-targets -- -D warnings`: **0 warnings, 0 errors**.
-- `cargo test`: **24 passed, 0 failed** (`tests/svg_suite.rs`) + **1 passed, 0 failed** (doc-test).
+Results (2026-11-30): 24 + 21 tests and the doc-test pass; clippy is clean.
+The WPT `svg/` suite through the whole viewer (`feather-reftest --suite
+svg`): **283 of 554 pass (51.08%)**; 312 once the viewer gave inline `<svg>` the page's CSS, fonts and pictures (`svgwire`, see the viewer README), 149 not run (need JavaScript), no
+crashes. Through this crate alone (`wpt_svg`, tests whose reference is an
+`.svg`): 217 of 314 pass.
 
-## Not Done / Known Limitations
+## Not done
 
-- `<text>` / `<tspan>` glyph rendering (requires font shaping bridge from `feather-fonts` / `feather-gfx`; planned for a downstream integration node if needed).
-- Embedded `<style>` CSS stylesheet rule matching (inline `style="..."` and presentation attributes are supported; `<style>` blocks are skipped for now).
-- `<filter>` effects (Gaussian blur, drop-shadow, etc.), `<mask>`, `<pattern>`, `<marker>`, and embedded `<image>` elements.
-- `color-interpolation: linearRGB` (gradients interpolate in sRGB, the SVG default for `color-interpolation`).
-- SMIL animation elements (`<animate>`, `<animateTransform>`, `<set>`) are skipped (static first-frame rendering only).
+- External resources: `use` and paint servers in other files, `@font-face`
+  rules inside an SVG file (a host's fonts come through
+  `RenderOptions::fonts`; the viewer passes the page's to inline `<svg>`).
+- `var()` and `calc()` in SVG properties and attributes; `use` element
+  shadow-tree selectors; wide-gamut colour spaces beyond sRGB-family.
+- Text: `inline-size` and multi-line text, `textLength`/`lengthAdjust`,
+  vertical writing, exact `dominant-baseline` tables.
+- Filters: `feImage`, `feTurbulence`, `feConvolveMatrix`, lighting,
+  `feDisplacementMap` (they produce transparent black); CSS filter
+  functions on SVG elements.
+- SMIL animation and scripting (first frame only); `z-index`.

@@ -11,6 +11,7 @@ Everything is drawn by this crate's own rasteriser into a premultiplied RGBA8 bi
 - **`src/path.rs`**: `Path2D` and the current path, iterative Bezier flattening, `isPointInPath`.
 - **`src/paint.rs`**: `Rgba` and CSS colour parsing, linear, radial and conic gradients, `CanvasPattern`, and the sampler that evaluates any of them, and images, through the inverse transform with nearest, bilinear or supersampled filtering.
 - **`src/raster.rs`**: the 8x sub-scanline anti-aliased rasteriser, the stroker (dashes, caps, joins, miter limit), Gaussian shadows, the 11 Porter-Duff operators and the 15 blend modes, the filter layer, `clearRect` and `drawImage`.
+- **`src/scan.rs`**: the rasteriser's public face for other crates (`feather-svg` draws with it, so the engine has one rasteriser): `fill` (coverage rows of flattened subpaths), `stroke` (outline polylines with caps, joins and dashes), `blur_channel`, `blend` and `composite`.
 - **`src/font.rs`**: the CSS `font` shorthand parser and its serialisation, CSS lengths.
 - **`src/filter.rs`**: the `filter` value parser and the filter functions.
 - **`src/text.rs`**: the text preparation algorithm, alignment and baselines, `TextMetrics`, and the outlines `fillText` and `strokeText` draw.
@@ -28,11 +29,17 @@ Everything is drawn by this crate's own rasteriser into a premultiplied RGBA8 bi
 
 ## Not done
 
-- `drawImage` and `createPattern` of decoded images, video, `ImageBitmap` or other canvases: the host converts them to `ImageData` first. `drawFocusIfNeeded`, `scrollPathIntoView`, `OffscreenCanvas`.
+- `drawImage` and `createPattern` of decoded images, video, `ImageBitmap` or other canvases: the host converts them to `ImageData` first (`feather-runtime` does, for pages). `drawFocusIfNeeded` draws nothing and `scrollPathIntoView` is not there; `OffscreenCanvas` is the runtime's (a `Canvas2D` without an element).
 - `filter`: `url()` references to SVG filters. A filtered draw whose layer would exceed 4 million pixels is drawn unfiltered. Filter lengths in `em` use the current font size; `ex`, `ch` and similar take approximations.
 - `display-p3`: accepted and reported, but pixels stay sRGB.
 - Text: `fontVariantCaps` and `fontStretch` work only where the font has the OpenType feature or the face; nothing is synthesised. Vertical text, `textRendering` values other than `optimizeSpeed` (they draw the same), and per-glyph hinting (outlines are unhinted, so small text is softer than a browser's). The hanging baseline is 0.8 of the ascent, not the font's `BASE` table. `TextMetrics` has no `getActualBoundingBox` or per-character advances. `direction = "inherit"` needs the host to say the element's direction.
 - A canvas that uses text holds a `feather-gfx` `Font`, so `Canvas2D` is neither `Send` nor `Sync`.
+
+## For pages
+
+- `Canvas2D::new_lazy`: the bitmap is allocated on the first drawing (or `putImageData`, or a read that needs it), so a canvas that only measures text or is never drawn on holds no pixels; `resize` and `reset` of a lazy canvas free it again. `is_allocated` and `backing_bytes` say what it holds.
+- `encode_png` (`src/png.rs`): straight RGBA to a PNG (zlib with fixed-Huffman DEFLATE, CRC-32, Adler-32), for `toDataURL` and `toBlob`.
+- `parse_svg_path` (`src/svgpath.rs`): SVG path data to a `Path2D` (every command, relative and absolute, implicit repeats, arcs as cubic curves, stopping at the first error as SVG says), for `new Path2D(d)`.
 
 ## Safety and resource bounds
 

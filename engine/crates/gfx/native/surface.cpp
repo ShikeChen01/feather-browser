@@ -1702,8 +1702,88 @@ extern "C" FgStatus fg_surface_draw_text(FgSurface* surface, const FgFont* font,
     });
 }
 
+extern "C" FgStatus fg_surface_draw_text_upright(FgSurface* surface, const FgFont* font,
+                                                 const char* utf8, size_t len, float center_x,
+                                                 float top, float advance, float baseline,
+                                                 FgColor color) {
+    return fg::guarded([&]() -> FgStatus {
+        FG_REQUIRE(surface && font && (utf8 || len == 0));
+        FG_REQUIRE(std::isfinite(center_x) && std::isfinite(top) && std::isfinite(advance) &&
+                   std::isfinite(baseline));
+        FG_ON_THREAD(surface->ctx);
+        FG_REQUIRE(font->ctx == surface->ctx);
+        if (len > fg::kMaxTextBytes) return fg::fail(FG_ERR_TOO_LARGE, E_INVALIDARG);
+        if (!font->format || len == 0 || color.a == 0) return FG_OK;
+
+        const fg::Utf16 text(utf8, len, true);
+        auto glyphs = std::make_shared<std::vector<fg::UprightGlyph>>();
+        FG_HR(fg::upright_glyphs(font, text, glyphs.get()), FG_ERR_DWRITE);
+        if (glyphs->empty()) return FG_OK;
+
+        // Where each glyph's baseline origin goes: centred across the line,
+        // its cell `advance` long (or its own advance height), and in it a
+        // vertical form or a face with vertical metrics placed by its
+        // vertical origin, any other glyph at `baseline` below the cell's top.
+        auto origins = std::make_shared<std::vector<D2D1_POINT_2F>>();
+        origins->reserve(glyphs->size());
+        float cell_top = top;
+        uint32_t cell = glyphs->front().cell;
+        float cell_size = 0.0f;
+        float bottom = top;
+        float half_width = 0.0f;
+        for (const fg::UprightGlyph& glyph : *glyphs) {
+            if (glyph.cell != cell) {
+                cell_top += cell_size;
+                cell = glyph.cell;
+                cell_size = 0.0f;
+            }
+            const float own = std::max(0.0f, glyph.advance_height);
+            const float size = advance > 0.0f ? advance : own;
+            cell_size = std::max(cell_size, size);
+            const float y = glyph.vertical ? cell_top + (size - own) / 2.0f + glyph.origin_y
+                                           : cell_top + baseline;
+            origins->push_back(D2D1::Point2F(center_x - glyph.advance_width / 2.0f, y));
+            bottom = std::max(bottom, cell_top + size);
+            half_width = std::max(half_width, glyph.advance_width / 2.0f);
+        }
+        const float pad = 2.0f * std::max(font->format->GetFontSize(), 1.0f);
+        const D2D1_RECT_F bounds = D2D1::RectF(center_x - half_width - pad, top - pad,
+                                               center_x + half_width + pad, bottom + pad);
+        surface->ctx->drew_text = true;
+        std::shared_ptr<fg::FontSnapshot> snapshot = font->snapshot;
+        return draw_item(surface, bounds, true,
+                         [glyphs, origins, snapshot, color](FgSurface* s) -> FgStatus {
+                             s->brush->SetColor(to_d2d(color));
+                             for (size_t i = 0; i < glyphs->size(); ++i) {
+                                 const fg::UprightGlyph& glyph = (*glyphs)[i];
+                                 const UINT16 index = glyph.glyph;
+                                 const FLOAT none = 0.0f;
+                                 DWRITE_GLYPH_RUN run{};
+                                 run.fontFace = glyph.face.Get();
+                                 run.fontEmSize = glyph.em;
+                                 run.glyphCount = 1;
+                                 run.glyphIndices = &index;
+                                 run.glyphAdvances = &none;
+                                 run.glyphOffsets = nullptr;
+                                 run.isSideways = FALSE;
+                                 run.bidiLevel = 0;
+                                 s->target->DrawGlyphRun((*origins)[i], &run, s->brush.Get());
+                             }
+                             return FG_OK;
+                         });
+    });
+}
+
 extern "C" FgStatus fg_surface_draw_image(FgSurface* surface, const FgImage* image,
                                           FgRect dest) {
+    return fg_surface_draw_image_sampled(surface, image, dest, 0);
+}
+
+extern "C" FgStatus fg_surface_draw_image_sampled(FgSurface* surface, const FgImage* image,
+                                                  FgRect dest, uint8_t nearest) {
+    const D2D1_BITMAP_INTERPOLATION_MODE mode = nearest
+        ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
     return fg::guarded([&]() -> FgStatus {
         FG_REQUIRE(surface && image && is_finite(dest));
         FG_ON_THREAD(surface->ctx);
@@ -1713,7 +1793,7 @@ extern "C" FgStatus fg_surface_draw_image(FgSurface* surface, const FgImage* ima
         ComPtr<IWICBitmap> pixels = image->bitmap;
         const uint32_t iw = image->width, ih = image->height;
         return draw_item(surface, to_d2d(dest), true,
-                         [pixels, iw, ih, dest](FgSurface* s) -> FgStatus {
+                         [pixels, iw, ih, dest, mode](FgSurface* s) -> FgStatus {
             const D2D1_BITMAP_PROPERTIES properties = D2D1::BitmapProperties(
                 D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
             ComPtr<ID2D1Bitmap> bitmap;
@@ -1734,8 +1814,7 @@ extern "C" FgStatus fg_surface_draw_image(FgSurface* surface, const FgImage* ima
                 FG_HR(s->target->CreateBitmapFromWicBitmap(pixels.Get(), &properties, &bitmap),
                       FG_ERR_D2D);
             }
-            s->target->DrawBitmap(bitmap.Get(), to_d2d(dest), s->alpha,
-                                  D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr);
+            s->target->DrawBitmap(bitmap.Get(), to_d2d(dest), s->alpha, mode, nullptr);
             return FG_OK;
         });
     });
@@ -1836,6 +1915,106 @@ extern "C" FgStatus fg_surface_pop_rounded_clip(FgSurface* surface) {
     });
 }
 
+// Direct2D draws a gradient from a texture and blurs a hard colour change
+// (two stops at one position) over part of a pixel, where browsers give
+// every pixel the colour at its centre. A non-repeating gradient along x
+// or y, under a transform that keeps axes, is therefore drawn as bands cut
+// at its hard stops: each edge snapped to a device pixel boundary (halves
+// up, as for any edge), each band filled through an aliased clip with the
+// stops between its two edges only, so no band can see the colour across
+// an edge. Returns false (nothing drawn) when that does not apply: no hard
+// stop, a slanted gradient or a rotating transform.
+bool fill_hard_linear(FgSurface* s, const FgRect& rect, const float clamped[4],
+                      const std::vector<D2D1_GRADIENT_STOP>& stops, float sx, float sy, float ex,
+                      float ey, FgStatus* status) {
+    // Within a millionth of the gradient's length: angles in degrees come
+    // through sine and cosine, which miss zero by a little.
+    const float slack = 1e-6f * (std::fabs(ex - sx) + std::fabs(ey - sy));
+    const bool along_x = std::fabs(ey - sy) <= slack && std::fabs(ex - sx) > slack;
+    const bool along_y = std::fabs(ex - sx) <= slack && std::fabs(ey - sy) > slack;
+    if (!along_x && !along_y) return false;
+    D2D1_MATRIX_3X2_F m;
+    s->target->GetTransform(&m);
+    if (m._12 != 0.0f || m._21 != 0.0f) return false;
+    const float m_scale = along_x ? m._11 : m._22;
+    const float m_shift = along_x ? m._31 : m._32;
+    if (!(std::fabs(m_scale) > 1e-6f) || !(s->scale > 0.0f)) return false;
+    auto same = [](const D2D1_COLOR_F& a, const D2D1_COLOR_F& b) {
+        return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+    };
+    // Indexes where a hard change starts: stops[i] and stops[i + 1] meet.
+    std::vector<size_t> cuts;
+    for (size_t i = 0; i + 1 < stops.size(); ++i) {
+        if (stops[i + 1].position == stops[i].position &&
+            !same(stops[i].color, stops[i + 1].color)) {
+            cuts.push_back(i);
+        }
+    }
+    if (cuts.empty() || cuts.size() > FG_MAX_GRADIENT_STOPS) return false;
+
+    const float from = along_x ? sx : sy;
+    const float length = (along_x ? ex : ey) - from;
+    // A local coordinate along the axis on a device pixel boundary.
+    auto snapped = [&](float t) {
+        const float local = from + length * t;
+        const float device = (local * m_scale + m_shift) * s->scale;
+        const float edge = std::floor(device + 0.5f);
+        return (edge / s->scale - m_shift) / m_scale;
+    };
+    const float lo = (along_x ? rect.x : rect.y) - 1.0f;
+    const float hi = (along_x ? rect.x + rect.w : rect.y + rect.h) + 1.0f;
+    size_t first = 0;
+    for (size_t k = 0; k <= cuts.size(); ++k) {
+        const size_t last = k < cuts.size() ? cuts[k] : stops.size() - 1;
+        // The gradient's start and end beyond the rectangle, in the
+        // direction it runs.
+        const float before = length > 0.0f ? lo : hi;
+        const float after = length > 0.0f ? hi : lo;
+        float a = k == 0 ? before : snapped(stops[first].position);
+        float b = k < cuts.size() ? snapped(stops[last].position) : after;
+        if (a > b) std::swap(a, b);
+        a = std::max(a, lo);
+        b = std::min(b, hi);
+        if (b > a) {
+            const D2D1_RECT_F band = along_x
+                                         ? D2D1::RectF(a, rect.y - 1.0f, b, rect.y + rect.h + 1.0f)
+                                         : D2D1::RectF(rect.x - 1.0f, a, rect.x + rect.w + 1.0f, b);
+            bool flat = true;
+            for (size_t i = first + 1; i <= last; ++i) {
+                if (!same(stops[i].color, stops[first].color)) flat = false;
+            }
+            s->target->PushAxisAlignedClip(band, D2D1_ANTIALIAS_MODE_ALIASED);
+            FgStatus drawn = FG_OK;
+            if (flat) {
+                s->brush->SetColor(stops[first].color);
+                drawn = fill_shape(s, rect, clamped, s->brush.Get());
+            } else {
+                ComPtr<ID2D1GradientStopCollection> collection;
+                ComPtr<ID2D1LinearGradientBrush> brush;
+                HRESULT hr = s->target->CreateGradientStopCollection(
+                    stops.data() + first, static_cast<UINT32>(last - first + 1), D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP, &collection);
+                if (SUCCEEDED(hr)) {
+                    hr = s->target->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(sx, sy),
+                                                            D2D1::Point2F(ex, ey)),
+                        collection.Get(), &brush);
+                }
+                drawn = SUCCEEDED(hr) ? fill_shape(s, rect, clamped, brush.Get())
+                                      : fg::fail(FG_ERR_D2D, hr);
+            }
+            s->target->PopAxisAlignedClip();
+            if (drawn != FG_OK) {
+                *status = drawn;
+                return true;
+            }
+        }
+        if (k < cuts.size()) first = cuts[k] + 1;
+    }
+    *status = FG_OK;
+    return true;
+}
+
 extern "C" FgStatus fg_surface_fill_linear_gradient(FgSurface* surface, FgRect rect,
                                                     const float* radii, float start_x,
                                                     float start_y, float end_x, float end_y,
@@ -1902,6 +2081,12 @@ extern "C" FgStatus fg_surface_fill_linear_gradient(FgSurface* surface, FgRect r
                 }
             }
 
+            if (!repeating) {
+                FgStatus hard = FG_OK;
+                if (fill_hard_linear(s, rect, clamped, d2d_stops, sx, sy, ex, ey, &hard)) {
+                    return hard;
+                }
+            }
             const D2D1_EXTEND_MODE extend =
                 repeating ? D2D1_EXTEND_MODE_WRAP : D2D1_EXTEND_MODE_CLAMP;
             ComPtr<ID2D1GradientStopCollection> collection;

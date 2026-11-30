@@ -1873,6 +1873,80 @@ fn linear_and_radial_gradients_interpolate_and_repeat() {
 }
 
 #[test]
+fn hard_gradient_stops_are_whole_pixels() {
+    // transparent 25%, red 25%, red 75%, transparent 75% over 40px from
+    // x = 11: the edges at 21 and 41 must not tint pixels 20 and 41.
+    let clear = Color::rgba(0, 0, 0, 0);
+    let stops = [
+        GradientStop::new(0.25, clear),
+        GradientStop::new(0.25, RED),
+        GradientStop::new(0.75, RED),
+        GradientStop::new(0.75, clear),
+    ];
+    for (start, end) in [((11.0, 10.0), (51.0, 10.0)), ((51.0, 10.0), (11.0, 10.0))] {
+        let mut surface = white_surface(60, 20, 1.0);
+        surface
+            .fill_linear_gradient(
+                Rect::new(11.0, 0.0, 40.0, 20.0),
+                [0.0; 4],
+                start,
+                end,
+                &stops,
+                false,
+            )
+            .unwrap();
+        let pixels = Pixels::of(&surface);
+        for x in 0..60 {
+            let expected = if (21..41).contains(&x) { RED } else { WHITE };
+            assert_eq!(pixels.at(x, 10), expected, "x={x} from {start:?}");
+        }
+    }
+
+    // Vertical, with a smooth part beside a hard stop at half a pixel
+    // (rounded up) and a scaled surface: rows are whole device pixels.
+    let mut surface = white_surface(10, 60, 2.0);
+    let stops = [
+        GradientStop::new(0.0, BLUE),
+        GradientStop::new(0.5, GREEN),
+        GradientStop::new(0.5, RED),
+    ];
+    surface
+        .fill_linear_gradient(
+            Rect::new(0.0, 0.0, 5.0, 30.0),
+            [0.0; 4],
+            (2.0, 0.0),
+            (2.0, 30.0),
+            &stops,
+            false,
+        )
+        .unwrap();
+    let pixels = Pixels::of(&surface);
+    assert_eq!(pixels.at(4, 30), RED);
+    assert_eq!(pixels.at(4, 59), RED);
+    let above = pixels.at(4, 29);
+    assert!(above.r == 0 && above.g > 100, "above the edge: {above:?}");
+    let top = pixels.at(4, 0);
+    assert!(top.b > 240 && top.r == 0, "top: {top:?}");
+
+    // A rotated gradient keeps Direct2D's own drawing.
+    let mut surface = white_surface(40, 40, 1.0);
+    let stops = [GradientStop::new(0.5, RED), GradientStop::new(0.5, BLUE)];
+    surface
+        .fill_linear_gradient(
+            Rect::new(0.0, 0.0, 40.0, 40.0),
+            [0.0; 4],
+            (0.0, 0.0),
+            (40.0, 40.0),
+            &stops,
+            false,
+        )
+        .unwrap();
+    let pixels = Pixels::of(&surface);
+    assert_eq!(pixels.at(5, 5), RED);
+    assert_eq!(pixels.at(35, 35), BLUE);
+}
+
+#[test]
 fn opacity_layer_composites_group_as_a_whole() {
     // Draw opaque red, then overlapping opaque blue inside push_opacity(0.5).
     // Group compositing means blue completely occludes red BEFORE blending at 50%

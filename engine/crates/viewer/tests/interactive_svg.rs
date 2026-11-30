@@ -24,7 +24,8 @@ fn near(actual: [u8; 3], expected: [u8; 3], tol: u8) -> bool {
         && actual[2].abs_diff(expected[2]) <= tol
 }
 
-const RED_BADGE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20">
+const RED_BADGE_SVG: &[u8] =
+    br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20">
   <rect x="0" y="0" width="20" height="20" fill="rgb(220, 30, 40)"/>
 </svg>"#;
 
@@ -388,10 +389,7 @@ fn browser_session_history_http_cache_reuse_and_cookies_across_navigations() {
     }
     {
         let sc = seen_cookies.lock().unwrap();
-        let b_cookie = sc
-            .iter()
-            .find(|(p, _)| p == "/b")
-            .map(|(_, c)| c.as_str());
+        let b_cookie = sc.iter().find(|(p, _)| p == "/b").map(|(_, c)| c.as_str());
         assert_eq!(
             b_cookie,
             Some("session=abc"),
@@ -439,4 +437,210 @@ fn browser_session_history_http_cache_reuse_and_cookies_across_navigations() {
         let c = counts.lock().unwrap();
         assert_eq!(c.get("/c"), Some(&2), "Reload must bypass HTTP cache");
     }
+}
+
+/// Serves `routes` (path to media type and body) on a local port until the
+/// test ends, recording every path asked for.
+fn serve_routes(
+    routes: HashMap<&'static str, (&'static str, Vec<u8>)>,
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let routes = Arc::new(routes);
+    let log = Arc::clone(&asked);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let routes = Arc::clone(&routes);
+            let log = Arc::clone(&log);
+            thread::spawn(move || {
+                let mut stream = stream;
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&request);
+                let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                log.lock().unwrap().push(path.clone());
+                let (status, kind, body) = match routes.get(path.as_str()) {
+                    Some((kind, body)) => ("200 OK", *kind, body.clone()),
+                    None => ("404 Not Found", "text/plain", b"not found".to_vec()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+    (origin, asked)
+}
+
+/// A real 4x4 PNG of one colour, made with `feather_gfx::Surface`.
+fn solid_png(name: &str, color: feather_gfx::Color) -> Vec<u8> {
+    let mut surface = feather_gfx::Surface::new(4, 4, 1.0).unwrap();
+    surface.clear(color).unwrap();
+    let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    surface.save_png(&file).unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    let _ = std::fs::remove_file(&file);
+    bytes
+}
+
+#[test]
+fn inline_svg_is_styled_by_the_page_css_and_inherits_from_its_parent() {
+    let html = "data:text/html;charset=utf-8,\
+        <!doctype html><style>\
+            body { margin: 0; color: rgb(0, 0, 200); }\
+            svg { display: block; }\
+            .wrap rect { fill: rgb(0, 128, 0); }\
+            :root > g rect { fill: rgb(255, 0, 255); }\
+            @media (min-width: 5000px) { rect { fill: rgb(255, 0, 0) !important; } }\
+            svg.two .late { fill: rgb(250, 200, 0); }\
+        </style>\
+        <div class='wrap'><svg width='40' height='20'>\
+            <style>rect { fill: rgb(255, 0, 0); }</style>\
+            <rect width='20' height='20'/>\
+            <rect x='20' width='20' height='20' style='fill: rgb(0, 200, 200)'/>\
+        </svg></div>\
+        <svg class='two' width='60' height='20'>\
+            <rect width='20' height='20' style='fill: currentColor'/>\
+            <g><rect x='20' width='20' height='20'/></g>\
+            <rect class='late' x='40' width='20' height='20' fill='red'/>\
+        </svg>";
+    let client = feather_net::Client::new("FeatherViewerSvgHostCss/1.0").unwrap();
+    let page = load(&client, html).unwrap();
+    let drawn = render(
+        &page,
+        &client,
+        &RenderOptions {
+            width: 100,
+            height: 60,
+            scale: 1.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(drawn.images.inline_svg_count(), 2);
+    let at = |x, y| pixel_at(&drawn.surface, x, y);
+    // `.wrap rect` reaches into the `<svg>` from the `<div>` around it and
+    // beats the `<svg>`'s own `rect` rule by specificity.
+    assert!(near(at(10, 10), [0, 128, 0], 4), "got {:?}", at(10, 10));
+    // A `style` attribute beats both.
+    assert!(near(at(30, 10), [0, 200, 200], 4), "got {:?}", at(30, 10));
+    // `color` inherited from `<body>`, through `currentColor`.
+    assert!(near(at(10, 30), [0, 0, 200], 4), "got {:?}", at(10, 30));
+    // `:root` is the page's `<html>`, not the `<svg>` (`:root > g rect`
+    // matches nothing), and the `@media` block that does not hold is left
+    // out: the plain rect stays black.
+    assert!(near(at(30, 30), [0, 0, 0], 4), "got {:?}", at(30, 30));
+    // A page rule beats a presentation attribute.
+    assert!(near(at(50, 30), [250, 200, 0], 4), "got {:?}", at(50, 30));
+}
+
+const GREEN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="rgb(0, 160, 0)"/></svg>"#;
+
+#[test]
+fn inline_svg_image_is_fetched_through_the_page_and_obeys_csp_img_src() {
+    let blue_png = solid_png("svg-host-blue-4x4.png", feather_gfx::Color::rgb(0, 0, 220));
+    let body = "<style>body { margin: 0; } svg, img { display: block; }</style>\
+        <svg width='40' height='20'>\
+            <image href='/pic.svg' width='20' height='20'/>\
+            <image href='pic.png' x='20' width='20' height='20'/>\
+        </svg>\
+        <img src='/outer.svg' width='20' height='20'>";
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/page",
+        (
+            "text/html; charset=utf-8",
+            format!("<!doctype html>{body}").into_bytes(),
+        ),
+    );
+    routes.insert(
+        "/strict",
+        (
+            "text/html; charset=utf-8",
+            format!(
+                "<!doctype html><meta http-equiv=\"Content-Security-Policy\" \
+                 content=\"img-src 'none'\">{body}"
+            )
+            .into_bytes(),
+        ),
+    );
+    routes.insert("/pic.svg", ("image/svg+xml", GREEN_SVG.to_vec()));
+    routes.insert("/pic.png", ("image/png", blue_png));
+    // An SVG used as a picture loads nothing by URL.
+    routes.insert(
+        "/outer.svg",
+        (
+            "image/svg+xml",
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><image href="/secret.svg" width="20" height="20"/></svg>"#.to_vec(),
+        ),
+    );
+    routes.insert("/secret.svg", ("image/svg+xml", GREEN_SVG.to_vec()));
+    let (origin, asked) = serve_routes(routes);
+    let client = feather_net::Client::new("FeatherViewerSvgHostImages/1.0").unwrap();
+    let options = RenderOptions {
+        width: 60,
+        height: 60,
+        scale: 1.0,
+    };
+
+    let page = load(&client, &format!("{origin}/page")).unwrap();
+    let drawn = render(&page, &client, &options).unwrap();
+    assert!(drawn.images.failed.is_empty(), "{:?}", drawn.images.failed);
+    let at = |x, y| pixel_at(&drawn.surface, x, y);
+    assert!(
+        near(at(10, 10), [0, 160, 0], 4),
+        "SVG <image>: {:?}",
+        at(10, 10)
+    );
+    assert!(
+        near(at(30, 10), [0, 0, 220], 4),
+        "PNG <image>: {:?}",
+        at(30, 10)
+    );
+    assert_eq!(at(10, 30), [255, 255, 255], "an SVG picture's own <image>");
+    {
+        let asked = asked.lock().unwrap();
+        assert!(asked.iter().any(|path| path == "/pic.svg"), "{asked:?}");
+        assert!(asked.iter().any(|path| path == "/pic.png"), "{asked:?}");
+        assert!(!asked.iter().any(|path| path == "/secret.svg"), "{asked:?}");
+    }
+
+    // `img-src 'none'`: neither picture is fetched or drawn, and each
+    // refusal is reported.
+    asked.lock().unwrap().clear();
+    let page = load(&client, &format!("{origin}/strict")).unwrap();
+    let drawn = render(&page, &client, &options).unwrap();
+    let at = |x, y| pixel_at(&drawn.surface, x, y);
+    assert_eq!(at(10, 10), [255, 255, 255]);
+    assert_eq!(at(30, 10), [255, 255, 255]);
+    let blocked: Vec<&str> = drawn
+        .images
+        .failed
+        .iter()
+        .filter(|(_, reason)| reason.contains("Content-Security-Policy"))
+        .map(|(address, _)| address.as_str())
+        .collect();
+    assert!(blocked.contains(&"/pic.svg"), "{:?}", drawn.images.failed);
+    assert!(blocked.contains(&"pic.png"), "{:?}", drawn.images.failed);
+    assert!(
+        drawn.images.csp_violations.len() >= 2,
+        "{:?}",
+        drawn.images.csp_violations
+    );
+    let asked = asked.lock().unwrap();
+    assert!(
+        !asked
+            .iter()
+            .any(|path| path == "/pic.svg" || path == "/pic.png"),
+        "{asked:?}"
+    );
 }

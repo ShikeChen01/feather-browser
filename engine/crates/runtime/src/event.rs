@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use feather_dom::NodeId;
 use feather_js::{Args, Cx, JsResult, NativeSpec, ObjRef, Thrown, Value};
 
-use crate::binding::{
-    Attr, Iface, Interface, host, host_opt, method, node_of, proto_for_new, proto_of, ro, rw, wrap,
+use crate::binding::{op, 
+    Attr, Iface, Interface, host, host_opt, node_of, proto_for_new, proto_of, ro, rw, wrap,
 };
 use crate::host::{TAG_EVENT, TAG_TARGET, split, word};
 use crate::util::arg_string;
@@ -197,9 +197,8 @@ pub(crate) fn target_key(cx: &mut Cx<'_>, value: Value) -> Option<TargetKey> {
     if let Some(node) = node_of(cx, value) {
         return Some(TargetKey::Node(node));
     }
-    let window = host_opt(cx).map(|h| h.realm.window)?;
-    if value == window {
-        return Some(TargetKey::Window);
+    if let Some(key) = host_opt(cx).and_then(|h| h.window_key(value)) {
+        return Some(key);
     }
     let data = cx.host_data(value)?;
     let (tag, id) = split(data);
@@ -213,7 +212,7 @@ fn this_target(cx: &mut Cx<'_>, this: Value) -> JsResult<TargetKey> {
     // A call with `this` undefined (a bare `addEventListener(...)`) is on
     // the window.
     if this.is_nullish() {
-        return Ok(TargetKey::Window);
+        return Ok(host_opt(cx).map_or(TargetKey::Window, |h| h.current_window_key()));
     }
     match target_key(cx, this) {
         Some(key) => Ok(key),
@@ -376,9 +375,9 @@ fn dispatch_event(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 pub(crate) static EVENT_TARGET: Interface = Interface {
     ctor: Some(NativeSpec::constructor("EventTarget", 0, event_target_ctor)),
     methods: &[
-        method("addEventListener", 2, add_event_listener),
-        method("removeEventListener", 2, remove_event_listener),
-        method("dispatchEvent", 1, dispatch_event),
+        op!("addEventListener", 2, add_event_listener),
+        op!("removeEventListener", 2, remove_event_listener),
+        op!("dispatchEvent", 1, dispatch_event),
     ],
     ..Interface::new("EventTarget", None)
 };
@@ -411,8 +410,10 @@ fn event_path(cx: &mut Cx<'_>, target: TargetKey, kind: &str) -> Vec<TargetKey> 
         path.push(TargetKey::Node(parent));
         at = parent;
     }
-    if at == doc.root() && kind != "load" {
-        path.push(TargetKey::Window);
+    if kind != "load"
+        && let Some(window) = h.window_key_of_doc(at)
+    {
+        path.push(window);
     }
     path
 }
@@ -743,7 +744,9 @@ fn compile_handler_attribute(cx: &mut Cx<'_>, key: TargetKey, kind: &str) -> JsR
         h.compiled_handlers.insert((node, atom));
         (node, text.to_string())
     };
-    let _ = node;
+    if !crate::csp::allow_handler(cx, node, &source) {
+        return Ok(());
+    }
     let function = compile_handler(cx, kind, &source)?;
     if let Some(f) = function
         && let Some(h) = host_opt(cx)
@@ -869,6 +872,8 @@ pub(crate) enum Member {
     AnyUndef(&'static str),
     /// A number with a default other than 0.
     NumD(&'static str, f64),
+    /// A nullable string, default null.
+    NullStr(&'static str),
 }
 
 impl Member {
@@ -880,7 +885,8 @@ impl Member {
             | Member::Str(n)
             | Member::Any(n)
             | Member::AnyUndef(n)
-            | Member::NumD(n, _) => n,
+            | Member::NumD(n, _)
+            | Member::NullStr(n) => n,
         }
     }
 }
@@ -964,10 +970,34 @@ fn members_of(iface: Iface) -> (&'static [Member], Option<Iface>) {
             None,
         ),
         Iface::ProgressEvent => (&[Bool("lengthComputable"), Num("loaded"), Num("total")], None),
+        Iface::StorageEvent => (
+            &[NullStr("key"), NullStr("oldValue"), NullStr("newValue"), Str("url"), Any("storageArea")],
+            None,
+        ),
+        Iface::CloseEvent => (&[Bool("wasClean"), Long("code"), Str("reason")], None),
+        Iface::SecurityPolicyViolationEvent => (
+            &[
+                Str("documentURI"),
+                Str("referrer"),
+                Str("blockedURI"),
+                Str("violatedDirective"),
+                Str("effectiveDirective"),
+                Str("originalPolicy"),
+                Str("sourceFile"),
+                Str("sample"),
+                Str("disposition"),
+                Long("statusCode"),
+                Long("lineNumber"),
+                Long("columnNumber"),
+            ],
+            None,
+        ),
         Iface::PageTransitionEvent => (&[Bool("persisted")], None),
         Iface::SubmitEvent => (&[Any("submitter")], None),
         Iface::FormDataEvent => (&[Any("formData")], None),
         Iface::ToggleEvent => (&[Str("oldState"), Str("newState")], None),
+        Iface::AnimationEvent => (&[Str("animationName"), Num("elapsedTime"), Str("pseudoElement")], None),
+        Iface::TransitionEvent => (&[Str("propertyName"), Num("elapsedTime"), Str("pseudoElement")], None),
         _ => (&[], None),
     }
 }
@@ -980,6 +1010,7 @@ fn default_of(cx: &mut Cx<'_>, member: Member) -> Value {
         Member::Str(_) => cx.string(""),
         Member::Any(_) => Value::NULL,
         Member::AnyUndef(_) => Value::UNDEFINED,
+        Member::NullStr(_) => Value::NULL,
     }
 }
 
@@ -996,6 +1027,14 @@ fn convert_member(cx: &mut Cx<'_>, member: Member, value: Value) -> JsResult<Val
             Value::string(s)
         }
         Member::Any(_) | Member::AnyUndef(_) => value,
+        Member::NullStr(_) => {
+            if value.is_null() {
+                Value::NULL
+            } else {
+                let s = cx.to_string(value)?;
+                Value::string(s)
+            }
+        }
     })
 }
 
@@ -1374,26 +1413,26 @@ pub(crate) static EVENT: Interface = Interface {
     ctor: Some(NativeSpec::constructor("Event", 1, event_ctor)),
     attrs: EVENT_ATTRS,
     methods: &[
-        method("composedPath", 0, ev_composed_path),
-        method("stopPropagation", 0, ev_stop_propagation),
-        method("stopImmediatePropagation", 0, ev_stop_immediate),
-        method("preventDefault", 0, ev_prevent_default),
-        method("initEvent", 1, ev_init_event),
+        op!("composedPath", 0, ev_composed_path),
+        op!("stopPropagation", 0, ev_stop_propagation),
+        op!("stopImmediatePropagation", 0, ev_stop_immediate),
+        op!("preventDefault", 0, ev_prevent_default),
+        op!("initEvent", 1, ev_init_event),
     ],
     consts: PHASES,
     ..Interface::new("Event", Some(Iface::EventTarget))
 };
 pub(crate) static CUSTOM_EVENT: Interface = Interface {
-    methods: &[method("initCustomEvent", 1, custom_init)],
+    methods: &[op!("initCustomEvent", 1, custom_init)],
     ..event_iface("CustomEvent", Iface::Event)
 };
 pub(crate) static UI_EVENT: Interface = Interface {
-    methods: &[method("initUIEvent", 1, ui_init)],
+    methods: &[op!("initUIEvent", 1, ui_init)],
     ..event_iface("UIEvent", Iface::Event)
 };
 pub(crate) static FOCUS_EVENT: Interface = event_iface("FocusEvent", Iface::UIEvent);
 pub(crate) static MOUSE_EVENT: Interface = Interface {
-    methods: &[method("getModifierState", 1, mouse_modifier), method("initMouseEvent", 1, mouse_init)],
+    methods: &[op!("getModifierState", 1, mouse_modifier), op!("initMouseEvent", 1, mouse_init)],
     ..event_iface("MouseEvent", Iface::UIEvent)
 };
 pub(crate) static WHEEL_EVENT: Interface = Interface {
@@ -1401,11 +1440,11 @@ pub(crate) static WHEEL_EVENT: Interface = Interface {
     ..event_iface("WheelEvent", Iface::MouseEvent)
 };
 pub(crate) static POINTER_EVENT: Interface = Interface {
-    methods: &[method("getCoalescedEvents", 0, empty_list), method("getPredictedEvents", 0, empty_list)],
+    methods: &[op!("getCoalescedEvents", 0, empty_list), op!("getPredictedEvents", 0, empty_list)],
     ..event_iface("PointerEvent", Iface::MouseEvent)
 };
 pub(crate) static KEYBOARD_EVENT: Interface = Interface {
-    methods: &[method("getModifierState", 1, mouse_modifier), method("initKeyboardEvent", 1, keyboard_init)],
+    methods: &[op!("getModifierState", 1, mouse_modifier), op!("initKeyboardEvent", 1, keyboard_init)],
     consts: &[
         ("DOM_KEY_LOCATION_STANDARD", 0.0),
         ("DOM_KEY_LOCATION_LEFT", 1.0),
@@ -1415,7 +1454,7 @@ pub(crate) static KEYBOARD_EVENT: Interface = Interface {
     ..event_iface("KeyboardEvent", Iface::UIEvent)
 };
 pub(crate) static INPUT_EVENT: Interface = Interface {
-    methods: &[method("getTargetRanges", 0, empty_list)],
+    methods: &[op!("getTargetRanges", 0, empty_list)],
     ..event_iface("InputEvent", Iface::UIEvent)
 };
 pub(crate) static COMPOSITION_EVENT: Interface = event_iface("CompositionEvent", Iface::UIEvent);
@@ -1426,6 +1465,10 @@ pub(crate) static HASH_CHANGE_EVENT: Interface = event_iface("HashChangeEvent", 
 pub(crate) static POP_STATE_EVENT: Interface = event_iface("PopStateEvent", Iface::Event);
 pub(crate) static MESSAGE_EVENT: Interface = event_iface("MessageEvent", Iface::Event);
 pub(crate) static PROGRESS_EVENT: Interface = event_iface("ProgressEvent", Iface::Event);
+pub(crate) static STORAGE_EVENT: Interface = event_iface("StorageEvent", Iface::Event);
+pub(crate) static CLOSE_EVENT: Interface = event_iface("CloseEvent", Iface::Event);
+pub(crate) static SECURITY_POLICY_VIOLATION_EVENT: Interface =
+    event_iface("SecurityPolicyViolationEvent", Iface::Event);
 pub(crate) static PAGE_TRANSITION_EVENT: Interface =
     event_iface("PageTransitionEvent", Iface::Event);
 pub(crate) static BEFORE_UNLOAD_EVENT: Interface = event_iface("BeforeUnloadEvent", Iface::Event);
@@ -1692,3 +1735,10 @@ fn empty_list(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 pub(crate) static SUBMIT_EVENT: Interface = event_iface("SubmitEvent", Iface::Event);
 pub(crate) static FORM_DATA_EVENT: Interface = event_iface("FormDataEvent", Iface::Event);
 pub(crate) static TOGGLE_EVENT: Interface = event_iface("ToggleEvent", Iface::Event);
+pub(crate) static ANIMATION_EVENT: Interface = event_iface("AnimationEvent", Iface::Event);
+pub(crate) static TRANSITION_EVENT: Interface = event_iface("TransitionEvent", Iface::Event);
+
+/// Marks the event in `slot` as dispatched by the user agent.
+pub(crate) fn mark_trusted(cx: &mut Cx<'_>, slot: u32) {
+    with_event(cx, slot, |s| s.trusted = true);
+}

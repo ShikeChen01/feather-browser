@@ -7,7 +7,7 @@ use feather_css::{
     Token, parse_color, parse_color_from_values, parse_declaration_list,
 };
 
-use crate::path::BBox;
+use crate::path::{BBox, Path};
 use crate::transform::Transform;
 
 /// Straight-alpha 8-bit sRGB color.
@@ -80,6 +80,11 @@ pub enum Paint {
     Color(Rgba),
     /// Inherited `color` property (`currentColor`).
     CurrentColor,
+    /// `context-fill`: the fill of the context element (the shape a
+    /// marker is on, or the `use` an element is drawn for).
+    ContextFill,
+    /// `context-stroke`: the context element's stroke.
+    ContextStroke,
     /// Paint server reference (`url(#id)` with optional fallback).
     Url {
         /// Fragment identifier without leading `#`.
@@ -674,9 +679,7 @@ impl GradientSampler {
                 }
                 let (gx, gy) = inv_transform.apply(px, py);
 
-                let t_opt = if (*fx - cx).abs() < 1e-12
-                    && (*fy - cy).abs() < 1e-12
-                    && *fr <= 1e-12
+                let t_opt = if (*fx - cx).abs() < 1e-12 && (*fy - cy).abs() < 1e-12 && *fr <= 1e-12
                 {
                     Some((gx - cx).hypot(gy - cy) / r)
                 } else {
@@ -795,7 +798,113 @@ fn sample_stops(stops: &[GradientStop], t: f64) -> Rgba {
     stops.last().map_or(Rgba::TRANSPARENT, |s| s.color)
 }
 
-/// Element-local presentation attributes and inline CSS `style="..."` overrides.
+/// `text-anchor`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TextAnchor {
+    /// `start` (the default).
+    #[default]
+    Start,
+    /// `middle`.
+    Middle,
+    /// `end`.
+    End,
+}
+
+/// `dominant-baseline` (and `alignment-baseline` treated alike).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Baseline {
+    /// `auto`, `alphabetic` (the default).
+    #[default]
+    Alphabetic,
+    /// `middle`.
+    Middle,
+    /// `central`.
+    Central,
+    /// `hanging`.
+    Hanging,
+    /// `text-before-edge`, `text-top`.
+    TextTop,
+    /// `text-after-edge`, `text-bottom`.
+    TextBottom,
+    /// `ideographic`.
+    Ideographic,
+    /// `mathematical`.
+    Mathematical,
+}
+
+/// `font-size` as declared: absolute, or relative to the parent's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FontSize {
+    /// Pixels.
+    Px(f64),
+    /// A multiple of the parent's size (`em`, `%`, `larger`, `smaller`).
+    Relative(f64),
+}
+
+/// `font-weight` as declared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontWeight {
+    /// `1..=1000` (`normal` is 400, `bold` 700).
+    Absolute(u16),
+    /// `bolder`.
+    Bolder,
+    /// `lighter`.
+    Lighter,
+}
+
+/// One of the three things painted for a shape, in `paint-order`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaintLayer {
+    /// The fill.
+    Fill,
+    /// The stroke.
+    Stroke,
+    /// The markers.
+    Markers,
+}
+
+/// The default `paint-order`: fill, stroke, markers.
+pub const NORMAL_PAINT_ORDER: [PaintLayer; 3] =
+    [PaintLayer::Fill, PaintLayer::Stroke, PaintLayer::Markers];
+
+/// `x`, `y`, `width`, `height`, `cx`, `cy`, `r`, `rx`, `ry` and `d` set as
+/// CSS properties (SVG 2 geometry properties), which win over the
+/// attributes, and `transform-origin` / `transform-box`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Geometry {
+    /// `d` (`Some(None)`: `none`).
+    pub d: Option<Option<Path>>,
+    /// `transform-origin` `(x, y)`.
+    pub origin: Option<(Length, Length)>,
+    /// `transform-box`: `fill-box` (and the other box keywords) rather
+    /// than `view-box`.
+    pub fill_box: Option<bool>,
+    /// `x`.
+    pub x: Option<Length>,
+    /// `y`.
+    pub y: Option<Length>,
+    /// `width` (`auto` is `None`).
+    pub width: Option<Length>,
+    /// `height`.
+    pub height: Option<Length>,
+    /// `cx`.
+    pub cx: Option<Length>,
+    /// `cy`.
+    pub cy: Option<Length>,
+    /// `r`.
+    pub r: Option<Length>,
+    /// `rx`.
+    pub rx: Option<Length>,
+    /// `ry`.
+    pub ry: Option<Length>,
+    /// `rx: auto` was given.
+    pub rx_auto: bool,
+    /// `ry: auto` was given.
+    pub ry_auto: bool,
+}
+
+/// Element-local presentation attributes and CSS declarations, after the
+/// cascade (`None`: not specified here, so inherited or initial).
 #[derive(Clone, Debug, Default)]
 pub struct LocalStyle {
     /// Local `fill` override.
@@ -832,9 +941,107 @@ pub struct LocalStyle {
     pub clip_path: Option<Option<String>>,
     /// Local `clip-rule` override (inherited).
     pub clip_rule: Option<FillRule>,
-    /// Local `transform` override from inline CSS `style="transform: ..."` if specified.
+    /// Local `transform` override from CSS (`transform: ...`).
     pub css_transform: Option<Transform>,
+    /// `mask: url(#id)` (non-inherited; `Some(None)` is `none`).
+    pub mask: Option<Option<String>>,
+    /// `filter: url(#id)` (non-inherited; `Some(None)` is `none`).
+    pub filter: Option<Option<String>>,
+    /// `marker-start` (inherited).
+    pub marker_start: Option<Option<String>>,
+    /// `marker-mid` (inherited).
+    pub marker_mid: Option<Option<String>>,
+    /// `marker-end` (inherited).
+    pub marker_end: Option<Option<String>>,
+    /// `font-family` (inherited).
+    pub font_family: Option<Vec<String>>,
+    /// `font-size` (inherited).
+    pub font_size: Option<FontSize>,
+    /// `font-weight` (inherited).
+    pub font_weight: Option<FontWeight>,
+    /// `font-style: italic | oblique` (inherited).
+    pub font_italic: Option<bool>,
+    /// `text-anchor` (inherited).
+    pub text_anchor: Option<TextAnchor>,
+    /// `dominant-baseline` (inherited).
+    pub dominant_baseline: Option<Baseline>,
+    /// `alignment-baseline` (non-inherited).
+    pub alignment_baseline: Option<Baseline>,
+    /// `letter-spacing` in px (inherited).
+    pub letter_spacing: Option<f64>,
+    /// `word-spacing` in px (inherited).
+    pub word_spacing: Option<f64>,
+    /// `stop-color` (non-inherited).
+    pub stop_color: Option<ColorValue>,
+    /// `stop-opacity` (non-inherited).
+    pub stop_opacity: Option<f64>,
+    /// `flood-color` (non-inherited).
+    pub flood_color: Option<ColorValue>,
+    /// `flood-opacity` (non-inherited).
+    pub flood_opacity: Option<f64>,
+    /// `color-interpolation-filters: linearRGB` (true) or `sRGB` (inherited).
+    pub filters_linear: Option<bool>,
+    /// `overflow: visible | auto` (true) or `hidden | scroll | clip` (non-inherited).
+    pub overflow_visible: Option<bool>,
+    /// `paint-order` (inherited).
+    pub paint_order: Option<[PaintLayer; 3]>,
+    /// `mask-type: alpha` (true) or `luminance` (non-inherited).
+    pub mask_alpha: Option<bool>,
+    /// `vector-effect: non-scaling-stroke` (non-inherited).
+    pub non_scaling_stroke: Option<bool>,
+    /// `mix-blend-mode` (non-inherited; `normal` is `SourceOver`).
+    pub blend_mode: Option<feather_canvas::CompositeOperation>,
+    /// `isolation: isolate` (non-inherited).
+    pub isolate: Option<bool>,
+    /// Geometry properties set from CSS.
+    pub geometry: Option<Box<Geometry>>,
 }
+
+/// Every property name [`LocalStyle::apply_property`] reads that is also an
+/// SVG presentation attribute.
+pub const PRESENTATION_ATTRIBUTES: [&str; 41] = [
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "stroke",
+    "stroke-width",
+    "stroke-opacity",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "opacity",
+    "color",
+    "display",
+    "visibility",
+    "clip-path",
+    "clip-rule",
+    "mask",
+    "filter",
+    "marker-start",
+    "marker-mid",
+    "marker-end",
+    "font-family",
+    "font-size",
+    "font-weight",
+    "font-style",
+    "text-anchor",
+    "dominant-baseline",
+    "alignment-baseline",
+    "letter-spacing",
+    "word-spacing",
+    "stop-color",
+    "stop-opacity",
+    "flood-color",
+    "flood-opacity",
+    "color-interpolation-filters",
+    "overflow",
+    "paint-order",
+    "mask-type",
+    "vector-effect",
+    "font",
+];
 
 impl LocalStyle {
     /// Returns `true` if no local overrides are present.
@@ -857,16 +1064,55 @@ impl LocalStyle {
             && self.clip_path.is_none()
             && self.clip_rule.is_none()
             && self.css_transform.is_none()
+            && self.mask.is_none()
+            && self.filter.is_none()
+            && self.marker_start.is_none()
+            && self.marker_mid.is_none()
+            && self.marker_end.is_none()
+            && self.font_family.is_none()
+            && self.font_size.is_none()
+            && self.font_weight.is_none()
+            && self.font_italic.is_none()
+            && self.text_anchor.is_none()
+            && self.dominant_baseline.is_none()
+            && self.alignment_baseline.is_none()
+            && self.letter_spacing.is_none()
+            && self.word_spacing.is_none()
+            && self.stop_color.is_none()
+            && self.stop_opacity.is_none()
+            && self.flood_color.is_none()
+            && self.flood_opacity.is_none()
+            && self.filters_linear.is_none()
+            && self.overflow_visible.is_none()
+            && self.paint_order.is_none()
+            && self.mask_alpha.is_none()
+            && self.non_scaling_stroke.is_none()
+            && self.blend_mode.is_none()
+            && self.isolate.is_none()
+            && self.geometry.is_none()
     }
 
-    /// Applies one presentation attribute `(name, value)` to this local style.
+    /// Whether `name` is an SVG presentation attribute this crate reads.
+    pub fn is_presentation_attribute(name: &str) -> bool {
+        name != "font" && PRESENTATION_ATTRIBUTES.contains(&name)
+    }
+
+    /// Applies one presentation attribute or CSS declaration `(name, value)`.
+    /// An invalid value is ignored, as CSS does.
     pub fn apply_property(&mut self, name: &str, value: &str) {
         let val = value.trim();
         if val.is_empty() {
             return;
         }
         let is_inherit = val.eq_ignore_ascii_case("inherit");
-        match name.to_ascii_lowercase().as_str() {
+        let lname = name.to_ascii_lowercase();
+        // `initial` and `unset` are what "not specified" gives here (exact
+        // for inherited properties and for `unset`).
+        if val.eq_ignore_ascii_case("initial") || val.eq_ignore_ascii_case("unset") {
+            self.clear_property(&lname);
+            return;
+        }
+        match lname.as_str() {
             "fill" => {
                 if is_inherit {
                     self.fill = None;
@@ -949,9 +1195,7 @@ impl LocalStyle {
                 }
             }
             "opacity" => {
-                if is_inherit {
-                    self.opacity = None;
-                } else if let Some(v) = parse_opacity(val) {
+                if let Some(v) = parse_opacity(val) {
                     self.opacity = Some(v);
                 }
             }
@@ -976,19 +1220,14 @@ impl LocalStyle {
                     self.visibility = None;
                 } else if val.eq_ignore_ascii_case("visible") {
                     self.visibility = Some(Visibility::Visible);
-                } else if val.eq_ignore_ascii_case("hidden")
-                    || val.eq_ignore_ascii_case("collapse")
+                } else if val.eq_ignore_ascii_case("hidden") || val.eq_ignore_ascii_case("collapse")
                 {
                     self.visibility = Some(Visibility::Hidden);
                 }
             }
             "clip-path" => {
-                if is_inherit {
-                    self.clip_path = None;
-                } else if val.eq_ignore_ascii_case("none") {
-                    self.clip_path = Some(None);
-                } else if let Some(id) = parse_url_fragment(val) {
-                    self.clip_path = Some(Some(id));
+                if let Some(v) = parse_url_or_none(val) {
+                    self.clip_path = Some(v);
                 }
             }
             "clip-rule" => {
@@ -999,59 +1238,374 @@ impl LocalStyle {
                 }
             }
             "transform" => {
-                if is_inherit {
-                    self.css_transform = None;
-                } else if let Some(tf) = Transform::parse(val) {
+                if let Some(tf) = Transform::parse(val) {
                     self.css_transform = Some(tf);
+                }
+            }
+            "mask" => {
+                if let Some(v) = parse_url_or_none(val) {
+                    self.mask = Some(v);
+                }
+            }
+            "filter" => {
+                if let Some(v) = parse_url_or_none(val) {
+                    self.filter = Some(v);
+                }
+            }
+            "marker-start" | "marker-mid" | "marker-end" | "marker" => {
+                let parsed = if is_inherit {
+                    None
+                } else {
+                    match parse_url_or_none(val) {
+                        Some(v) => Some(v),
+                        None => return,
+                    }
+                };
+                match lname.as_str() {
+                    "marker-start" => self.marker_start = parsed,
+                    "marker-mid" => self.marker_mid = parsed,
+                    "marker-end" => self.marker_end = parsed,
+                    _ => {
+                        self.marker_start.clone_from(&parsed);
+                        self.marker_mid.clone_from(&parsed);
+                        self.marker_end = parsed;
+                    }
+                }
+            }
+            "font-family" => {
+                if is_inherit {
+                    self.font_family = None;
+                } else {
+                    let families = parse_font_family(val);
+                    if !families.is_empty() {
+                        self.font_family = Some(families);
+                    }
+                }
+            }
+            "font-size" => {
+                if is_inherit {
+                    self.font_size = None;
+                } else if let Some(size) = parse_font_size(val) {
+                    self.font_size = Some(size);
+                }
+            }
+            "font-weight" => {
+                if is_inherit {
+                    self.font_weight = None;
+                } else if let Some(w) = parse_font_weight(val) {
+                    self.font_weight = Some(w);
+                }
+            }
+            "font-style" => {
+                if is_inherit {
+                    self.font_italic = None;
+                } else if val.eq_ignore_ascii_case("normal") {
+                    self.font_italic = Some(false);
+                } else if val.eq_ignore_ascii_case("italic")
+                    || val.to_ascii_lowercase().starts_with("oblique")
+                {
+                    self.font_italic = Some(true);
+                }
+            }
+            "font" => self.apply_font_shorthand(val),
+            "text-anchor" => {
+                if is_inherit {
+                    self.text_anchor = None;
+                } else {
+                    match val.to_ascii_lowercase().as_str() {
+                        "start" => self.text_anchor = Some(TextAnchor::Start),
+                        "middle" => self.text_anchor = Some(TextAnchor::Middle),
+                        "end" => self.text_anchor = Some(TextAnchor::End),
+                        _ => {}
+                    }
+                }
+            }
+            "dominant-baseline" => {
+                if is_inherit {
+                    self.dominant_baseline = None;
+                } else if let Some(b) = parse_baseline(val) {
+                    self.dominant_baseline = Some(b);
+                }
+            }
+            "alignment-baseline" => {
+                if let Some(b) = parse_baseline(val) {
+                    self.alignment_baseline = Some(b);
+                }
+            }
+            "letter-spacing" | "word-spacing" => {
+                let v = if is_inherit {
+                    None
+                } else if val.eq_ignore_ascii_case("normal") {
+                    Some(0.0)
+                } else {
+                    match Length::parse(val) {
+                        Some(Length::Px(px)) => Some(px),
+                        _ => return,
+                    }
+                };
+                if lname == "letter-spacing" {
+                    self.letter_spacing = v;
+                } else {
+                    self.word_spacing = v;
+                }
+            }
+            "stop-color" => {
+                if let Some(c) = parse_css_color(val) {
+                    self.stop_color = Some(c);
+                }
+            }
+            "stop-opacity" => {
+                if let Some(v) = parse_opacity(val) {
+                    self.stop_opacity = Some(v);
+                }
+            }
+            "flood-color" => {
+                if let Some(c) = parse_css_color(val) {
+                    self.flood_color = Some(c);
+                }
+            }
+            "flood-opacity" => {
+                if let Some(v) = parse_opacity(val) {
+                    self.flood_opacity = Some(v);
+                }
+            }
+            "color-interpolation-filters" => {
+                if is_inherit {
+                    self.filters_linear = None;
+                } else if val.eq_ignore_ascii_case("srgb") {
+                    self.filters_linear = Some(false);
+                } else if val.eq_ignore_ascii_case("linearrgb") || val.eq_ignore_ascii_case("auto")
+                {
+                    self.filters_linear = Some(true);
+                }
+            }
+            "mix-blend-mode" => {
+                if let Some(op) = feather_canvas::CompositeOperation::from_css_str(
+                    &val.trim().to_ascii_lowercase(),
+                )
+                .filter(|op| op.is_blend() || *op == feather_canvas::CompositeOperation::SourceOver)
+                {
+                    self.blend_mode = Some(op);
+                }
+            }
+            "isolation" => match val.trim().to_ascii_lowercase().as_str() {
+                "isolate" => self.isolate = Some(true),
+                "auto" => self.isolate = Some(false),
+                _ => {}
+            },
+            "overflow" => match val.to_ascii_lowercase().as_str() {
+                "visible" | "auto" => self.overflow_visible = Some(true),
+                "hidden" | "scroll" | "clip" => self.overflow_visible = Some(false),
+                _ => {}
+            },
+            "paint-order" => {
+                if is_inherit {
+                    self.paint_order = None;
+                } else if let Some(order) = parse_paint_order(val) {
+                    self.paint_order = Some(order);
+                }
+            }
+            "mask-type" => {
+                if val.eq_ignore_ascii_case("alpha") {
+                    self.mask_alpha = Some(true);
+                } else if val.eq_ignore_ascii_case("luminance") {
+                    self.mask_alpha = Some(false);
+                }
+            }
+            "vector-effect" => {
+                if val.eq_ignore_ascii_case("non-scaling-stroke") {
+                    self.non_scaling_stroke = Some(true);
+                } else if val.eq_ignore_ascii_case("none") {
+                    self.non_scaling_stroke = Some(false);
+                }
+            }
+            "d" => {
+                let v = val.trim();
+                let parsed = if v.eq_ignore_ascii_case("none") {
+                    Some(None)
+                } else {
+                    parse_css_path(v).map(Some)
+                };
+                if let Some(p) = parsed {
+                    self.geometry.get_or_insert_with(Box::default).d = Some(p);
+                }
+            }
+            "transform-origin" => {
+                if let Some(o) = parse_transform_origin(val) {
+                    self.geometry.get_or_insert_with(Box::default).origin = Some(o);
+                }
+            }
+            "transform-box" => {
+                let fill = match val.trim().to_ascii_lowercase().as_str() {
+                    "view-box" => Some(false),
+                    "fill-box" | "content-box" | "border-box" | "stroke-box" => Some(true),
+                    _ => None,
+                };
+                if fill.is_some() {
+                    self.geometry.get_or_insert_with(Box::default).fill_box = fill;
+                }
+            }
+            "x" | "y" | "width" | "height" | "cx" | "cy" | "r" | "rx" | "ry" => {
+                let parsed = if val.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    match Length::parse(val) {
+                        Some(l) => Some(l),
+                        None => return,
+                    }
+                };
+                let g = self.geometry.get_or_insert_with(Box::default);
+                match lname.as_str() {
+                    "x" => g.x = parsed,
+                    "y" => g.y = parsed,
+                    "width" => g.width = parsed,
+                    "height" => g.height = parsed,
+                    "cx" => g.cx = parsed,
+                    "cy" => g.cy = parsed,
+                    "r" => g.r = parsed,
+                    "rx" => {
+                        g.rx = parsed;
+                        g.rx_auto = parsed.is_none();
+                    }
+                    _ => {
+                        g.ry = parsed;
+                        g.ry_auto = parsed.is_none();
+                    }
                 }
             }
             _ => {}
         }
     }
 
+    fn clear_property(&mut self, lname: &str) {
+        match lname {
+            "fill" => self.fill = None,
+            "fill-opacity" => self.fill_opacity = None,
+            "fill-rule" => self.fill_rule = None,
+            "stroke" => self.stroke = None,
+            "stroke-width" => self.stroke_width = None,
+            "stroke-opacity" => self.stroke_opacity = None,
+            "stroke-linecap" => self.stroke_linecap = None,
+            "stroke-linejoin" => self.stroke_linejoin = None,
+            "stroke-miterlimit" => self.stroke_miterlimit = None,
+            "stroke-dasharray" => self.stroke_dasharray = None,
+            "stroke-dashoffset" => self.stroke_dashoffset = None,
+            "opacity" => self.opacity = None,
+            "color" => self.color = None,
+            "display" => self.display = None,
+            "visibility" => self.visibility = None,
+            "clip-path" => self.clip_path = None,
+            "clip-rule" => self.clip_rule = None,
+            "transform" => self.css_transform = None,
+            "mask" => self.mask = None,
+            "filter" => self.filter = None,
+            "marker-start" => self.marker_start = None,
+            "marker-mid" => self.marker_mid = None,
+            "marker-end" => self.marker_end = None,
+            "marker" => {
+                self.marker_start = None;
+                self.marker_mid = None;
+                self.marker_end = None;
+            }
+            "font-family" => self.font_family = None,
+            "font-size" => self.font_size = None,
+            "font-weight" => self.font_weight = None,
+            "font-style" => self.font_italic = None,
+            "text-anchor" => self.text_anchor = None,
+            "dominant-baseline" => self.dominant_baseline = None,
+            "letter-spacing" => self.letter_spacing = None,
+            "word-spacing" => self.word_spacing = None,
+            "stop-color" => self.stop_color = None,
+            "stop-opacity" => self.stop_opacity = None,
+            "flood-color" => self.flood_color = None,
+            "flood-opacity" => self.flood_opacity = None,
+            "overflow" => self.overflow_visible = None,
+            "paint-order" => self.paint_order = None,
+            "mix-blend-mode" => self.blend_mode = None,
+            "isolation" => self.isolate = None,
+            "x" | "y" | "width" | "height" | "cx" | "cy" | "r" | "rx" | "ry" | "d"
+            | "transform-origin" | "transform-box" => {
+                if let Some(g) = self.geometry.as_deref_mut() {
+                    match lname {
+                        "x" => g.x = None,
+                        "y" => g.y = None,
+                        "width" => g.width = None,
+                        "height" => g.height = None,
+                        "cx" => g.cx = None,
+                        "cy" => g.cy = None,
+                        "r" => g.r = None,
+                        "rx" => {
+                            g.rx = None;
+                            g.rx_auto = false;
+                        }
+                        "ry" => {
+                            g.ry = None;
+                            g.ry_auto = false;
+                        }
+                        "d" => g.d = None,
+                        "transform-origin" => g.origin = None,
+                        _ => g.fill_box = None,
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `font: [style] [variant] [weight] [stretch] size[/line-height] family`.
+    fn apply_font_shorthand(&mut self, val: &str) {
+        let mut italic = false;
+        let mut weight = FontWeight::Absolute(400);
+        let mut rest = val.trim();
+        for _ in 0..8 {
+            let token_end = rest
+                .find(|c: char| c.is_ascii_whitespace())
+                .unwrap_or(rest.len());
+            let token = &rest[..token_end];
+            if token.is_empty() {
+                return;
+            }
+            let lt = token.to_ascii_lowercase();
+            let size_part = token.split('/').next().unwrap_or(token);
+            let is_keyword_weight = parse_font_weight(token).is_some();
+            if !is_keyword_weight && let Some(size) = parse_font_size(size_part) {
+                let families = parse_font_family(rest[token_end..].trim());
+                if families.is_empty() {
+                    return;
+                }
+                self.font_size = Some(size);
+                self.font_family = Some(families);
+                self.font_italic = Some(italic);
+                self.font_weight = Some(weight);
+                return;
+            }
+            if lt == "italic" || lt == "oblique" {
+                italic = true;
+            } else if let Some(w) = parse_font_weight(token) {
+                weight = w;
+            } else if !matches!(
+                lt.as_str(),
+                "normal" | "small-caps" | "condensed" | "expanded" | "semi-condensed"
+            ) {
+                return;
+            }
+            rest = rest[token_end..].trim_start();
+        }
+    }
+
     /// Parses and applies an inline CSS `style="..."` declaration list using `feather-css`,
     /// overriding any previously applied presentation attributes.
     pub fn apply_inline_style(&mut self, style_attr: &str) {
-        if style_attr.trim().is_empty() {
-            return;
+        let mut important = Vec::new();
+        for (name, value, is_important) in crate::css::parse_declarations(style_attr) {
+            if is_important {
+                important.push((name, value));
+            } else {
+                self.apply_property(&name, &value);
+            }
         }
-        let decl_list = parse_declaration_list(style_attr);
-        let arena = &decl_list.arena;
-        for item in &decl_list.items {
-            let DeclarationItem::Declaration(decl) = item else {
-                continue;
-            };
-            let prop_name = arena.str(decl.name);
-            let vals = arena.values(decl.value);
-            if vals.is_empty() {
-                continue;
-            }
-            let lower = prop_name.to_ascii_lowercase();
-            // Fast path using feather_css::parse_color_from_values directly for pure color properties.
-            if lower == "color"
-                && let Some(c) = parse_color_from_values(vals, arena)
-                && let Some(ColorValue::Rgba(rgba)) = css_color_to_value(&c)
-            {
-                self.color = Some(rgba);
-                continue;
-            }
-            if (lower == "fill" || lower == "stroke")
-                && let Some(c) = parse_color_from_values(vals, arena)
-                && let Some(cv) = css_color_to_value(&c)
-            {
-                let paint = match cv {
-                    ColorValue::Rgba(rgba) => Paint::Color(rgba),
-                    ColorValue::CurrentColor => Paint::CurrentColor,
-                };
-                if lower == "fill" {
-                    self.fill = Some(paint);
-                } else {
-                    self.stroke = Some(paint);
-                }
-                continue;
-            }
-            let serialized = serialize_component_values(vals, arena);
-            self.apply_property(&lower, &serialized);
+        for (name, value) in important {
+            self.apply_property(&name, &value);
         }
     }
 }
@@ -1093,6 +1647,48 @@ pub struct ComputedStyle {
     pub display: Display,
     /// Non-inherited `clip-path` id (default `None`).
     pub clip_path: Option<String>,
+    /// Non-inherited `mask` id.
+    pub mask: Option<String>,
+    /// Non-inherited `filter` id.
+    pub filter: Option<String>,
+    /// Inherited `marker-start` id.
+    pub marker_start: Option<String>,
+    /// Inherited `marker-mid` id.
+    pub marker_mid: Option<String>,
+    /// Inherited `marker-end` id.
+    pub marker_end: Option<String>,
+    /// Inherited `font-family` list.
+    pub font_family: Vec<String>,
+    /// Inherited font size in user units (default 16).
+    pub font_size: f64,
+    /// Inherited font weight (default 400).
+    pub font_weight: u16,
+    /// Inherited italic flag.
+    pub font_italic: bool,
+    /// Inherited `text-anchor`.
+    pub text_anchor: TextAnchor,
+    /// Inherited `dominant-baseline`.
+    pub dominant_baseline: Baseline,
+    /// Non-inherited `alignment-baseline`.
+    pub alignment_baseline: Option<Baseline>,
+    /// Inherited `letter-spacing` (px).
+    pub letter_spacing: f64,
+    /// Inherited `word-spacing` (px).
+    pub word_spacing: f64,
+    /// Inherited `color-interpolation-filters` (`true`: linearRGB, the default).
+    pub filters_linear: bool,
+    /// Non-inherited `overflow` (`None`: the element's default).
+    pub overflow_visible: Option<bool>,
+    /// Inherited `paint-order`.
+    pub paint_order: [PaintLayer; 3],
+    /// Non-inherited `mask-type: alpha`.
+    pub mask_alpha: bool,
+    /// Non-inherited `vector-effect: non-scaling-stroke`.
+    pub non_scaling_stroke: bool,
+    /// Non-inherited `mix-blend-mode` (`SourceOver`: `normal`).
+    pub blend_mode: feather_canvas::CompositeOperation,
+    /// Non-inherited `isolation: isolate`.
+    pub isolate: bool,
 }
 
 impl Default for ComputedStyle {
@@ -1115,6 +1711,27 @@ impl Default for ComputedStyle {
             opacity: 1.0,
             display: Display::Inline,
             clip_path: None,
+            mask: None,
+            filter: None,
+            marker_start: None,
+            marker_mid: None,
+            marker_end: None,
+            font_family: Vec::new(),
+            font_size: 16.0,
+            font_weight: 400,
+            font_italic: false,
+            text_anchor: TextAnchor::Start,
+            dominant_baseline: Baseline::Alphabetic,
+            alignment_baseline: None,
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            filters_linear: true,
+            overflow_visible: None,
+            paint_order: NORMAL_PAINT_ORDER,
+            mask_alpha: false,
+            non_scaling_stroke: false,
+            blend_mode: feather_canvas::CompositeOperation::SourceOver,
+            isolate: false,
         }
     }
 }
@@ -1123,26 +1740,19 @@ impl ComputedStyle {
     /// Creates a child style inheriting inherited properties from `self`,
     /// resetting non-inherited properties, and applying `local` overrides.
     pub fn inherit_and_apply(&self, local: &LocalStyle) -> Self {
-        let mut child = Self {
-            fill: self.fill.clone(),
-            fill_opacity: self.fill_opacity,
-            fill_rule: self.fill_rule,
-            stroke: self.stroke.clone(),
-            stroke_width: self.stroke_width,
-            stroke_opacity: self.stroke_opacity,
-            stroke_linecap: self.stroke_linecap,
-            stroke_linejoin: self.stroke_linejoin,
-            stroke_miterlimit: self.stroke_miterlimit,
-            stroke_dasharray: self.stroke_dasharray.clone(),
-            stroke_dashoffset: self.stroke_dashoffset,
-            color: self.color,
-            visibility: self.visibility,
-            clip_rule: self.clip_rule,
-            // Non-inherited properties reset to initial values:
-            opacity: 1.0,
-            display: Display::Inline,
-            clip_path: None,
-        };
+        let mut child = self.clone();
+        // Non-inherited properties reset to initial values:
+        child.opacity = 1.0;
+        child.display = Display::Inline;
+        child.clip_path = None;
+        child.mask = None;
+        child.filter = None;
+        child.alignment_baseline = None;
+        child.overflow_visible = None;
+        child.mask_alpha = false;
+        child.non_scaling_stroke = false;
+        child.blend_mode = feather_canvas::CompositeOperation::SourceOver;
+        child.isolate = false;
 
         if let Some(ref fill) = local.fill {
             child.fill = fill.clone();
@@ -1172,7 +1782,7 @@ impl ComputedStyle {
             child.stroke_miterlimit = ml;
         }
         if let Some(ref da) = local.stroke_dasharray {
-            child.stroke_dasharray = da.clone();
+            child.stroke_dasharray.clone_from(da);
         }
         if let Some(doff) = local.stroke_dashoffset {
             child.stroke_dashoffset = doff;
@@ -1193,11 +1803,270 @@ impl ComputedStyle {
             child.display = disp;
         }
         if let Some(ref cp) = local.clip_path {
-            child.clip_path = cp.clone();
+            child.clip_path.clone_from(cp);
         }
-
+        if let Some(ref m) = local.mask {
+            child.mask.clone_from(m);
+        }
+        if let Some(ref f) = local.filter {
+            child.filter.clone_from(f);
+        }
+        if let Some(ref m) = local.marker_start {
+            child.marker_start.clone_from(m);
+        }
+        if let Some(ref m) = local.marker_mid {
+            child.marker_mid.clone_from(m);
+        }
+        if let Some(ref m) = local.marker_end {
+            child.marker_end.clone_from(m);
+        }
+        if let Some(ref f) = local.font_family {
+            child.font_family.clone_from(f);
+        }
+        if let Some(size) = local.font_size {
+            let px = match size {
+                FontSize::Px(px) => px,
+                FontSize::Relative(k) => self.font_size * k,
+            };
+            child.font_size = if px.is_finite() {
+                px.clamp(0.0, 10_000.0)
+            } else {
+                self.font_size
+            };
+        }
+        if let Some(w) = local.font_weight {
+            child.font_weight = match w {
+                FontWeight::Absolute(v) => v,
+                FontWeight::Bolder => match self.font_weight {
+                    0..=349 => 400,
+                    350..=549 => 700,
+                    _ => 900,
+                },
+                FontWeight::Lighter => match self.font_weight {
+                    0..=549 => 100,
+                    550..=749 => 400,
+                    _ => 700,
+                },
+            };
+        }
+        if let Some(i) = local.font_italic {
+            child.font_italic = i;
+        }
+        if let Some(a) = local.text_anchor {
+            child.text_anchor = a;
+        }
+        if let Some(b) = local.dominant_baseline {
+            child.dominant_baseline = b;
+        }
+        if let Some(b) = local.alignment_baseline {
+            child.alignment_baseline = Some(b);
+        }
+        if let Some(v) = local.letter_spacing {
+            child.letter_spacing = v;
+        }
+        if let Some(v) = local.word_spacing {
+            child.word_spacing = v;
+        }
+        if let Some(v) = local.filters_linear {
+            child.filters_linear = v;
+        }
+        if let Some(v) = local.overflow_visible {
+            child.overflow_visible = Some(v);
+        }
+        if let Some(v) = local.paint_order {
+            child.paint_order = v;
+        }
+        if let Some(v) = local.mask_alpha {
+            child.mask_alpha = v;
+        }
+        if let Some(v) = local.non_scaling_stroke {
+            child.non_scaling_stroke = v;
+        }
+        if let Some(v) = local.blend_mode {
+            child.blend_mode = v;
+        }
+        if let Some(v) = local.isolate {
+            child.isolate = v;
+        }
         child
     }
+}
+
+/// `url(#id)` -> `Some(Some(id))`, `none` -> `Some(None)`, anything else `None`.
+pub fn parse_url_or_none(val: &str) -> Option<Option<String>> {
+    if val.trim().eq_ignore_ascii_case("none") {
+        return Some(None);
+    }
+    parse_url_fragment(val).map(Some)
+}
+
+/// `font-family`: a comma-separated list of names, quoted or not.
+pub fn parse_font_family(val: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in val.split(',') {
+        if out.len() >= 16 {
+            break;
+        }
+        let p = part.trim();
+        let unquoted = p
+            .strip_prefix('"')
+            .and_then(|q| q.strip_suffix('"'))
+            .or_else(|| p.strip_prefix('\'').and_then(|q| q.strip_suffix('\'')))
+            .unwrap_or(p);
+        let name = unquoted
+            .split_ascii_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !name.is_empty() {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// `font-size`: a length, a percentage or `em` of the parent's, or a keyword.
+pub fn parse_font_size(val: &str) -> Option<FontSize> {
+    let v = val.trim().to_ascii_lowercase();
+    let keyword = match v.as_str() {
+        "xx-small" => Some(9.0),
+        "x-small" => Some(10.0),
+        "small" => Some(13.0),
+        "medium" => Some(16.0),
+        "large" => Some(18.0),
+        "x-large" => Some(24.0),
+        "xx-large" => Some(32.0),
+        "xxx-large" => Some(48.0),
+        _ => None,
+    };
+    if let Some(px) = keyword {
+        return Some(FontSize::Px(px));
+    }
+    match v.as_str() {
+        "larger" => return Some(FontSize::Relative(1.2)),
+        "smaller" => return Some(FontSize::Relative(1.0 / 1.2)),
+        _ => {}
+    }
+    if let Some(num) = v.strip_suffix("em")
+        && !num.ends_with('r')
+    {
+        let k: f64 = num.trim().parse().ok()?;
+        return (k.is_finite() && k >= 0.0).then_some(FontSize::Relative(k));
+    }
+    if let Some(num) = v.strip_suffix("ex") {
+        let k: f64 = num.trim().parse().ok()?;
+        return (k.is_finite() && k >= 0.0).then_some(FontSize::Relative(k * 0.5));
+    }
+    match Length::parse(&v)? {
+        Length::Px(px) if px >= 0.0 => Some(FontSize::Px(px)),
+        Length::Percent(p) if p >= 0.0 => Some(FontSize::Relative(p / 100.0)),
+        _ => None,
+    }
+}
+
+/// `font-weight`.
+pub fn parse_font_weight(val: &str) -> Option<FontWeight> {
+    let v = val.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "normal" => Some(FontWeight::Absolute(400)),
+        "bold" => Some(FontWeight::Absolute(700)),
+        "bolder" => Some(FontWeight::Bolder),
+        "lighter" => Some(FontWeight::Lighter),
+        _ => {
+            let n: f64 = v.parse().ok()?;
+            (n.is_finite() && (1.0..=1000.0).contains(&n))
+                .then(|| FontWeight::Absolute(n.round() as u16))
+        }
+    }
+}
+
+/// `path("...")` of the CSS `d` property.
+fn parse_css_path(v: &str) -> Option<Path> {
+    let inner = v
+        .strip_prefix("path(")
+        .or_else(|| v.strip_prefix("PATH("))?;
+    let inner = inner.trim_end().strip_suffix(')')?.trim();
+    let unquoted = inner
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))?;
+    Some(Path::parse(unquoted))
+}
+
+/// `transform-origin`: one or two of keywords, lengths and percentages
+/// (a third, z, is ignored).
+fn parse_transform_origin(val: &str) -> Option<(Length, Length)> {
+    let words: Vec<&str> = val.split_ascii_whitespace().collect();
+    let half = Length::Percent(50.0);
+    let word = |w: &str| -> Option<(Length, char)> {
+        Some(match w.to_ascii_lowercase().as_str() {
+            "left" => (Length::Percent(0.0), 'x'),
+            "right" => (Length::Percent(100.0), 'x'),
+            "top" => (Length::Percent(0.0), 'y'),
+            "bottom" => (Length::Percent(100.0), 'y'),
+            "center" => (half, 'c'),
+            _ => (Length::parse(w)?, 'l'),
+        })
+    };
+    match words.as_slice() {
+        [a] => {
+            let (l, k) = word(a)?;
+            Some(if k == 'y' { (half, l) } else { (l, half) })
+        }
+        [a, b] | [a, b, _] => {
+            let (la, ka) = word(a)?;
+            let (lb, kb) = word(b)?;
+            if ka == 'y' || kb == 'x' {
+                Some((lb, la))
+            } else {
+                Some((la, lb))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_baseline(val: &str) -> Option<Baseline> {
+    Some(match val.trim().to_ascii_lowercase().as_str() {
+        "auto" | "alphabetic" | "baseline" | "use-script" | "no-change" | "reset-size" => {
+            Baseline::Alphabetic
+        }
+        "middle" => Baseline::Middle,
+        "central" => Baseline::Central,
+        "hanging" => Baseline::Hanging,
+        "text-before-edge" | "text-top" | "before-edge" => Baseline::TextTop,
+        "text-after-edge" | "text-bottom" | "after-edge" => Baseline::TextBottom,
+        "ideographic" => Baseline::Ideographic,
+        "mathematical" => Baseline::Mathematical,
+        _ => return None,
+    })
+}
+
+fn parse_paint_order(val: &str) -> Option<[PaintLayer; 3]> {
+    if val.trim().eq_ignore_ascii_case("normal") {
+        return Some(NORMAL_PAINT_ORDER);
+    }
+    let mut out: Vec<PaintLayer> = Vec::with_capacity(3);
+    for tok in val.split_ascii_whitespace() {
+        let layer = match tok.to_ascii_lowercase().as_str() {
+            "fill" => PaintLayer::Fill,
+            "stroke" => PaintLayer::Stroke,
+            "markers" => PaintLayer::Markers,
+            _ => return None,
+        };
+        if out.contains(&layer) || out.len() >= 3 {
+            return None;
+        }
+        out.push(layer);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    for layer in NORMAL_PAINT_ORDER {
+        if !out.contains(&layer) {
+            out.push(layer);
+        }
+    }
+    Some([out[0], out[1], out[2]])
 }
 
 /// Parses a CSS color string using `feather-css`.
@@ -1399,6 +2268,12 @@ pub fn parse_paint(input: &str) -> Option<Paint> {
     if s.eq_ignore_ascii_case("currentcolor") {
         return Some(Paint::CurrentColor);
     }
+    if s.eq_ignore_ascii_case("context-fill") {
+        return Some(Paint::ContextFill);
+    }
+    if s.eq_ignore_ascii_case("context-stroke") {
+        return Some(Paint::ContextStroke);
+    }
     if let Some((id, rest)) = parse_url_fragment_and_rest(s) {
         let rest = rest.trim();
         let fallback = if rest.is_empty() {
@@ -1442,7 +2317,7 @@ fn parse_url_fragment_and_rest(s: &str) -> Option<(String, &str)> {
     } else {
         inner
     };
-    let id = unquoted.strip_prefix('#')?.trim();
+    let id = unquoted.strip_prefix('#')?;
     if id.is_empty() {
         return None;
     }
@@ -1536,9 +2411,7 @@ pub fn parse_gradient_stop(
     style_attr: Option<&str>,
     inherited_color: Rgba,
 ) -> GradientStop {
-    let offset = offset_attr
-        .and_then(parse_opacity)
-        .unwrap_or(0.0);
+    let offset = offset_attr.and_then(parse_opacity).unwrap_or(0.0);
 
     let mut color_val: Option<ColorValue> = stop_color_attr.and_then(parse_css_color);
     let mut stop_opacity: f64 = stop_opacity_attr.and_then(parse_opacity).unwrap_or(1.0);
@@ -1589,12 +2462,7 @@ pub fn serialize_component_values(values: &[ComponentValue], arena: &CssArena) -
     out
 }
 
-fn serialize_cv_inner(
-    values: &[ComponentValue],
-    arena: &CssArena,
-    out: &mut String,
-    depth: usize,
-) {
+fn serialize_cv_inner(values: &[ComponentValue], arena: &CssArena, out: &mut String, depth: usize) {
     if depth > 16 || out.len() > 65_536 {
         return;
     }

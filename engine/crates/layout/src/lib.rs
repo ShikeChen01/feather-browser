@@ -12,7 +12,8 @@
 //!    the box tree recursively; a tree deeper than a few dozen boxes is
 //!    laid out on a helper thread whose stack is sized for it, so the
 //!    depth of a document never overflows the stack.
-//! 3. The [`Page`] keeps the display list, the text, the fonts and
+//! 3. The [`Page`] keeps the display list, the text (or where it is in
+//!    the document, [`source`]), the fonts and
 //!    pictures, and one small record per box (for [`Page::dump`] and
 //!    [`Page::border_box`]). The box tree itself is dropped.
 //!
@@ -36,6 +37,7 @@ mod lists;
 mod paint;
 mod punct;
 mod replaced;
+mod source;
 mod table;
 mod tree;
 mod vertical;
@@ -105,6 +107,14 @@ pub trait Images {
     fn canvas_bitmap(&self, _node: NodeId, _width: u32, _height: u32) -> Option<Image> {
         None
     }
+
+    /// The natural size of the frame a `<video>` element shows, if it has
+    /// one; its picture is then asked for with
+    /// [`canvas_bitmap`](Self::canvas_bitmap). Defaults to `None` (a
+    /// video is 300 by 150 pixels until it has a frame).
+    fn video_size(&self, _node: NodeId) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 /// A page without pictures.
@@ -132,6 +142,14 @@ pub struct Input<'a> {
     pub forms: Option<&'a FormState>,
     /// The element with focus: a focused text control shows its caret.
     pub focus: Option<NodeId>,
+    /// The page keeps a copy of the text it draws (white space collapsed,
+    /// `text-transform` applied), so that [`Page::paint`] and
+    /// [`Page::dump`] need nothing else. `false`: it keeps where the text
+    /// is in the document instead, and a small copy of only what is not
+    /// the document's own; [`Page::paint_document`] and
+    /// [`Page::dump_document`] are then given the document (`paint` draws
+    /// no text).
+    pub keep_text: bool,
 }
 
 /// What a laid-out page holds, and what laying it out took.
@@ -227,7 +245,12 @@ pub struct Page {
     scroll_containers: Vec<ScrollContainer>,
     list: DisplayList,
     hit: HitList,
+    /// The text drawn, for a page that keeps it (`Input::keep_text`).
     text: String,
+    /// Otherwise where it is in the document.
+    store: Option<Box<source::Store>>,
+    /// The document's mutation epoch when laid out.
+    epoch: u64,
     fonts: Vec<Option<Font>>,
     /// The size of each font, to tell what text is out of view.
     font_sizes: Vec<f32>,
@@ -275,7 +298,7 @@ fn lay_out(tree: &mut Tree) -> Laid {
         let edges = std::mem::take(&mut layout.tables.edges);
         drop(layout);
         if let Some(state) = vertical {
-            vertical::finish(tree, &mut lines, &mut frags, state);
+            vertical::finish(tree, &mut lines, &mut frags, &state);
         }
         (lines, frags, edges)
     };
@@ -365,6 +388,8 @@ pub fn layout_scaled(input: &Input<'_>, scale: f32) -> Page {
             list: DisplayList::default(),
             hit: HitList::default(),
             text: String::new(),
+            store: None,
+            epoch: input.document.mutation_epoch(),
             fonts: Vec::new(),
             font_sizes: Vec::new(),
             images: Vec::new(),
@@ -473,6 +498,50 @@ pub fn layout_scaled(input: &Input<'_>, scale: f32) -> Page {
     in_inline.sort_by_key(|entry| entry.0);
     let font_sizes = tree.fonts.iter().map(|font| font.size).collect();
     let images = resources.resolve_images(&mut laid.list, scale);
+    let (text, store) = if input.keep_text {
+        (std::mem::take(&mut tree.text), None)
+    } else {
+        // The bytes something reads: what is drawn, and the text of the
+        // boxes for the dump.
+        let mut needed: Vec<(u32, u32)> = Vec::new();
+        for cmd in &laid.list.cmds {
+            if let Cmd::Text { start, len, .. } = *cmd {
+                needed.push((start, start.saturating_add(len)));
+            }
+        }
+        for upright in &laid.list.uprights {
+            needed.push((upright.start, upright.start.saturating_add(upright.len)));
+        }
+        for entry in &entries {
+            if entry.kind == Kind::Text {
+                needed.push((entry.start, entry.start.saturating_add(u32::from(entry.len))));
+            }
+        }
+        // The text boxes of the document's text nodes, in the order of
+        // their text (one whose text is another's is left to that one).
+        let mut boxes: Vec<(u32, u32, u32)> = tree
+            .boxes
+            .iter()
+            .filter(|b| b.kind == Kind::Text && !b.has(flag::DEAD) && b.lines.1 > b.lines.0)
+            .filter_map(|b| Some((b.lines.0, b.lines.1, b.node?.get())))
+            .collect();
+        boxes.sort_unstable();
+        let mut reached = 0u32;
+        boxes.retain(|&(start, end, _)| {
+            let apart = start >= reached;
+            if apart {
+                reached = end;
+            }
+            apart
+        });
+        let document = input.document;
+        let text = &tree.text;
+        let map = boxes
+            .iter()
+            .flat_map(|&(start, end, node)| source::align(text, start, end, node, document));
+        let store = source::Store::new(text, map, needed, document);
+        (String::new(), Some(Box::new(store)))
+    };
     let mut page = Page {
         size,
         viewport,
@@ -484,7 +553,9 @@ pub fn layout_scaled(input: &Input<'_>, scale: f32) -> Page {
         scroll_containers: laid.scroll_containers,
         list: laid.list,
         hit: laid.hit,
-        text: std::mem::take(&mut tree.text),
+        text,
+        store,
+        epoch: input.document.mutation_epoch(),
         fonts: std::mem::take(&mut resources.fonts),
         font_sizes,
         images,
@@ -519,6 +590,7 @@ fn shrink_lists(list: &mut DisplayList, hit: &mut HitList) {
     list.shadows.shrink_to_fit();
     list.transforms.shrink_to_fit();
     list.stickies.shrink_to_fit();
+    list.uprights.shrink_to_fit();
     hit.cmds.shrink_to_fit();
     hit.rounded_boxes.shrink_to_fit();
     hit.rounded_clips.shrink_to_fit();
@@ -694,11 +766,55 @@ impl Page {
     /// The boxes as indented text, one per line, for tests and debugging:
     /// kind, element, what takes it out of the flow, and the border box as
     /// `x,y widthxheight` in page coordinates.
+    ///
+    /// A page laid out without `Input::keep_text` has no text of its own:
+    /// [`Page::dump_document`] writes it from the document.
     pub fn dump(&self) -> String {
+        self.dump_from(&self.kept())
+    }
+
+    /// Like [`Page::dump`], with the text of a page laid out without
+    /// `Input::keep_text` read from `document` (the one it was laid out
+    /// from). If the text it reads changed since, it is left out.
+    pub fn dump_document(&self, document: &Document) -> String {
+        self.dump_from(&self.source(document))
+    }
+
+    /// Whether `document` changed since the page was laid out from it
+    /// (its [`Document::mutation_epoch`]). A page laid out without
+    /// `Input::keep_text` then draws no text from it if the bytes it reads
+    /// changed: lay it out again before painting.
+    pub fn document_changed(&self, document: &Document) -> bool {
+        document.mutation_epoch() != self.epoch
+    }
+
+    /// Whether the page keeps its own copy of the text it draws
+    /// (`Input::keep_text`).
+    pub fn keeps_text(&self) -> bool {
+        self.store.is_none()
+    }
+
+    fn kept(&self) -> TextSource<'_> {
+        TextSource::Kept(&self.text)
+    }
+
+    fn source<'s>(&'s self, document: &'s Document) -> TextSource<'s> {
+        match &self.store {
+            Some(store) => TextSource::Document {
+                store,
+                document,
+                readable: store.readable(document, !self.document_changed(document)),
+            },
+            None => self.kept(),
+        }
+    }
+
+    fn dump_from(&self, source: &TextSource<'_>) -> String {
         /// Deeper boxes are written at this indentation with their depth
         /// in front, so that a deep page does not make a huge dump.
         const MAX_INDENT: u16 = 40;
         let mut out = String::with_capacity(self.entries.len() * 48);
+        let mut scratch = String::new();
         for entry in &self.entries {
             for _ in 0..entry.depth.min(MAX_INDENT) {
                 out.push_str("  ");
@@ -713,8 +829,8 @@ impl Page {
                 let _ = write!(out, " <{name}>");
             }
             if entry.kind == Kind::Text {
-                let start = entry.start as usize;
-                if let Some(text) = self.text.get(start..start + usize::from(entry.len)) {
+                let end = entry.start.saturating_add(u32::from(entry.len));
+                if let Some(text) = source.get(entry.start, end, &mut scratch) {
                     out.push_str(" \"");
                     for (count, ch) in text.chars().enumerate() {
                         if count == 40 {
@@ -1121,9 +1237,13 @@ impl Page {
             + self.list.shadows.capacity() * std::mem::size_of::<paint::BoxShadowCmd>()
             + self.list.transforms.capacity() * std::mem::size_of::<paint::TransformCmd>()
             + self.list.stickies.capacity() * std::mem::size_of::<paint::StickyCmd>()
+            + self.list.uprights.capacity() * std::mem::size_of::<paint::UprightCmd>()
             + self.list.words.bytes()
             + self.hit.memory_bytes()
             + self.text.capacity()
+            + self.store.as_ref().map_or(0, |store| {
+                std::mem::size_of::<source::Store>() + store.bytes()
+            })
             + self.fonts.capacity() * std::mem::size_of::<Option<Font>>()
             + self.font_sizes.capacity() * 4
             + self.images.capacity() * std::mem::size_of::<Image>()
@@ -1141,6 +1261,9 @@ impl Page {
     /// halves up), after scrolling: a rectangle from `x` to `x + width`
     /// covers the pixels from `round(x)` to `round(x + width)`. Text is
     /// drawn with its left edge and its baseline snapped the same way.
+    ///
+    /// A page laid out without `Input::keep_text` draws no text here:
+    /// [`Page::paint_document`] draws it from the document.
     pub fn paint(&self, surface: &mut Surface, scroll: (f32, f32)) -> feather_gfx::Result<()> {
         self.paint_with_scrolls(surface, scroll, &[])
     }
@@ -1150,6 +1273,43 @@ impl Page {
     /// in `container_scrolls`.
     pub fn paint_with_scrolls(
         &self,
+        surface: &mut Surface,
+        scroll: (f32, f32),
+        container_scrolls: &[(NodeId, (f32, f32))],
+    ) -> feather_gfx::Result<()> {
+        self.paint_from(&self.kept(), surface, scroll, container_scrolls)
+    }
+
+    /// Like [`Page::paint`], drawing the text of a page laid out without
+    /// `Input::keep_text` from `document`, the document it was laid out
+    /// from. If the document changed since ([`Page::document_changed`]),
+    /// text is drawn only if what the page reads of it is still what it
+    /// was (attributes or other nodes changed). A page that keeps its
+    /// text draws its own copy.
+    pub fn paint_document(
+        &self,
+        document: &Document,
+        surface: &mut Surface,
+        scroll: (f32, f32),
+    ) -> feather_gfx::Result<()> {
+        self.paint_document_with_scrolls(document, surface, scroll, &[])
+    }
+
+    /// [`Page::paint_document`] with per-container scroll offsets, as
+    /// [`Page::paint_with_scrolls`].
+    pub fn paint_document_with_scrolls(
+        &self,
+        document: &Document,
+        surface: &mut Surface,
+        scroll: (f32, f32),
+        container_scrolls: &[(NodeId, (f32, f32))],
+    ) -> feather_gfx::Result<()> {
+        self.paint_from(&self.source(document), surface, scroll, container_scrolls)
+    }
+
+    fn paint_from(
+        &self,
+        text: &TextSource<'_>,
         surface: &mut Surface,
         scroll: (f32, f32),
         container_scrolls: &[(NodeId, (f32, f32))],
@@ -1172,6 +1332,7 @@ impl Page {
         let mut layers: Vec<ActiveLayer> = Vec::new();
         let mut transforms = 0usize;
         let drawn = self.play(
+            text,
             surface,
             scroll,
             container_scrolls,
@@ -1206,6 +1367,7 @@ impl Page {
     #[allow(clippy::too_many_arguments)]
     fn play(
         &self,
+        text_source: &TextSource<'_>,
         surface: &mut Surface,
         root_scroll: (f32, f32),
         container_scrolls: &[(NodeId, (f32, f32))],
@@ -1215,6 +1377,8 @@ impl Page {
         transforms: &mut usize,
     ) -> feather_gfx::Result<()> {
         let snap = |value: f32| (value * scale + 0.5).floor() / scale;
+        // Text put together from more than one piece of the document.
+        let mut scratch = String::new();
         let mut scroll_stack: Vec<(f32, f32)> = vec![root_scroll];
         let mut fixed = 0u32;
         // Clips that are out of view: what is inside them is skipped.
@@ -1574,6 +1738,36 @@ impl Page {
                         ellipse(surface, (x0, y0, x1, y1), scale, color)?;
                     }
                 }
+                Cmd::Upright(index) => {
+                    let Some(&u) = self.list.uprights.get(index as usize) else {
+                        continue;
+                    };
+                    let size = self
+                        .font_sizes
+                        .get(u.font as usize)
+                        .copied()
+                        .unwrap_or(0.0)
+                        .max(1.0);
+                    // The baseline snaps as horizontal text's does.
+                    let top = snap(u.top + u.ascent - sy) - u.ascent;
+                    let center = u.center - sx;
+                    if !has_transform
+                        && (top + u.len as f32 * u.advance.max(size) + 2.0 * size < 0.0
+                            || top - 2.0 * size > view.1
+                            || center - 2.0 * size > view.0
+                            || center + 2.0 * size < 0.0)
+                    {
+                        continue;
+                    }
+                    if let Some(Some(font)) = self.fonts.get(u.font as usize)
+                        && let Some(text) =
+                            text_source.get(u.start, u.start.saturating_add(u.len), &mut scratch)
+                    {
+                        surface.draw_text_upright(
+                            font, text, center, top, u.advance, u.ascent, u.color,
+                        )?;
+                    }
+                }
                 Cmd::Text {
                     font,
                     start,
@@ -1598,30 +1792,61 @@ impl Page {
                         continue;
                     }
                     let words = self.list.words.get(start, len);
-                    let start = start as usize;
-                    if let Some(Some(font)) = self.fonts.get(font as usize)
-                        && let Some(text) = self.text.get(start..start + len as usize)
-                    {
-                        match words {
-                            // Piece by piece, each where layout put it.
-                            Some(units) => {
-                                for (from, to, x) in units {
-                                    let left = x - sx;
-                                    if !has_transform && left > view.0 {
-                                        continue;
-                                    }
-                                    if let Some(piece) = text.get(from..to) {
-                                        surface.draw_text(font, piece, left, baseline, color)?;
-                                    }
+                    let Some(Some(font)) = self.fonts.get(font as usize) else {
+                        continue;
+                    };
+                    match words {
+                        // Piece by piece, each where layout put it.
+                        Some(units) => {
+                            for (from, to, x) in units {
+                                let left = x - sx;
+                                if !has_transform && left > view.0 {
+                                    continue;
+                                }
+                                let (from, to) = (start + from as u32, start + to as u32);
+                                if let Some(piece) = text_source.get(from, to, &mut scratch) {
+                                    surface.draw_text(font, piece, left, baseline, color)?;
                                 }
                             }
-                            None => surface.draw_text(font, text, left, baseline, color)?,
+                        }
+                        None => {
+                            let end = start.saturating_add(len);
+                            if let Some(text) = text_source.get(start, end, &mut scratch) {
+                                surface.draw_text(font, text, left, baseline, color)?;
+                            }
                         }
                     }
                 }
             }
         }
         Ok(())
+    }
+}
+
+/// Where painting and the dump read the page's text from.
+enum TextSource<'a> {
+    /// The page's own copy (empty for a page that does not keep one).
+    Kept(&'a str),
+    /// The document, through the page's store; `readable`: whether its text
+    /// may be read (unchanged since layout).
+    Document {
+        store: &'a source::Store,
+        document: &'a Document,
+        readable: bool,
+    },
+}
+
+impl TextSource<'_> {
+    /// Bytes `from..to` of the page's text.
+    fn get<'s>(&'s self, from: u32, to: u32, scratch: &'s mut String) -> Option<&'s str> {
+        match self {
+            TextSource::Kept(text) => text.get(from as usize..to as usize),
+            TextSource::Document {
+                store,
+                document,
+                readable,
+            } => store.get(document, *readable, from, to, scratch),
+        }
     }
 }
 
@@ -1899,6 +2124,7 @@ mod tests {
                 images: &tracking,
                 forms: None,
                 focus: None,
+                keep_text: true,
             },
             1.0,
         );
@@ -1926,6 +2152,7 @@ mod tests {
                 images: &tracking,
                 forms: None,
                 focus: None,
+                keep_text: true,
             },
             2.0,
         );
@@ -1955,6 +2182,7 @@ mod tests {
             images: &legacy,
             forms: None,
             focus: None,
+            keep_text: true,
         });
         let img_node = feather_viewer::elements(&parsed.document)
             .find(|&n| parsed.document.is_html_element(n, feather_dom::atom::IMG))

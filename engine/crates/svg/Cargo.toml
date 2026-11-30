@@ -9,6 +9,9 @@ version.workspace = true
 name = "feather_svg"
 
 [dependencies]
+feather-canvas = { path = "../canvas" }
 feather-css = { path = "../css" }
 feather-dom = { path = "../dom" }
+feather-gfx = { path = "../gfx" }
+feather-style = { path = "../style" }
 feather-xml = { path = "../xml" }

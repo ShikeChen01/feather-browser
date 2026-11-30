@@ -36,6 +36,13 @@ Pure-Rust (`#![forbid(unsafe_code)]`, zero third-party dependencies) web-platfor
 - **`Fetcher` (`src/lib.rs`):**
   - High-level orchestrator combining `feather_net::Client`, `CookieJar`, `HttpCache`, and CORS policy across `RequestMode::{Navigate, NoCors, Cors, SameOrigin}`, `CredentialsMode::{Omit, SameOrigin, Include}`, `CacheMode::{Default, NoStore, Reload, NoCache, ForceCache}` and `RedirectMode::{Follow, Error, Manual}`.
 
+### A shared handle
+
+A `Fetcher` is a cheap `Clone`: every clone shares one client, cookie jar, cache and preflight cache (each behind a mutex; a poisoned lock is taken over, never a panic), and `fetch` / `fetch_at` take `&self`, so the viewer hands clones to a page's scripts, which fetch on worker threads while the page goes on. `cookies()`, `cache()` and `preflight_cache()` return guards; `with_cache` / `with_cookies` / `with_max_body` copy the state when the handle is shared. `document_cookie(url, now)` / `set_document_cookie(url, value, now)` are `document.cookie` over the session's jar (`HttpOnly` cookies hidden and kept).
+
+- **`Transport`** (`with_transport(Arc<dyn Transport>)`): what sends each request. The default is the `feather_net::Client` (`Redirects::Manual`); the WPT runner puts its in-process test server here, so cookies, CORS, preflights, redirects and the cache are the real ones against canned answers.
+- `FetchResponse` carries `status_text` (the reason phrase the server sent; `reason_phrase(status)` for answers from the cache) and `cors` (the response tainting was `cors`). An opaque response keeps its internal headers in `internal_headers` (`internal_header(name)` looks in both), for the caller's own CORP, ORB and nosniff checks; script never sees them.
+
 ### Redirects (Fetch §4.4 HTTP-redirect fetch)
 
 `feather-net` is asked never to follow a redirect (`Redirects::Manual`); `Fetcher::fetch_at` follows them in a loop, and each URL goes through the whole of main fetch again (`fetch_hop`):

@@ -102,10 +102,12 @@ fn to_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 }
 
 /// 21.2.3.2 BigInt.prototype.toLocaleString ( [ reserved1 [ , reserved2 ] ] ).
-fn to_locale_string(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
+fn to_locale_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let b = this_bigint_value(cx, this, "toLocaleString")?;
-    let text = cx.agent.heap.bigint(b).to_decimal_string();
-    Ok(cx.string(&text))
+    cx.root(Value::bigint(b));
+    let locales = args.get(cx, 0);
+    let options = args.get(cx, 1);
+    super::intl::number_format::to_locale_string(cx, Value::bigint(b), locales, options)
 }
 
 /// 21.2.3.4 BigInt.prototype.valueOf ( ).

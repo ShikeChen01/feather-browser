@@ -5,7 +5,7 @@
 use feather_js::{Args, Cx, JsResult, NativeSpec, ObjRef, Thrown, Value};
 use feather_webcore::{RafId, TaskSource, TimerId};
 
-use crate::binding::{Iface, Interface, host, host_opt, method, proto_of, ro, rw};
+use crate::binding::{op, Iface, Interface, host, host_opt, proto_of, ro, rw};
 use crate::event::{TargetKey, define_handlers};
 use crate::host::{Callback, Task, TAG_PLAIN, word};
 use crate::util::arg_string;
@@ -58,7 +58,8 @@ pub(crate) fn handler_target_doc(h: &crate::host::HostState, key: TargetKey, kin
         && (h.doc.is_html_element(node, feather_dom::atom::BODY)
             || h.doc.is_html_element(node, feather_dom::atom::FRAMESET))
     {
-        return TargetKey::Window;
+        let doc = h.node_document(node);
+        return h.window_key_of_doc(doc).unwrap_or(key);
     }
     key
 }
@@ -229,7 +230,10 @@ fn w_one(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 
 fn w_document(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     this_window(cx, this)?;
-    let root = host!(cx).doc.root();
+    let root = {
+        let h = host!(cx);
+        h.realm.doc.unwrap_or_else(|| h.doc.root())
+    };
     Ok(crate::binding::wrap(cx, root))
 }
 
@@ -313,9 +317,7 @@ fn w_post_message(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 
 fn w_get_computed_style(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     this_window(cx, this)?;
-    let el = crate::dom::arg_node(cx, &args, 0, "getComputedStyle")?;
-    // The inline style stands in for the computed style for now.
-    crate::collections::style_of(cx, el)
+    crate::cssom::get_computed_style(cx, this, args)
 }
 
 fn w_match_media(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
@@ -437,10 +439,10 @@ pub(crate) static WINDOW: Interface = Interface {
         ro("screenLeft", w_zero),
         ro("screenTop", w_zero),
         ro("devicePixelRatio", w_one),
-        ro("length", w_zero),
+        ro("length", crate::frames::window_length),
         ro("closed", w_false),
         ro("opener", w_null),
-        ro("frameElement", w_null),
+        ro("frameElement", crate::frames::frame_element),
         ro("origin", w_origin),
         ro("isSecureContext", w_true),
         ro("crossOriginIsolated", w_false),
@@ -448,36 +450,36 @@ pub(crate) static WINDOW: Interface = Interface {
         rw("status", w_undefined, w_set_ignored),
     ],
     methods: &[
-        method("setTimeout", 1, set_timeout),
-        method("setInterval", 1, set_interval),
-        method("clearTimeout", 0, clear_timer),
-        method("clearInterval", 0, clear_timer),
-        method("queueMicrotask", 1, queue_microtask),
-        method("requestAnimationFrame", 1, request_animation_frame),
-        method("cancelAnimationFrame", 1, cancel_animation_frame),
-        method("alert", 0, w_alert),
-        method("confirm", 0, w_confirm),
-        method("prompt", 0, w_prompt),
-        method("print", 0, w_noop),
-        method("focus", 0, w_noop),
-        method("blur", 0, w_noop),
-        method("close", 0, w_noop),
-        method("stop", 0, w_noop),
-        method("open", 0, w_null),
-        method("postMessage", 1, w_post_message),
-        method("getComputedStyle", 1, w_get_computed_style),
-        method("matchMedia", 1, w_match_media),
-        method("scroll", 0, w_noop),
-        method("scrollTo", 0, w_noop),
-        method("scrollBy", 0, w_noop),
-        method("moveTo", 0, w_noop),
-        method("resizeTo", 0, w_noop),
-        method("getSelection", 0, w_null),
-        method("btoa", 1, w_btoa),
-        method("atob", 1, w_atob),
-        method("reportError", 1, w_report_error),
-        method("captureEvents", 0, w_noop),
-        method("releaseEvents", 0, w_noop),
+        op!("setTimeout", 1, set_timeout),
+        op!("setInterval", 1, set_interval),
+        op!("clearTimeout", 0, clear_timer),
+        op!("clearInterval", 0, clear_timer),
+        op!("queueMicrotask", 1, queue_microtask),
+        op!("requestAnimationFrame", 1, request_animation_frame),
+        op!("cancelAnimationFrame", 1, cancel_animation_frame),
+        op!("alert", 0, w_alert),
+        op!("confirm", 0, w_confirm),
+        op!("prompt", 0, w_prompt),
+        op!("print", 0, w_noop),
+        op!("focus", 0, w_noop),
+        op!("blur", 0, w_noop),
+        op!("close", 0, w_noop),
+        op!("stop", 0, w_noop),
+        op!("open", 0, w_null),
+        op!("postMessage", 1, w_post_message),
+        op!("getComputedStyle", 1, w_get_computed_style),
+        op!("matchMedia", 1, w_match_media),
+        op!("scroll", 0, crate::cssom::w_scroll_to),
+        op!("scrollTo", 0, crate::cssom::w_scroll_to),
+        op!("scrollBy", 0, crate::cssom::w_scroll_by),
+        op!("moveTo", 0, w_noop),
+        op!("resizeTo", 0, w_noop),
+        op!("getSelection", 0, w_null),
+        op!("btoa", 1, w_btoa),
+        op!("atob", 1, w_atob),
+        op!("reportError", 1, w_report_error),
+        op!("captureEvents", 0, w_noop),
+        op!("releaseEvents", 0, w_noop),
     ],
     ..Interface::new("Window", Some(Iface::EventTarget))
 };
@@ -488,7 +490,10 @@ fn loc_part(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     let which = args.captured(cx, 0).as_int().unwrap_or(0);
     let text = {
         let h = host!(cx);
-        let u = &h.url;
+        let u = match h.realm.frame.and(h.realm.doc) {
+            Some(d) => h.document_url(d),
+            None => &h.url,
+        };
         match which {
             0 => u.href().to_string(),
             1 => u.origin(),
@@ -521,8 +526,15 @@ fn loc_set_part(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
         }
         return Ok(Value::UNDEFINED);
     }
-    h.log(ConsoleLevel::Warn, format!("navigation to '{value}' is not supported"));
-    h.navigation_request = Some(value);
+    let target = match which {
+        0 => h.url.join(&value).map(|u| u.href().to_string()).unwrap_or(value),
+        _ => value,
+    };
+    if crate::frames::navigate_current(h, &target) {
+        return Ok(Value::UNDEFINED);
+    }
+    h.log(ConsoleLevel::Warn, format!("navigation to '{target}' is not supported"));
+    h.navigation_request = Some(target);
     Ok(Value::UNDEFINED)
 }
 
@@ -530,6 +542,9 @@ fn loc_assign(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     let value = arg_string(cx, &args, 0)?;
     let h = host!(cx);
     let target = h.url.join(&value).map(|u| u.href().to_string()).unwrap_or(value);
+    if crate::frames::navigate_current(h, &target) {
+        return Ok(Value::UNDEFINED);
+    }
     h.log(ConsoleLevel::Warn, format!("navigation to '{target}' is not supported"));
     h.navigation_request = Some(target);
     Ok(Value::UNDEFINED)
@@ -543,9 +558,9 @@ fn loc_reload(cx: &mut Cx<'_>, _this: Value, _: Args) -> JsResult<Value> {
 
 pub(crate) static LOCATION: Interface = Interface {
     methods: &[
-        method("assign", 1, loc_assign),
-        method("replace", 1, loc_assign),
-        method("reload", 0, loc_reload),
+        op!("assign", 1, loc_assign),
+        op!("replace", 1, loc_assign),
+        op!("reload", 0, loc_reload),
     ],
     ..Interface::new("Location", None)
 };
@@ -609,7 +624,7 @@ pub(crate) static NAVIGATOR: Interface = Interface {
         ro("maxTouchPoints", nav_zero),
         ro("doNotTrack", nav_null),
     ],
-    methods: &[method("javaEnabled", 0, nav_false), method("sendBeacon", 1, nav_false)],
+    methods: &[op!("javaEnabled", 0, nav_false), op!("sendBeacon", 1, nav_false)],
     ..Interface::new("Navigator", None)
 };
 
@@ -653,11 +668,11 @@ pub(crate) static HISTORY: Interface = Interface {
         rw("scrollRestoration", hist_restoration, hist_noop),
     ],
     methods: &[
-        method("pushState", 2, hist_push),
-        method("replaceState", 2, hist_push),
-        method("back", 0, hist_noop),
-        method("forward", 0, hist_noop),
-        method("go", 0, hist_noop),
+        op!("pushState", 2, hist_push),
+        op!("replaceState", 2, hist_push),
+        op!("back", 0, hist_noop),
+        op!("forward", 0, hist_noop),
+        op!("go", 0, hist_noop),
     ],
     ..Interface::new("History", None)
 };
@@ -701,14 +716,14 @@ fn perf_entries(cx: &mut Cx<'_>, _this: Value, _: Args) -> JsResult<Value> {
 pub(crate) static PERFORMANCE: Interface = Interface {
     attrs: &[ro("timeOrigin", perf_origin)],
     methods: &[
-        method("now", 0, perf_now),
-        method("mark", 1, hist_noop),
-        method("measure", 1, hist_noop),
-        method("clearMarks", 0, hist_noop),
-        method("clearMeasures", 0, hist_noop),
-        method("getEntries", 0, perf_entries),
-        method("getEntriesByName", 1, perf_entries),
-        method("getEntriesByType", 1, perf_entries),
+        op!("now", 0, perf_now),
+        op!("mark", 1, hist_noop),
+        op!("measure", 1, hist_noop),
+        op!("clearMarks", 0, hist_noop),
+        op!("clearMeasures", 0, hist_noop),
+        op!("getEntries", 0, perf_entries),
+        op!("getEntriesByName", 1, perf_entries),
+        op!("getEntriesByType", 1, perf_entries),
     ],
     ..Interface::new("Performance", Some(Iface::EventTarget))
 };
@@ -1208,6 +1223,79 @@ pub(crate) fn install(cx: &mut Cx<'_>) {
         h.realm.helpers.push(notify);
     }
     install_named_properties(cx);
+    install_css_namespace(cx);
+}
+
+/// The `CSS` namespace: `escape` and `supports`.
+fn install_css_namespace(cx: &mut Cx<'_>) {
+    static ESCAPE: NativeSpec = NativeSpec::function("escape", 1, css_escape);
+    static SUPPORTS: NativeSpec = NativeSpec::function("supports", 1, css_supports);
+    let global = cx.global_object();
+    let mark = cx.roots_mark();
+    let o = cx.new_object();
+    cx.root(Value::object(o));
+    for (spec, name) in [(&ESCAPE, "escape"), (&SUPPORTS, "supports")] {
+        let f = cx.native_function_with(spec, name, &[]);
+        cx.define_value(o, name, Value::object(f), feather_js::ATTR_HIDDEN);
+    }
+    let tag = cx.string("CSS");
+    let _ = cx.define_own_property(
+        o,
+        feather_js::WellKnown::ToStringTag.key(),
+        &feather_js::Descriptor {
+            value: Some(tag),
+            writable: Some(false),
+            enumerable: Some(false),
+            configurable: Some(true),
+            ..feather_js::Descriptor::default()
+        },
+    );
+    cx.define_value(global, "CSS", Value::object(o), feather_js::ATTR_HIDDEN);
+    cx.reset_roots(mark);
+}
+
+/// CSSOM §7.1 "serialize an identifier".
+fn css_escape(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    if args.is_empty() {
+        return Err(cx.type_error("Failed to execute 'escape' on 'CSS': 1 argument required, but only 0 present."));
+    }
+    let v = args.get(cx, 0);
+    let s = cx.to_string(v)?;
+    let units = cx.string_units(s);
+    let chars: Vec<char> = char::decode_utf16(units.iter().copied()).map(|c| c.unwrap_or('\u{fffd}')).collect();
+    let first_dash = chars.first() == Some(&'-');
+    let mut out = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        match c {
+            '\0' => out.push('\u{fffd}'),
+            '\u{1}'..='\u{1f}' | '\u{7f}' => out.push_str(&format!("\\{:x} ", c as u32)),
+            '0'..='9' if i == 0 || (i == 1 && first_dash) => out.push_str(&format!("\\{:x} ", c as u32)),
+            '-' if i == 0 && chars.len() == 1 => out.push_str("\\-"),
+            c if c as u32 >= 0x80 || c == '-' || c == '_' || c.is_ascii_alphanumeric() => out.push(c),
+            c => {
+                out.push('\\');
+                out.push(c);
+            }
+        }
+    }
+    Ok(cx.string(&out))
+}
+
+/// `CSS.supports(property, value)` or `CSS.supports(conditionText)`.
+fn css_supports(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    if args.is_empty() {
+        return Err(cx.type_error("Failed to execute 'supports' on 'CSS': 1 argument required, but only 0 present."));
+    }
+    let first = arg_string(cx, &args, 0)?;
+    let condition = if args.len() >= 2 {
+        let value = arg_string(cx, &args, 1)?;
+        format!("({first}: {value})")
+    } else {
+        first
+    };
+    let ok = feather_style::supports(&condition)
+        || (args.len() < 2 && feather_style::supports(&format!("({condition})")));
+    Ok(Value::boolean(ok))
 }
 
 /// Calls a timer's or frame's callback (a string is run as a script).

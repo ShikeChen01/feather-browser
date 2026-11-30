@@ -5,11 +5,14 @@
 use std::collections::HashMap;
 use std::hash::Hasher;
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use feather_css as css;
 use feather_dom::{Atom, Document, NodeId, NodeKind, QuirksMode, atom};
 
+mod animate;
+
+use crate::animation::Animations;
 use crate::apply::{self, Adjust, Context};
 use crate::calc::{LengthContext, SpecLen};
 use crate::computed::{ComputedStyle, DEFAULT_FONT_SIZE};
@@ -491,6 +494,16 @@ struct Engine<'a> {
     hint_out: Vec<(PropertyId, Spec)>,
     /// The user's state, resolved against the document once.
     dynamic: Option<Dynamic<'a>>,
+    /// The host's timeline, taken for the pass ([`crate::compute_animated`]).
+    anim: Option<Animations>,
+    /// The element being styled: its sampled CSS animations, the
+    /// properties they set, whether it is in a `display: none` subtree,
+    /// and whether animations had a say in its style (which then is not
+    /// shared with other elements).
+    effects: Vec<animate::Effect>,
+    animated_props: Vec<PropertyId>,
+    anim_hidden: bool,
+    animated: bool,
 }
 
 /// The viewport with sizes that are finite and not negative.
@@ -515,6 +528,7 @@ pub(crate) fn run<'a>(
     viewport: &Viewport,
     options: &Options<'a>,
     state: Option<&InteractionState<'a>>,
+    animations: Option<&mut Animations>,
 ) -> Styles {
     let viewport = usable(viewport);
     let monospace_font_size =
@@ -601,8 +615,18 @@ pub(crate) fn run<'a>(
         hint_key: String::new(),
         hint_out: Vec::new(),
         dynamic: state.map(|state| Dynamic::new(doc, state)),
+        anim: None,
+        effects: Vec::new(),
+        animated_props: Vec::new(),
+        anim_hidden: false,
+        animated: false,
     };
+    let mut animations = animations;
+    engine.anim = animations.as_deref_mut().map(animate::begin);
     engine.walk();
+    if let (Some(taken), Some(target)) = (engine.anim.take(), animations) {
+        animate::end(taken, target);
+    }
     let state_used = engine.dynamic.as_ref().map_or(0, Dynamic::used);
     Styles::new(Parts {
         by_node: engine.by_node,
@@ -923,10 +947,23 @@ impl Engine<'_> {
         }
         let hash = hasher.finish();
         if let Some(bucket) = self.shared.get(&hash) {
-            for entry in bucket {
-                if entry.parent == parent_id && entry.flags == flags && *entry.matched == *matched {
+            let hit = bucket
+                .iter()
+                .find(|entry| {
+                    entry.parent == parent_id && entry.flags == flags && *entry.matched == *matched
+                })
+                .map(|entry| entry.style);
+            if let Some(style) = hit {
+                // A style with animations is the element's own.
+                let animated = self.anim.is_some()
+                    && self
+                        .interner
+                        .styles
+                        .get(style as usize)
+                        .is_some_and(|shared| self.wants_animation(node, pseudo, shared));
+                if !animated {
                     self.set.stats.shared_from_cache += 1;
-                    return entry.style;
+                    return style;
                 }
             }
         }
@@ -934,9 +971,10 @@ impl Engine<'_> {
             return 0;
         };
         self.attr_used = false;
+        self.animated = false;
         let style = self.cascade(node, matched, &parent, root, pseudo);
         let id = self.interner.intern(style, &parent);
-        if !self.attr_used {
+        if !self.attr_used && !self.animated {
             self.shared.entry(hash).or_default().push(Shared {
                 parent: parent_id,
                 flags,
@@ -1029,6 +1067,7 @@ impl Engine<'_> {
             pseudo: pseudo.generates_content(),
             ..Adjust::default()
         };
+        let parent_zoom = parent.font.zoom;
         let parent_line_height = parent
             .font
             .line_height
@@ -1038,21 +1077,35 @@ impl Engine<'_> {
             parent,
             lengths: LengthContext {
                 // `em` in `font-size` is the parent's font size, and `rem`
-                // on the root element the initial one.
-                font_size: parent.font.size,
+                // on the root element the initial one; unzoomed.
+                font_size: parent.font.size / parent_zoom,
                 root_font_size: if root {
                     DEFAULT_FONT_SIZE
                 } else {
                     self.root_font_size
                 },
-                line_height: parent_line_height,
+                line_height: parent_line_height / parent_zoom,
                 viewport_width: self.viewport.width,
                 viewport_height: self.viewport.height,
+                zoom: parent_zoom,
             },
             doc: self.doc,
             node,
             monospace_font_size: self.monospace_font_size,
         };
+
+        // `zoom` before any length: every length is multiplied by the
+        // effective zoom, the inherited ones too.
+        if self.slots.decl[P::Zoom as usize] != 0 {
+            self.apply_property(P::Zoom, matched, &mut style, &cx, false, vars, &mut how);
+            let zoom = clean(parent_zoom * style.layout.zoom);
+            let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { parent_zoom };
+            if zoom != parent_zoom {
+                apply::rescale_inherited(&mut style, zoom / parent_zoom);
+                Arc::make_mut(&mut style.font).zoom = zoom;
+                cx.lengths.zoom = zoom;
+            }
+        }
 
         // `direction` first: it decides which side a logical property
         // such as `margin-inline-start` means.
@@ -1078,6 +1131,11 @@ impl Engine<'_> {
                 &mut how,
             );
         }
+        // `text-orientation` too: `ch` in upright vertical text is the
+        // upright "0"'s advance.
+        if self.slots.decl[P::TextOrientation as usize] != 0 {
+            self.apply_property(P::TextOrientation, matched, &mut style, &cx, false, vars, &mut how);
+        }
         let mode = style.text.writing_mode;
         self.mode = mode;
         let rtl = style.text.direction == Direction::Rtl;
@@ -1099,6 +1157,18 @@ impl Engine<'_> {
             self.slots.seq[physical] = self.slots.seq[logical];
         }
 
+        // With a timeline: the `animation-*` values (and `display`, which
+        // stops animations) first, to know what animates.
+        let mut animating = false;
+        if self.anim.is_some() && animate::animated_pseudo(pseudo).is_some() {
+            for id in ANIMATION_FIRST {
+                if self.slots.decl[id as usize] != 0 {
+                    self.apply_property(id, matched, &mut style, &cx, rtl, vars, &mut how);
+                }
+            }
+            animating = self.prepare_animations(node, pseudo, &style);
+        }
+
         // The font next: `em` lengths refer to its size, `ex` and `ch` to
         // its metrics, and what `font-size: medium` is depends on the
         // family. Then `line-height`, for `lh`.
@@ -1111,11 +1181,16 @@ impl Engine<'_> {
             self.apply_property(P::FontSize, matched, &mut style, &cx, rtl, vars, &mut how);
         }
         cx.fit_font_size_to_family(&mut style);
-        cx.lengths.font_size = style.font.size;
+        if animating {
+            // An animated font size is what the element's `em` means.
+            self.apply_animations(true, matched, &mut style, &cx, &mut how);
+        }
+        let zoom = style.font.zoom;
+        cx.lengths.font_size = style.font.size / zoom;
         if root {
-            cx.lengths.root_font_size = style.font.size;
+            cx.lengths.root_font_size = style.font.size / zoom;
             if pseudo == Pseudo::None {
-                self.root_font_size = style.font.size;
+                self.root_font_size = style.font.size / zoom;
             }
         }
         if self.slots.decl[P::LineHeight as usize] != 0 {
@@ -1125,7 +1200,8 @@ impl Engine<'_> {
             .font
             .line_height
             .resolve(style.font.size)
-            .unwrap_or(style.font.size * 1.2);
+            .unwrap_or(style.font.size * 1.2)
+            / zoom;
 
         for index in 0..self.slots.touched.len() {
             let Some(id) = PropertyId::from_index(self.slots.touched[index] as usize) else {
@@ -1134,7 +1210,12 @@ impl Engine<'_> {
             if id.is_logical()
                 || matches!(
                     id,
-                    P::Direction | P::WritingMode | P::FontSize | P::LineHeight
+                    P::Direction
+                        | P::WritingMode
+                        | P::TextOrientation
+                        | P::FontSize
+                        | P::LineHeight
+                        | P::Zoom
                 )
                 || FONT_FIRST.contains(&id)
             {
@@ -1143,6 +1224,12 @@ impl Engine<'_> {
             self.apply_property(id, matched, &mut style, &cx, rtl, vars, &mut how);
         }
         apply::adjust(&mut style, parent, &how);
+        if animating {
+            self.apply_animations(false, matched, &mut style, &cx, &mut how);
+            apply::adjust(&mut style, parent, &how);
+            self.run_transitions(node, pseudo, &mut style);
+            apply::adjust(&mut style, parent, &how);
+        }
         style
     }
 
@@ -1201,6 +1288,9 @@ impl Engine<'_> {
                 Spec::Wide(Wide::Initial) => copy_longhand(id, style, &self.initial),
                 Spec::Wide(Wide::Inherit) => {
                     copy_longhand(id, style, cx.parent);
+                    if style.font.zoom != cx.parent.font.zoom && id != PropertyId::Zoom {
+                        apply::rescale_longhand(id, style, style.font.zoom / cx.parent.font.zoom);
+                    }
                     mark_set(how, id);
                 }
                 // The style starts out inherited or initial, as `unset`
@@ -1236,8 +1326,15 @@ impl Engine<'_> {
                         } else {
                             &style.font
                         };
-                        let (ex, ch) = self.metrics.units(font);
-                        measured = with_font_metrics(value, ex, ch);
+                        // `ch` of vertical upright text is the advance
+                        // height of its "0" (CSS Values 4 §6.1.1).
+                        let source = if id == PropertyId::FontSize { cx.parent } else { &*style };
+                        let upright = source.text.writing_mode.is_vertical()
+                            && source.text.text_orientation == crate::TextOrientation::Upright;
+                        let (ex, ch) = self.metrics.units(font, upright);
+                        // Unzoomed: the length is zoomed when computed.
+                        let unzoom = font.zoom;
+                        measured = with_font_metrics(value, ex / unzoom, ch / unzoom);
                         &measured
                     } else {
                         value
@@ -1424,6 +1521,24 @@ impl Engine<'_> {
         self.vars.add(inherited, &winners, entries)
     }
 }
+
+/// What is applied first when animations may run.
+const ANIMATION_FIRST: [PropertyId; 14] = [
+    PropertyId::Display,
+    PropertyId::TransitionProperty,
+    PropertyId::TransitionDuration,
+    PropertyId::TransitionTimingFunction,
+    PropertyId::TransitionDelay,
+    PropertyId::TransitionBehavior,
+    PropertyId::AnimationName,
+    PropertyId::AnimationDuration,
+    PropertyId::AnimationTimingFunction,
+    PropertyId::AnimationDelay,
+    PropertyId::AnimationIterationCount,
+    PropertyId::AnimationDirection,
+    PropertyId::AnimationFillMode,
+    PropertyId::AnimationPlayState,
+];
 
 /// The font properties that are applied before `font-size`.
 const FONT_FIRST: [PropertyId; 3] = [

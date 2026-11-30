@@ -990,3 +990,22 @@ fn concurrent_threads_open_decode_and_teardown_wmf_cleanly() {
         h.join().expect("worker thread panicked");
     }
 }
+
+#[test]
+fn can_play_type_skips_empty_parameters_and_knows_webm() {
+    for t in ["video/mp4;", "video/mp4;codecs", "video/mp4;codecs=", "audio/wav; foo; codecs="] {
+        assert_eq!(can_play_type(t), CanPlay::Maybe, "{t}");
+    }
+    assert_eq!(can_play_type("video/webm"), CanPlay::Maybe);
+    assert_eq!(can_play_type(r#"video/webm; codecs="vp9, opus""#), CanPlay::Probably);
+    assert_eq!(can_play_type(r#"audio/webm; codecs="vorbis""#), CanPlay::Probably);
+    assert_eq!(can_play_type(r#"audio/webm; codecs="vp9""#), CanPlay::No);
+    assert_eq!(can_play_type(r#"video/webm; codecs="bogus""#), CanPlay::No);
+}
+
+#[test]
+fn can_play_type_knows_mpeg4_part2() {
+    assert_eq!(can_play_type(r#"video/3gpp; codecs="mp4v.20.8""#), CanPlay::Probably);
+    assert_eq!(can_play_type(r#"video/mp4; codecs="mp4v.20.240""#), CanPlay::Probably);
+    assert_eq!(can_play_type(r#"video/mp4; codecs="mp4v.20.""#), CanPlay::No);
+}

@@ -1173,14 +1173,19 @@ impl Layout<'_> {
         // border of its own: a content-box size of the table leaves out
         // the table box's padding and border, so they are added here.
         let is_table = item.kind == Kind::TableWrapper;
-        let [table_h_inset, table_v_inset] = if is_table && !border_box {
+        // A table in another writing mode is measured as a whole: its
+        // least size is its content's, with nothing to add.
+        let turned_table = is_table && self.is_boundary(item.id);
+        let [table_h_inset, table_v_inset] = if is_table && !border_box && !turned_table {
             self.table_box_insets(item.id)
         } else {
             [0.0, 0.0]
         };
         // Its captions are in the wrapper too: a `height` or a column's
         // flex basis is the table box's, the captions come on top.
-        let (table_least_w, captions) = if is_table {
+        let (table_least_w, captions) = if turned_table {
+            (self.turned_table_least(item.id), 0.0)
+        } else if is_table {
             let least = self.table_min_width(item.id);
             let width = if is_row {
                 self.content_intrinsic(item.id)[1]
@@ -1388,7 +1393,11 @@ impl Layout<'_> {
                     if let Some(mm) = max_main {
                         content_suggestion = content_suggestion.min(mm);
                     }
-                    let transferred_suggestion = if spec_main.is_none() {
+                    // Only a replaced item has a transferred size
+                    // suggestion (§4.5); others keep their min-content.
+                    let transferred_suggestion = if spec_main.is_none()
+                        && item.kind == Kind::Replaced
+                    {
                         ratio.and_then(|r| {
                             definite_cross.map(|dc| if is_row { dc * r } else { dc / r })
                         })
@@ -1528,6 +1537,8 @@ impl Layout<'_> {
                 }
             }
             raw
+        } else if self.central_context(self.t.boxes[item.id as usize].parent) {
+            (item.used_cross_size + item.cross_inset) / 2.0
         } else {
             // Synthesized baseline: bottom of the margin box (measured from
             // border-box top, that is border_h + margin_bottom).
@@ -1607,6 +1618,9 @@ impl Layout<'_> {
         if items.is_empty() || lines.is_empty() {
             return (f32::NAN, f32::NAN);
         }
+        let central = items
+            .first()
+            .is_some_and(|item| self.central_context(self.t.boxes[item.id as usize].parent));
         let item_bl = |item: &FlexItem, last: bool| -> f32 {
             let b = &self.t.boxes[item.id as usize];
             let raw = if last {
@@ -1624,6 +1638,9 @@ impl Layout<'_> {
                     }
                 }
                 b.y + raw
+            } else if central {
+                // A central baseline is synthesized halfway across the box.
+                b.y + b.h / 2.0
             } else {
                 b.y + b.h + b.margin[BOTTOM]
             }
@@ -2105,7 +2122,20 @@ impl Layout<'_> {
                                 } else {
                                     h * r
                                 };
-                                let w = fin(w).max(0.0);
+                                let mut w = fin(w).max(0.0);
+                                if kind != Kind::Replaced {
+                                    // Never below its min-content width
+                                    // with an automatic minimum (§4.5).
+                                    let style = self.t.style(child);
+                                    if style.size.min_width.is_auto()
+                                        && matches!(
+                                            style.layout.overflow_x,
+                                            Overflow::Visible | Overflow::Clip
+                                        )
+                                    {
+                                        w = w.max(content_min);
+                                    }
+                                }
                                 (w, w)
                             }
                             None => (content_min, content_max),

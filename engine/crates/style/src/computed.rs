@@ -21,6 +21,7 @@
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, OnceLock};
 
+use crate::motion::Motion;
 use crate::values::*;
 
 /// The size, in CSS pixels, of `font-size: medium`, the initial font size.
@@ -57,6 +58,10 @@ pub struct Font {
     pub line_height: LineHeight,
     /// [`Font::size_keyword`], with a negative number for `None`.
     pub(crate) keyword_factor: f32,
+    /// The effective zoom (CSS Viewport 1, `zoom`): the product of the
+    /// `zoom` of the element and of its ancestors; 1 without `zoom`.
+    /// Every computed length in this style is already multiplied by it.
+    pub zoom: f32,
 }
 
 impl Font {
@@ -100,6 +105,7 @@ hash_struct!(Font {
     stretch,
     line_height,
     keyword_factor,
+    zoom,
 });
 
 /// A few values that hardly any element sets, kept out of their group:
@@ -195,12 +201,15 @@ pub struct TextExtra {
     pub orphans: i32,
     /// `widows`, at least 1. Kept for paged media; nothing uses it yet.
     pub widows: i32,
+    /// `image-rendering`.
+    pub image_rendering: ImageRendering,
 }
 
 hash_struct!(TextExtra {
     quotes,
     orphans,
-    widows
+    widows,
+    image_rendering
 });
 
 impl ExtraValues for TextExtra {
@@ -210,6 +219,7 @@ impl ExtraValues for TextExtra {
             quotes: Quotes::english(),
             orphans: 2,
             widows: 2,
+            image_rendering: ImageRendering::Auto,
         })
     }
 }
@@ -232,6 +242,9 @@ pub struct PaintExtra {
     pub transform: TransformList,
     /// `transform-origin`.
     pub transform_origin: TransformOrigin,
+    /// `object-position`: where a replaced element's picture sits in
+    /// its box, like `background-position` (initially `50% 50%`).
+    pub object_position: BackgroundPosition,
     /// `clip`. Only absolutely positioned elements are clipped by it.
     pub clip: Clip,
     /// `counter-reset`: the counters this element creates, with their
@@ -249,6 +262,10 @@ pub struct PaintExtra {
     pub page_break_after: PageBreak,
     /// `page-break-inside`. Kept for paged media; nothing uses it yet.
     pub page_break_inside: PageBreakInside,
+    /// `contain`.
+    pub contain: Containment,
+    /// `container-type`.
+    pub container_type: ContainerType,
 }
 
 hash_struct!(PaintExtra {
@@ -259,6 +276,7 @@ hash_struct!(PaintExtra {
     box_shadow,
     transform,
     transform_origin,
+    object_position,
     clip,
     counter_reset,
     counter_increment,
@@ -266,7 +284,25 @@ hash_struct!(PaintExtra {
     page_break_before,
     page_break_after,
     page_break_inside,
+    contain,
+    container_type,
 });
+
+impl PaintExtra {
+    /// The containments that apply: `contain`'s, and those `container-type`
+    /// adds (size or inline-size, layout and style).
+    pub fn containment(&self) -> Containment {
+        let added = match self.container_type {
+            ContainerType::Normal => 0,
+            ContainerType::Size => Containment::SIZE,
+            ContainerType::InlineSize => Containment::INLINE_SIZE,
+        };
+        if added == 0 {
+            return self.contain;
+        }
+        Containment(self.contain.0 | added | Containment::LAYOUT | Containment::STYLE)
+    }
+}
 
 impl ExtraValues for PaintExtra {
     fn initial() -> &'static PaintExtra {
@@ -278,6 +314,7 @@ impl ExtraValues for PaintExtra {
             box_shadow: BoxShadowList::NONE,
             transform: TransformList::NONE,
             transform_origin: TransformOrigin::INITIAL,
+            object_position: BackgroundPosition::CENTER,
             clip: Clip::Auto,
             counter_reset: CounterList::NONE,
             counter_increment: CounterList::NONE,
@@ -285,6 +322,8 @@ impl ExtraValues for PaintExtra {
             page_break_before: PageBreak::Auto,
             page_break_after: PageBreak::Auto,
             page_break_inside: PageBreakInside::Auto,
+            contain: Containment::NONE,
+            container_type: ContainerType::Normal,
         };
         &INITIAL
     }
@@ -418,6 +457,9 @@ pub struct Layout {
     pub table_layout: TableLayout,
     /// `unicode-bidi`.
     pub unicode_bidi: UnicodeBidi,
+    /// `zoom` as declared on the element, a positive number (`normal`,
+    /// `0` and `0%` are 1). What applies is `font.zoom`.
+    pub zoom: f32,
 }
 
 hash_struct!(Layout {
@@ -435,6 +477,7 @@ hash_struct!(Layout {
     vertical_align,
     table_layout,
     unicode_bidi,
+    zoom,
 });
 
 /// The size properties.
@@ -598,6 +641,8 @@ pub struct Paint {
     /// `counter-increment`, `counter-set` and the `page-break-*`
     /// properties: `style.paint.extra.clip`.
     pub extra: Extra<PaintExtra>,
+    /// The `transition-*` and `animation-*` properties.
+    pub motion: Extra<Motion>,
 }
 
 hash_struct!(Paint {
@@ -617,6 +662,7 @@ hash_struct!(Paint {
     background_repeat,
     background_attachment,
     extra,
+    motion,
 });
 
 /// CSS Grid container and item properties, kept out-of-line behind
@@ -840,6 +886,11 @@ impl ComputedStyle {
         &self.paint.extra.transform_origin
     }
 
+    /// The `transition-*` and `animation-*` properties.
+    pub fn motion(&self) -> &Motion {
+        &self.paint.motion
+    }
+
     /// `clip`. Only absolutely positioned elements are clipped by it.
     pub fn clip(&self) -> &Clip {
         &self.paint.extra.clip
@@ -1038,6 +1089,7 @@ fn build_initial() -> ComputedStyle {
             stretch: 100.0,
             line_height: LineHeight::Normal,
             keyword_factor: 1.0,
+            zoom: 1.0,
         }),
         text: Arc::new(Text {
             color: Rgba::BLACK,
@@ -1082,6 +1134,7 @@ fn build_initial() -> ComputedStyle {
             vertical_align: VerticalAlign::Baseline,
             table_layout: TableLayout::Auto,
             unicode_bidi: UnicodeBidi::Normal,
+            zoom: 1.0,
         }),
         size: Arc::new(Sizing {
             box_sizing: BoxSizing::ContentBox,
@@ -1122,6 +1175,7 @@ fn build_initial() -> ComputedStyle {
             background_repeat: BackgroundRepeat::Repeat,
             background_attachment: BackgroundAttachment::Scroll,
             extra: Extra::INITIAL,
+            motion: Extra::INITIAL,
         }),
         flex: Arc::new(Flex {
             direction: FlexDirection::Row,

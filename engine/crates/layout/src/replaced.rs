@@ -32,8 +32,16 @@ impl Layout<'_> {
         if b.a != NO_IMAGE
             && let Some(info) = self.t.images.get(b.a as usize)
         {
-            let ratio = if info.height > 0.0 && info.width > 0.0 {
-                Some(info.width / info.height)
+            // A picture's natural size is in CSS pixels at zoom 1.
+            let zoom = self.t.style(id).font.zoom;
+            // In a vertical frame the picture's width is its height.
+            let (width, height) = if self.turned(id) {
+                (info.height * zoom, info.width * zoom)
+            } else {
+                (info.width * zoom, info.height * zoom)
+            };
+            let ratio = if height > 0.0 && width > 0.0 {
+                Some(width / height)
             } else {
                 None
             };
@@ -43,8 +51,8 @@ impl Layout<'_> {
                 _ => ratio.or(style_ratio.ratio),
             };
             return Intrinsic {
-                width: Some(info.width),
-                height: Some(info.height),
+                width: Some(width),
+                height: Some(height),
                 ratio,
             };
         }
@@ -54,9 +62,14 @@ impl Layout<'_> {
         if let Some(control) = self.t.control(id) {
             // A form control: the size of its text (HTML 15.5), with no
             // ratio of its own.
+            let (width, height) = if self.turned(id) {
+                (control.height, control.width)
+            } else {
+                (control.width, control.height)
+            };
             return Intrinsic {
-                width: Some(control.width),
-                height: Some(control.height),
+                width: Some(width),
+                height: Some(height),
                 ratio,
             };
         }
@@ -110,6 +123,9 @@ impl Layout<'_> {
         let ratio = intrinsic
             .ratio
             .filter(|ratio| ratio.is_finite() && *ratio > 0.0);
+        // The default object size, 300 by 150, zoomed.
+        let zoom = style.font.zoom;
+        let (dw, dh) = (300.0 * zoom, 150.0 * zoom);
 
         let (w, h) = match (width, height) {
             (Some(w), Some(h)) => (w.clamp(min_w, max_w), h.clamp(min_h, max_h)),
@@ -117,7 +133,7 @@ impl Layout<'_> {
                 let w = w.clamp(min_w, max_w);
                 let h = match ratio {
                     Some(ratio) => w / ratio,
-                    None => intrinsic.height.unwrap_or(150.0),
+                    None => intrinsic.height.unwrap_or(dh),
                 };
                 (w, h.clamp(min_h, max_h))
             }
@@ -125,7 +141,7 @@ impl Layout<'_> {
                 let h = h.clamp(min_h, max_h);
                 let w = match ratio {
                     Some(ratio) => h * ratio,
-                    None => intrinsic.width.unwrap_or(300.0),
+                    None => intrinsic.width.unwrap_or(dw),
                 };
                 (w.clamp(min_w, max_w), h)
             }
@@ -134,10 +150,10 @@ impl Layout<'_> {
                     (Some(w), Some(h), _) => (w, h),
                     (Some(w), None, Some(ratio)) => (w, w / ratio),
                     (None, Some(h), Some(ratio)) => (h * ratio, h),
-                    (Some(w), None, None) => (w, 150.0),
-                    (None, Some(h), None) => (300.0, h),
-                    (None, None, Some(ratio)) => (300.0, 300.0 / ratio),
-                    (None, None, None) => (300.0, 150.0),
+                    (Some(w), None, None) => (w, dh),
+                    (None, Some(h), None) => (dw, h),
+                    (None, None, Some(ratio)) => (dw, dw / ratio),
+                    (None, None, None) => (dw, dh),
                 };
                 match ratio {
                     Some(_) if w > 0.0 && h > 0.0 => constrain(w, h, min_w, max_w, min_h, max_h),

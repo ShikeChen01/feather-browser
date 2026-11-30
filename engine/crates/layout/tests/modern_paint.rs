@@ -76,6 +76,7 @@ fn layout_html_with_images(html: &str, viewport: (f32, f32), images: &dyn Images
         images,
         forms: None,
         focus: None,
+        keep_text: true,
     })
 }
 

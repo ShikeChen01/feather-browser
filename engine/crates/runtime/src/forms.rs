@@ -18,7 +18,7 @@ use feather_forms::{
 use feather_js::{Args, Cx, JsResult, NativeSpec, Value};
 use feather_webcore::TaskSource;
 
-use crate::binding::{Iface, Interface, host, host_opt, method, ro, this_element, wrap_opt};
+use crate::binding::{op, Iface, Interface, host, host_opt, ro, this_element, wrap_opt};
 use crate::event::{self, Flags, TargetKey};
 use crate::host::{HostState, TAG_VALIDITY, Task, split, word};
 use crate::util::{arg_string, dom_error};
@@ -1060,11 +1060,11 @@ fn form_check_validity(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value>
 }
 
 pub(crate) static FORM_METHODS: &[NativeSpec] = &[
-    method("submit", 0, form_submit),
-    method("requestSubmit", 0, form_request_submit),
-    method("reset", 0, form_reset),
-    method("checkValidity", 0, form_check_validity),
-    method("reportValidity", 0, form_check_validity),
+    op!("submit", 0, form_submit),
+    op!("requestSubmit", 0, form_request_submit),
+    op!("reset", 0, form_reset),
+    op!("checkValidity", 0, form_check_validity),
+    op!("reportValidity", 0, form_check_validity),
 ];
 
 /// The entry list of `form` (`new FormData(form)`): `[[name, value], ...]`.
@@ -1230,9 +1230,9 @@ fn cv_validity(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 pub(crate) static CV_ATTRS_VALIDITY: crate::binding::Attr = ro("validity", cv_validity);
 pub(crate) static CV_ATTRS_WILL: crate::binding::Attr = ro("willValidate", cv_will_validate);
 pub(crate) static CV_ATTRS_MESSAGE: crate::binding::Attr = ro("validationMessage", cv_validation_message);
-pub(crate) static CV_CHECK: NativeSpec = method("checkValidity", 0, cv_check_validity);
-pub(crate) static CV_REPORT: NativeSpec = method("reportValidity", 0, cv_check_validity);
-pub(crate) static CV_CUSTOM: NativeSpec = method("setCustomValidity", 1, cv_set_custom_validity);
+pub(crate) static CV_CHECK: NativeSpec = op!("checkValidity", 0, cv_check_validity);
+pub(crate) static CV_REPORT: NativeSpec = op!("reportValidity", 0, cv_check_validity);
+pub(crate) static CV_CUSTOM: NativeSpec = op!("setCustomValidity", 1, cv_set_custom_validity);
 
 fn validity_flag(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let Some((TAG_VALIDITY, id)) = cx.host_data(this).map(split) else {

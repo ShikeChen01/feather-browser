@@ -83,9 +83,23 @@ pub(crate) struct LengthContext {
     pub line_height: f32,
     pub viewport_width: f32,
     pub viewport_height: f32,
+    /// The effective zoom (CSS Viewport 1): every length comes out
+    /// multiplied by it. The font sizes and line height above are the
+    /// unzoomed ones, so that `em` is not zoomed twice.
+    pub zoom: f32,
 }
 
 impl LengthContext {
+    /// A context in which only percentages and numbers mean anything.
+    pub(crate) const NONE: LengthContext = LengthContext {
+        font_size: 0.0,
+        root_font_size: 0.0,
+        line_height: 0.0,
+        viewport_width: 0.0,
+        viewport_height: 0.0,
+        zoom: 1.0,
+    };
+
     pub(crate) fn to_px(self, value: f32, unit: Unit) -> f32 {
         let factor = match unit {
             Unit::Px => 1.0,
@@ -100,7 +114,7 @@ impl LengthContext {
             Unit::Vmin => self.viewport_width.min(self.viewport_height) / 100.0,
             Unit::Vmax => self.viewport_width.max(self.viewport_height) / 100.0,
         };
-        clean(value * factor)
+        clean(value * factor * self.zoom)
     }
 }
 
@@ -121,7 +135,7 @@ impl SpecLen {
     /// The computed value. A percentage stays a percentage.
     pub(crate) fn compute(&self, context: &LengthContext) -> LengthPercentage {
         match self {
-            SpecLen::Px(px) => LengthPercentage::Px(clean(*px)),
+            SpecLen::Px(px) => LengthPercentage::Px(clean(*px * context.zoom)),
             SpecLen::Relative(value, unit) => LengthPercentage::Px(context.to_px(*value, *unit)),
             SpecLen::Percent(percent) => LengthPercentage::Percent(clean(*percent)),
             SpecLen::Calc(calc) => match calc.compute(context) {
@@ -372,14 +386,7 @@ impl SpecCalc {
 
     /// The value of an expression of type number.
     pub(crate) fn number(&self) -> f32 {
-        const NOWHERE: LengthContext = LengthContext {
-            font_size: 0.0,
-            root_font_size: 0.0,
-            line_height: 0.0,
-            viewport_width: 0.0,
-            viewport_height: 0.0,
-        };
-        match self.compute(&NOWHERE) {
+        match self.compute(&LengthContext::NONE) {
             Value::Number(number) if number.is_finite() => number,
             Value::Number(number) if number == f32::INFINITY => f32::MAX,
             Value::Number(number) if number == f32::NEG_INFINITY => f32::MIN,
@@ -655,6 +662,7 @@ mod tests {
         line_height: 24.0,
         viewport_width: 1000.0,
         viewport_height: 500.0,
+        zoom: 1.0,
     };
 
     fn parse(text: &str) -> Option<(SpecCalc, CalcType)> {

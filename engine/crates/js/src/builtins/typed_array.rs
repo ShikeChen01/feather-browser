@@ -210,6 +210,25 @@ fn new_record(cx: &mut Cx<'_>, ty: ElemType, proto: ObjRef) -> ObjRef {
     o
 }
 
+/// A `Uint8Array` of the current realm over all `len` bytes of `buffer`
+/// (`Cx::new_uint8_array_from`).
+pub(crate) fn uint8_array_over(cx: &mut Cx<'_>, buffer: ObjRef, len: usize) -> ObjRef {
+    let proto = cx.intrinsic(ElemType::Uint8.prototype());
+    let o = new_record(cx, ElemType::Uint8, proto);
+    set_view(
+        cx,
+        o,
+        &View {
+            buffer,
+            ty: ElemType::Uint8,
+            offset: 0,
+            length: len,
+            tracking: false,
+        },
+    );
+    o
+}
+
 /// 23.2.5.1.6 AllocateTypedArrayBuffer: a fresh buffer of `len` elements
 /// for the record `o`.
 fn allocate_buffer_for(cx: &mut Cx<'_>, o: ObjRef, ty: ElemType, len: u64) -> JsResult<()> {
@@ -1322,7 +1341,9 @@ fn subarray(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 }
 
 /// 23.2.3.31 %TypedArray%.prototype.toLocaleString.
-fn to_locale_string(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
+fn to_locale_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let locales = args.get(cx, 0);
+    let options = args.get(cx, 1);
     let (o, _, len) = validate(cx, this, "toLocaleString")?;
     let method = cx.key("toLocaleString");
     let limit = cx.agent.limits.max_string_length as usize;
@@ -1336,7 +1357,7 @@ fn to_locale_string(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value
         if !element.is_nullish() {
             let mark = cx.roots_mark();
             cx.root(element);
-            let text = cx.invoke(element, method, &[])?;
+            let text = cx.invoke(element, method, &[locales, options])?;
             let s = cx.to_string(text)?;
             out.extend(cx.string_units(s));
             cx.reset_roots(mark);

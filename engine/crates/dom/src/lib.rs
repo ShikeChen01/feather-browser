@@ -1679,6 +1679,15 @@ impl Document {
         self.alloc(NodeData::DocumentFragment)
     }
 
+    /// Creates a second document node in this arena, detached and empty.
+    /// It is a [`NodeKind::Document`] that is not the [`root`](Self::root):
+    /// nothing under it is connected, and the embedder that made it (the
+    /// script runtime, for `createHTMLDocument`, `DOMParser` and frames)
+    /// keeps what makes it a document of its own.
+    pub fn create_document_node(&mut self) -> NodeId {
+        self.alloc(NodeData::Document)
+    }
+
     /// Creates a detached element with the same name and attributes as
     /// `element` (no children, no template contents). Returns a plain
     /// fragment-less copy; `None` if `element` is not an element.

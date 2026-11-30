@@ -31,6 +31,9 @@ pub(crate) enum JobKind {
     Thenable,
     /// A host microtask: `values` = callback, list of arguments.
     Callback,
+    /// 9.10.4.1 HostEnqueueFinalizationRegistryCleanupJob: `values` =
+    /// the `FinalizationRegistry` whose held values wait.
+    Cleanup,
 }
 
 /// One pending job.
@@ -205,6 +208,23 @@ impl Cx<'_> {
             JobKind::Callback => {
                 let args = self.list_values(second);
                 self.call(first, Value::UNDEFINED, &args).map(|_| ())
+            }
+            JobKind::Cleanup => {
+                // 9.13 CleanupFinalizationRegistry.
+                let Some(registry) = first.as_object() else {
+                    return Ok(());
+                };
+                let Some(id) = self.agent.heap.registry_id(registry) else {
+                    return Ok(());
+                };
+                if let Some(r) = self.agent.heap.registry(id) {
+                    r.queued = false;
+                }
+                let callback = self.agent.heap.slot(registry, 1);
+                while let Some(held) = self.agent.heap.registry_take_pending(id) {
+                    self.call(callback, Value::UNDEFINED, &[held])?;
+                }
+                Ok(())
             }
         }
     }

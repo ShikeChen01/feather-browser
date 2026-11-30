@@ -338,6 +338,15 @@ int32_t feather_icu_segmenter_segment(void* handle,
                                       size_t text_len,
                                       FeatherIcuSegmentBuf* out_segments);
 
+// ---- Temporal / time-zone transitions ----
+// The first UTC offset transition strictly after (direction 0) or strictly
+// before (direction 1) `utc_ms`. `*out_found` is 0 when there is none.
+int32_t feather_icu_tz_transition(void* handle,
+                                  double utc_ms,
+                                  int32_t direction,
+                                  int* out_found,
+                                  double* out_ms);
+
 #ifdef __cplusplus
 }
 #endif

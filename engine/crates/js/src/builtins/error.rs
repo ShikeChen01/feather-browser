@@ -193,16 +193,25 @@ fn is_error(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
 }
 
 /// `get Error.prototype.stack` of the error stack accessor proposal: a
-/// string for an error object, undefined for any other object. The engine
-/// records no stack trace yet, so the string is empty.
-fn stack_get(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
-    if !this.is_object() {
+/// string for an error object, undefined for any other object. The string
+/// is V8's: the error as `Name: message`, then a line
+/// `    at name (file:line:column)` for each of the (at most 10) innermost
+/// frames of script the error was made in.
+fn stack_get(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let Some(error) = this.as_object() else {
         return Err(cx.type_error("Error.prototype.stack getter called on a non-object"));
+    };
+    if cx.kind_of(this) != Some(Kind::Error) {
+        return Ok(Value::UNDEFINED);
     }
-    if cx.kind_of(this) == Some(Kind::Error) {
-        return Ok(cx.string(""));
-    }
-    Ok(Value::UNDEFINED)
+    // The first line is what Error.prototype.toString gives.
+    let head = to_string(cx, this, args)?;
+    let mut text = match head.as_string() {
+        Some(s) => cx.agent.heap.str_lossy(s),
+        None => String::new(),
+    };
+    text.push_str(&cx.stack_text(error));
+    Ok(cx.string(&text))
 }
 
 /// `set Error.prototype.stack` of the same proposal: an own data

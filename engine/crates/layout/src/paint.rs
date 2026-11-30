@@ -120,6 +120,8 @@ pub(crate) enum Cmd {
         baseline: f32,
         color: Color,
     },
+    /// Index into `DisplayList::uprights`.
+    Upright(u32),
     Image {
         image: u32,
         x: f32,
@@ -249,6 +251,25 @@ pub(crate) struct BoxShadowCmd {
     pub inset: bool,
 }
 
+/// Upright text in a vertical line: one character's glyphs standing in its
+/// cell, in their vertical forms where the font has them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UprightCmd {
+    pub font: u32,
+    pub start: u32,
+    pub len: u32,
+    /// The middle of the line, across it.
+    pub center: f32,
+    /// The top of the character's cell.
+    pub top: f32,
+    /// The cell's length (one em).
+    pub advance: f32,
+    /// Where horizontal text centred in the cell has its baseline, below
+    /// the cell's top (the font's ascent).
+    pub ascent: f32,
+    pub color: Color,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TransformCmd {
     /// Local 2D affine matrix `[a, b, c, d, e, f]` around `origin`.
@@ -287,6 +308,8 @@ pub(crate) struct DisplayList {
     pub gradient_stops: Vec<GradientStop>,
     pub shadows: Vec<BoxShadowCmd>,
     pub transforms: Vec<TransformCmd>,
+    /// Upright characters of vertical text (empty on horizontal pages).
+    pub uprights: Vec<UprightCmd>,
     pub stickies: Vec<StickyCmd>,
     /// Where the words of text commands drawn word by word go.
     pub words: crate::words::Words,
@@ -801,6 +824,12 @@ struct Memo {
     decoration_sets: Vec<[(bool, Rgba); 3]>,
     /// A walk's boxes, kept to be reused.
     path: Vec<BoxId>,
+    /// By box that adds nothing to a containing-block chain: the first
+    /// box after it on its chain that does, or ends the chain (see
+    /// `Painter::chain_skip`), `UNKNOWN` until found.
+    chain_skip: Vec<BoxId>,
+    /// By box: its depth in the box tree, `UNKNOWN` until found.
+    depth: Vec<u32>,
 }
 
 const UNKNOWN: u32 = u32::MAX - 1;
@@ -1479,6 +1508,8 @@ impl<'a> Painter<'a> {
         let mut rev_items = Vec::new();
         let mut current = id;
         let mut guard = self.t.boxes.len() + 1;
+        let mut steps = 0usize;
+        let deep = self.t.max_depth as usize > SHORT_WALK;
         loop {
             if guard == 0 {
                 break;
@@ -1497,10 +1528,30 @@ impl<'a> Painter<'a> {
             } else {
                 b.parent
             };
+            steps += 1;
+            // A long chain jumps over the boxes that add nothing to it.
+            let container = if steps > SHORT_WALK
+                && container != NIL
+                && container != 0
+                && !self.adds_to_chain(container)
+            {
+                self.chain_skip(container)
+            } else {
+                container
+            };
             if container == NIL || container == 0 {
                 break;
             }
-            if stop_at != NIL && !self.is_inside_or_eq(container, stop_at) {
+            // Both are ancestors of `id` (`stop_at` is the stacking context
+            // `id` was collected in, or one around it): in a deep tree their
+            // depths tell whether one is inside the other.
+            if stop_at != NIL
+                && !(if deep {
+                    self.depth(container) >= self.depth(stop_at)
+                } else {
+                    self.is_inside_or_eq(container, stop_at)
+                })
+            {
                 break;
             }
             if let Some((node, max_x, max_y)) = self.scroll_info[container as usize] {
@@ -1530,6 +1581,84 @@ impl<'a> Painter<'a> {
         }
         rev_items.reverse();
         (rev_items, false)
+    }
+
+    /// Whether a container adds to a containing-block chain (a scroll
+    /// offset or a clip), or has to be looked at (a fixed box).
+    fn adds_to_chain(&self, id: BoxId) -> bool {
+        self.t.boxes[id as usize].has(flag::FIXED)
+            || self.scroll_info[id as usize].is_some()
+            || self.overflow_clip(id).is_some()
+            || self.css_clip(id).is_some()
+    }
+
+    /// For a box that adds nothing to a chain: the first box after it on
+    /// its containing-block chain that does, or `NIL` or 0 where the chain
+    /// ends. Kept per box, so that 10,000 nested positioned boxes do not
+    /// each walk up through all the others.
+    fn chain_skip(&self, id: BoxId) -> BoxId {
+        let mut memo = self.memo.borrow_mut();
+        let memo = &mut *memo;
+        if memo.chain_skip.len() != self.t.boxes.len() {
+            memo.chain_skip = vec![UNKNOWN; self.t.boxes.len()];
+        }
+        memo.path.clear();
+        let mut cur = id;
+        let mut guard = self.t.boxes.len() + 1;
+        let found = loop {
+            let known = memo.chain_skip[cur as usize];
+            if known != UNKNOWN {
+                break known;
+            }
+            memo.path.push(cur);
+            guard -= 1;
+            let next = if self.t.boxes[cur as usize].has(flag::ABS) {
+                self.abs_cb(cur)
+            } else {
+                self.t.boxes[cur as usize].parent
+            };
+            if guard == 0 || next == NIL || next == 0 || self.adds_to_chain(next) {
+                break next;
+            }
+            cur = next;
+        };
+        for &step in &memo.path {
+            memo.chain_skip[step as usize] = found;
+        }
+        found
+    }
+
+    /// The depth of a box in the box tree, kept per box once asked for.
+    fn depth(&self, id: BoxId) -> u32 {
+        if id as usize >= self.t.boxes.len() {
+            return 0;
+        }
+        let mut memo = self.memo.borrow_mut();
+        let memo = &mut *memo;
+        if memo.depth.len() != self.t.boxes.len() {
+            memo.depth = vec![UNKNOWN; self.t.boxes.len()];
+        }
+        memo.path.clear();
+        let mut cur = id;
+        let mut guard = self.t.boxes.len() + 1;
+        let mut depth = loop {
+            if cur == NIL || cur as usize >= self.t.boxes.len() || guard == 0 {
+                break 0;
+            }
+            let known = memo.depth[cur as usize];
+            if known != UNKNOWN {
+                break known + 1;
+            }
+            memo.path.push(cur);
+            guard -= 1;
+            cur = self.t.boxes[cur as usize].parent;
+        };
+        // The path runs from `id` up: its last box is the shallowest.
+        for &step in memo.path.iter().rev() {
+            memo.depth[step as usize] = depth;
+            depth += 1;
+        }
+        memo.depth[id as usize]
     }
 
     /// The padding box of a box that clips its contents (11.1.1).
@@ -3345,7 +3474,8 @@ impl<'a> Painter<'a> {
         let raw = self.t.font_raw(frag.box_id);
         let central = crate::vertical::central(style);
         let upward = frag.flags & frag_flag::UPWARD != 0;
-        let combine = style.text.text_combine_upright == feather_style::TextCombineUpright::All;
+        // Set in `vertical.rs` for the text that is combined.
+        let combine = self.t.combined.contains_key(&frag.start);
         let color = to_color(style.color());
         let font = self.t.font_id(frag.box_id);
         // The alphabetic baseline: the central one moved to the under side
@@ -3365,7 +3495,7 @@ impl<'a> Painter<'a> {
             let width = self
                 .t
                 .combined
-                .get(&frag.adv)
+                .get(&frag.start)
                 .copied()
                 .unwrap_or(em)
                 .max(0.0);
@@ -3381,10 +3511,21 @@ impl<'a> Painter<'a> {
                     });
                     self.list.cmds.push(Cmd::PushTransform(index));
                 }
+                let start = frag.start as usize;
+                let whole = self.t.text.get(start..start + frag.len as usize).unwrap_or("");
+                // Without the spaces at either end (see `vertical.rs`).
+                let (text, start) = if style.text.white_space.collapses_spaces() {
+                    let text = whole.trim_matches(' ');
+                    (text, start + whole.len() - whole.trim_start_matches(' ').len())
+                } else {
+                    (whole, start)
+                };
+                // Text under a right-to-left override comes here already
+                // copied in visual order (`inline.rs`).
                 self.list.cmds.push(Cmd::Text {
                     font,
-                    start: frag.start,
-                    len: frag.len,
+                    start: start as u32,
+                    len: text.len() as u32,
                     x: cx - width / 2.0,
                     baseline: by,
                     color,
@@ -3434,21 +3575,18 @@ impl<'a> Painter<'a> {
                 if color.a == 0 {
                     continue;
                 }
-                let advance_index = frag.adv + first as u32;
-                let across = self
-                    .t
-                    .upright
-                    .get(&advance_index)
-                    .copied()
-                    .unwrap_or(em);
-                self.list.cmds.push(Cmd::Text {
+                let index = self.list.uprights.len() as u32;
+                self.list.uprights.push(UprightCmd {
                     font,
                     start: frag.start + from as u32,
                     len: (to - from) as u32,
-                    x: frag.baseline - across / 2.0,
-                    baseline: frag.y + at + raw.ascent,
+                    center: frag.baseline,
+                    top: frag.y + at,
+                    advance: em,
+                    ascent: raw.ascent,
                     color,
                 });
+                self.list.cmds.push(Cmd::Upright(index));
                 continue;
             }
             // Drawn as a horizontal fragment whose start is the origin of
@@ -3687,14 +3825,67 @@ impl<'a> Painter<'a> {
             }
             return;
         }
-        self.list.cmds.push(Cmd::Image {
-            image: b.a,
-            x: b.x + b.inset(LEFT),
-            y: b.y + b.inset(TOP),
-            w,
-            h,
-        });
+        let (x, y) = (b.x + b.inset(LEFT), b.y + b.inset(TOP));
+        let image = b.a;
+        let natural = self
+            .t
+            .images
+            .get(image as usize)
+            .map_or((w, h), |info| (info.width, info.height));
+        let style = self.t.style(id);
+        let natural = (natural.0 * style.font.zoom, natural.1 * style.font.zoom);
+        let fit = style.paint.object_fit;
+        let position = &style.paint.extra.object_position;
+        let (px, py) = (position.x.clone(), position.y.clone());
+        match fitted(fit, natural, (w, h)) {
+            None => self.list.cmds.push(Cmd::Image { image, x, y, w, h }),
+            Some((fw, fh)) => {
+                // `object-position`: like `background-position`, against
+                // the room left over.
+                let (fx, fy) = (x + px.resolve(w - fw), y + py.resolve(h - fh));
+                let (fx, fy) = if fx.is_finite() && fy.is_finite() {
+                    (fx, fy)
+                } else {
+                    (x + (w - fw) / 2.0, y + (h - fh) / 2.0)
+                };
+                let clip = fw > w + 0.01 || fh > h + 0.01 || fx < x - 0.01 || fy < y - 0.01
+                    || fx + fw > x + w + 0.01 || fy + fh > y + h + 0.01;
+                if clip {
+                    self.list.cmds.push(Cmd::PushClip { x, y, w, h });
+                }
+                self.list.cmds.push(Cmd::Image {
+                    image,
+                    x: fx,
+                    y: fy,
+                    w: fw,
+                    h: fh,
+                });
+                if clip {
+                    self.list.cmds.push(Cmd::PopClip);
+                }
+            }
+        }
     }
+}
+
+/// The size `object-fit` gives a picture of `natural` size in a `box_`
+/// (`None`: it fills the box, as `fill` does).
+fn fitted(fit: feather_style::ObjectFit, natural: (f32, f32), box_: (f32, f32)) -> Option<(f32, f32)> {
+    let (nw, nh) = natural;
+    let (w, h) = box_;
+    if fit == feather_style::ObjectFit::Fill || !(nw > 0.0 && nh > 0.0 && nw.is_finite() && nh.is_finite()) {
+        return None;
+    }
+    let contain = (w / nw).min(h / nh);
+    let scale = match fit {
+        feather_style::ObjectFit::Contain => contain,
+        feather_style::ObjectFit::Cover => (w / nw).max(h / nh),
+        feather_style::ObjectFit::None => 1.0,
+        feather_style::ObjectFit::ScaleDown => contain.min(1.0),
+        feather_style::ObjectFit::Fill => return None,
+    };
+    let size = (nw * scale, nh * scale);
+    ((size.0 - w).abs() > 0.01 || (size.1 - h).abs() > 0.01).then_some(size)
 }
 
 /// The darker shade used for the shadowed sides of `inset`, `outset`,
@@ -3863,6 +4054,17 @@ fn cmd_reach(list: &DisplayList, cmd: &Cmd, font_sizes: &[f32]) -> Option<Reach>
                 y + h + s.offset[1] + reach,
             ))
         })),
+        Cmd::Upright(index) => list.uprights.get(index as usize).map(|u| {
+            let size = font_sizes.get(u.font as usize).copied().unwrap_or(16.0);
+            let size = if size.is_finite() { size.max(1.0) } else { 16.0 };
+            let long = u.len as f32 * u.advance.max(size);
+            Reach::of(
+                u.center - 2.0 * size,
+                u.top - 2.0 * size,
+                u.center + 2.0 * size,
+                u.top + long + 2.0 * size,
+            )
+        }),
         Cmd::Text {
             font,
             start,

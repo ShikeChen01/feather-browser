@@ -32,6 +32,10 @@ const MAX_LINE: i32 = MAX_GRID_TRACKS as i32;
 const EPS: f64 = 1.0e-4;
 const FIT_EPS: f64 = 1.0e-3;
 
+#[path = "subgrid.rs"]
+mod subgrid;
+pub(crate) use subgrid::SubgridInfo;
+
 // ----- Explicit track expansion (§7.2, §7.3) -----
 
 struct ExpandedAxis {
@@ -576,6 +580,11 @@ impl Occupancy {
 }
 
 struct PlacedGrid {
+    /// Items of subgrids (CSS Grid 2 §9) that take part in this grid's
+    /// track sizing, with the subgrids' margins added (empty without).
+    sub_items: Vec<subgrid::SubItem>,
+    /// Fixed contributions of subgrids' edges: `[columns, rows]`.
+    sub_fixed: [Vec<ItemContrib>; 2],
     col_tracks: Vec<TrackSize>,
     row_tracks: Vec<TrackSize>,
     col_collapsed: Vec<bool>,
@@ -594,6 +603,8 @@ struct PlacedGrid {
 struct PlacedItem {
     id: BoxId,
     kind: Kind,
+    /// Axes it is a subgrid in: bit 0 columns, bit 1 rows.
+    sub: u8,
     col_start: usize,
     col_end: usize,
     row_start: usize,
@@ -1409,8 +1420,11 @@ fn pack_offsets(align: PackAlign, active_count: usize, free: f32) -> (f32, f32) 
                 (0.0, free / (active_count - 1) as f32)
             }
         }
+        // Their fallback is `safe center` (CSS Box Alignment 3 §5.3).
         PackAlign::SpaceAround => {
-            if active_count == 0 || free < 0.0 {
+            if free < 0.0 {
+                (0.0, 0.0)
+            } else if active_count == 0 {
                 (free / 2.0, 0.0)
             } else {
                 let s = free / active_count as f32;
@@ -1418,7 +1432,9 @@ fn pack_offsets(align: PackAlign, active_count: usize, free: f32) -> (f32, f32) 
             }
         }
         PackAlign::SpaceEvenly => {
-            if active_count == 0 || free < 0.0 {
+            if free < 0.0 {
+                (0.0, 0.0)
+            } else if active_count == 0 {
                 (free / 2.0, 0.0)
             } else {
                 let s = free / (active_count + 1) as f32;
@@ -1727,11 +1743,10 @@ impl Layout<'_> {
         // container are placed in its grid too).
         let abs_mark = self.pending_abs.len();
 
-        let (col_gap, row_gap, justify_content, align_content, rtl) = {
+        let (col_gap, row_gap) = self.grid_gaps(id, Some(content_w), definite_h);
+        let (justify_content, align_content, rtl) = {
             let s = self.t.style(id);
             (
-                resolve_gap(&s.flex.column_gap, Some(content_w)),
-                resolve_gap(&s.flex.row_gap, definite_h),
                 s.flex.justify_content,
                 s.flex.align_content,
                 s.text.direction == Direction::Rtl,
@@ -1752,50 +1767,65 @@ impl Layout<'_> {
         );
 
         // ----- Stage 3a: Column track sizing (§11) -----
-        let col_contribs =
-            self.grid_column_contribs(&placed, Some(content_w), definite_h, row_gap);
-        let stretch_cols = matches!(
-            justify_content,
-            JustifyContent::Stretch | JustifyContent::Normal
-        );
-        let col_sizes = size_tracks(
-            &placed.col_tracks,
-            &placed.col_collapsed,
-            &col_contribs,
-            SizingMode::definite(content_w),
-            col_gap,
-            stretch_cols,
-        );
+        // A subgrid's columns are its parent's (CSS Grid 2 §9).
+        let given_cols = self.given_subgrid_sizes(id, 0, placed.col_tracks.len());
+        let col_pack = if given_cols.is_some() {
+            PackAlign::Start
+        } else {
+            pack_justify_content(justify_content, rtl)
+        };
+        let col_sizes = match given_cols {
+            Some(sizes) => sizes,
+            None => {
+                let col_contribs =
+                    self.grid_column_contribs(&placed, Some(content_w), definite_h, row_gap);
+                let stretch_cols = matches!(
+                    justify_content,
+                    JustifyContent::Stretch | JustifyContent::Normal
+                );
+                size_tracks(
+                    &placed.col_tracks,
+                    &placed.col_collapsed,
+                    &col_contribs,
+                    SizingMode::definite(content_w),
+                    col_gap,
+                    stretch_cols,
+                )
+            }
+        };
         let col_geom = AxisGeometry::build(
             col_sizes,
             placed.col_collapsed.clone(),
             content_w,
             col_gap,
-            pack_justify_content(justify_content, rtl),
+            col_pack,
             rtl,
         );
 
         // ----- Stage 3b: Row track sizing (§11) -----
-        let row_contribs = self.grid_row_contribs(
-            id,
-            &placed,
-            &col_geom,
-            content_w,
-            definite_h,
-        );
+        let given_rows = self.given_subgrid_sizes(id, 1, placed.row_tracks.len());
+        let row_contribs = if given_rows.is_some() {
+            Vec::new()
+        } else {
+            self.grid_row_contribs(id, &placed, &col_geom, content_w, definite_h)
+        };
         let stretch_rows = matches!(align_content, AlignContent::Stretch | AlignContent::Normal);
         let row_mode = match definite_h {
             Some(h) => SizingMode::definite(h),
             None => SizingMode::IndefiniteMax,
         };
-        let row_sizes = size_tracks(
-            &placed.row_tracks,
-            &placed.row_collapsed,
-            &row_contribs,
-            row_mode,
-            row_gap,
-            stretch_rows,
-        );
+        let rows_given = given_rows.is_some();
+        let row_sizes = match given_rows {
+            Some(sizes) => sizes,
+            None => size_tracks(
+                &placed.row_tracks,
+                &placed.row_collapsed,
+                &row_contribs,
+                row_mode,
+                row_gap,
+                stretch_rows,
+            ),
+        };
 
         let active_rows = placed.row_collapsed.iter().filter(|&&c| !c).count();
         let total_row_gaps = if active_rows > 1 {
@@ -1812,7 +1842,8 @@ impl Layout<'_> {
         // Flexible rows sized without a definite height make the grid its
         // height; they are then sized again with that height as the
         // definite free space (CSS Grid 2 §11.7, as browsers do).
-        let has_flex_rows = definite_h.is_none()
+        let has_flex_rows = !rows_given
+            && definite_h.is_none()
             && placed.row_tracks.iter().any(|track| {
                 matches!(
                     track,
@@ -1822,7 +1853,10 @@ impl Layout<'_> {
         // A `min-height` taller than the rows is free space the rows are
         // sized with too (§11.8: `auto` rows stretch into it).
         let row_sizes = if has_flex_rows
-            || (definite_h.is_none() && stretch_rows && final_content_h > natural_h + 0.01)
+            || (!rows_given
+                && definite_h.is_none()
+                && stretch_rows
+                && final_content_h > natural_h + 0.01)
         {
             size_tracks(
                 &placed.row_tracks,
@@ -1841,7 +1875,11 @@ impl Layout<'_> {
             placed.row_collapsed.clone(),
             final_content_h,
             row_gap,
-            pack_align_content(align_content),
+            if rows_given {
+                PackAlign::Start
+            } else {
+                pack_align_content(align_content)
+            },
             false,
         );
 
@@ -1882,6 +1920,9 @@ impl Layout<'_> {
             let (area_x, area_w) = col_geom.span_rect(item.col_start, item.col_end);
             let (area_y, area_h) = row_geom.span_rect(item.row_start, item.row_end);
             let edges = self.edges(item.id, area_w);
+            if item.sub != 0 {
+                self.give_subgrid_tracks(id, item, &edges, Some(&col_geom), Some(&row_geom));
+            }
             let (eff_justify, eff_align, used_w, target_h, definite_item_h, min_ih, max_ih) =
                 self.resolve_grid_item_size(id, item.id, item.kind, &edges, area_w, area_h);
 
@@ -2343,8 +2384,7 @@ impl Layout<'_> {
 
     /// Preferred minimum and preferred width of a grid container's content box.
     pub(crate) fn grid_intrinsic(&mut self, id: BoxId) -> [f32; 2] {
-        let col_gap = resolve_gap(&self.t.style(id).flex.column_gap, None);
-        let row_gap = resolve_gap(&self.t.style(id).flex.row_gap, None);
+        let (col_gap, row_gap) = self.grid_gaps(id, None, None);
         let placed = self.place_grid(id, None, 0.0, None, None, 0.0, None, col_gap, row_gap);
         let col_contribs = self.grid_column_contribs(&placed, None, None, row_gap);
 
@@ -2381,7 +2421,7 @@ impl Layout<'_> {
     /// Expands explicit tracks and runs CSS Grid §8.5 placement.
     #[allow(clippy::too_many_arguments)]
     fn place_grid(
-        &self,
+        &mut self,
         id: BoxId,
         avail_w: Option<f32>,
         min_w: f32,
@@ -2404,8 +2444,23 @@ impl Layout<'_> {
             )
         };
 
-        let exp_cols = expand_axis(&tpl_cols, &areas, true, avail_w, min_w, max_w, col_gap);
-        let exp_rows = expand_axis(&tpl_rows, &areas, false, avail_h, min_h, max_h, row_gap);
+        // In an axis it is a subgrid in, its tracks are its parent's
+        // (CSS Grid 2 §9): as many as it spans, named by both.
+        let own_sub = self.own_subgrid_axes(id);
+        let exp_cols = match &own_sub[0] {
+            Some((tracks, names)) => {
+                subgrid::expand_subgrid_axis(tpl_cols.subgrid(), names, &areas, true, tracks)
+            }
+            None => expand_axis(&tpl_cols, &areas, true, avail_w, min_w, max_w, col_gap),
+        };
+        let exp_rows = match &own_sub[1] {
+            Some((tracks, names)) => {
+                subgrid::expand_subgrid_axis(tpl_rows.subgrid(), names, &areas, false, tracks)
+            }
+            None => expand_axis(&tpl_rows, &areas, false, avail_h, min_h, max_h, row_gap),
+        };
+        let sub_cols = own_sub[0].as_ref().map(|(tracks, _)| tracks.len().max(1) as i32);
+        let sub_rows = own_sub[1].as_ref().map(|(tracks, _)| tracks.len().max(1) as i32);
         let explicit_cols = exp_cols.tracks.len();
         let explicit_rows = exp_rows.tracks.len();
 
@@ -2414,6 +2469,7 @@ impl Layout<'_> {
             id: BoxId,
             kind: Kind,
             order: i32,
+            sub: u8,
             col_p: AxisPlacement,
             row_p: AxisPlacement,
             placed: Option<(i32, i32, i32, i32)>, // (r0, r1, c0, c1)
@@ -2436,24 +2492,39 @@ impl Layout<'_> {
                 child = next;
                 continue;
             }
+            let sub = self.subgrid_candidate(child, id);
+            let swap = sub != 0 && self.subgrid_swapped(child);
             let s = self.t.style(child);
             let g = s.grid();
-            let col_p = resolve_axis_placement(
+            // The subgrid's own axis along these columns and rows.
+            let (along_cols, along_rows) = if swap {
+                (&g.template_rows, &g.template_columns)
+            } else {
+                (&g.template_columns, &g.template_rows)
+            };
+            let (cs_line, ce_line) = subgrid::span_lines(
                 &g.column_start,
                 &g.column_end,
-                explicit_cols,
-                &exp_cols.line_names,
+                (sub & 1 != 0).then(|| along_cols.subgrid()).flatten(),
             );
-            let row_p = resolve_axis_placement(
+            let (rs_line, re_line) = subgrid::span_lines(
                 &g.row_start,
                 &g.row_end,
-                explicit_rows,
-                &exp_rows.line_names,
+                (sub & 2 != 0).then(|| along_rows.subgrid()).flatten(),
+            );
+            let col_p = subgrid::clamp_auto_span(
+                resolve_axis_placement(&cs_line, &ce_line, explicit_cols, &exp_cols.line_names),
+                sub_cols,
+            );
+            let row_p = subgrid::clamp_auto_span(
+                resolve_axis_placement(&rs_line, &re_line, explicit_rows, &exp_rows.line_names),
+                sub_rows,
             );
             raw_items.push(RawItem {
                 id: child,
                 kind,
                 order: s.flex.order,
+                sub,
                 col_p,
                 row_p,
                 placed: None,
@@ -2622,11 +2693,36 @@ impl Layout<'_> {
             }
         }
 
-        let (row_origin, row_end_signed, col_origin, col_end_signed) = if is_col_flow {
-            (min_minor, max_minor, min_major, max_major)
-        } else {
-            (min_major, max_major, min_minor, max_minor)
-        };
+        let (mut row_origin, mut row_end_signed, mut col_origin, mut col_end_signed) =
+            if is_col_flow {
+                (min_minor, max_minor, min_major, max_major)
+            } else {
+                (min_major, max_major, min_minor, max_minor)
+            };
+        // A subgrid has no implicit tracks in its subgridded axes: areas
+        // are clamped to its explicit grid (CSS Grid 2 §9).
+        if sub_cols.is_some() || sub_rows.is_some() {
+            let clamp = |s: i32, e: i32, n: i32| {
+                let s = s.clamp(0, (n - 1).max(0));
+                (s, e.clamp(s + 1, n.max(s + 1)))
+            };
+            for it in &mut raw_items {
+                if let Some((r0, r1, c0, c1)) = it.placed.as_mut() {
+                    if let Some(n) = sub_cols {
+                        (*c0, *c1) = clamp(*c0, *c1, n);
+                    }
+                    if let Some(n) = sub_rows {
+                        (*r0, *r1) = clamp(*r0, *r1, n);
+                    }
+                }
+            }
+            if let Some(n) = sub_cols {
+                (col_origin, col_end_signed) = (0, n);
+            }
+            if let Some(n) = sub_rows {
+                (row_origin, row_end_signed) = (0, n);
+            }
+        }
 
         let total_cols = (col_end_signed - col_origin).clamp(0, MAX_GRID_TRACKS as i32) as usize;
         let total_rows = (row_end_signed - row_origin).clamp(0, MAX_GRID_TRACKS as i32) as usize;
@@ -2678,6 +2774,7 @@ impl Layout<'_> {
             items.push(PlacedItem {
                 id: it.id,
                 kind: it.kind,
+                sub: it.sub,
                 col_start: cs,
                 col_end: ce,
                 row_start: rs,
@@ -2709,7 +2806,9 @@ impl Layout<'_> {
             }
         }
 
-        PlacedGrid {
+        let mut placed = PlacedGrid {
+            sub_items: Vec::new(),
+            sub_fixed: [Vec::new(), Vec::new()],
             col_tracks,
             row_tracks,
             col_collapsed,
@@ -2722,7 +2821,11 @@ impl Layout<'_> {
             row_line_names: exp_rows.line_names,
             items,
             abs_children,
+        };
+        if placed.items.iter().any(|item| item.sub != 0) {
+            self.flatten_subgrids(id, &mut placed, avail_w, col_gap, row_gap);
         }
+        placed
     }
 
     /// Computes horizontal (column) sizing contributions of all grid items.
@@ -2733,9 +2836,32 @@ impl Layout<'_> {
         container_h: Option<f32>,
         row_gap: f32,
     ) -> Vec<ItemContrib> {
-        let mut out = Vec::with_capacity(placed.items.len());
+        let mut out = self.column_contribs_of(&placed.items, placed, container_w, container_h, row_gap);
+        if !placed.sub_items.is_empty() || !placed.sub_fixed[0].is_empty() {
+            self.sub_column_contribs(placed, container_w, container_h, row_gap, &mut out);
+        }
+        out
+    }
+
+    /// [`Self::grid_column_contribs`] of some items (subgrids in their
+    /// columns left out: their items count instead).
+    fn column_contribs_of(
+        &mut self,
+        items: &[PlacedItem],
+        placed: &PlacedGrid,
+        container_w: Option<f32>,
+        container_h: Option<f32>,
+        row_gap: f32,
+    ) -> Vec<ItemContrib> {
+        let mut out = Vec::with_capacity(items.len());
         let edge_basis = container_w.unwrap_or(0.0);
-        for item in &placed.items {
+        for item in items {
+            // A subgrid in its columns is sized by its items there; one in
+            // an orthogonal writing mode, whose items are not measured in
+            // this grid's frame, by itself as a whole.
+            if item.sub & 1 != 0 && !self.subgrid_swapped(item.id) {
+                continue;
+            }
             let edges = self.edges(item.id, edge_basis);
             let h_inset = edges.h_inset();
             let h_extra = h_inset + edges.m(LEFT) + edges.m(RIGHT);
@@ -2859,6 +2985,20 @@ impl Layout<'_> {
                         if let Some(mw) = max_w {
                             auto_min = auto_min.min(mw);
                         }
+                        // §6.6: in a track with a fixed maximum, the
+                        // automatic minimum is clamped to fit it.
+                        if item.col_end == item.col_start + 1
+                            && let Some(TrackSize::MinMax(_, TrackBreadth::Length(lp))) =
+                                placed.col_tracks.get(item.col_start)
+                        {
+                            let limit = match lp {
+                                LengthPercentage::Px(px) => Some(*px),
+                                other => container_w.map(|w| other.resolve(w)),
+                            };
+                            if let Some(limit) = limit {
+                                auto_min = auto_min.min(fin(limit - h_extra).max(0.0));
+                            }
+                        }
                         auto_min.max(0.0)
                     }
                 }
@@ -2892,8 +3032,36 @@ impl Layout<'_> {
         container_w: f32,
         container_h: Option<f32>,
     ) -> Vec<ItemContrib> {
-        let mut out = Vec::with_capacity(placed.items.len());
-        let num_rows = placed.row_tracks.len();
+        let mut out = self.row_contribs_of(
+            container_id,
+            &placed.items,
+            None,
+            placed.row_tracks.len(),
+            col_geom,
+            container_w,
+            container_h,
+        );
+        if !placed.sub_items.is_empty() || !placed.sub_fixed[1].is_empty() {
+            self.sub_row_contribs(container_id, placed, col_geom, container_w, container_h, &mut out);
+        }
+        out
+    }
+
+    /// [`Self::grid_row_contribs`] of some items: those of the grid
+    /// (`widths` `None`; subgrids in their rows left out), or items of its
+    /// subgrids in areas `widths` wide (no baseline sharing).
+    #[allow(clippy::too_many_arguments)]
+    fn row_contribs_of(
+        &mut self,
+        container_id: BoxId,
+        items: &[PlacedItem],
+        widths: Option<&[f32]>,
+        num_rows: usize,
+        col_geom: &AxisGeometry,
+        container_w: f32,
+        container_h: Option<f32>,
+    ) -> Vec<ItemContrib> {
+        let mut out = Vec::with_capacity(items.len());
         let mut first_bl_asc = vec![0.0f32; num_rows];
         let mut first_bl_desc = vec![0.0f32; num_rows];
         let mut first_bl_cnt = vec![0u32; num_rows];
@@ -2901,14 +3069,28 @@ impl Layout<'_> {
         let mut last_bl_desc = vec![0.0f32; num_rows];
         let mut last_bl_cnt = vec![0u32; num_rows];
 
-        for item in &placed.items {
-            let area_w = col_geom.total_span(item.col_start, item.col_end);
+        for (index, item) in items.iter().enumerate() {
+            if widths.is_none() && item.sub & 2 != 0 && !self.subgrid_swapped(item.id) {
+                continue;
+            }
+            let area_w = match widths {
+                Some(widths) => widths.get(index).copied().unwrap_or(0.0),
+                None => col_geom.total_span(item.col_start, item.col_end),
+            };
+            let parent_id = match widths {
+                Some(_) => self.t.boxes[item.id as usize].parent,
+                None => container_id,
+            };
             let edges = self.edges(item.id, area_w);
+            if item.sub & 1 != 0 {
+                // A subgrid in its columns is measured on its parent's.
+                self.give_subgrid_tracks(container_id, item, &edges, Some(col_geom), None);
+            }
             let v_inset = edges.v_inset();
             let v_extra = v_inset + edges.m(TOP) + edges.m(BOTTOM);
             let (border_box, height_prop, min_h_prop, max_h_prop, scroll_y, clips_bl, eff_align) = {
                 let s = self.t.style(item.id);
-                let p = self.t.style(container_id);
+                let p = self.t.style(parent_id);
                 (
                     s.size.box_sizing == BoxSizing::BorderBox,
                     s.size.height.clone(),
@@ -2924,7 +3106,7 @@ impl Layout<'_> {
 
             // Determine item's width inside its column span so vertical content wraps accurately.
             let used_w = self.grid_item_width_for_area(
-                container_id,
+                parent_id,
                 item.id,
                 item.kind,
                 &edges,
@@ -2936,7 +3118,8 @@ impl Layout<'_> {
             let min_h_exp = self.size_value(&min_h_prop, None, border_box, v_inset);
             let max_h = self.max_value(&max_h_prop, None, border_box, v_inset);
 
-            let is_single_row_bl = item.row_end - item.row_start == 1
+            let is_single_row_bl = widths.is_none()
+                && item.row_end - item.row_start == 1
                 && item.row_start < num_rows
                 && matches!(eff_align, AlignItems::Baseline | AlignItems::LastBaseline)
                 && edges.margin[TOP].is_some()
@@ -3103,6 +3286,10 @@ impl Layout<'_> {
     ) -> f32 {
         let h_inset = edges.h_inset();
         let h_extra = h_inset + edges.m(LEFT) + edges.m(RIGHT);
+        if self.is_subgrid_of(item_id, container_id, 0) {
+            // A subgrid fills its area in its subgridded axes (CSS Grid 2 §9).
+            return fin(area_w - h_extra).max(0.0);
+        }
         let (border_box, width_prop, min_w_prop, max_w_prop, height_prop, eff_j, eff_a, style_ratio) = {
             let s = self.t.style(item_id);
             let p = self.t.style(container_id);
@@ -3291,6 +3478,17 @@ impl Layout<'_> {
             (None, None)
         };
 
+        let (eff_j, target_h, definite_h) = if self.is_subgrid_of(item_id, container_id, 0) {
+            (JustifyContent::Stretch, target_h, definite_h)
+        } else {
+            (eff_j, target_h, definite_h)
+        };
+        let (eff_a, target_h, definite_h) = if self.is_subgrid_of(item_id, container_id, 1) {
+            let h = fin(area_h - v_extra).max(0.0);
+            (AlignItems::Stretch, Some(h), Some(h))
+        } else {
+            (eff_a, target_h, definite_h)
+        };
         (eff_j, eff_a, used_w, target_h, definite_h, min_h, max_h)
     }
 

@@ -112,6 +112,39 @@ pub(crate) const fn method(name: &'static str, length: u8, f: feather_js::Native
     NativeSpec::function(name, length, f)
 }
 
+/// An operation whose first `length` arguments are required (Web IDL
+/// overload resolution, step 4: too few arguments is a TypeError). The
+/// check is a small function made for each operation, so the tables stay
+/// static.
+macro_rules! op {
+    ($name:literal, 0, $f:path) => {
+        $crate::binding::method($name, 0, $f)
+    };
+    ($name:literal, $len:literal, $f:path) => {{
+        fn checked(
+            cx: &mut feather_js::Cx<'_>,
+            this: feather_js::Value,
+            args: feather_js::Args,
+        ) -> feather_js::JsResult<feather_js::Value> {
+            if args.len() < $len {
+                return Err($crate::binding::too_few_arguments(cx, $name, $len, args.len()));
+            }
+            $f(cx, this, args)
+        }
+        $crate::binding::method($name, $len, checked)
+    }};
+}
+pub(crate) use op;
+
+/// The TypeError of an operation called with too few arguments.
+#[cold]
+pub(crate) fn too_few_arguments(cx: &mut Cx<'_>, name: &str, required: usize, given: usize) -> feather_js::Thrown {
+    let s = if required == 1 { "" } else { "s" };
+    cx.type_error(&format!(
+        "Failed to execute '{name}': {required} argument{s} required, but only {given} present."
+    ))
+}
+
 macro_rules! interfaces {
     ($($id:ident => $def:expr,)*) => {
         /// Every interface, parents before children.
@@ -234,11 +267,16 @@ interfaces! {
     PopStateEvent => event::POP_STATE_EVENT,
     MessageEvent => event::MESSAGE_EVENT,
     ProgressEvent => event::PROGRESS_EVENT,
+    StorageEvent => event::STORAGE_EVENT,
+    CloseEvent => event::CLOSE_EVENT,
+    SecurityPolicyViolationEvent => event::SECURITY_POLICY_VIOLATION_EVENT,
     PageTransitionEvent => event::PAGE_TRANSITION_EVENT,
     BeforeUnloadEvent => event::BEFORE_UNLOAD_EVENT,
     SubmitEvent => event::SUBMIT_EVENT,
     FormDataEvent => event::FORM_DATA_EVENT,
     ToggleEvent => event::TOGGLE_EVENT,
+    AnimationEvent => event::ANIMATION_EVENT,
+    TransitionEvent => event::TRANSITION_EVENT,
     ValidityState => crate::forms::VALIDITY_STATE,
     NodeList => collections::NODE_LIST,
     HTMLCollection => collections::HTML_COLLECTION,
@@ -251,7 +289,9 @@ interfaces! {
     DOMStringMap => collections::DOM_STRING_MAP,
     CSSStyleDeclaration => collections::CSS_STYLE_DECLARATION,
     Storage => collections::STORAGE,
-    DOMImplementation => dom::DOM_IMPLEMENTATION,
+    DOMImplementation => crate::docs::DOM_IMPLEMENTATION,
+    DOMParser => crate::docs::DOM_PARSER,
+    XMLSerializer => crate::docs::XML_SERIALIZER,
     MutationObserver => misc::MUTATION_OBSERVER,
     MutationRecord => misc::MUTATION_RECORD,
     AbstractRange => misc::ABSTRACT_RANGE,
@@ -292,8 +332,15 @@ pub(crate) struct RealmData {
     pub session_storage: Value,
     pub implementation: Value,
     pub on_error: Value,
+    /// `(x, y, w, h) => new DOMRect(...)` and `(array) => DOMRectList`.
+    pub make_rect: Value,
+    pub make_rect_list: Value,
     /// Native helpers handed to the prelude, kept for natives to call.
     pub helpers: Vec<Value>,
+    /// A frame's realm: its window's document (`None`: the page's).
+    pub doc: Option<NodeId>,
+    /// A frame's realm: the frame.
+    pub frame: Option<u32>,
 }
 
 impl RealmData {
@@ -316,6 +363,8 @@ impl RealmData {
             self.session_storage,
             self.implementation,
             self.on_error,
+            self.make_rect,
+            self.make_rect_list,
         ] {
             mark(v);
         }
@@ -329,19 +378,29 @@ impl RealmData {
 // ----- the host from a context -----
 
 /// The host state of `cx`, or a thrown TypeError.
+///
+/// `h.realm` is then the data of the current realm (the page's, or the
+/// frame's whose function is running).
 macro_rules! host {
-    ($cx:expr) => {
+    ($cx:expr) => {{
+        let realm = $cx.current_realm();
         match $cx.host.as_any().downcast_mut::<$crate::host::HostState>() {
-            Some(h) => h,
+            Some(h) => {
+                h.sync_realm(realm);
+                h
+            }
             None => return Err($cx.type_error("no document")),
         }
-    };
+    }};
 }
 pub(crate) use host;
 
 /// The host state, for code that cannot fail.
 pub(crate) fn host_opt<'a>(cx: &'a mut Cx<'_>) -> Option<&'a mut HostState> {
-    cx.host.as_any().downcast_mut::<HostState>()
+    let realm = cx.current_realm();
+    let h = cx.host.as_any().downcast_mut::<HostState>()?;
+    h.sync_realm(realm);
+    Some(h)
 }
 
 // ----- building a realm -----
@@ -422,6 +481,11 @@ pub(crate) fn install(cx: &mut Cx<'_>) {
     }
     collections::install(cx);
     window::install(cx);
+    crate::net::install(cx);
+    crate::canvas::install(cx);
+    crate::media::install(cx);
+    crate::sheets::install(cx);
+    crate::anim::install(cx);
     crate::prelude::run(cx);
 }
 
@@ -565,6 +629,9 @@ fn reflect_set(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
             h.observers.remove_attribute(&mut h.doc, element, name);
         }
     }
+    if matches!(r.attr, "src" | "srcset" | "loop") {
+        crate::script::attribute_changed(cx, element, r.attr)?;
+    }
     Ok(Value::UNDEFINED)
 }
 
@@ -574,7 +641,11 @@ fn reflect_set(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 pub(crate) fn iface_for_node(h: &HostState, node: NodeId) -> Iface {
     match h.doc.kind(node) {
         NodeKind::Document => {
-            if h.xml_document {
+            if node != h.doc.root()
+                && let Some(d) = h.docs.get(&node.get())
+            {
+                d.iface
+            } else if h.xml_document {
                 Iface::XMLDocument
             } else {
                 Iface::HTMLDocument
@@ -597,7 +668,8 @@ pub(crate) fn wrap(cx: &mut Cx<'_>, node: NodeId) -> Value {
     if let Some(&object) = h.wrappers.get(&node.get()) {
         return Value::object(object);
     }
-    let proto = h.realm.proto(iface_for_node(h, node));
+    let iface = iface_for_node(h, node);
+    let proto = h.realm_data(h.realm_index_of(node)).map_or(Value::NULL, |r| r.proto(iface));
     let object = cx.new_host_object(proto, word(TAG_NODE, node.get()), &[]);
     if let Some(h) = host_opt(cx) {
         h.wrappers.insert(node.get(), object);

@@ -152,6 +152,12 @@ pub(crate) fn media_attribute_matches(text: &str, viewport: &Viewport) -> bool {
     media_matches(list.slice(), &list.arena, viewport)
 }
 
+/// Whether one media query parses (CSSOM serializes one that does not
+/// as "not all").
+pub(crate) fn media_query_valid(values: &[ComponentValue], arena: &CssArena, viewport: &Viewport) -> bool {
+    media_query(values, arena, viewport).is_some()
+}
+
 /// One media query; `None` for a syntax error (the query is then "not all").
 fn media_query(values: &[ComponentValue], arena: &CssArena, viewport: &Viewport) -> Option<Tri> {
     let mut c = Cur::new(values, arena);
@@ -298,6 +304,7 @@ fn feature_value<'a>(c: &mut Cur<'a>, viewport: &Viewport) -> Option<FeatureValu
             line_height: DEFAULT_FONT_SIZE * 1.2,
             viewport_width: viewport.width,
             viewport_height: viewport.height,
+            zoom: 1.0,
         };
         return Some(FeatureValue::Length(length.compute_px(&context, 0.0)));
     }

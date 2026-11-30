@@ -146,6 +146,7 @@ fn main() {
                     break;
                 }
             };
+            script.set_file_name(name);
             if dump {
                 print!("{}", script.code().disassemble());
                 continue;
@@ -204,11 +205,14 @@ fn main() {
         }
     }
     if stats {
+        let t = agent.gc_time();
         eprintln!(
-            "{:.3} s, heap {} bytes, {} collections",
+            "{:.3} s, heap {} bytes, {} collections, {:.2} ms in all paused, {:.2} ms longest",
             started.elapsed().as_secs_f64(),
             agent.heap_bytes(),
-            agent.collections()
+            agent.collections(),
+            t.total_ns as f64 / 1e6,
+            t.max_pause_ns as f64 / 1e6
         );
     }
     std::process::exit(status);

@@ -25,7 +25,8 @@ cargo run --release -p feather-reftest --target-dir target/reftest -- census    
 ```
 
 Every command but `census` takes `--suite NAME`: `css2` (the default),
-`css-flexbox`, `css-grid`, `css-backgrounds`, `css-transforms`; `scan` and
+`css-flexbox`, `css-grid`, `css-backgrounds`, `css-transforms`, `svg`
+(web-platform-tests `svg/`, whose `.svg` tests are loaded as XML); `scan` and
 `load` also `dom`, `canvas`, `forms`, `fetch`, `csp`, `sri`. A suite's
 status file is `target/reftest/<suite>.status.txt` (`css2.status.txt`;
 a filtered run without `--name` writes `filtered.status.txt`, or
@@ -43,6 +44,7 @@ node conformance/fetch.mjs wpt-css2 wpt-features
 bash target/cargo-locked.sh run --release -p feather-reftest --target-dir target/reftest -j 2 -- run --threads 4 --compare target/reftest/coord-verify-w4b1.status.txt
 bash target/cargo-locked.sh run --release -p feather-reftest --target-dir target/reftest -j 2 -- run --suite css-flexbox --threads 4
 bash target/cargo-locked.sh run --release -p feather-reftest --target-dir target/reftest -j 2 -- run --suite css-grid --threads 4
+bash target/cargo-locked.sh run --release -p feather-reftest --target-dir target/reftest -j 2 -- run --suite svg --threads 4
 bash target/cargo-locked.sh run --release -p feather-reftest --target-dir target/reftest -j 2 -- chrome --suite css-flexbox
 bash target/cargo-locked.sh run --release -p feather-reftest --target-dir target/reftest -j 2 -- boxes --suite css-flexbox
 ```
@@ -55,6 +57,7 @@ bash target/cargo-locked.sh run --release -p feather-reftest --target-dir target
 | css-grid without `grid-lanes/` | 840 | 739 | 484 (65.5%) | 101 | 0 | |
 | css-backgrounds | 579 | 283 | 161 (56.89%) | 90 | 206 (`svg`) | |
 | css-transforms | 798 | 389 | 225 (57.84%) | 83 | 326 (`svg`) | |
+| svg (2026-11-30) | 703 | 554 | 283 (51.08%) | 149 | 0 | |
 
 No crashes and no page that could not be drawn in any of them. `grid-lanes/`
 (908 of the 1,647 grid tests) is CSS Grid Level 3, "masonry", which the

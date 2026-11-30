@@ -32,6 +32,7 @@ mod memory;
 mod render;
 mod resource;
 mod script;
+mod socket;
 mod security;
 mod window;
 
@@ -48,7 +49,7 @@ pub use render::{RenderCache, RenderOptions, RenderTiming, Rendered, render, ren
 pub use resource::{
     FETCHES_AT_ONCE, MAX_FILE_BYTES, Resource, address_of_file, fetch, fetch_all_from, fetch_from,
 };
-pub use script::{PageScript, SCRIPT_TIME, SETTLE_TIME};
+pub use script::{PageScript, SCRIPT_TIME, SETTLE_TIME, ScriptLayout};
 pub use security::PageSecurity;
 pub use window::{Event, Window, WindowOptions, show, show_session};
 
@@ -260,6 +261,9 @@ pub struct Page {
     /// The page's scripts, when it was loaded with scripting on (an HTML
     /// page): timers and animation frames go on through it.
     pub script: Option<PageScript>,
+    /// What the page's `<style>` and `<link rel=stylesheet>` elements said
+    /// when `sheets` were made ([`sheets_signature`]).
+    pub sheets_signature: u64,
 }
 
 impl Page {
@@ -374,7 +378,8 @@ pub(crate) fn load_with_fetcher(
                     xml_error: None,
                 }
             } else {
-            match PageScript::parse(&text, &url, &scripting.user_agent, scripting.viewport, scripting.settle) {
+            let network = page_network(fetcher.session_fetcher(), &response_headers);
+            match PageScript::parse(&text, &url, &scripting.user_agent, scripting.viewport, scripting.settle, network) {
                 Some((document, page_script)) => {
                     script = Some(page_script);
                     Parsed {
@@ -394,168 +399,24 @@ pub(crate) fn load_with_fetcher(
     let mut security = extract_page_security(&response_headers, &document);
     let base = base_url(&document, &url, &mut security);
 
-    // What the page asks for, in document order: XML stylesheet
-    // instructions come before the root element, so before everything else.
-    enum Wanted<'a> {
-        Inline {
-            node: NodeId,
-            nonce: Option<String>,
-        },
-        Linked {
-            href: &'a str,
-            nonce: Option<String>,
-            integrity: Option<String>,
-            referrer_policy: Option<ReferrerPolicy>,
-        },
-    }
-    let instructions = match syntax {
-        Syntax::Xml => stylesheet_instructions(&document),
-        Syntax::Html => Vec::new(),
+    // What the page's scripts already did to its sheets.
+    let mut document = document;
+    let script_epoch = script.as_ref().map_or(0, PageScript::script_sheets_epoch);
+    let script_sheets = match script.as_mut() {
+        Some(s) if script_epoch != 0 => s.script_sheets(&mut document),
+        _ => None,
     };
-    let from_instructions = instructions.iter().map(|(href, media)| {
-        (
-            Wanted::Linked {
-                href,
-                nonce: None,
-                integrity: None,
-                referrer_policy: None,
-            },
-            media.clone(),
-        )
-    });
-    let from_elements = elements(&document).filter_map(|node| {
-        let wanted = if document.is_html_element(node, atom::STYLE) {
-            Wanted::Inline {
-                node,
-                nonce: document.attribute(node, atom::NONCE).map(str::to_string),
-            }
-        } else {
-            Wanted::Linked {
-                href: stylesheet_link(&document, node)?,
-                nonce: document.attribute(node, atom::NONCE).map(str::to_string),
-                integrity: document
-                    .attribute(node, atom::INTEGRITY)
-                    .map(str::to_string),
-                referrer_policy: document
-                    .attribute(node, atom::REFERRERPOLICY)
-                    .and_then(ReferrerPolicy::parse_token),
-            }
-        };
-        let media = document.attribute(node, atom::MEDIA).map(str::to_string);
-        Some((wanted, media))
-    });
-
-    let wanted: Vec<(Wanted, Option<String>)> = from_instructions.chain(from_elements).collect();
-
-    // The linked sheets are fetched several at a time before any is
-    // parsed (skipping any URL already blocked by CSP or Mixed Content).
-    // What they import is fetched as it is found.
-    let mut linked: Vec<(Url, Option<String>)> = Vec::new();
-    for (wanted, _) in &wanted {
-        if let Wanted::Linked {
-            href,
-            nonce,
-            integrity,
-            referrer_policy,
-        } = wanted
-            && let Ok(raw_address) = base.join(href)
-            && linked.len() < MAX_LINKED_SHEETS
-        {
-            let check = evaluate_subresource_url(
-                &security,
-                &url,
-                &raw_address,
-                ResourceKind::Style,
-                MixedContentKind::Style,
-                nonce.as_deref(),
-                integrity.as_deref(),
-            );
-            if !check.allowed {
-                continue;
-            }
-            let address = check.url;
-            let referer = compute_subresource_referrer(
-                security.referrer_policy,
-                *referrer_policy,
-                &url,
-                &address,
-            );
-            if !linked.iter().any(|(known, known_ref)| {
-                known.href_without_fragment() == address.href_without_fragment()
-                    && *known_ref == referer
-            }) {
-                linked.push((address, referer));
-            }
-        }
-    }
-    let started = Instant::now();
-    let requests: Vec<(&Url, &Url, Option<&str>)> = linked
-        .iter()
-        .map(|(address, referer)| (&base, address, referer.as_deref()))
-        .collect();
-    let ready: HashMap<(String, Option<String>), Result<Resource, String>> = linked
-        .iter()
-        .map(|(address, referer)| (address.href_without_fragment().to_string(), referer.clone()))
-        .zip(fetcher.fetch_subresources(&requests))
-        .collect();
-    timing.fetch_css += started.elapsed();
-
-    let mut loader = SheetLoader {
+    let (sheets, mut failed) = collect_sheets(
         fetcher,
-        page_url: &url,
-        security: &mut security,
-        document_encoding: encoding.encoding,
-        sheets: Vec::new(),
-        failed: Vec::new(),
-        timing: &mut timing,
-        fetched: 0,
-        ready,
-    };
-    for (wanted, media) in wanted {
-        match wanted {
-            Wanted::Inline { node, nonce } => {
-                let css = text_content(&document, node);
-                let decision = loader.security.csp.check_inline_style(
-                    loader.page_url,
-                    css.as_bytes(),
-                    nonce.as_deref(),
-                    false,
-                );
-                let allowed = decision.is_allowed();
-                loader.security.csp_violations.extend(decision.violations);
-                if !allowed {
-                    loader.failed.push((
-                        "inline <style>".into(),
-                        "blocked by Content-Security-Policy".into(),
-                    ));
-                    continue;
-                }
-                let context = SheetContext {
-                    media,
-                    ..SheetContext::default()
-                };
-                loader.add(css, SheetSource::Inline, &base, context, &mut Vec::new());
-            }
-            Wanted::Linked {
-                href,
-                nonce,
-                integrity,
-                referrer_policy,
-            } => {
-                let context = SheetContext {
-                    media,
-                    nonce,
-                    integrity,
-                    referrer_policy,
-                    ..SheetContext::default()
-                };
-                loader.fetch(&base, href, context, &mut Vec::new());
-            }
-        }
-    }
-    let SheetLoader {
-        sheets, mut failed, ..
-    } = loader;
+        &document,
+        syntax,
+        &url,
+        &base,
+        &mut security,
+        encoding.encoding,
+        &mut timing,
+        script_sheets.as_ref(),
+    );
 
     let started = Instant::now();
     let fonts = fetch_fonts(
@@ -569,6 +430,7 @@ pub(crate) fn load_with_fetcher(
     );
     timing.fetch_fonts = started.elapsed();
 
+    let signature = sheets_signature(&document).wrapping_add(script_epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     Ok(Page {
         url,
         base,
@@ -583,8 +445,25 @@ pub(crate) fn load_with_fetcher(
         failed,
         security,
         timing,
+        sheets_signature: signature,
         script,
     })
+}
+
+/// What a page's scripts get from the session: its fetcher (cookies,
+/// cache) and the policies of the document's response headers.
+fn page_network(fetcher: Option<Fetcher>, headers: &[(String, String)]) -> feather_runtime::Network {
+    let named = |name: &str| -> Vec<String> { headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()).collect() };
+    let mut csp: Vec<(String, bool)> = named("content-security-policy").into_iter().map(|v| (v, false)).collect();
+    csp.extend(named("content-security-policy-report-only").into_iter().map(|v| (v, true)));
+    feather_runtime::Network {
+        fetcher,
+        sockets: Some(std::sync::Arc::new(socket::Connector)),
+        local_storage: Some(socket::local_storage()),
+        csp,
+        referrer_policy: named("referrer-policy").pop(),
+        ..feather_runtime::Network::default()
+    }
 }
 
 /// Stateful browsing session combining a [`feather_fetch::Fetcher`] (RFC 9111
@@ -801,6 +680,41 @@ impl BrowserSession {
             post: None,
         };
         render_state(page, &mut transport, options, cache, Some(state), styles)
+    }
+
+    /// Fetches and parses `page`'s stylesheets again if script added,
+    /// removed or changed a `<style>` or `<link rel=stylesheet>` element.
+    /// Returns whether they changed.
+    pub fn refresh_sheets(&mut self, page: &mut Page) -> bool {
+        let epoch = page.script.as_ref().map_or(0, |s| s.script_sheets_epoch());
+        let signature = sheets_signature(&page.document).wrapping_add(epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        if signature == page.sheets_signature {
+            return false;
+        }
+        page.sheets_signature = signature;
+        let script = match page.script.as_mut() {
+            Some(s) if epoch != 0 => s.script_sheets(&mut page.document),
+            _ => None,
+        };
+        let mut transport = FetcherTransport {
+            fetcher: &mut self.fetcher,
+            cache_mode: CacheMode::Default,
+            post: None,
+        };
+        let (sheets, failed) = collect_sheets(
+            &mut transport,
+            &page.document,
+            page.syntax,
+            &page.url,
+            &page.base,
+            &mut page.security,
+            page.encoding.encoding,
+            &mut page.timing,
+            script.as_ref(),
+        );
+        page.sheets = sheets;
+        page.failed = failed;
+        true
     }
 
     /// The styles of `page` with `state`, without laying it out.
@@ -1456,4 +1370,236 @@ pub fn decode_css(
         .or_else(declared)
         .unwrap_or(document_encoding)
         .decode(bytes)
+}
+
+/// Fetches and parses the page's stylesheets, in document order: XML
+/// stylesheet instructions, then the `<style>` and `<link rel=stylesheet>`
+/// elements (with what they import). Returns the sheets and what failed.
+#[allow(clippy::too_many_arguments)]
+fn collect_sheets(
+    fetcher: &mut dyn ResourceFetcher,
+    document: &Document,
+    syntax: Syntax,
+    url: &Url,
+    base: &Url,
+    security: &mut PageSecurity,
+    document_encoding: &'static Encoding,
+    timing: &mut Timing,
+    script: Option<&feather_runtime::ScriptSheets>,
+) -> (Vec<Sheet>, Vec<(String, String)>) {
+    // What script made of an owner's sheet (CSSOM).
+    let changed = |node: NodeId| script.and_then(|s| s.overrides.iter().find(|o| o.owner == node));
+    // What the page asks for, in document order: XML stylesheet
+    // instructions come before the root element, so before everything else.
+    enum Wanted<'a> {
+        Inline {
+            node: NodeId,
+            nonce: Option<String>,
+        },
+        Linked {
+            href: &'a str,
+            nonce: Option<String>,
+            integrity: Option<String>,
+            referrer_policy: Option<ReferrerPolicy>,
+        },
+        /// Rules script wrote (`insertRule`, `replaceSync`, ...).
+        Script(String),
+    }
+    let instructions = match syntax {
+        Syntax::Xml => stylesheet_instructions(document),
+        Syntax::Html => Vec::new(),
+    };
+    let from_instructions = instructions.iter().map(|(href, media)| {
+        (
+            Wanted::Linked {
+                href,
+                nonce: None,
+                integrity: None,
+                referrer_policy: None,
+            },
+            media.clone(),
+        )
+    });
+    let from_elements = elements(document).filter_map(|node| {
+        let change = changed(node);
+        if change.is_some_and(|c| c.disabled) {
+            return None;
+        }
+        if let Some(text) = change.and_then(|c| c.text.clone()) {
+            let media = change
+                .and_then(|c| c.media.clone())
+                .or_else(|| document.attribute(node, atom::MEDIA).map(str::to_string));
+            return Some((Wanted::Script(text), media));
+        }
+        let wanted = if document.is_html_element(node, atom::STYLE) {
+            Wanted::Inline {
+                node,
+                nonce: document.attribute(node, atom::NONCE).map(str::to_string),
+            }
+        } else {
+            Wanted::Linked {
+                href: stylesheet_link(document, node)?,
+                nonce: document.attribute(node, atom::NONCE).map(str::to_string),
+                integrity: document
+                    .attribute(node, atom::INTEGRITY)
+                    .map(str::to_string),
+                referrer_policy: document
+                    .attribute(node, atom::REFERRERPOLICY)
+                    .and_then(ReferrerPolicy::parse_token),
+            }
+        };
+        let media = change
+            .and_then(|c| c.media.clone())
+            .or_else(|| document.attribute(node, atom::MEDIA).map(str::to_string));
+        Some((wanted, media))
+    });
+
+    let wanted: Vec<(Wanted, Option<String>)> = from_instructions.chain(from_elements).collect();
+
+    // The linked sheets are fetched several at a time before any is
+    // parsed (skipping any URL already blocked by CSP or Mixed Content).
+    // What they import is fetched as it is found.
+    let mut linked: Vec<(Url, Option<String>)> = Vec::new();
+    for (wanted, _) in &wanted {
+        if let Wanted::Linked {
+            href,
+            nonce,
+            integrity,
+            referrer_policy,
+        } = wanted
+            && let Ok(raw_address) = base.join(href)
+            && linked.len() < MAX_LINKED_SHEETS
+        {
+            let check = evaluate_subresource_url(
+                security,
+                url,
+                &raw_address,
+                ResourceKind::Style,
+                MixedContentKind::Style,
+                nonce.as_deref(),
+                integrity.as_deref(),
+            );
+            if !check.allowed {
+                continue;
+            }
+            let address = check.url;
+            let referer = compute_subresource_referrer(
+                security.referrer_policy,
+                *referrer_policy,
+                url,
+                &address,
+            );
+            if !linked.iter().any(|(known, known_ref)| {
+                known.href_without_fragment() == address.href_without_fragment()
+                    && *known_ref == referer
+            }) {
+                linked.push((address, referer));
+            }
+        }
+    }
+    let started = Instant::now();
+    let requests: Vec<(&Url, &Url, Option<&str>)> = linked
+        .iter()
+        .map(|(address, referer)| (base, address, referer.as_deref()))
+        .collect();
+    let ready: HashMap<(String, Option<String>), Result<Resource, String>> = linked
+        .iter()
+        .map(|(address, referer)| (address.href_without_fragment().to_string(), referer.clone()))
+        .zip(fetcher.fetch_subresources(&requests))
+        .collect();
+    timing.fetch_css += started.elapsed();
+
+    let mut loader = SheetLoader {
+        fetcher,
+        page_url: url,
+        security,
+        document_encoding,
+        sheets: Vec::new(),
+        failed: Vec::new(),
+        timing,
+        fetched: 0,
+        ready,
+    };
+    for (wanted, media) in wanted {
+        match wanted {
+            Wanted::Inline { node, nonce } => {
+                let css = text_content(document, node);
+                let decision = loader.security.csp.check_inline_style(
+                    loader.page_url,
+                    css.as_bytes(),
+                    nonce.as_deref(),
+                    false,
+                );
+                let allowed = decision.is_allowed();
+                loader.security.csp_violations.extend(decision.violations);
+                if !allowed {
+                    loader.failed.push((
+                        "inline <style>".into(),
+                        "blocked by Content-Security-Policy".into(),
+                    ));
+                    continue;
+                }
+                let context = SheetContext {
+                    media,
+                    ..SheetContext::default()
+                };
+                loader.add(css, SheetSource::Inline, base, context, &mut Vec::new());
+            }
+            Wanted::Linked {
+                href,
+                nonce,
+                integrity,
+                referrer_policy,
+            } => {
+                let context = SheetContext {
+                    media,
+                    nonce,
+                    integrity,
+                    referrer_policy,
+                    ..SheetContext::default()
+                };
+                loader.fetch(base, href, context, &mut Vec::new());
+            }
+            Wanted::Script(text) => {
+                let context = SheetContext {
+                    media,
+                    ..SheetContext::default()
+                };
+                loader.add(text, SheetSource::Inline, base, context, &mut Vec::new());
+            }
+        }
+    }
+    // The document's adopted sheets come after all of its own.
+    for (text, media) in script.map(|s| s.adopted.as_slice()).unwrap_or_default() {
+        let context = SheetContext {
+            media: media.clone(),
+            ..SheetContext::default()
+        };
+        loader.add(text.clone(), SheetSource::Inline, base, context, &mut Vec::new());
+    }
+    let SheetLoader {
+        sheets, failed, ..
+    } = loader;
+    (sheets, failed)
+}
+
+/// A hash of what decides the page's stylesheets: each `<style>`
+/// element's text and each `<link>` element's `rel`, `href` and `media`,
+/// in document order.
+pub fn sheets_signature(document: &Document) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for node in elements(document) {
+        if document.is_html_element(node, atom::STYLE) {
+            node.get().hash(&mut hasher);
+            text_content(document, node).hash(&mut hasher);
+            document.attribute(node, atom::MEDIA).hash(&mut hasher);
+        } else if document.is_html_element(node, atom::LINK) {
+            node.get().hash(&mut hasher);
+            document.attribute(node, atom::REL).hash(&mut hasher);
+            document.attribute(node, atom::HREF).hash(&mut hasher);
+            document.attribute(node, atom::MEDIA).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
 }

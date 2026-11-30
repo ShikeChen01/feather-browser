@@ -448,10 +448,12 @@ impl TabState {
 
     /// Paints the tab's picture at its scroll position.
     fn repaint(&mut self) -> Result<(), CdpError> {
-        if let Some(rendered) = self.rendered.as_mut() {
+        if let Some(rendered) = self.rendered.as_mut()
+            && let Some(page) = self.page.as_ref()
+        {
             rendered
                 .layout
-                .paint_with_scrolls(&mut rendered.surface, self.scroll, &[])
+                .paint_document_with_scrolls(&page.document, &mut rendered.surface, self.scroll, &[])
                 .map_err(|e| CdpError::internal_error(format!("repaint failed: {e}")))?;
         }
         Ok(())
@@ -520,7 +522,7 @@ impl TabState {
         if self.scroll != (0.0, 0.0) {
             rendered
                 .layout
-                .paint_with_scrolls(&mut rendered.surface, self.scroll, &[])
+                .paint_document_with_scrolls(&page.document, &mut rendered.surface, self.scroll, &[])
                 .map_err(|e| CdpError::internal_error(format!("repaint failed: {e}")))?;
         }
         self.rendered = Some(rendered);
@@ -985,12 +987,7 @@ impl EngineWorker {
                                 let next_y = (tab.scroll.1 + delta_y).clamp(0.0, max_y);
                                 if (next_y - tab.scroll.1).abs() > 0.001 {
                                     tab.scroll.1 = next_y;
-                                    rendered
-                                        .layout
-                                        .paint_with_scrolls(&mut rendered.surface, tab.scroll, &[])
-                                        .map_err(|e| {
-                                            CdpError::internal_error(format!("repaint failed: {e}"))
-                                        })?;
+                                    tab.repaint()?;
                                     if let Some(page) = tab.page.as_mut() {
                                         tab.interaction.scrolled(page, None, tab.scroll);
                                     }
@@ -1119,6 +1116,7 @@ impl EngineWorker {
                     let changed = script.changed(&page.document);
                     if changed {
                         script.mark_drawn(&page.document);
+                        tab.session.refresh_sheets(page);
                         tab.interaction.sync(page);
                         tab.node_map = build_node_map(&page.document);
                         tab.title = title(&page.document).unwrap_or_default();

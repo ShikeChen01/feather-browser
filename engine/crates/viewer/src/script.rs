@@ -2,9 +2,10 @@
 //! `feather-runtime`, and a page keeps its runtime so timers, animation
 //! frames and DevTools' `Runtime.evaluate` go on running against it.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use feather_dom::Document;
+use feather_dom::{Document, NodeId};
 use feather_net::Client;
 use feather_forms::{FormState, FormSubmission};
 use feather_runtime::{
@@ -88,9 +89,9 @@ impl ScriptLoader for PageScriptLoader {
 /// A page's script state.
 pub struct PageScript {
     runtime: Runtime,
-    /// The document's mutation epoch and the form state epoch when the
-    /// page was last drawn.
-    drawn: (u64, u64),
+    /// The document's mutation epoch, the form state epoch and the
+    /// canvas and video epoch when the page was last drawn.
+    drawn: (u64, u64, u64),
 }
 
 impl PageScript {
@@ -103,6 +104,7 @@ impl PageScript {
         user_agent: &str,
         viewport: (u32, u32),
         settle: Duration,
+        network: feather_runtime::Network,
     ) -> Option<(Document, PageScript)> {
         let options = RuntimeOptions {
             url: url.href().to_string(),
@@ -117,11 +119,15 @@ impl PageScript {
             client: None,
         };
         let mut runtime = Runtime::new(options, Some(Box::new(loader))).ok()?;
+        runtime.set_layout(Box::new(ScriptLayout::new()));
+        // The window runs the animations it draws and gives their events.
+        runtime.set_host_animations();
+        runtime.set_network(network);
         let mut document = runtime.parse_document(html);
         runtime.finish_parsing(&mut document);
         let mut script = PageScript {
             runtime,
-            drawn: (0, 0),
+            drawn: (0, 0, 0),
         };
         script.settle(&mut document, settle);
         Some((document, script))
@@ -146,10 +152,13 @@ impl PageScript {
             page: url.clone(),
             client: None,
         };
-        let runtime = Runtime::attach(options, Some(Box::new(loader)), forms).ok()?;
+        let mut runtime = Runtime::attach(options, Some(Box::new(loader)), forms).ok()?;
+        runtime.set_layout(Box::new(ScriptLayout::new()));
+        // The window runs the animations it draws and gives their events.
+        runtime.set_host_animations();
         Some(PageScript {
             runtime,
-            drawn: (0, 0),
+            drawn: (0, 0, 0),
         })
     }
 
@@ -200,7 +209,55 @@ impl PageScript {
 
     /// Whether the document or form state changed since [`mark_drawn`](Self::mark_drawn).
     pub fn changed(&self, document: &Document) -> bool {
-        (document.mutation_epoch(), self.runtime.state_epoch()) != self.drawn
+        self.now(document) != self.drawn
+    }
+
+    fn now(&self, document: &Document) -> (u64, u64, u64) {
+        (document.mutation_epoch(), self.runtime.state_epoch(), self.runtime.paint_epoch())
+    }
+
+    /// What the page's canvases and videos show now, for painting.
+    pub fn bitmaps(&self) -> HashMap<NodeId, feather_runtime::CanvasFrame> {
+        let (canvases, videos) = self.runtime.bitmap_nodes();
+        let mut out = HashMap::new();
+        for node in canvases {
+            if let Some(frame) = self.runtime.canvas_frame(node) {
+                out.insert(node, frame);
+            }
+        }
+        for node in videos {
+            if let Some(frame) = self.runtime.video_frame(node) {
+                out.insert(node, frame);
+            }
+        }
+        out
+    }
+
+    /// What script did to the page's sheets through the CSSOM.
+    pub fn script_sheets(&mut self, document: &mut Document) -> Option<feather_runtime::ScriptSheets> {
+        self.runtime.script_sheets(document)
+    }
+
+    /// Bumps whenever script changes a sheet through the CSSOM (0 while
+    /// it never has).
+    pub fn script_sheets_epoch(&self) -> u64 {
+        self.runtime.script_sheets_epoch()
+    }
+
+    /// Dispatches the events the renderer's animation timeline made since
+    /// the last call (`animationstart`, `transitionend`, ...).
+    pub fn dispatch_animation_events(
+        &mut self,
+        document: &mut Document,
+        events: Vec<feather_style::AnimationEvent>,
+    ) {
+        self.runtime.dispatch_animation_events(document, events);
+    }
+
+    /// The page went into the background or came back: hidden pages
+    /// decode no video.
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.runtime.set_page_hidden(hidden);
     }
 
     /// The document's mutation epoch and the form state's epoch: what
@@ -210,7 +267,7 @@ impl PageScript {
     }
 
     pub fn mark_drawn(&mut self, document: &Document) {
-        self.drawn = (document.mutation_epoch(), self.runtime.state_epoch());
+        self.drawn = self.now(document);
     }
 
     /// Runs `source` as a script of the page.
@@ -295,6 +352,87 @@ impl PageScript {
 
     pub fn stats(&self) -> feather_runtime::RuntimeStats {
         self.runtime.stats()
+    }
+
+    /// Drops the compiled scripts' re-parse state, for a page gone idle.
+    pub fn release_compile_state(&self) {
+        self.runtime.release_compile_state();
+    }
+
+    /// Where script scrolled the page to since the last call.
+    pub fn take_scroll_request(&mut self) -> Option<(f64, f64)> {
+        self.runtime.take_scroll_request()
+    }
+}
+
+/// The layout script reads geometry from (CSSOM View): the page laid out
+/// with the styles the runtime computed, made only when script asks and
+/// again only after the page changed. Fonts are the machine's.
+#[derive(Default)]
+pub struct ScriptLayout {
+    fonts: Option<feather_gfx::FontLibrary>,
+    page: Option<feather_layout::Page>,
+    generation: u64,
+}
+
+impl ScriptLayout {
+    pub fn new() -> ScriptLayout {
+        ScriptLayout::default()
+    }
+}
+
+impl feather_runtime::PageLayout for ScriptLayout {
+    fn update(&mut self, document: &Document, styles: &feather_style::Styles, viewport: (u32, u32), generation: u64) {
+        if self.page.is_some() && self.generation == generation {
+            return;
+        }
+        if self.fonts.is_none() {
+            self.fonts = feather_gfx::FontLibrary::new().ok();
+        }
+        let Some(fonts) = self.fonts.as_ref() else {
+            return;
+        };
+        let input = feather_layout::Input {
+            document,
+            styles,
+            viewport: (viewport.0 as f32, viewport.1 as f32),
+            fonts,
+            images: &feather_layout::NoImages,
+            forms: None,
+            focus: None,
+            keep_text: false,
+        };
+        self.page = Some(feather_layout::layout(&input));
+        self.generation = generation;
+    }
+
+    fn boxes(&self, node: feather_dom::NodeId) -> Vec<[f32; 4]> {
+        self.page.as_ref().map_or_else(Vec::new, |p| {
+            p.border_boxes(node).into_iter().map(|r| [r.x, r.y, r.width, r.height]).collect()
+        })
+    }
+
+    fn element_at(
+        &self,
+        x: f32,
+        y: f32,
+        scroll: (f32, f32),
+        scrolls: &[(feather_dom::NodeId, (f32, f32))],
+    ) -> Option<feather_dom::NodeId> {
+        self.page.as_ref()?.hit_test_with_scrolls(x, y, scroll, scrolls)
+    }
+
+    fn page_size(&self) -> (f32, f32) {
+        self.page.as_ref().map_or((0.0, 0.0), feather_layout::Page::size)
+    }
+
+    fn scroll_area(&self, node: feather_dom::NodeId) -> Option<([f32; 4], (f32, f32))> {
+        self.page
+            .as_ref()?
+            .scroll_containers()
+            .iter()
+            .find(|c| c.node == node)
+            .map(|c| (c.viewport, c.content_size))
     }
 }
 

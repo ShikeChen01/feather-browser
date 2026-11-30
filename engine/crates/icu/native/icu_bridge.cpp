@@ -2376,3 +2376,58 @@ extern "C" int32_t feather_icu_segmenter_segment(void* handle,
     return FEATHER_ICU_OK;
   });
 }
+
+// ---- Temporal / time-zone transitions ----
+namespace {
+
+using TzTransitionFn = UBool (*)(const UCalendar*, int32_t, UDate*, UErrorCode*);
+TzTransitionFn g_tz_transition = nullptr;
+std::once_flag g_tz_transition_once;
+
+TzTransitionFn get_tz_transition() {
+  std::call_once(g_tz_transition_once, []() {
+    const IcuApi* api = get_api();
+    if (!api || !api->module) return;
+    load_sym(api->module, "ucal_getTimeZoneTransitionDate", g_tz_transition);
+  });
+  return g_tz_transition;
+}
+
+constexpr int32_t UCAL_TZ_TRANSITION_NEXT = 0;
+constexpr int32_t UCAL_TZ_TRANSITION_PREVIOUS = 2;
+
+}  // namespace
+
+extern "C" int32_t feather_icu_tz_transition(void* handle,
+                                             double utc_ms,
+                                             int32_t direction,
+                                             int* out_found,
+                                             double* out_ms) {
+  return guard_ffi([&]() -> int32_t {
+    if (!handle || !out_found || !out_ms || !std::isfinite(utc_ms)) {
+      return FEATHER_ICU_INVALID_ARGUMENT;
+    }
+    *out_found = 0;
+    *out_ms = 0.0;
+    const IcuApi* api = get_api();
+    if (!api) return FEATHER_ICU_UNAVAILABLE;
+    TzTransitionFn transition = get_tz_transition();
+    if (!transition) return FEATHER_ICU_UNAVAILABLE;
+
+    auto* tz = static_cast<TimeZoneHandle*>(handle);
+    std::lock_guard<std::mutex> lock(tz->mu);
+
+    UErrorCode ec = U_ZERO_ERROR;
+    api->ucal_setMillis(tz->cal, utc_ms, &ec);
+    if (u_failure(ec)) return map_icu_error(ec);
+    UDate when = 0.0;
+    const int32_t type = direction == 0 ? UCAL_TZ_TRANSITION_NEXT : UCAL_TZ_TRANSITION_PREVIOUS;
+    UBool found = transition(tz->cal, type, &when, &ec);
+    if (u_failure(ec)) return map_icu_error(ec);
+    if (found && std::isfinite(when)) {
+      *out_found = 1;
+      *out_ms = when;
+    }
+    return FEATHER_ICU_OK;
+  });
+}

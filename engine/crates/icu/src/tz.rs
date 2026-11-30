@@ -220,6 +220,44 @@ impl TimeZone {
         (!name.is_empty()).then_some(name)
     }
 
+    /// The first instant after (`next`) or before (`!next`) `utc_ms`,
+    /// exclusive, at which the zone's UTC offset changes; `None` if there
+    /// is none (or ICU cannot say). Transitions that change only the
+    /// zone's names or its split between standard and daylight time are
+    /// skipped.
+    #[must_use]
+    pub fn offset_transition_ms(&self, utc_ms: f64, next: bool) -> Option<f64> {
+        if !utc_ms.is_finite() {
+            return None;
+        }
+        let mut from = utc_ms;
+        for _ in 0..64 {
+            let mut found: i32 = 0;
+            let mut when: f64 = 0.0;
+            // SAFETY: `self.inner.handle` is live and mutex-protected; the
+            // out-pointers are valid for the call.
+            let status = unsafe {
+                ffi::feather_icu_tz_transition(
+                    self.inner.handle,
+                    from,
+                    i32::from(!next),
+                    &mut found,
+                    &mut when,
+                )
+            };
+            if status != ffi::FEATHER_ICU_OK || found == 0 || !when.is_finite() || when == from {
+                return None;
+            }
+            let before = self.offset_for_utc_ms(when - 1.0);
+            let after = self.offset_for_utc_ms(when);
+            if before != after {
+                return Some(when);
+            }
+            from = when;
+        }
+        None
+    }
+
     /// English long display name matching `feather_date::TimeZone::name_for_utc`.
     #[inline]
     #[must_use]

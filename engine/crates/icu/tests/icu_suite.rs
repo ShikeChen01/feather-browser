@@ -1136,3 +1136,96 @@ fn extended_formatting_and_edge_cases() {
     let line_segs = line.segment("hello world-wide").unwrap();
     assert!(line_segs.len() >= 3);
 }
+
+// ---- Temporal / time-zone transitions ----
+#[test]
+fn timezone_offset_transitions() {
+    let ny = TimeZone::from_iana("America/New_York").expect("New York");
+    // 2021: DST began 2021-03-14T07:00Z and ended 2021-11-07T06:00Z.
+    let jan = utc_ms(2021, 1, 1, 0, 0, 0);
+    assert_eq!(ny.offset_transition_ms(jan, true), Some(utc_ms(2021, 3, 14, 7, 0, 0)));
+    let next = utc_ms(2021, 3, 14, 7, 0, 0);
+    assert_eq!(ny.offset_transition_ms(next, true), Some(utc_ms(2021, 11, 7, 6, 0, 0)));
+    assert_eq!(ny.offset_transition_ms(next, false), Some(utc_ms(2020, 11, 1, 6, 0, 0)));
+    // Zones without transitions, and hostile inputs.
+    let utc = TimeZone::from_iana("UTC").expect("UTC");
+    assert_eq!(utc.offset_transition_ms(jan, true), None);
+    assert_eq!(ny.offset_transition_ms(f64::NAN, true), None);
+    assert_eq!(ny.offset_transition_ms(f64::INFINITY, false), None);
+    let _ = ny.offset_transition_ms(-8.64e15, false);
+    let _ = ny.offset_transition_ms(8.64e15, true);
+}
+
+/// The ECMA-402 primitives of `feather_icu::intl` that feather-js builds
+/// `Intl` on: locale data, patterns, the field positions of formats,
+/// ranges, plural selection, case mapping and UTF-16 segmentation.
+#[test]
+fn intl_module_primitives() {
+    use feather_icu::intl::{
+        IntervalFormatter, KeywordKind, MATCH_HOUR_FIELD_LENGTH, NumberRangeFormatter,
+        PatternFormatter, PluralSelector, available_locales, best_pattern, case_map,
+        currency_digits, default_hour_cycle, default_numbering_system, keyword_values,
+        styles_pattern, week_info,
+    };
+    let units = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let text = |f: &feather_icu::intl::Formatted| String::from_utf16_lossy(&f.text);
+
+    let locales = available_locales().expect("available locales");
+    assert!(locales.iter().any(|l| l == "de" || l == "de-DE"));
+    let numbering = keyword_values(KeywordKind::AllNumberingSystems, "und", false).expect("nu");
+    assert!(numbering.iter().any(|n| n == "arab") && numbering.iter().any(|n| n == "latn"));
+    assert!(keyword_values(KeywordKind::Calendar, "", false).is_err());
+    assert_eq!(default_numbering_system("ar-EG").expect("nu").0, "arab");
+    assert_eq!(default_numbering_system("en").expect("nu"), ("latn".to_string(), false));
+    assert_eq!(currency_digits("JPY").expect("JPY"), 0);
+    assert_eq!(currency_digits("USD").expect("USD"), 2);
+    // en-US: Sunday first (1), weekend Saturday..Sunday.
+    assert_eq!(week_info("en-US").expect("week").0, 1);
+    // en-US uses h12, de h23 (UDateFormatHourCycle 1 and 2).
+    assert_ne!(default_hour_cycle("en-US").expect("hc"), default_hour_cycle("de").expect("hc"));
+
+    let p = best_pattern("en-US", "yMMMd", MATCH_HOUR_FIELD_LENGTH).expect("pattern");
+    assert_eq!(p, "MMM d, y");
+    assert!(styles_pattern("en-US", 0, -1).expect("full date").contains("EEEE"));
+
+    let f = PatternFormatter::new("en-US", "UTC", "MMM d, y HH:mm").expect("formatter");
+    let out = f.format(utc_ms(2024, 3, 5, 13, 45, 0)).expect("format");
+    assert_eq!(text(&out), "Mar 5, 2024 13:45");
+    // Field 3 (day of month) covers "5".
+    let day = out.fields.iter().find(|x| x.category == 1 && x.field == 3).expect("day field");
+    assert_eq!(&out.text[day.start..day.end], &units("5")[..]);
+    let f = PatternFormatter::new("en-US", "Asia/Tokyo", "HH:mm").expect("formatter");
+    assert_eq!(text(&f.format(utc_ms(2024, 3, 5, 13, 45, 0)).expect("tokyo")), "22:45");
+
+    let i = IntervalFormatter::new("en-US", "UTC", "yMMMd").expect("interval");
+    let r = i.format(utc_ms(2024, 3, 5, 0, 0, 0), utc_ms(2024, 3, 9, 0, 0, 0)).expect("range");
+    assert_eq!(text(&r), "Mar 5\u{2009}\u{2013}\u{2009}9, 2024");
+    assert!(r.fields.iter().any(|x| x.category == 0x1005));
+
+    let n = NumberFormatter::from_skeleton("en-US", "precision-integer").expect("number");
+    let out = n.format_f64_raw(1234.5).expect("format");
+    assert_eq!(text(&out), "1,234");
+    assert_eq!(text(&n.format_decimal_raw("12345678901234567890").expect("big")), "12,345,678,901,234,567,890");
+    let range = NumberRangeFormatter::new("en-US", "currency/EUR").expect("range");
+    let out = range.format("3", "5").expect("range");
+    assert!(text(&out).contains('3') && text(&out).contains('5'));
+    assert!(out.fields.iter().any(|x| x.category == 0x1002));
+
+    let plural = PluralSelector::new("en", true, "").expect("ordinal");
+    assert_eq!(plural.select("2").expect("2"), "two");
+    assert_eq!(plural.select("11").expect("11"), "other");
+    assert!(plural.keywords().expect("keywords").iter().any(|k| k == "few"));
+    let plural = PluralSelector::new("en", false, "precision-integer").expect("cardinal");
+    assert_eq!(plural.select("1").expect("1"), "one");
+
+    assert_eq!(case_map("tr", &units("i"), true).expect("tr"), units("\u{130}"));
+    assert_eq!(case_map("en", &units("I"), false).expect("en"), units("i"));
+
+    let s = Segmenter::new("en", Granularity::Word).expect("segmenter");
+    let segments = s.segment_utf16(&units("Hi, you")).expect("segments");
+    let bounds: Vec<(usize, usize)> = segments.iter().map(|&(a, b, _)| (a, b)).collect();
+    assert_eq!(bounds, vec![(0, 2), (2, 3), (3, 4), (4, 7)]);
+    // The rule status of words is in the letter range (200..300).
+    assert!((200..300).contains(&segments[0].2));
+    assert!(segments[1].2 < 100);
+}

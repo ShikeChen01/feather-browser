@@ -339,6 +339,7 @@ impl Interner {
                     bytes += w.heap() + h.heap();
                 }
                 bytes += extra.transform_origin.x.heap() + extra.transform_origin.y.heap();
+                bytes += extra.object_position.x.heap() + extra.object_position.y.heap();
                 if let Some(shadows) = extra.box_shadow.allocation()
                     && shared.insert(Arc::as_ptr(shadows) as *const u8 as usize)
                 {
@@ -428,6 +429,21 @@ impl Interner {
                                             bytes += text(name);
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                    if let GridTrackList::Subgrid(sub) = list
+                        && shared.insert(Arc::as_ptr(sub) as usize)
+                    {
+                        bytes += HEADER + size_of::<crate::SubgridNames>();
+                        let unit = sub.fill.as_ref().map(|(_, unit)| &**unit).unwrap_or(&[]);
+                        for lists in [&*sub.names, unit] {
+                            bytes += std::mem::size_of_val(lists);
+                            for names in lists.iter() {
+                                bytes += std::mem::size_of_val(&**names);
+                                for name in names.iter() {
+                                    bytes += text(name);
                                 }
                             }
                         }

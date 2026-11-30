@@ -9,6 +9,7 @@
 //! extends at least 256 registers past the base of the newest frame, so an
 //! 8-bit operand can never index outside it.
 
+use super::ic;
 use super::native::{Args, NativeKind};
 use super::object::Descriptor;
 use super::{
@@ -34,7 +35,7 @@ const HEADROOM: usize = 264;
 
 /// The script whose code is running, kept by the loop so that a call
 /// within one script touches no reference count.
-type CachedScript = (u32, Arc<ScriptCode>, Arc<[Key]>, GlobalCache);
+type CachedScript = (u32, Arc<ScriptCode>, Arc<[Key]>, GlobalCache, Arc<ic::IcStore>);
 
 /// The parts of the running frame the loop keeps at hand.
 struct HotFrame {
@@ -81,10 +82,10 @@ impl Cx<'_> {
             return Err(self.internal("script was not linked"));
         };
         let (code, keys) = (Arc::clone(&linked.code), Arc::clone(&linked.keys));
-        if code.functions.len() >= 1 << 22 {
+        if code.heads.len() >= 1 << 22 {
             return Err(self.range_error("Script has too many functions"));
         }
-        if let Some(decls) = code.functions.first().and_then(|f| f.decls.as_deref()) {
+        if let Some(decls) = code.function(0).and_then(|f| f.decls.as_deref()) {
             self.global_declaration_instantiation(decls, &keys)?;
         }
         let this = Value::object(self.global_object());
@@ -102,7 +103,7 @@ impl Cx<'_> {
         let Some(Some(linked)) = self.agent.scripts.get(index as usize) else {
             return Err(self.internal("script was not linked"));
         };
-        let nregs = linked.code.functions.first().map_or(1, |f| f.nregs) as usize;
+        let nregs = linked.code.function(0).map_or(1, |f| f.nregs) as usize;
         let realm = linked.realm;
         let abs = self.agent.top;
         let base = abs + 2;
@@ -136,6 +137,7 @@ impl Cx<'_> {
     /// scope of the current realm.
     pub(crate) fn indirect_eval(&mut self, source: StrRef) -> JsResult<Value> {
         let text = self.agent.heap.str_lossy(source);
+        self.ensure_can_compile_strings("", &text, false)?;
         let script = match crate::compile::compile_eval(&text, crate::EvalContext::default(), &[]) {
             Ok(script) => script,
             Err(error) => return Err(self.compile_error(&error)),
@@ -159,7 +161,7 @@ impl Cx<'_> {
             return Err(self.internal("script was not linked"));
         };
         let (code, keys) = (Arc::clone(&linked.code), Arc::clone(&linked.keys));
-        if let Some(top) = code.functions.first()
+        if let Some(top) = code.function(0)
             && !top.flags.has(CodeFlags::STRICT)
             && let Some(decls) = top.decls.as_deref()
         {
@@ -240,7 +242,7 @@ impl Cx<'_> {
                     let Some(Some(linked)) = self.agent.scripts.get(script as usize) else {
                         return Err(self.internal("closure of an unlinked script"));
                     };
-                    let Some(f) = linked.code.functions.get(func as usize) else {
+                    let Some(f) = linked.code.function(func) else {
                         return Err(self.internal("closure of a missing function"));
                     };
                     let (flags, nregs, nparams, realm) =
@@ -521,7 +523,7 @@ impl Cx<'_> {
                 .scripts
                 .get(frame.script as usize)
                 .and_then(|s| s.as_ref())
-                .and_then(|s| s.code.functions.get(frame.func as usize))
+                .and_then(|s| s.code.function(frame.func))
                 .and_then(|f| f.handlers.iter().find(|h| h.start <= at && at < h.end))
                 .copied();
             if let Some(h) = handler {
@@ -591,16 +593,23 @@ impl Cx<'_> {
                     Arc::clone(&linked.code),
                     Arc::clone(&linked.keys),
                     Arc::clone(&linked.globals),
+                    Arc::clone(&linked.ics),
                 ));
             }
-            let Some((_, script, keys, globals)) = cached.as_ref() else {
+            let Some((_, script, keys, globals, ics)) = cached.as_ref() else {
                 return Err(self.internal("no script"));
             };
-            let Some(f) = script.functions.get(frame.func as usize) else {
+            let Some(f) = script.function(frame.func) else {
                 self.unwind_all();
                 return Err(self.internal("frame of a missing function"));
             };
             let code = &f.code[..];
+            // The function's inline caches (`ic`): none until its sites
+            // have missed a few times. Looked up at the first property
+            // access of the frame, so that a call that makes none (a
+            // small function, the return to one) pays nothing for them.
+            let mut ic: &[std::sync::atomic::AtomicU32] = &[];
+            let mut ic_looked = false;
             let base = frame.base as usize;
             let nregs = f.nregs as usize;
             let fn_strict = f.flags.has(CodeFlags::STRICT);
@@ -691,7 +700,7 @@ impl Cx<'_> {
                 }
 
                 if STRESS && self.agent.heap.gc_pending {
-                    self.collect();
+                    self.collect_now();
                 }
                 let Some(&ins) = code.get(pc) else {
                     break 'run self.internal("ran off the end of a function");
@@ -813,22 +822,15 @@ impl Cx<'_> {
                             .scripts
                             .get(frame.script as usize)
                             .and_then(|s| s.as_ref())
-                            .and_then(|s| s.env_shapes.get(frame.func as usize))
-                            .and_then(|shapes| shapes.get(scope))
-                            .copied()
-                            .unwrap_or(0);
+                            .map_or(0, |s| s.env_shape(frame.func, scope));
                         let shape = if cached_shape != 0 {
                             cached_shape
                         } else {
                             let shape = self.env_shape(desc, keys);
                             if let Some(Some(linked)) =
                                 self.agent.scripts.get_mut(frame.script as usize)
-                                && let Some(slot) = linked
-                                    .env_shapes
-                                    .get_mut(frame.func as usize)
-                                    .and_then(|shapes| shapes.get_mut(scope))
                             {
-                                *slot = shape;
+                                linked.set_env_shape(frame.func, scope, shape);
                             }
                             shape
                         };
@@ -961,12 +963,50 @@ impl Cx<'_> {
                         }
                     }
                     op::GetField => {
-                        let k = site!();
-                        reg!(a) = tri!(self.get_field(reg!(b), k));
+                        let x = ext!() as usize;
+                        let base_value = reg!(b);
+                        if ic.is_empty() && !ic_looked {
+                            ic_looked = true;
+                            ic = ics.function(frame.func).map_or(&[], ic::FnIc::table);
+                        }
+                        if let Some(value) = ic::get(&self.agent.heap, ic, x, base_value) {
+                            reg!(a) = value;
+                        } else {
+                            let k = key!(f.sites.get(x).copied().unwrap_or(0));
+                            reg!(a) = tri!(self.get_field(base_value, k));
+                            if let Some(o) = base_value.as_object() {
+                                let fn_ic = ics.function_or_make(frame.func);
+                                if let Some(table) = fn_ic.and_then(|c| c.warm(f.sites.len())) {
+                                    ic = table;
+                                    let is_length = k == self.agent.names.length;
+                                    ic::fill_get(&self.agent.heap, table, x, o, k, is_length);
+                                }
+                            }
+                        }
                     }
                     op::SetField => {
-                        let k = site!();
-                        tri!(self.put_field(reg!(a), k, reg!(b), is_strict!()));
+                        let x = ext!() as usize;
+                        let (base_value, value) = (reg!(a), reg!(b));
+                        if ic.is_empty() && !ic_looked {
+                            ic_looked = true;
+                            ic = ics.function(frame.func).map_or(&[], ic::FnIc::table);
+                        }
+                        if !ic::set(&mut self.agent.heap, ic, x, base_value, value) {
+                            let k = key!(f.sites.get(x).copied().unwrap_or(0));
+                            let before = base_value.as_object().map(|o| {
+                                let rec = self.agent.heap.rec(o);
+                                (rec.shape, rec.ic_kind())
+                            });
+                            tri!(self.put_field(base_value, k, value, is_strict!()));
+                            if let (Some(o), Some(before)) = (base_value.as_object(), before) {
+                                let fn_ic = ics.function_or_make(frame.func);
+                                if let Some(table) = fn_ic.and_then(|c| c.warm(f.sites.len())) {
+                                    ic = table;
+                                    let is_length = k == self.agent.names.length;
+                                    ic::fill_set(&self.agent.heap, table, x, o, k, is_length, before);
+                                }
+                            }
+                        }
                     }
                     op::GetIndex => {
                         reg!(a) = tri!(self.get_index(reg!(b), reg!(c)));
@@ -1098,15 +1138,13 @@ impl Cx<'_> {
                         } else {
                             ext!()
                         };
-                        let is_gen = script.functions.get(func as usize).is_some_and(|fc| {
-                            fc.flags.has(CodeFlags::GENERATOR) && !fc.flags.has(CodeFlags::ASYNC)
-                        });
-                        let is_async = script.functions.get(func as usize).is_some_and(|fc| {
-                            fc.flags.has(CodeFlags::ASYNC) && !fc.flags.has(CodeFlags::GENERATOR)
-                        });
-                        let is_async_gen = script.functions.get(func as usize).is_some_and(|fc| {
-                            fc.flags.has(CodeFlags::ASYNC) && fc.flags.has(CodeFlags::GENERATOR)
-                        });
+                        let head_flags = script.head(func).map_or(CodeFlags(0), |h| h.flags);
+                        let is_gen = head_flags.has(CodeFlags::GENERATOR)
+                            && !head_flags.has(CodeFlags::ASYNC);
+                        let is_async = head_flags.has(CodeFlags::ASYNC)
+                            && !head_flags.has(CodeFlags::GENERATOR);
+                        let is_async_gen = head_flags.has(CodeFlags::ASYNC)
+                            && head_flags.has(CodeFlags::GENERATOR);
                         let shape = if is_gen {
                             self.generator_closure_shape(frame.realm)
                         } else if is_async {
@@ -2139,8 +2177,7 @@ impl Cx<'_> {
         }
         let (code, keys) = (Arc::clone(&linked.code), Arc::clone(&linked.keys));
         let Some(strings) = code
-            .functions
-            .get(func as usize)
+            .function(func)
             .and_then(|f| f.templates.get(site as usize))
         else {
             return Err(self.internal("template site out of range"));
@@ -3127,21 +3164,13 @@ impl Cx<'_> {
             .scripts
             .get(script as usize)
             .and_then(|s| s.as_ref())
-            .and_then(|s| s.env_shapes.get(func as usize))
-            .and_then(|shapes| shapes.get(scope))
-            .copied()
-            .unwrap_or(0);
+            .map_or(0, |s| s.env_shape(func, scope));
         let shape = if cached_shape != 0 {
             cached_shape
         } else {
             let shape = self.env_shape(desc, keys);
-            if let Some(Some(linked)) = self.agent.scripts.get_mut(script as usize)
-                && let Some(slot) = linked
-                    .env_shapes
-                    .get_mut(func as usize)
-                    .and_then(|shapes| shapes.get_mut(scope))
-            {
-                *slot = shape;
+            if let Some(Some(linked)) = self.agent.scripts.get_mut(script as usize) {
+                linked.set_env_shape(func, scope, shape);
             }
             shape
         };
@@ -3213,7 +3242,7 @@ impl Cx<'_> {
             .scripts
             .get(script as usize)
             .and_then(|s| s.as_ref())
-            .and_then(|s| s.code.functions.get(ctor_unit as usize))
+            .and_then(|s| s.code.head(ctor_unit))
             .map_or(0, |f| f.length);
         let length_key = PropKey::Key(self.agent.names.length);
         self.define_direct(
@@ -3844,7 +3873,7 @@ impl Cx<'_> {
             .scripts
             .get(script as usize)
             .and_then(|s| s.as_ref())
-            .and_then(|s| s.code.functions.get(func as usize))
+            .and_then(|s| s.code.function(func))
             .map_or(1, |f| f.nregs) as usize;
         let abs = saved_top;
         let base = abs + 2;
@@ -4222,6 +4251,7 @@ impl Cx<'_> {
     #[inline(never)]
     fn push_eval_frame(&mut self, abs: usize, source: StrRef, caller: &EvalCaller) -> JsResult<()> {
         let text = self.agent.heap.str_lossy(source);
+        self.ensure_can_compile_strings("", &text, true)?;
         let private_names = self.collect_private_names_in_env(caller.env);
         let context = crate::EvalContext {
             strict: caller.strict,
@@ -4244,7 +4274,7 @@ impl Cx<'_> {
             return Err(self.internal("script was not linked"));
         };
         let (code, keys) = (Arc::clone(&linked.code), Arc::clone(&linked.keys));
-        let Some(top) = code.functions.first() else {
+        let Some(top) = code.function(0) else {
             return Err(self.internal("empty script"));
         };
         if !top.flags.has(CodeFlags::STRICT)

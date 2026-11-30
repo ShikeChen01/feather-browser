@@ -6,13 +6,14 @@ use std::sync::{Arc, OnceLock};
 
 use crate::calc::{LengthContext, SpecLen, non_negative};
 use crate::computed::ComputedStyle;
+use crate::interpolate::{Animate, Mix};
+use crate::motion::MotionSpec;
 use crate::values::*;
 
 fn dup<T: Clone>(value: &T) -> T {
     value.clone()
 }
 
-#[cfg(test)]
 macro_rules! flag {
     (inherited) => {
         true
@@ -52,7 +53,6 @@ macro_rules! longhands {
             /// Whether the property is inherited by default. The logical
             /// properties answer for their physical counterparts (none of
             /// which inherits).
-            #[cfg(test)]
             pub(crate) fn inherited(self) -> bool {
                 match self {
                     $( PropertyId::$id => flag!($inh), )*
@@ -87,6 +87,43 @@ macro_rules! longhands {
                     }
                 )*
                 $( PropertyId::$lid => {} )*
+            }
+        }
+
+        /// Whether two styles have the same computed value of `id`.
+        pub(crate) fn longhand_eq(id: PropertyId, a: &ComputedStyle, b: &ComputedStyle) -> bool {
+            match id {
+                $( PropertyId::$id => a.$group$(.$rest)+ == b.$group$(.$rest)+, )*
+                $( PropertyId::$lid => true, )*
+            }
+        }
+
+        /// Stores in `out` the value of `id` a fraction `p` of the way from
+        /// `from`'s to `to`'s. False, leaving `out` alone, if the two
+        /// values do not interpolate.
+        pub(crate) fn animate_longhand(
+            id: PropertyId,
+            from: &ComputedStyle,
+            to: &ComputedStyle,
+            p: f64,
+            mix: &Mix,
+            out: &mut ComputedStyle,
+        ) -> bool {
+            match id {
+                $(
+                    PropertyId::$id => {
+                        match Animate::animate(&from.$group$(.$rest)+, &to.$group$(.$rest)+, p, mix) {
+                            Some(value) => {
+                                if out.$group$(.$rest)+ != value {
+                                    Arc::make_mut(&mut out.$group)$(.$rest)+ = value;
+                                }
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                )*
+                $( PropertyId::$lid => false, )*
             }
         }
     };
@@ -132,6 +169,7 @@ longhands! {
         Quotes "quotes" inherited text.extra.quotes;
         Orphans "orphans" inherited text.extra.orphans;
         Widows "widows" inherited text.extra.widows;
+        ImageRendering "image-rendering" inherited text.extra.image_rendering;
         // Layout group.
         Display "display" reset layout.display;
         Position "position" reset layout.position;
@@ -147,10 +185,13 @@ longhands! {
         VerticalAlign "vertical-align" reset layout.vertical_align;
         TableLayout "table-layout" reset layout.table_layout;
         UnicodeBidi "unicode-bidi" reset layout.unicode_bidi;
+        Zoom "zoom" reset layout.zoom;
         Clip "clip" reset paint.extra.clip;
         PageBreakBefore "page-break-before" reset paint.extra.page_break_before;
         PageBreakAfter "page-break-after" reset paint.extra.page_break_after;
         PageBreakInside "page-break-inside" reset paint.extra.page_break_inside;
+        Contain "contain" reset paint.extra.contain;
+        ContainerType "container-type" reset paint.extra.container_type;
         // Sizing group.
         BoxSizing "box-sizing" reset size.box_sizing;
         Width "width" reset size.width;
@@ -209,9 +250,24 @@ longhands! {
         BoxShadow "box-shadow" reset paint.extra.box_shadow;
         Transform "transform" reset paint.extra.transform;
         TransformOrigin "transform-origin" reset paint.extra.transform_origin;
+        ObjectPosition "object-position" reset paint.extra.object_position;
         CounterReset "counter-reset" reset paint.extra.counter_reset;
         CounterIncrement "counter-increment" reset paint.extra.counter_increment;
         CounterSet "counter-set" reset paint.extra.counter_set;
+        // Transitions and animations (in `paint.motion`).
+        TransitionProperty "transition-property" reset paint.motion.transition_property;
+        TransitionDuration "transition-duration" reset paint.motion.transition_duration;
+        TransitionTimingFunction "transition-timing-function" reset paint.motion.transition_timing_function;
+        TransitionDelay "transition-delay" reset paint.motion.transition_delay;
+        TransitionBehavior "transition-behavior" reset paint.motion.transition_behavior;
+        AnimationName "animation-name" reset paint.motion.animation_name;
+        AnimationDuration "animation-duration" reset paint.motion.animation_duration;
+        AnimationTimingFunction "animation-timing-function" reset paint.motion.animation_timing_function;
+        AnimationDelay "animation-delay" reset paint.motion.animation_delay;
+        AnimationIterationCount "animation-iteration-count" reset paint.motion.animation_iteration_count;
+        AnimationDirection "animation-direction" reset paint.motion.animation_direction;
+        AnimationFillMode "animation-fill-mode" reset paint.motion.animation_fill_mode;
+        AnimationPlayState "animation-play-state" reset paint.motion.animation_play_state;
         // Flex group.
         FlexDirection "flex-direction" reset flex.direction;
         FlexWrap "flex-wrap" reset flex.wrap;
@@ -344,7 +400,7 @@ impl PropertyId {
                 let block = physical_side(block_side, mode, rtl);
                 let inline = physical_side(inline_side, mode, rtl);
                 // One of the two is top or bottom, the other left or right.
-                let (vertical, horizontal) = if block % 2 == 0 {
+                let (vertical, horizontal) = if block.is_multiple_of(2) {
                     (block, inline)
                 } else {
                     (inline, block)
@@ -905,12 +961,16 @@ pub(crate) enum Spec {
     Transforms(Arc<[SpecTransformOp]>),
     /// `grid-template-columns` and `grid-template-rows`.
     GridTracks(Arc<SpecTrackTemplate>),
+    /// `grid-template-columns` and `grid-template-rows`: `subgrid`.
+    Subgrid(Arc<SubgridNames>),
     /// `grid-auto-columns` and `grid-auto-rows`.
     GridAutoTracks(Arc<[SpecTrackSize]>),
     /// `grid-template-areas`.
     GridAreas(Arc<GridAreasData>),
     /// `grid-column-start`, `grid-column-end`, `grid-row-start`, `grid-row-end`.
     GridLine(Box<GridLine>),
+    /// The `transition-*` and `animation-*` lists.
+    Motion(MotionSpec),
 }
 
 /// The shorthand properties.
@@ -965,6 +1025,8 @@ pub(crate) enum Shorthand {
     GridColumn,
     GridRow,
     GridArea,
+    Transition,
+    Animation,
 }
 
 impl Shorthand {
@@ -1017,6 +1079,8 @@ impl Shorthand {
         Shorthand::GridColumn,
         Shorthand::GridRow,
         Shorthand::GridArea,
+        Shorthand::Transition,
+        Shorthand::Animation,
     ];
 
     pub(crate) fn from_index(index: u8) -> Option<Shorthand> {
@@ -1188,6 +1252,23 @@ impl Shorthand {
                 P::GridRowEnd,
                 P::GridColumnEnd,
             ],
+            Shorthand::Transition => &[
+                P::TransitionProperty,
+                P::TransitionDuration,
+                P::TransitionTimingFunction,
+                P::TransitionDelay,
+                P::TransitionBehavior,
+            ],
+            Shorthand::Animation => &[
+                P::AnimationName,
+                P::AnimationDuration,
+                P::AnimationTimingFunction,
+                P::AnimationDelay,
+                P::AnimationIterationCount,
+                P::AnimationDirection,
+                P::AnimationFillMode,
+                P::AnimationPlayState,
+            ],
         }
     }
 }
@@ -1292,6 +1373,10 @@ fn build_table() -> HashMap<&'static str, PropertyName> {
         ("-webkit-flex", Shorthand::Flex),
         ("-webkit-flex-flow", Shorthand::FlexFlow),
         ("-webkit-text-decoration", Shorthand::TextDecoration),
+        ("transition", Shorthand::Transition),
+        ("-webkit-transition", Shorthand::Transition),
+        ("animation", Shorthand::Animation),
+        ("-webkit-animation", Shorthand::Animation),
     ];
     for &(name, shorthand) in shorthands {
         table.insert(name, S(shorthand));
@@ -1340,6 +1425,18 @@ fn build_table() -> HashMap<&'static str, PropertyName> {
         ("-moz-box-shadow", P::BoxShadow),
         ("-webkit-transform", P::Transform),
         ("-webkit-transform-origin", P::TransformOrigin),
+        ("-webkit-transition-property", P::TransitionProperty),
+        ("-webkit-transition-duration", P::TransitionDuration),
+        ("-webkit-transition-timing-function", P::TransitionTimingFunction),
+        ("-webkit-transition-delay", P::TransitionDelay),
+        ("-webkit-animation-name", P::AnimationName),
+        ("-webkit-animation-duration", P::AnimationDuration),
+        ("-webkit-animation-timing-function", P::AnimationTimingFunction),
+        ("-webkit-animation-delay", P::AnimationDelay),
+        ("-webkit-animation-iteration-count", P::AnimationIterationCount),
+        ("-webkit-animation-direction", P::AnimationDirection),
+        ("-webkit-animation-fill-mode", P::AnimationFillMode),
+        ("-webkit-animation-play-state", P::AnimationPlayState),
     ];
     for &(name, id) in aliases {
         table.insert(name, L(id));
@@ -1414,6 +1511,7 @@ keyword_properties! {
     PageBreakBefore: PageBreak => paint.extra.page_break_before;
     PageBreakAfter: PageBreak => paint.extra.page_break_after;
     PageBreakInside: PageBreakInside => paint.extra.page_break_inside;
+    ContainerType: ContainerType => paint.extra.container_type;
     BackgroundRepeat: BackgroundRepeat => paint.background_repeat;
     BackgroundAttachment: BackgroundAttachment => paint.background_attachment;
     BackgroundOrigin: BackgroundBox => paint.extra.background_origin;
@@ -1422,6 +1520,7 @@ keyword_properties! {
     TextOverflow: TextOverflow => paint.text_overflow;
     OutlineStyle: OutlineStyle => paint.outline_style;
     ObjectFit: ObjectFit => paint.object_fit;
+    ImageRendering: ImageRendering => text.extra.image_rendering;
     FlexDirection: FlexDirection => flex.direction;
     FlexWrap: FlexWrap => flex.wrap;
 }
@@ -1441,6 +1540,36 @@ mod tests {
             assert_eq!(shorthand as usize, index);
             assert!(!shorthand.longhands().is_empty());
         }
+    }
+
+    #[test]
+    fn logical_sides_in_every_writing_mode() {
+        use Logical::{BlockEnd, BlockStart, InlineEnd, InlineStart};
+        // (mode, rtl) -> [block-start, block-end, inline-start, inline-end]
+        let cases = [
+            (WritingMode::HorizontalTb, false, [0, 2, 3, 1]),
+            (WritingMode::HorizontalTb, true, [0, 2, 1, 3]),
+            (WritingMode::VerticalRl, false, [1, 3, 0, 2]),
+            (WritingMode::VerticalRl, true, [1, 3, 2, 0]),
+            (WritingMode::VerticalLr, false, [3, 1, 0, 2]),
+            (WritingMode::SidewaysRl, false, [1, 3, 0, 2]),
+            (WritingMode::SidewaysLr, false, [3, 1, 2, 0]),
+            (WritingMode::SidewaysLr, true, [3, 1, 0, 2]),
+        ];
+        for (mode, rtl, sides) in cases {
+            let found = [BlockStart, BlockEnd, InlineStart, InlineEnd]
+                .map(|side| physical_side(side, mode, rtl));
+            assert_eq!(found, sides, "{mode:?} rtl={rtl}");
+        }
+        assert_eq!(
+            PropertyId::MaxBlockSize.physical_in(WritingMode::VerticalRl, false),
+            Some(PropertyId::MaxWidth)
+        );
+        assert_eq!(
+            PropertyId::BorderEndStartRadius.physical_in(WritingMode::VerticalLr, false),
+            Some(PropertyId::BorderTopRightRadius)
+        );
+        assert_eq!(PropertyId::InsetInlineEnd.syntax(), PropertyId::Right);
     }
 
     #[test]

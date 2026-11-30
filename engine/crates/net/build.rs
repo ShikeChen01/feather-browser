@@ -4,6 +4,7 @@ fn main() {
         .std("c++20")
         .flag_if_supported("/EHsc")
         .file("native/winhttp_fetch.cpp")
+        .file("native/winhttp_websocket.cpp")
         .include("native")
         .warnings(true)
         .compile("feather_net_native");

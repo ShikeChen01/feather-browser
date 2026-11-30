@@ -135,6 +135,38 @@ impl Cx<'_> {
         }
     }
 
+    /// A new `ArrayBuffer` of the current realm whose bytes are `bytes`,
+    /// moved in, not copied (what the host fetched or decoded). A
+    /// `RangeError` when the heap cannot take that many.
+    pub fn new_array_buffer_from(&mut self, bytes: Vec<u8>) -> JsResult<ObjRef> {
+        let len = bytes.len();
+        if len as u64 > self.agent.limits.heap_bytes as u64 || !self.agent.heap.can_hold(len) {
+            return Err(self.range_error("Array buffer allocation failed"));
+        }
+        let proto = Value::object(self.intrinsic(Intrinsic::ArrayBufferPrototype));
+        match self.agent.heap.alloc_buffer_from(proto, bytes, len, None, false) {
+            Some(buffer) => {
+                if let Some(why) = self.agent.heap.poison() {
+                    return Err(self.poisoned(why));
+                }
+                Ok(buffer)
+            }
+            None => Err(self.range_error("Array buffer allocation failed")),
+        }
+    }
+
+    /// A new `Uint8Array` of the current realm over a new `ArrayBuffer`
+    /// whose bytes are `bytes` (moved in, as `new_array_buffer_from`).
+    pub fn new_uint8_array_from(&mut self, bytes: Vec<u8>) -> JsResult<ObjRef> {
+        let len = bytes.len();
+        let buffer = self.new_array_buffer_from(bytes)?;
+        let mark = self.roots_mark();
+        self.root(Value::object(buffer));
+        let array = super::typed_array::uint8_array_over(self, buffer, len);
+        self.reset_roots(mark);
+        Ok(array)
+    }
+
     /// Is `value` an `ArrayBuffer` or `SharedArrayBuffer`?
     pub fn is_array_buffer(&self, value: Value) -> bool {
         value

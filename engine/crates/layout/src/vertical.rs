@@ -31,9 +31,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use feather_style::{
-    ComputedStyle, TextCombineUpright, TextOrientation, WritingMode,
-};
+use feather_style::{ComputedStyle, TextCombineUpright, TextOrientation, WritingMode};
 
 use crate::layout::{Frag, Layout, Line};
 use crate::tree::{BoxId, ItemKind, Kind, NIL, Tree, flag};
@@ -138,7 +136,9 @@ pub(crate) fn upright(style: &ComputedStyle, ch: char) -> bool {
         return false;
     }
     if style.text.text_orientation == TextOrientation::Upright {
-        return true;
+        // Scripts written vertically by nature (Mongolian, Phags-pa) keep
+        // their own vertical orientation (§5.1).
+        return !matches!(ch as u32, 0x1800..=0x18AF | 0x11660..=0x1167F | 0xA840..=0xA877);
     }
     upright_char(ch)
 }
@@ -201,12 +201,8 @@ fn own_frame(tree: &Tree, id: BoxId, parent_frame: Frame) -> Frame {
     match b.kind {
         Kind::Block | Kind::Flex | Kind::Grid | Kind::Cell | Kind::Caption | Kind::TableWrapper => {
             let own = Frame::of(tree.style(id).text.writing_mode);
-            // A table of another writing mode than its parent's (and a
-            // cell of a table, or an anonymous box) is laid out in its
-            // parent's frame: orthogonal tables are not done.
-            if own != parent_frame
-                && (b.kind == Kind::TableWrapper || b.has(flag::ANON))
-            {
+            // An anonymous box is laid out in its parent's frame.
+            if own != parent_frame && b.has(flag::ANON) {
                 parent_frame
             } else {
                 own
@@ -280,10 +276,8 @@ fn transpose(style: &ComputedStyle, frame: Frame) -> ComputedStyle {
             size.aspect_ratio.ratio = Some(1.0 / ratio);
         }
     }
-    if style.text.border_spacing.0 != style.text.border_spacing.1 {
-        let text = Arc::make_mut(&mut s.text);
-        text.border_spacing = (style.text.border_spacing.1, style.text.border_spacing.0);
-    }
+    // `border-spacing` is logical already: its first value is the
+    // spacing along the inline axis, which is the frame's x.
     s
 }
 
@@ -310,7 +304,9 @@ pub(crate) fn prepare(tree: &mut Tree) -> Option<Box<State>> {
 
     // The viewport takes the principal writing mode (§8): the body's when
     // the root element has a `body` child, else the root element's. The
-    // root element is laid out in it too, as browsers do.
+    // root element uses it too (its children inherit its computed one).
+    // Layout or paint containment on either stops the body's from
+    // propagating (CSS Containment 2 §3.2, §3.3).
     let mut root_frame = Frame::H;
     let mut root = NIL;
     let mut child = tree.boxes[0].first_child;
@@ -322,11 +318,14 @@ pub(crate) fn prepare(tree: &mut Tree) -> Option<Box<State>> {
         }
         child = tree.boxes[child as usize].next;
     }
-    if root != NIL {
+    let contained = |tree: &Tree, id: u32| tree.style(id).paint.extra.containment().is_independent();
+    if root != NIL && !contained(tree, root) {
         let mut child = tree.boxes[root as usize].first_child;
         while child != NIL {
             if tree.boxes[child as usize].has(flag::BODY) {
-                root_frame = Frame::of(tree.style(child).text.writing_mode);
+                if !contained(tree, child) {
+                    root_frame = Frame::of(tree.style(child).text.writing_mode);
+                }
                 break;
             }
             child = tree.boxes[child as usize].next;
@@ -422,26 +421,86 @@ pub(crate) fn prepare(tree: &mut Tree) -> Option<Box<State>> {
         if !style.text.writing_mode.is_vertical() {
             continue;
         }
-        let combine = style.text.text_combine_upright == TextCombineUpright::All;
         let start = item.start as usize;
         let end = start + item.len as usize;
         let Some(text) = tree.text.get(start..end) else {
             continue;
         };
+        // `text-combine-upright` does nothing in sideways writing modes.
+        // `digits <n>` combines a run of at most n ASCII digits with no
+        // digit before or after it.
+        let tcu = style.text.text_combine_upright;
+        let combine = matches!(
+            style.text.writing_mode,
+            WritingMode::VerticalRl | WritingMode::VerticalLr
+        ) && match tcu.digits() {
+            None => tcu == TextCombineUpright::All,
+            Some(most) => {
+                let digit_at = |at: usize, last: bool| {
+                    let Some(other) = tree.items.get(at) else {
+                        return false;
+                    };
+                    if other.kind != ItemKind::Text {
+                        return false;
+                    }
+                    let (s, e) = (other.start as usize, (other.start + other.len) as usize);
+                    let Some(t) = tree.text.get(s..e) else {
+                        return false;
+                    };
+                    let ch = if last { t.chars().next_back() } else { t.chars().next() };
+                    ch.is_some_and(|c| c.is_ascii_digit())
+                };
+                !text.is_empty()
+                    && text.len() <= most
+                    && text.bytes().all(|b| b.is_ascii_digit())
+                    && !(index > 0 && digit_at(index - 1, true))
+                    && !digit_at(index + 1, false)
+            }
+        };
         let font = tree.font_raw(item.box_id);
         let em = font.ascent + font.descent;
         if combine {
-            let total: f32 = tree
-                .advances
-                .get(item.adv as usize..item.adv as usize + text.chars().count())
-                .map_or(0.0, |a| a.iter().sum());
+            // Collapsible spaces at either end are not part of the
+            // composition (Writing Modes 3 §9.1.1): its width leaves them out.
+            let count = text.chars().count();
+            let trims = style.text.white_space.collapses_spaces();
+            let lead = if trims { text.chars().take_while(|&c| c == ' ').count() } else { 0 };
+            let trail = if lead == count || !trims {
+                0
+            } else {
+                text.chars().rev().take_while(|&c| c == ' ').count()
+            };
+            let from = item.adv as usize + lead;
+            let to = (item.adv as usize + count - trail).max(from);
+            let total: f32 = tree.advances.get(from..to).map_or(0.0, |a| a.iter().sum());
+            // Letter and word spacing do not apply inside the composition
+            // (Writing Modes 3 §9.1.2): take what measuring added back out.
+            let spacing: f32 = text
+                .chars()
+                .skip(lead)
+                .take(to - from)
+                .filter(|&ch| !crate::bidi::is_control(ch))
+                .map(|ch| {
+                    style.text.letter_spacing
+                        + if ch == ' ' || ch == '\u{A0}' {
+                            style.text.word_spacing
+                        } else {
+                            0.0
+                        }
+                })
+                .sum();
+            let total = if spacing.is_finite() {
+                (total - spacing).max(0.0)
+            } else {
+                total
+            };
             for (i, _) in text.chars().enumerate() {
                 let slot = item.adv as usize + i;
                 if let Some(advance) = tree.advances.get_mut(slot) {
                     *advance = if i == 0 { em } else { 0.0 };
                 }
             }
-            tree.combined.insert(item.adv, total);
+            tree.combined.insert(item.start, total);
             continue;
         }
         let uprights: Vec<usize> = text
@@ -453,7 +512,6 @@ pub(crate) fn prepare(tree: &mut Tree) -> Option<Box<State>> {
         for i in uprights {
             let slot = item.adv as usize + i;
             if let Some(advance) = tree.advances.get_mut(slot) {
-                tree.upright.insert(slot as u32, *advance);
                 *advance = em;
             }
         }
@@ -497,7 +555,7 @@ fn block_to_page(frame: Frame, y: f32, ow: f32) -> f32 {
 /// After layout: every box, line and fragment in page coordinates (each
 /// still from its offset parent, as layout leaves them), and every box
 /// with its own style again.
-pub(crate) fn finish(tree: &mut Tree, lines: &mut [Line], frags: &mut [Frag], state: Box<State>) {
+pub(crate) fn finish(tree: &mut Tree, lines: &mut [Line], frags: &mut [Frag], state: &State) {
     for (b, &style) in tree.boxes.iter_mut().zip(state.orig.iter()) {
         b.style = style;
     }
@@ -633,6 +691,30 @@ impl Layout<'_> {
         }
     }
 
+    /// Whether the boxes laid out in this box align on a central baseline
+    /// (vertical text that is not sideways), so a missing baseline is
+    /// synthesized halfway across a box rather than at its bottom.
+    pub(crate) fn central_context(&self, id: BoxId) -> bool {
+        self.t.vertical && id != NIL && central(self.t.style(id))
+    }
+
+    /// Whether a box is laid out in a vertical frame, where its width is
+    /// a height on the page.
+    #[inline]
+    pub(crate) fn turned(&self, id: BoxId) -> bool {
+        self.v.as_ref().is_some_and(|v| v.own(id).vertical())
+    }
+
+    /// An absolutely positioned box with both `left` and `right` set,
+    /// whose auto width fills the room between them.
+    pub(crate) fn abspos_stretched(&self, id: BoxId) -> bool {
+        use feather_style::{LengthPercentageAuto, Position};
+        let layout = &self.t.style(id).layout;
+        matches!(layout.position, Position::Absolute | Position::Fixed)
+            && !matches!(layout.left, LengthPercentageAuto::Auto)
+            && !matches!(layout.right, LengthPercentageAuto::Auto)
+    }
+
     /// A boundary box whose contents are being laid out now.
     #[inline]
     pub(crate) fn is_entered(&self, id: BoxId) -> bool {
@@ -699,6 +781,33 @@ impl Layout<'_> {
         b.last_baseline = f32::NAN;
     }
 
+    /// How a box's own frame lies in the frame it is placed in: whether
+    /// its axes are the other way round (an orthogonal flow), and for each
+    /// of its own axes (x, y) whether it runs against the outer frame's
+    /// axis it lies along. `(false, [false, false])` without vertical text.
+    pub(crate) fn frame_in_outer(&self, id: BoxId) -> (bool, [bool; 2]) {
+        let Some(v) = self.v.as_ref() else {
+            return (false, [false, false]);
+        };
+        // The page directions of a frame's x and y axes.
+        fn axes(frame: Frame) -> [(i8, i8); 2] {
+            match frame {
+                Frame::H => [(1, 0), (0, 1)],
+                Frame::Rl => [(0, 1), (-1, 0)],
+                Frame::Lr => [(0, 1), (1, 0)],
+                Frame::Slr => [(0, -1), (1, 0)],
+            }
+        }
+        let (outer, own) = (axes(v.outer(id)), axes(v.own(id)));
+        let dot = |a: (i8, i8), b: (i8, i8)| a.0 * b.0 + a.1 * b.1;
+        let swap = dot(own[0], outer[0]) == 0;
+        let along = |j: usize| outer[if swap { 1 - j } else { j }];
+        (
+            swap,
+            [dot(own[0], along(0)) < 0, dot(own[1], along(1)) < 0],
+        )
+    }
+
     /// Whether the box's own frame turns the outer one a quarter (an
     /// orthogonal flow, not a parallel one).
     fn orthogonal(&self, id: BoxId) -> bool {
@@ -724,19 +833,44 @@ impl Layout<'_> {
     /// that axis if definite, else the initial containing block's; less
     /// its own margins, borders and padding in that axis (outer frame).
     fn ortho_room(&mut self, id: BoxId) -> f32 {
-        let parent = self.t.boxes[id as usize].parent;
-        let mut cb = NIL;
-        let mut at = parent;
+        let (room, _) = self.ortho_basis(id);
+        // Percentage margins and padding refer to the containing block's
+        // inline size, in the parent's frame.
+        let cb = self.ortho_cb(id);
+        let cb_w = if cb != NIL && cb != 0 {
+            let b = &self.t.boxes[cb as usize];
+            (b.w - b.inset(crate::tree::LEFT) - b.inset(crate::tree::RIGHT)).max(0.0)
+        } else {
+            self.t.viewport.0
+        };
+        let edges = self.edges(id, cb_w);
+        let used = edges.m(crate::tree::TOP) + edges.m(crate::tree::BOTTOM) + edges.v_inset();
+        (room - used).max(0.0)
+    }
+
+    /// What §7.3 and percentages of an orthogonal flow root's inline size
+    /// refer to: (the room, limited by an indefinite containing block's
+    /// max-height; the size percentages resolve against). Both are the
+    /// containing block's height when definite, else the initial
+    /// containing block's size in that axis.
+    /// The box whose size an orthogonal flow root's room comes from: its
+    /// nearest ancestor that is not an inline or anonymous box.
+    fn ortho_cb(&self, id: BoxId) -> BoxId {
+        let mut at = self.t.boxes[id as usize].parent;
         let mut steps = 0;
         while at != NIL && steps < 64 {
             let b = &self.t.boxes[at as usize];
             if b.kind != Kind::Inline && !b.has(flag::ANON) {
-                cb = at;
-                break;
+                return at;
             }
             at = b.parent;
             steps += 1;
         }
+        NIL
+    }
+
+    fn ortho_basis(&mut self, id: BoxId) -> (f32, f32) {
+        let cb = self.ortho_cb(id);
         let definite = if cb != NIL && cb != 0 {
             self.definite_content_height(cb, 0)
         } else {
@@ -747,13 +881,35 @@ impl Layout<'_> {
             let viewport_vertical = self.v.as_ref().is_some_and(|v| v.own(0).vertical());
             let outer_vertical = self.v.as_ref().is_some_and(|v| v.outer(id).vertical());
             let (vw, vh) = self.t.viewport;
-            if viewport_vertical == outer_vertical { vh } else { vw }
+            if viewport_vertical == outer_vertical {
+                vh
+            } else {
+                vw
+            }
         });
-        let edges = self.edges(id, 0.0);
-        let used = edges.m(crate::tree::TOP)
-            + edges.m(crate::tree::BOTTOM)
-            + edges.v_inset();
-        (room - used).max(0.0)
+        // An indefinite containing block still limits it by its max-height.
+        let limited = if definite.is_none() && cb != NIL && cb != 0 {
+            let inset = self.edges(cb, 0.0).v_inset();
+            match self.heights(cb, None, inset) {
+                // A min-height above the max-height wins (10.7).
+                (_, min, Some(max)) if max.is_finite() => room.min(max.max(min).max(0.0)),
+                _ => room,
+            }
+        } else {
+            room
+        };
+        (limited, room)
+    }
+
+    /// What percentages of an orthogonal flow root's inline size refer
+    /// to: see [`ortho_basis`](Self::ortho_basis). A flex or grid item's
+    /// are resolved by its container, against its line or area.
+    fn percent_basis(&mut self, id: BoxId) -> Option<f32> {
+        let parent = self.t.boxes[id as usize].parent;
+        if parent != NIL && matches!(self.t.boxes[parent as usize].kind, Kind::Flex | Kind::Grid) {
+            return None;
+        }
+        Some(self.ortho_basis(id).1)
     }
 
     /// The preferred widths of a boundary box, in its parent's frame:
@@ -770,9 +926,10 @@ impl Layout<'_> {
             return result;
         }
         let room = self.ortho_room(id);
+        let basis = self.percent_basis(id);
         let (definite, min_h, max_h) = {
             let edges = self.edges(id, 0.0);
-            self.heights(id, None, edges.v_inset())
+            self.heights(id, basis, edges.v_inset())
         };
         let h = self.measure_block(id, definite, room, min_h, max_h);
         [h, h]
@@ -841,6 +998,7 @@ impl Layout<'_> {
                 };
                 self.grid_contents(id, inline, block, min, max)
             }
+            Kind::TableWrapper => self.table_layout(id, inline, inline, block),
             _ => self.bfc_contents(id, inline, block),
         }
     }
@@ -872,11 +1030,16 @@ impl Layout<'_> {
             self.leave(id, saved);
             return Some(h);
         }
+        let mut definite_h = definite_h;
         let (room, min_h, max_h) = if definite_h.is_none() {
-            let (_, own_min, own_max) = {
+            // Percentages of an indefinite containing block's height
+            // refer to the initial containing block here (§7.3).
+            let basis = self.percent_basis(id);
+            let (own, own_min, own_max) = {
                 let edges = self.edges(id, 0.0);
-                self.heights(id, None, edges.v_inset())
+                self.heights(id, basis, edges.v_inset())
             };
+            definite_h = own;
             let max_h = match (max_h, own_max) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -887,16 +1050,138 @@ impl Layout<'_> {
         };
         let saved = self.enter(id)?;
         let inline = match definite_h {
-            Some(h) => h,
+            Some(h) => Self::clamp(h, min_h, max_h),
             None => {
                 let [min, max] = self.content_intrinsic(id);
                 Self::clamp(min.max(room).min(max), min_h, max_h)
             }
         };
         let mark = self.pending_abs.len();
-        self.contents_in_frame(id, inline, Some(content_w));
+        let h = self.contents_in_frame(id, inline, Some(content_w));
+        if self.t.boxes[id as usize].kind == Kind::Cell {
+            // A cell orthogonal to its table aligns its contents in its own
+            // block axis, which is the table's inline one: the column's
+            // width in the table is its block size (Writing Modes 3 §7.6).
+            let free = content_w - h;
+            let dy = match self.t.style(id).layout.vertical_align {
+                feather_style::VerticalAlign::Middle => free / 2.0,
+                feather_style::VerticalAlign::Bottom => free,
+                _ => 0.0,
+            };
+            if dy > 0.0 && dy.is_finite() {
+                self.shift_contents(id, 0.0, dy, mark);
+            }
+        }
         self.drain_inside(id, inline, content_w, mark);
         self.leave(id, saved);
+        Some(inline)
+    }
+
+    /// The hook of `table_width` for a table in another writing mode than
+    /// its parent's: its border-box width in its parent's frame. That of
+    /// an orthogonal table is the block size of the table laid out at the
+    /// inline size §7.3 gives (fit-content within the room), measured by a
+    /// throw-away layout.
+    pub(crate) fn boundary_table_width(
+        &mut self,
+        id: BoxId,
+        available: f32,
+        cb_w: f32,
+    ) -> Option<f32> {
+        if !self.is_boundary(id) {
+            return None;
+        }
+        if !self.orthogonal(id) {
+            let saved = self.enter(id)?;
+            let w = self.table_width(id, available, cb_w);
+            self.leave(id, saved);
+            return Some(w);
+        }
+        Some(self.measure_turned_table(id, false))
+    }
+
+    /// The least width of an orthogonal table in its parent's frame: the
+    /// block size of its rows and captions, without its own size there.
+    pub(crate) fn turned_table_least(&mut self, id: BoxId) -> f32 {
+        if !self.is_boundary(id) || !self.orthogonal(id) {
+            return 0.0;
+        }
+        self.measure_turned_table(id, true)
+    }
+
+    /// Lays an orthogonal table out in its own frame, at the inline size
+    /// §7.3 gives, to learn its block size; keeps nothing.
+    fn measure_turned_table(&mut self, id: BoxId, rows_only: bool) -> f32 {
+        let room = self.ortho_room(id);
+        let (_, basis) = self.ortho_basis(id);
+        let lines_len = self.lines.len();
+        let frags_len = self.frags.len();
+        let abs_len = self.pending_abs.len();
+        let edges_len = self.tables.edges.len();
+        let joins_len = self.t.joins.len();
+        let Some(saved) = self.enter(id) else {
+            return 0.0;
+        };
+        let inline = self.table_width(id, room, basis);
+        self.probe_depth = self.probe_depth.saturating_add(1);
+        if rows_only {
+            self.tables.fill = Some((id, 0.0));
+        }
+        let block = self.table_layout(id, inline, basis, None);
+        if rows_only {
+            self.tables.fill = None;
+        }
+        self.probe_depth = self.probe_depth.saturating_sub(1);
+        self.leave(id, saved);
+        self.lines.truncate(lines_len);
+        self.frags.truncate(frags_len);
+        self.pending_abs.truncate(abs_len);
+        self.tables.edges.truncate(edges_len);
+        self.t.joins.truncate(joins_len);
+        block
+    }
+
+    /// The hook of `table_layout` for a table in another writing mode than
+    /// its parent's, `width` wide in its parent's frame: lays the table
+    /// out in its own frame and returns its border-box height in the
+    /// parent's.
+    pub(crate) fn boundary_table_layout(
+        &mut self,
+        id: BoxId,
+        width: f32,
+        cb_w: f32,
+        cb_h: Option<f32>,
+    ) -> Option<f32> {
+        if !self.is_boundary(id) {
+            return None;
+        }
+        if !self.orthogonal(id) {
+            let saved = self.enter(id)?;
+            let h = self.table_layout(id, width, cb_w, cb_h);
+            self.leave(id, saved);
+            self.t.boxes[id as usize].w = width;
+            return Some(h);
+        }
+        let room = self.ortho_room(id);
+        let (_, basis) = self.ortho_basis(id);
+        // A flex container asking the table to fill a height (stretch)
+        // asks for its inline size here; 0 asks for its own.
+        let fill = match self.tables.fill {
+            Some((asked_for, fill)) if asked_for == id => {
+                self.tables.fill = None;
+                fill
+            }
+            _ => 0.0,
+        };
+        let saved = self.enter(id)?;
+        let inline = self.table_width(id, room, basis).max(fill);
+        // Its block size is the width it was given (a flex item's main
+        // size wins over its own `width`), never less than its rows.
+        self.tables.fill = Some((id, width));
+        self.table_layout(id, inline, basis, Some(width));
+        self.tables.fill = None;
+        self.leave(id, saved);
+        self.t.boxes[id as usize].w = width;
         Some(inline)
     }
 

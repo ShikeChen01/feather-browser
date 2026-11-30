@@ -237,6 +237,31 @@ fn gc() {
     let tree = "var nodes = []; for (var i = 0; i < 300000; i++) { \
                 nodes.push({tag: 'div', id: i, attrs: {cls: 'c' + (i % 50)}, kids: []}); \
                 if (i > 0) nodes[(i - 1) >> 1].kids.push(nodes[i]); }";
+    for incremental in [false, true] {
+        let mut agent = Agent::new(Limits::default());
+        agent.set_incremental_gc(incremental);
+        let mut host = NoHost;
+        let started = Instant::now();
+        let failed = {
+            let mut cx = agent.cx(&mut host);
+            let realm = cx.create_realm();
+            cx.eval_script(tree, realm).err().map(|f| describe(&mut cx, f))
+        };
+        if let Some(e) = failed {
+            println!("gc: building the tree failed: {e}");
+            continue;
+        }
+        let t = agent.gc_time();
+        println!(
+            "gc: building that tree, {}: {:.0} ms in all, {} collections ({} more slices), {:.2} ms total pause, {:.2} ms longest",
+            if incremental { "marking incrementally" } else { "every collection whole" },
+            started.elapsed().as_secs_f64() * 1e3,
+            t.collections,
+            t.slices,
+            ms(t.total_ns),
+            ms(t.max_pause_ns)
+        );
+    }
     match run_in_agent(tree) {
         Ok(mut agent) => {
             let mut host = NoHost;
@@ -294,6 +319,9 @@ fn retained() {
                 stats.live_bytes / 1024,
                 ms(stats.pause_ns)
             );
+            if std::env::var_os("BENCH_REPORT").is_some() {
+                print!("{}", agent.heap_report());
+            }
         }
         Err(e) => println!("retained: failed: {e}"),
     }
@@ -314,7 +342,7 @@ Node.prototype.addEventListener = function (type, f) {
 var root = new Node('body', null);
 var all = [root];
 for (var i = 1; i < 60000; i++) {
-  var parent = all[(i * 7) % all.length];
+  var parent = all[(i - 1) >> 2];
   var n = parent.append(new Node(i % 3 ? 'div' : 'span', parent));
   all.push(n);
   n.setAttribute('class', 'item item-' + (i % 40));
@@ -344,6 +372,10 @@ fn page() {
         .join("memory-pages");
     let (mut files, mut source_bytes, mut code_bytes, mut words, mut seconds, mut failed) =
         (0usize, 0usize, 0usize, 0usize, 0f64, 0usize);
+    let mut parts: Vec<(&'static str, usize)> = Vec::new();
+    let mut functions = 0usize;
+    let (mut first_body_seconds, mut all_seconds, mut state_bytes, mut all_bytes) =
+        (0f64, 0f64, 0usize, 0usize);
     if let Ok(dirs) = std::fs::read_dir(&pages) {
         let mut dirs: Vec<PathBuf> = dirs.filter_map(|d| d.ok().map(|d| d.path())).collect();
         dirs.sort();
@@ -364,17 +396,58 @@ fn page() {
                 match compile_script(&source) {
                     Ok(script) => {
                         seconds += started.elapsed().as_secs_f64();
+                        for (name, bytes) in script.code().memory_parts() {
+                            match parts.iter_mut().find(|(n, _)| *n == name) {
+                                Some(part) => part.1 += bytes,
+                                None => parts.push((name, bytes)),
+                            }
+                        }
+                        functions += script.code().function_count();
                         files += 1;
                         source_bytes += source.len();
                         code_bytes += script.code().heap_bytes().saturating_sub(source.len());
                         words += script.code().instruction_words();
+                        // What making one body costs (the script parsed and
+                        // analysed again, kept for the next), and what the
+                        // script keeps once every body is made.
+                        let code = script.code();
+                        if code.function_count() > 1 {
+                            let started = Instant::now();
+                            code.compile_body(1);
+                            first_body_seconds += started.elapsed().as_secs_f64();
+                            state_bytes += code.compile_state_bytes();
+                            let started = Instant::now();
+                            for index in 1..code.function_count() as u32 {
+                                code.compile_body(index);
+                            }
+                            all_seconds += started.elapsed().as_secs_f64();
+                            code.release_compile_state();
+                        }
+                        all_bytes += code.memory_parts().iter().map(|p| p.1).sum::<usize>();
                     }
                     Err(_) => failed += 1,
                 }
             }
         }
     }
+    let kept: usize = parts.iter().map(|p| p.1).sum();
     if files > 0 {
+        println!(
+            "page: what the compiled scripts keep ({functions} functions), {} KB in all ({:.2} bytes per source byte):",
+            kept / 1024,
+            kept as f64 / source_bytes.max(1) as f64
+        );
+        for (name, bytes) in &parts {
+            println!("  {name:<18} {:>7} KB", bytes / 1024);
+        }
+        println!(
+            "page: the first body of each script takes {:.0} ms in all (parsing it again) and              keeps {} KB of parse state until it is let go of; every body made: {} KB kept              ({:.2} bytes per source byte), {:.0} ms",
+            first_body_seconds * 1000.0,
+            state_bytes / 1024,
+            all_bytes / 1024,
+            all_bytes as f64 / source_bytes.max(1) as f64,
+            all_seconds * 1000.0
+        );
         println!(
             "page: {files} scripts of the saved pages ({} KB of source; {failed} did not compile) \
              compile in {:.0} ms to {} KB of code and tables besides the source ({:.2} bytes per \

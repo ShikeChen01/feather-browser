@@ -10,5 +10,6 @@ fn main() {
         .warnings(true)
         .compile("feather_viewer_native");
     println!("cargo:rustc-link-lib=user32");
+    println!("cargo:rustc-link-lib=dwmapi");
     println!("cargo:rerun-if-changed=native");
 }

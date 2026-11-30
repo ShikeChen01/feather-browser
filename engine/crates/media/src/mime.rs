@@ -38,6 +38,8 @@ enum Container {
     AacAudio,
     WavAudio,
     FlacAudio,
+    WebmVideo,
+    WebmAudio,
     AviVideo,
     AsfVideo,
     WmaAudio,
@@ -169,14 +171,31 @@ fn parse_parameters(mut rest: &str) -> Result<Option<&str>, ()> {
             continue;
         }
 
-        let eq = rest.find('=').ok_or(())?;
+        // WHATWG MIME Sniffing: a parameter without `=` or with an empty
+        // value is skipped (`video/mp4;codecs` is `video/mp4`).
+        let eq = match (rest.find('='), rest.find(';')) {
+            (Some(eq), Some(semi)) if semi < eq => {
+                rest = &rest[semi + 1..];
+                continue;
+            }
+            (Some(eq), _) => eq,
+            (None, Some(semi)) => {
+                rest = &rest[semi + 1..];
+                continue;
+            }
+            (None, None) => break,
+        };
         let name = trim_http_ws(&rest[..eq]);
         if !is_valid_token(name) {
             return Err(());
         }
         let after_eq = trim_http_ws(&rest[eq + 1..]);
         if after_eq.is_empty() {
-            return Err(());
+            break;
+        }
+        if let Some(next) = after_eq.strip_prefix(';') {
+            rest = next;
+            continue;
         }
 
         let (value, next_rest) = if let Some(quoted) = after_eq.strip_prefix('"') {
@@ -249,6 +268,8 @@ fn classify_container(major: &str, minor: &str) -> Option<Container> {
             || minor.eq_ignore_ascii_case("msvideo")
         {
             Some(Container::AviVideo)
+        } else if minor.eq_ignore_ascii_case("webm") {
+            Some(Container::WebmVideo)
         } else if minor.eq_ignore_ascii_case("x-ms-wmv") || minor.eq_ignore_ascii_case("x-ms-asf") {
             Some(Container::AsfVideo)
         } else {
@@ -271,6 +292,8 @@ fn classify_container(major: &str, minor: &str) -> Option<Container> {
             Some(Container::WavAudio)
         } else if minor.eq_ignore_ascii_case("flac") || minor.eq_ignore_ascii_case("x-flac") {
             Some(Container::FlacAudio)
+        } else if minor.eq_ignore_ascii_case("webm") {
+            Some(Container::WebmAudio)
         } else if minor.eq_ignore_ascii_case("x-ms-wma") {
             Some(Container::WmaAudio)
         } else {
@@ -291,6 +314,8 @@ fn container_without_codecs(container: Container) -> CanPlay {
         | Container::ThreeGppAudio
         | Container::AacAudio
         | Container::WavAudio
+        | Container::WebmVideo
+        | Container::WebmAudio
         | Container::AviVideo
         | Container::AsfVideo
         | Container::WmaAudio => CanPlay::Maybe,
@@ -300,7 +325,7 @@ fn container_without_codecs(container: Container) -> CanPlay {
 fn eval_codec(container: Container, codec: &str) -> CanPlay {
     match container {
         Container::Mp4Video | Container::QuickTime | Container::ThreeGppVideo => {
-            if is_h264_codec(codec) || is_mp4_audio_codec(codec) {
+            if is_h264_codec(codec) || is_mp4_audio_codec(codec) || is_mpeg4_part2_codec(codec) {
                 CanPlay::Probably
             } else if is_hevc_codec(codec) {
                 // HEVC playback via WMF depends on the HEVC Video Extensions
@@ -341,6 +366,23 @@ fn eval_codec(container: Container, codec: &str) -> CanPlay {
                 || codec.eq_ignore_ascii_case("pcm")
                 || codec.eq_ignore_ascii_case("lpcm")
             {
+                CanPlay::Probably
+            } else {
+                CanPlay::No
+            }
+        }
+        // Media Foundation's WebM source (Windows 10 and later, with the
+        // Web Media Extensions that come with Windows 11): VP8, VP9, Opus
+        // and Vorbis.
+        Container::WebmVideo | Container::WebmAudio => {
+            let lower = codec.to_ascii_lowercase();
+            let video = lower == "vp8"
+                || lower == "vp8.0"
+                || lower == "vp9"
+                || lower.starts_with("vp9.")
+                || lower.starts_with("vp09.");
+            let audio = lower == "opus" || lower == "vorbis";
+            if audio || (video && container == Container::WebmVideo) {
                 CanPlay::Probably
             } else {
                 CanPlay::No
@@ -393,6 +435,15 @@ fn eval_codec(container: Container, codec: &str) -> CanPlay {
             }
         }
     }
+}
+
+/// MPEG-4 Part 2 Visual (`mp4v.20.<profile>`), which Media Foundation's
+/// MPEG-4 Part 2 decoder plays (Simple and Advanced Simple profiles).
+fn is_mpeg4_part2_codec(codec: &str) -> bool {
+    let Some(profile) = strip_prefix_ignore_ascii_case(codec, "mp4v.20.") else {
+        return false;
+    };
+    !profile.is_empty() && profile.len() <= 3 && profile.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Validates RFC 6381 H.264 codec strings such as `avc1.42E01E` or `avc3.640028`.

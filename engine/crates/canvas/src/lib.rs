@@ -17,10 +17,12 @@
 mod filter;
 pub mod font;
 pub mod paint;
+pub mod png;
 pub mod path;
 mod raster;
 pub mod scan;
 pub mod state;
+pub mod svgpath;
 pub mod text;
 
 use std::fmt;
@@ -41,6 +43,8 @@ pub use state::{
     TextAlign, TextBaseline, TextRendering, Transform2D,
 };
 pub use text::{MAX_TEXT_CHARS, TextMetrics};
+pub use png::encode_png;
+pub use svgpath::parse_svg_path;
 
 use filter::FilterChain;
 use paint::PaintSampler;
@@ -273,6 +277,10 @@ pub struct Canvas2D {
     element_rtl: bool,
     /// The settings the context was created with.
     attributes: ContextAttributes,
+    /// Made by [`Self::new_lazy`]: `pixels` is empty until the first
+    /// operation that writes a pixel, and given back by `reset` and
+    /// `resize`.
+    lazy: bool,
 }
 
 impl fmt::Debug for Canvas2D {
@@ -313,9 +321,77 @@ impl Canvas2D {
             text: TextEngine::default(),
             element_rtl: false,
             attributes,
+            lazy: false,
         };
         canvas.make_opaque();
         Ok(canvas)
+    }
+
+    /// Like [`Self::with_attributes`], but the bitmap (four bytes a pixel)
+    /// is allocated only when something is first drawn: a canvas that is
+    /// only measured, or never drawn on, holds no pixels. The size is
+    /// checked against [`MAX_DIM`] and [`MAX_PIXELS`] here; a failed
+    /// allocation later makes that drawing do nothing
+    /// ([`Self::is_allocated`] stays false).
+    pub fn new_lazy(
+        width: u32,
+        height: u32,
+        attributes: ContextAttributes,
+    ) -> Result<Self, CanvasError> {
+        validated_rgba_byte_len(width, height)?;
+        let mut row_cov = Vec::new();
+        row_cov
+            .try_reserve_exact(width as usize)
+            .map_err(|_| CanvasError::OutOfMemory)?;
+        row_cov.resize(width as usize, 0.0f32);
+        Ok(Self {
+            width,
+            height,
+            pixels: Vec::new(),
+            row_cov,
+            state: DrawingState::default(),
+            state_stack: Vec::new(),
+            current_path: Path2D::new(),
+            text: TextEngine::default(),
+            element_rtl: false,
+            attributes,
+            lazy: true,
+        })
+    }
+
+    /// Whether the bitmap is in memory (always, but for a [`Self::new_lazy`]
+    /// canvas nothing has been drawn on since it was made, reset or resized).
+    #[inline]
+    pub fn is_allocated(&self) -> bool {
+        !self.pixels.is_empty() || self.width == 0 || self.height == 0
+    }
+
+    /// The bitmap's size in bytes while it is in memory.
+    #[inline]
+    pub fn backing_bytes(&self) -> usize {
+        self.pixels.capacity()
+    }
+
+    /// Makes sure the bitmap is in memory before a pixel is written;
+    /// false if it cannot be (out of memory), and the drawing is skipped.
+    fn ensure_backing(&mut self) -> bool {
+        if self.width == 0 || self.height == 0 {
+            return false;
+        }
+        if !self.pixels.is_empty() {
+            return true;
+        }
+        let Ok(len) = validated_rgba_byte_len(self.width, self.height) else {
+            return false;
+        };
+        let mut pixels = Vec::new();
+        if pixels.try_reserve_exact(len).is_err() {
+            return false;
+        }
+        pixels.resize(len, 0);
+        self.pixels = pixels;
+        self.make_opaque();
+        true
     }
 
     /// Resizes the canvas to `width x height`, clearing pixels and resetting all drawing
@@ -323,6 +399,22 @@ impl Canvas2D {
     ///
     /// If validation or allocation fails, the existing canvas remains unmodified.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), CanvasError> {
+        if self.lazy {
+            validated_rgba_byte_len(width, height)?;
+            let mut row_cov = Vec::new();
+            row_cov
+                .try_reserve_exact(width as usize)
+                .map_err(|_| CanvasError::OutOfMemory)?;
+            row_cov.resize(width as usize, 0.0f32);
+            self.width = width;
+            self.height = height;
+            self.pixels = Vec::new();
+            self.row_cov = row_cov;
+            self.state = DrawingState::default();
+            self.state_stack.clear();
+            self.current_path.clear();
+            return Ok(());
+        }
         let (pixels, row_cov) = alloc_backing(width, height)?;
         self.width = width;
         self.height = height;
@@ -340,6 +432,9 @@ impl Canvas2D {
     /// stack, and puts every drawing state attribute back to its initial
     /// value. The size, settings and font library stay.
     pub fn reset(&mut self) {
+        if self.lazy {
+            self.pixels = Vec::new();
+        }
         self.pixels.fill(0);
         self.state = DrawingState::default();
         self.state_stack.clear();
@@ -413,6 +508,19 @@ impl Canvas2D {
     /// Fallibly converts the internal premultiplied framebuffer into straight-alpha RGBA8 bytes.
     pub fn try_to_straight_rgba(&self) -> Result<Vec<u8>, CanvasError> {
         let mut out = Vec::new();
+        if self.pixels.is_empty() {
+            // Not drawn on yet: transparent (or, opaque, black) pixels.
+            let len = validated_rgba_byte_len(self.width, self.height)?;
+            out.try_reserve_exact(len)
+                .map_err(|_| CanvasError::OutOfMemory)?;
+            out.resize(len, 0);
+            if !self.attributes.alpha {
+                for px in out.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+            return Ok(out);
+        }
         out.try_reserve_exact(self.pixels.len())
             .map_err(|_| CanvasError::OutOfMemory)?;
         for px in self.pixels.chunks_exact(4) {
@@ -430,6 +538,9 @@ impl Canvas2D {
     pub fn pixel(&self, x: u32, y: u32) -> Option<Rgba> {
         if x >= self.width || y >= self.height {
             return None;
+        }
+        if self.pixels.is_empty() {
+            return Some(Rgba::new(0, 0, 0, if self.attributes.alpha { 0 } else { 255 }));
         }
         let off = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
         Some(Rgba::from_premul_u8([
@@ -474,6 +585,21 @@ impl Canvas2D {
         let w = u32::try_from(w64).map_err(|_| CanvasError::TooLarge)?;
         let h = u32::try_from(h64).map_err(|_| CanvasError::TooLarge)?;
         let mut img = ImageData::new(w, h)?;
+        if self.pixels.is_empty() {
+            if !self.attributes.alpha {
+                let (cw, ch) = (i64::from(self.width), i64::from(self.height));
+                for dy in 0..h {
+                    let cy = y0 + i64::from(dy);
+                    for dx in 0..w {
+                        let cx = x0 + i64::from(dx);
+                        if (0..cw).contains(&cx) && (0..ch).contains(&cy) {
+                            img.set_pixel(dx, dy, Rgba::new(0, 0, 0, 255));
+                        }
+                    }
+                }
+            }
+            return Ok(img);
+        }
 
         let cw = i64::from(self.width);
         let ch = i64::from(self.height);
@@ -528,6 +654,9 @@ impl Canvas2D {
         dirty_h: i32,
     ) {
         if self.width == 0 || self.height == 0 || image.width == 0 || image.height == 0 {
+            return;
+        }
+        if !self.ensure_backing() {
             return;
         }
         let (rx0, rw) = if dirty_w < 0 {
@@ -1456,7 +1585,7 @@ impl Canvas2D {
     /// Fills the current path using `fill_style`, `rule`, `global_alpha`, `clip`,
     /// drop shadow, and `global_composite_operation`.
     pub fn fill(&mut self, rule: FillRule) {
-        if self.width == 0 || self.height == 0 {
+        if !self.ensure_backing() {
             return;
         }
         let subpaths = self.current_path.flatten(Transform2D::IDENTITY, 0.15);
@@ -1482,7 +1611,7 @@ impl Canvas2D {
 
     /// Fills a reusable [`Path2D`] transformed by the current transformation matrix.
     pub fn fill_path(&mut self, path: &Path2D, rule: FillRule) {
-        if self.width == 0 || self.height == 0 {
+        if !self.ensure_backing() {
             return;
         }
         let subpaths = path.flatten(self.state.transform, 0.15);
@@ -1546,6 +1675,9 @@ impl Canvas2D {
     }
 
     fn stroke_user_subpaths(&mut self, user_subpaths: &[Subpath], ctm: Transform2D, scale: f64) {
+        if !self.ensure_backing() {
+            return;
+        }
         let rings = raster::expand_stroke(
             user_subpaths,
             self.state.line_width,
@@ -1588,6 +1720,9 @@ impl Canvas2D {
             || w == 0.0
             || h == 0.0
         {
+            return;
+        }
+        if !self.ensure_backing() {
             return;
         }
         let rect_subpaths = [Subpath {
@@ -1677,6 +1812,7 @@ impl Canvas2D {
             || !h.is_finite()
             || w == 0.0
             || h == 0.0
+            || self.pixels.is_empty()
         {
             return;
         }
@@ -1752,6 +1888,9 @@ impl Canvas2D {
         dw: f64,
         dh: f64,
     ) {
+        if !self.ensure_backing() {
+            return;
+        }
         raster::draw_image_raster(
             &mut self.pixels,
             self.width,

@@ -19,6 +19,7 @@ fn main() {
         .file("native/surface.cpp")
         .file("native/image.cpp")
         .file("native/outline.cpp")
+        .file("native/upright.cpp")
         .include("native")
         .define("UNICODE", None)
         .define("_UNICODE", None)

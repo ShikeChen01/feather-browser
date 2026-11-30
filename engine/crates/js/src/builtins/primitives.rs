@@ -132,9 +132,11 @@ fn number_to_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value>
     Ok(cx.string(&text))
 }
 
-fn number_to_locale_string(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
+fn number_to_locale_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let n = this_number_value(cx, this, "toLocaleString")?;
-    Ok(cx.number_to_string(n))
+    let locales = args.get(cx, 0);
+    let options = args.get(cx, 1);
+    super::intl::number_format::to_locale_string(cx, Value::number(n), locales, options)
 }
 
 fn to_fixed(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {

@@ -217,7 +217,7 @@ fn fetcher() -> Fetcher {
 #[test]
 fn every_redirect_status_is_followed_with_the_right_method() {
     let (a, _) = two_sites();
-    let mut fetcher = fetcher();
+    let fetcher = fetcher();
     for code in [301, 302, 303, 307, 308] {
         let start = format!("{a}/r/{code}/none?/echo");
         let got = fetcher.fetch_at(&FetchRequest::get(&start), T0).unwrap();
@@ -287,7 +287,7 @@ fn every_redirect_status_is_followed_with_the_right_method() {
 #[test]
 fn twenty_redirects_are_followed_and_the_twenty_first_is_an_error() {
     let (a, _) = two_sites();
-    let mut fetcher = fetcher();
+    let fetcher = fetcher();
     let got = fetcher
         .fetch_at(&FetchRequest::get(format!("{a}/chain/{MAX_REDIRECTS}")), T0)
         .unwrap();
@@ -328,7 +328,7 @@ fn twenty_redirects_are_followed_and_the_twenty_first_is_an_error() {
 #[test]
 fn cookies_stay_with_their_origin_across_redirects() {
     let (a, b) = two_sites();
-    let mut fetcher = fetcher();
+    let fetcher = fetcher();
     fetcher
         .fetch_at(&FetchRequest::get(format!("{a}/set/a_only=1;Path=/")), T0)
         .unwrap();
@@ -376,7 +376,7 @@ fn cookies_stay_with_their_origin_across_redirects() {
 #[test]
 fn cookies_set_on_redirect_hops_are_stored_for_that_hop() {
     let (a, b) = two_sites();
-    let mut fetcher = fetcher();
+    let fetcher = fetcher();
 
     // Same origin: the cookie from the 302 is already sent to the target.
     let got = fetcher
@@ -392,7 +392,8 @@ fn cookies_set_on_redirect_hops_are_stored_for_that_hop() {
         .unwrap()
         .text_lossy();
     assert_eq!(field(&got, "cookie").as_deref(), Some("hop303=1"), "{got}");
-    let jar = fetcher.cookies().cookies();
+    let guard = fetcher.cookies();
+    let jar = guard.cookies();
     let host_of = |name: &str| {
         jar.iter()
             .filter(|c| c.name == name)
@@ -403,7 +404,7 @@ fn cookies_set_on_redirect_hops_are_stored_for_that_hop() {
     assert_eq!(host_of("hop303"), vec!["localhost".to_owned()]);
 
     // Credentials: omit stores nothing on any hop.
-    let mut clean = Fetcher::new("FeatherFetchRedirects/1.0").unwrap();
+    let clean = Fetcher::new("FeatherFetchRedirects/1.0").unwrap();
     clean
         .fetch_at(
             &FetchRequest::get(format!("{a}/r/302/cookie?/echo"))
@@ -417,7 +418,7 @@ fn cookies_set_on_redirect_hops_are_stored_for_that_hop() {
 #[test]
 fn cors_is_checked_on_every_hop() {
     let (a, b) = two_sites();
-    let mut fetcher = fetcher();
+    let fetcher = fetcher();
     let app = Origin::parse("https://app.example");
     let cors = |url: String| {
         FetchRequest::get(url)
@@ -494,7 +495,7 @@ fn cors_is_checked_on_every_hop() {
 #[test]
 fn redirect_modes_manual_and_error() {
     let (a, b) = two_sites();
-    let mut fetcher = fetcher();
+    let fetcher = fetcher();
     let start = format!("{a}/r/302/none?{b}/echo");
 
     let error = FetchRequest::get(&start).redirect(RedirectMode::Error);
@@ -562,7 +563,7 @@ fn redirect_modes_manual_and_error() {
 #[test]
 fn referrer_and_policy_are_recomputed_per_hop() {
     let (a, b) = two_sites();
-    let mut fetcher = fetcher();
+    let fetcher = fetcher();
     let page = format!("{a}/page.html?q=1");
 
     // Same-origin hop: the full referrer; cross-origin hop: only the origin.
@@ -594,7 +595,7 @@ fn referrer_and_policy_are_recomputed_per_hop() {
 #[test]
 fn mixed_content_and_same_site_are_judged_per_hop() {
     let (a, b) = two_sites();
-    let mut fetcher = fetcher();
+    let fetcher = fetcher();
 
     // An https page's fetch may reach loopback (potentially trustworthy) but
     // not a plain http host it is redirected to. Blocked before any request.

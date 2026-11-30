@@ -309,7 +309,7 @@ fn length(c: &mut Cur, percent: bool, range: Range) -> Option<SpecLen> {
 }
 
 /// `<number>`, including a math function of type number.
-fn number(c: &mut Cur) -> Option<f32> {
+pub(crate) fn number(c: &mut Cur) -> Option<f32> {
     let parsed = match c.peek()? {
         ComponentValue::Token(Token::Number(num)) => c.arena.number(*num).value as f32,
         ComponentValue::Function { name, args } => {
@@ -647,32 +647,33 @@ fn display(c: &mut Cur) -> Option<Spec> {
     Some(Spec::Kw(value as u8))
 }
 
+/// The keyword index `float` and `clear` store for `inline-start`; the
+/// next one is `inline-end`. They are made physical when applied, by the
+/// element's `direction`.
+pub(crate) const LOGICAL_INLINE_START: u8 = 200;
+
+fn logical_inline_side(name: &str) -> Option<u8> {
+    if name.eq_ignore_ascii_case("inline-start") {
+        Some(LOGICAL_INLINE_START)
+    } else if name.eq_ignore_ascii_case("inline-end") {
+        Some(LOGICAL_INLINE_START + 1)
+    } else {
+        None
+    }
+}
+
 fn float(c: &mut Cur) -> Option<Spec> {
     c.ident_map(|name| {
-        // Text runs left to right unless `direction` says otherwise; the
-        // logical values are mapped as for left-to-right text.
-        if name.eq_ignore_ascii_case("inline-start") {
-            Some(Float::Left)
-        } else if name.eq_ignore_ascii_case("inline-end") {
-            Some(Float::Right)
-        } else {
-            Float::from_css(name)
-        }
+        logical_inline_side(name).or_else(|| Float::from_css(name).map(|value| value as u8))
     })
-    .map(|value| Spec::Kw(value as u8))
+    .map(Spec::Kw)
 }
 
 fn clear(c: &mut Cur) -> Option<Spec> {
     c.ident_map(|name| {
-        if name.eq_ignore_ascii_case("inline-start") {
-            Some(Clear::Left)
-        } else if name.eq_ignore_ascii_case("inline-end") {
-            Some(Clear::Right)
-        } else {
-            Clear::from_css(name)
-        }
+        logical_inline_side(name).or_else(|| Clear::from_css(name).map(|value| value as u8))
     })
-    .map(|value| Spec::Kw(value as u8))
+    .map(Spec::Kw)
 }
 
 fn overflow_keyword(c: &mut Cur) -> Option<Spec> {
@@ -735,6 +736,28 @@ fn opacity(c: &mut Cur) -> Option<Spec> {
         return Some(Spec::Num(value.clamp(0.0, 1.0)));
     }
     percentage(c).map(|percent| Spec::Num((percent / 100.0).clamp(0.0, 1.0)))
+}
+
+/// `zoom` (CSS Viewport 1): `normal`, or a number or percentage not
+/// below zero; zero is taken as 1, as browsers do.
+fn zoom(c: &mut Cur) -> Option<Spec> {
+    let value = if c.keyword("normal") {
+        1.0
+    } else if let Some(value) = number(c) {
+        value
+    } else if let Some(value) = percentage(c) {
+        value / 100.0
+    } else {
+        // A math function of type percentage.
+        match length(c, true, Range::Any)?.compute(&crate::calc::LengthContext::NONE) {
+            LengthPercentage::Percent(percent) => percent / 100.0,
+            _ => return None,
+        }
+    };
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    Some(Spec::Num(if value == 0.0 { 1.0 } else { value }))
 }
 
 fn z_index(c: &mut Cur) -> Option<Spec> {
@@ -1949,12 +1972,99 @@ fn grid_repeat(c: &mut Cur) -> Option<SpecTrackRepeat> {
     })
 }
 
+/// The `<line-name-list>?` after `subgrid` (CSS Grid 2 §9):
+/// `[ <line-names> | repeat( [ <integer [1,∞]> | auto-fill ], <line-names>+ ) ]*`,
+/// at most one `auto-fill`.
+fn grid_subgrid_names(c: &mut Cur) -> Option<Spec> {
+    const MAX_LISTS: usize = MAX_GRID_REPEAT as usize;
+    let mut names: Vec<Box<[Arc<str>]>> = Vec::new();
+    let mut fill: Option<(u32, LineNameLists)> = None;
+    loop {
+        match c.peek() {
+            Some(ComponentValue::SimpleBlock {
+                kind: BlockKind::Square,
+                ..
+            }) => {
+                let list = grid_optional_line_names(c)?;
+                if names.len() < MAX_LISTS {
+                    names.push(list);
+                }
+            }
+            Some(ComponentValue::Function { name, .. })
+                if c.arena.str(*name).eq_ignore_ascii_case("repeat") =>
+            {
+                let (_, mut args) = c.function()?;
+                let count = if args.keyword("auto-fill") {
+                    None
+                } else {
+                    match integer(&mut args) {
+                        Some(n) if n >= 1 => Some((n as u32).min(MAX_GRID_REPEAT) as usize),
+                        _ => return None,
+                    }
+                };
+                if !args.comma() {
+                    return None;
+                }
+                let mut unit: Vec<Box<[Arc<str>]>> = Vec::new();
+                while !args.at_end() {
+                    if !matches!(
+                        args.peek(),
+                        Some(ComponentValue::SimpleBlock {
+                            kind: BlockKind::Square,
+                            ..
+                        })
+                    ) {
+                        return None;
+                    }
+                    let list = grid_optional_line_names(&mut args)?;
+                    if unit.len() < MAX_LISTS {
+                        unit.push(list);
+                    }
+                }
+                if unit.is_empty() {
+                    return None;
+                }
+                match count {
+                    None => {
+                        if fill.is_some() {
+                            return None;
+                        }
+                        fill = Some((names.len() as u32, unit.into_boxed_slice()));
+                    }
+                    Some(n) => {
+                        'outer: for _ in 0..n {
+                            for list in &unit {
+                                if names.len() >= MAX_LISTS {
+                                    break 'outer;
+                                }
+                                names.push(list.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    Some(Spec::Subgrid(Arc::new(SubgridNames {
+        names: names.into_boxed_slice(),
+        fill,
+    })))
+}
+
 /// `grid-template-columns` / `grid-template-rows`: `none` or track list.
 fn grid_track_list(c: &mut Cur, allow_none: bool, allow_repeat: bool) -> Option<Spec> {
     if allow_none && c.keyword("none") {
         return Some(Spec::None);
     }
     let saved = *c;
+    if allow_none && c.keyword("subgrid") {
+        let spec = grid_subgrid_names(c);
+        if spec.is_none() {
+            *c = saved;
+        }
+        return spec;
+    }
     let mut items: Vec<SpecTrackListItem> = Vec::new();
     let mut line_names: Vec<Box<[Arc<str>]>> = Vec::new();
     let mut auto_repeats = 0u32;
@@ -2376,12 +2486,33 @@ fn longhand(id: PropertyId, c: &mut Cur) -> Option<Spec> {
         P::BoxShadow => box_shadow(c),
         P::Transform => transform(c),
         P::TransformOrigin => transform_origin(c),
+        P::ObjectPosition => position(c).map(|pair| Spec::Pair(Box::new(pair))),
         P::Clip => clip(c),
+        P::Contain => contain(c),
+        P::TextCombineUpright if c.keyword("digits") => {
+            // `digits <integer [2,4]>?`, 2 when left out.
+            let saved = *c;
+            let count = match integer(c) {
+                Some(count) => count,
+                None => {
+                    *c = saved;
+                    2
+                }
+            };
+            let value = match count {
+                2 => TextCombineUpright::Digits2,
+                3 => TextCombineUpright::Digits3,
+                4 => TextCombineUpright::Digits4,
+                _ => return None,
+            };
+            Some(Spec::Kw(value as u8))
+        }
         P::CounterReset | P::CounterSet => counters(c, 0),
         P::CounterIncrement => counters(c, 1),
         P::Quotes => quotes(c),
         P::Orphans | P::Widows => positive_integer(c),
         P::Opacity => opacity(c),
+        P::Zoom => zoom(c),
         P::TextDecorationLine => text_decoration_line(c),
         P::OutlineOffset => length(c, false, Range::Any).map(Spec::Len),
         P::Content => content(c),
@@ -2402,8 +2533,46 @@ fn longhand(id: PropertyId, c: &mut Cur) -> Option<Spec> {
         P::GridColumnStart | P::GridColumnEnd | P::GridRowStart | P::GridRowEnd => {
             grid_line(c).map(grid_line_spec)
         }
+        other if crate::motion::is_motion(other) => crate::motion::longhand(other, c),
         other => keyword_of(c, other),
     }
+}
+
+/// `contain`: `none | strict | content | [ [ size | inline-size ] ||
+/// layout || style || paint ]`, as the bits of [`Containment`].
+fn contain(c: &mut Cur) -> Option<Spec> {
+    if c.keyword("none") {
+        return Some(Spec::Int(0));
+    }
+    let all = Containment::SIZE | Containment::LAYOUT | Containment::STYLE | Containment::PAINT;
+    if c.keyword("strict") {
+        return Some(Spec::Int(i32::from(all)));
+    }
+    if c.keyword("content") {
+        return Some(Spec::Int(i32::from(all & !Containment::SIZE)));
+    }
+    let mut bits = 0u8;
+    loop {
+        let bit = if c.keyword("size") {
+            Containment::SIZE
+        } else if c.keyword("inline-size") {
+            Containment::INLINE_SIZE
+        } else if c.keyword("layout") {
+            Containment::LAYOUT
+        } else if c.keyword("style") {
+            Containment::STYLE
+        } else if c.keyword("paint") {
+            Containment::PAINT
+        } else {
+            break;
+        };
+        let sizes = Containment::SIZE | Containment::INLINE_SIZE;
+        if bits & bit != 0 || (bit & sizes != 0 && bits & sizes != 0) {
+            return None;
+        }
+        bits |= bit;
+    }
+    (bits != 0).then_some(Spec::Int(i32::from(bits)))
 }
 
 // ----- shorthands -----
@@ -3344,6 +3513,8 @@ fn shorthand(which: Shorthand, c: &mut Cur, out: &mut Out) -> bool {
         Shorthand::GridColumn => grid_line_pair(c, P::GridColumnStart, P::GridColumnEnd, out),
         Shorthand::GridRow => grid_line_pair(c, P::GridRowStart, P::GridRowEnd, out),
         Shorthand::GridArea => grid_area(c, out),
+        Shorthand::Transition => crate::motion::transition_shorthand(c, out),
+        Shorthand::Animation => crate::motion::animation_shorthand(c, out),
     }
 }
 

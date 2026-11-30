@@ -28,6 +28,9 @@
 //! assert_eq!(posted.status, 200);
 //! ```
 
+mod websocket;
+pub use websocket::{MAX_MESSAGE, Message, WebSocket, WebSocketError};
+
 use std::collections::TryReserveError;
 use std::ffi::c_void;
 use std::fmt;
@@ -319,6 +322,8 @@ pub struct Response {
     /// The address the body came from, after any redirects.
     pub url: String,
     pub status: u16,
+    /// The reason phrase of the status line (`OK`, `Not Found`; may be empty).
+    pub status_text: String,
     /// Header names as the server sent them, in order.
     pub headers: Vec<(String, String)>,
     /// The body with any gzip or deflate transfer coding already removed.
@@ -416,6 +421,11 @@ impl Client {
     pub fn with_max_body(mut self, bytes: usize) -> Self {
         self.max_body = bytes;
         self
+    }
+
+    /// Like [`with_max_body`](Self::with_max_body), in place.
+    pub fn set_max_body(&mut self, bytes: usize) {
+        self.max_body = bytes;
     }
 
     /// Fetches `url` with GET, following redirects.
@@ -541,6 +551,7 @@ impl Client {
         Ok(Response {
             url: final_url,
             status,
+            status_text: status_text(&headers),
             headers: parse_headers(&headers),
             body: sink.body,
         })
@@ -571,6 +582,19 @@ unsafe fn decode_wide(ptr: *const u16, len: usize) -> String {
     // SAFETY: caller guarantees `ptr` is non-null, aligned, and valid for `len` u16s.
     let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
     String::from_utf16_lossy(slice)
+}
+
+/// The reason phrase of the status line at the top of a header block
+/// (`HTTP/1.1 404 Not Found` gives `Not Found`).
+fn status_text(block: &str) -> String {
+    let line = block.lines().next().unwrap_or("");
+    if !line.starts_with("HTTP/") {
+        return String::new();
+    }
+    let mut parts = line.splitn(3, ' ');
+    parts.next();
+    parts.next();
+    parts.next().unwrap_or("").trim().to_string()
 }
 
 /// RFC 9110 Section 5.6.2 `tchar` check for HTTP method names and header names.
@@ -627,6 +651,7 @@ mod tests {
         Response {
             url: String::new(),
             status: 200,
+            status_text: "OK".into(),
             headers: vec![("Content-Type".into(), content_type.into())],
             body: Vec::new(),
         }

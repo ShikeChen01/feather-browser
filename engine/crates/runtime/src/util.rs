@@ -92,8 +92,15 @@ pub(crate) fn parse_integer(text: &str) -> Option<i64> {
 
 /// The document's base URL: the first `<base href>`, else its address.
 pub(crate) fn base_url(h: &HostState) -> Url {
+    base_url_of(h, h.doc.root())
+}
+
+/// The base URL of document `d`: its first `<base href>`, else its
+/// address.
+pub(crate) fn base_url_of(h: &HostState, d: NodeId) -> Url {
     let doc = &h.doc;
-    let mut node = doc.first_child(doc.root());
+    let own = h.document_url(d);
+    let mut node = doc.first_child(d);
     let mut steps = 0usize;
     while let Some(n) = node {
         steps += 1;
@@ -103,14 +110,32 @@ pub(crate) fn base_url(h: &HostState) -> Url {
         if doc.is_html_element(n, feather_dom::atom::BASE)
             && let Some(href) = doc.attribute(n, feather_dom::atom::HREF)
         {
-            if let Ok(url) = h.url.join(href) {
+            if let Ok(url) = own.join(href) {
+                // CSP `base-uri` (the page's policy) may refuse it.
+                if d == doc.root()
+                    && !h.csp.is_empty()
+                    && !h.csp.set.check_navigation(feather_security::csp::NavigationDirective::BaseUri, &url, own).allowed
+                {
+                    break;
+                }
                 return url;
             }
             break;
         }
-        node = next_in_tree(doc, doc.root(), n);
+        node = next_in_tree(doc, d, n);
     }
-    h.url.clone()
+    // `about:srcdoc` and `about:blank` frames take their container's.
+    if d != doc.root()
+        && matches!(own.href(), "about:srcdoc" | "about:blank")
+        && let Some(f) = h.frame_of_doc(d)
+        && let Some(frame) = h.frame_list.get(f as usize)
+    {
+        let parent = h.node_document(frame.element);
+        if parent != d {
+            return base_url_of(h, parent);
+        }
+    }
+    own.clone()
 }
 
 /// `value` resolved against the document's base URL.
@@ -221,6 +246,12 @@ pub(crate) fn is_valid_element_name(name: &str) -> bool {
     chars.all(|c| {
         c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '_') || (c as u32) >= 0x80
     })
+}
+
+/// A name `createDocumentType` accepts (DOM 2025: no ASCII whitespace,
+/// NULL or `>`; empty is fine).
+pub(crate) fn is_valid_doctype_name(name: &str) -> bool {
+    !name.chars().any(|c| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ' | '\0' | '>'))
 }
 
 /// Valid attribute local name (DOM 2025): not empty, no ASCII whitespace,

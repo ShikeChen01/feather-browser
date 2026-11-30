@@ -20,10 +20,11 @@ can be painted any number of times and asked where every element is.
 
 ```rust
 let page = feather_layout::layout(&Input { document, styles, viewport, fonts, images,
-                                           forms: None, focus: None });
+                                           forms: None, focus: None, keep_text: false });
 page.size();                 // what can be scrolled to, in CSS pixels
-page.paint(&mut surface, scroll)?;
-page.dump();                 // the box tree as indented text
+page.paint_document(document, &mut surface, scroll)?;  // keep_text: page.paint(&mut surface, scroll)
+page.dump_document(document); // the box tree as indented text (keep_text: page.dump())
+page.document_changed(document); // laid out from an older version of it: lay out again
 page.border_box(node);       // getBoundingClientRect() with the page unscrolled
 page.border_boxes(node);     // getClientRects()
 page.memory();               // bytes held, boxes; what laying out took
@@ -44,10 +45,12 @@ takes it out of the flow, and `x,y widthxheight` of its border box.
 | --- | --- |
 | CSS2 reference tests (web-platform-tests) | 5,635 of 5,828 counted passes (96.69%), 0 crashes, 1 flat-colour pass not counted (2026-11-29, with form controls and `<canvas>` drawn; 5,634 on 2026-11-25) |
 | Element boxes against Chrome 159 (`getBoundingClientRect`, within 1 px) | every box right on 7,518 of 7,768 pages (96.8%); 60,092 of 61,640 boxes (97.5%) |
-| css-flexbox reference tests (2026-11-29) | 769 of 958 (80.27%), 0 crashes (696 on the first run); 70 more need JavaScript and are not run |
+| css-flexbox reference tests (2026-11-30, l8) | 814 of 958 (84.97%), 0 crashes (809 before tables' percentages, aspect-ratio widths and clipping blocks' baselines; 769 before vertical writing modes, 696 on the first run); 70 more need JavaScript and are not run |
 | css-flexbox boxes against Chrome 159 | every box right on 1,147 of 1,488 pages (77.1%); 17,990 of 20,264 boxes (88.8%) |
-| css-grid reference tests (2026-11-29) | 627 of 1,647 (38.07%), 0 crashes (592 on the first run); 527 of 739 (71.3%) without `grid-lanes/` (Grid Level 3 masonry, 908 tests, not done); 140 need JavaScript |
+| css-grid reference tests (2026-11-30, l8) | 678 of 1,647 (41.17%), 0 crashes (668 before orthogonal subgrids, 639 before subgrid, 627 before vertical writing modes, 592 on the first run); 578 outside `grid-lanes/`, 66 of 102 in `subgrid/` (Grid Level 3 masonry, 908 tests, not done); 140 need JavaScript |
 | css-grid boxes against Chrome 159 | every box right on 1,623 of 2,791 pages (58.2%); 38,948 of 62,534 boxes (62.3%) |
+| css-writing-modes reference tests (2026-11-30, l8) | 974 of 1,130 (86.19%; 963 before hard gradient stops were whole pixels and combined text's letter spacing and right-to-left order, 957 before the viewer's upright `ch`), 0 crashes (347 before vertical layout, when only the style side was there); 41 need JavaScript |
+| css-logical reference tests (2026-11-30) | 5 of 5 (1 before: `float` and `clear` `inline-start`/`inline-end` were left-to-right only); 1 needs JavaScript |
 
 From `engine/`:
 
@@ -59,15 +62,28 @@ cargo run --release -p feather-reftest --target-dir target/reftest -j 2 -- chrom
 ```
 
 Flex and grid suites: `node conformance/fetch.mjs wpt-features`. Largest
-groups failing in css-flexbox: vertical writing modes (66 failing tests set
-`writing-mode`, most of the baseline and table ones among them),
-`flex-wrap: balance` (`balance/`, 29), aspect-ratio items with SVG or
-`max-content` contributions of non-replaced items, tables with
-`width: 100%` cells or `table-layout: fixed`. In css-grid outside
-`grid-lanes/`: subgrid, baseline self-alignment (`alignment/self-baseline/`,
-31, all in vertical writing modes), abspos in vertical writing modes and
-with `direction: rtl` grids. 13 tests that passed only because vertical
-writing modes were ignored (`subgrid/standalone-axis-size-010` to `-013`
+groups failing in css-flexbox: vertical writing modes (20 failing tests set
+`writing-mode`, 66 before they were laid out),
+`flex-wrap: balance` (`balance/`, 29), aspect-ratio items with SVG,
+baselines of multi-line and `wrap-reverse` containers, `safe`
+alignment, `visibility: collapse`. In css-grid outside
+`grid-lanes/`: the items of an orthogonal subgrid sizing its parent's
+tracks, baselines in subgrids, baseline self-alignment (`alignment/self-baseline/`,
+33, most in vertical writing modes; 59 failing tests outside `grid-lanes/`
+set `writing-mode`), `direction: rtl` grids. Of the 4 tests that
+passed because vertical writing modes were ignored,
+`subgrid/orthogonal-writing-mode-005` and `subgrid/repeat-auto-fill-007`
+pass again with orthogonal subgrids; the two `grid-lanes/subgrid/` ones
+are masonry. Two more `grid-lanes/` masonry tests passed only while an
+orthogonal subgrid in their reference was a plain grid
+(`grid-subgridded-to-grid-lanes/row-subgrid-orthogonal-writing-mode-001`
+and `-002`: the test is a masonry container the engine does not lay out
+as one). 3 `grid-lanes/subgrid/` tests
+(masonry, not done) passed only while `subgrid` was not parsed: their
+references are real subgrids, which now lay out
+(`column-item-percentage-width-001`, `gap/column-subgrid-grid-gap-010`,
+`track-sizing/column-subgrid-with-row-standalone-axis-size-003`). 13 tests that passed only because
+vertical writing modes were ignored (`subgrid/standalone-axis-size-010` to `-013`
 and their `grid-lanes/` copies) fail since `justify-self` keeps its
 baseline and self values.
 
@@ -103,13 +119,109 @@ visual formatting details (`visudet`, 15) and bidirectional text.
    painted commands in the display list are decoded, each at its drawn
    device-pixel size (`layout_scaled` accounts for DPI scale; hidden or
    unpainted pictures are never decoded). The `Page` keeps the display list,
-   the text, the fonts and decoded pictures and one 32-byte record per box.
+   the text (or, without `keep_text`, where it is in the document), the
+   fonts and decoded pictures and one 32-byte record per box.
    The box tree is dropped.
 
 Everything is in arenas addressed by `u32`: boxes, styles, items, advances,
 lines, fragments. Formatting contexts are separate entry points
 (`block_contents`, `inline_contents`, `flex_contents`, `grid_contents`,
 `table_layout`).
+
+### Subgrids (`subgrid.rs`, CSS Grid Level 2 §9)
+
+A grid item that is a grid with `subgrid` in `grid-template-columns`
+and/or `-rows` (no layout or paint containment, at most 16 deep) has no
+tracks of its own in those axes.
+`place_grid` places its parent's items, then `flatten_subgrids` places
+each subgrid's items in it (recursively, nested subgrids included) and
+maps them onto the parent's lines: the subgrid's line names are its own
+(`subgrid [a] repeat(auto-fill, [b])`, expanded to its span) plus the
+parent's, there are no implicit tracks (items are clamped into the span),
+and an item at a subgrid edge carries the subgrid's margin, border and
+padding as extra margin, one between two lines half the difference of the
+gaps. Those items size the parent's tracks with its own items; the
+subgrid is then stretched over its area and handed the parent's track
+sizes (`give_subgrid_tracks`), which it uses instead of sizing its own
+(`justify`/`align-content` ignored there, `gap: normal` taking the
+parent's). All of it lives in `Layout::subgrids`, a map that stays empty
+on pages without subgrids; no box grows.
+
+Definite lines past a subgridded axis are clamped into it before
+anything is auto-placed (§9), so two items clamped onto one track do not
+share a cell; the lines between a subgrid's tracks are kept inside its
+content box, so where its padding takes more than its edge track has,
+its last line (where `grid-column: x / -1` of an abspos box ends) is its
+content edge.
+
+A subgrid in another writing mode than its parent (`frame_in_outer` in
+`vertical.rs`: whether its frame's axes are swapped and which run
+against the parent's) subgrids the parent's axis its own axis lies
+along: an orthogonal subgrid's `grid-template-rows: subgrid` takes the
+parent's columns. Its tracks, line names and gaps come from those, in
+the order its lines run on the page (`vertical-rl` rows from the right,
+`direction: rtl` columns from the bottom, a parallel `vertical-lr` in
+`vertical-rl` reversed), and its edges are the margin, border and padding
+on those sides. Its items are measured in its frame, not the parent's,
+so they do not size the parent's tracks one by one: the subgrid
+contributes its size as a whole, as an orthogonal item does, spread over
+the tracks it spans (its edges still count as above).
+
+### Writing modes (`vertical.rs`)
+
+Vertical and sideways writing modes (CSS Writing Modes 3) are laid out by
+the same code as horizontal ones, in *frames*: every box lays its contents
+out in a frame where x is its inline axis and y its block axis.
+`vertical::prepare` runs first and does nothing (returns `None`, no
+allocation) on a page where no style is vertical, so horizontal pages pay
+one pass over the styles. Otherwise it gives the viewport the principal
+writing mode (the `body`'s, else the root's, §8) and turns every box's
+style into its frame: sides rotated (`vertical-rl` puts the physical right
+side at the frame's top), `width`/`height`, their limits, the overflow
+axes and `aspect-ratio` swapped (`border-spacing` and `caption-side`
+are logical already). Characters that stand
+upright (UAX #50 `U`/`Tu`, or `text-orientation: upright`) advance by the
+em; `text-combine-upright: all` text (and `digits <n>`: a run of at most
+n ASCII digits alone in its text with no digit next to it) takes one em,
+without collapsible spaces at either end and without its letter and word
+spacing (Writing Modes 3 §9.1.2; it is squeezed into the em when wider).
+Right-to-left letters in it at an odd level are copied in visual order,
+as it is drawn as one horizontal run. Layout or paint containment
+(`contain`, `container-type`) on the root or the `body` keeps the body's
+writing mode from the viewport.
+
+A box whose writing mode differs from its parent's is a *boundary*: it
+starts a formatting context and keeps two styles, the one in its parent's
+frame (seen from outside) and the one in its own (for its contents);
+`enter`/`leave` swap them. A parallel boundary (`vertical-lr` in
+`vertical-rl`) only reverses the block direction. An orthogonal one is as
+wide, in its parent's frame, as its contents are long: its inline size is
+its height if definite, else fit-content within the room §7.3 gives (the
+containing block's definite height, else the initial containing block's,
+less its own margins and edges; percentages refer to the same), measured
+by a throw-away layout of its contents. Hooks at the top of
+`bfc_contents`, `flex_contents` and `grid_contents`, in
+`content_intrinsic` and in the baselines (none across an orthogonal
+boundary) do the rest, so blocks, lines, floats, abspos, flex and grid
+work in either frame. In vertical text the line's baseline is central
+(the font's ascent and descent are made equal), and boxes without a
+baseline are centred on it (inline blocks, flex and grid items).
+
+`vertical::finish` runs before `absolutize`: top-down, it turns each
+box, line and fragment from its parent's frame into the parent's page
+rectangle (`vertical-rl`: x = width - y - h, y = x), marks vertical
+fragments (`frag_flag::VERTICAL`, and `UPWARD` for `sideways-lr`) and
+puts the original styles back. Painting draws a turned run under a
+quarter-turn transform from its baseline start, upright characters
+unturned one by one through `Surface::draw_text_upright` (`Cmd::Upright`,
+its records in `DisplayList::uprights`, empty on other pages): their
+vertical forms where the font has them (`vert`/`vrt2`), placed by the
+font's vertical metrics, else centred in their em cell as before; and
+combined text squeezed into one em (text under a right-to-left override,
+which the line copies in visual order, is still known to be combined). A
+table cell orthogonal to its table aligns its contents (`vertical-align`)
+in its own block axis.
+Pages without vertical text never reach any of this.
 
 ## Memory
 
@@ -165,36 +277,65 @@ bash target/cargo-locked.sh build --release -p feather-viewer --features mem-bre
 node tools/memory-breakdown.mjs --runs 3 --exe target/viewer/release/examples/memory_breakdown.exe --json out.json
 ```
 
+### Text drawn from the document (`source.rs`, 2026-11-30)
+
+A page laid out with `Input::keep_text: false` (what the viewer does,
+for its pictures, its window, CDP and the runtime's geometry) keeps no
+copy of its text. When the page is made, each text box's part of the
+collapsed and transformed text (`Tree::text`) is matched against its
+text node's data: equal bytes go together, white space in the data that
+is not in the text was collapsed away, and a tab, line feed, carriage
+return or form feed that became a space is taken as that space. The
+page keeps, for the bytes something reads (drawn runs and pieces,
+upright characters, the dump's text boxes), spans of 12 bytes (byte
+offset, text node, offset in its data) and one small string for the
+rest: generated content, list markers, counters, form controls,
+`text-transform`, bidi-reordered lines, and pieces of a text node
+shorter than 16 bytes (a table cell, a word between two elements),
+which cost less as a copy that goes on from the copy before it than as
+a span. Display list, words and hit-test records still address the text
+by its offsets, so nothing else changed: a piece is one slice of the
+document's data when it is one (most are; with a line feed in it, it is
+put together with a space there in a buffer kept for the paint), and
+every reference test gives the result it gave (CSS2 5,635, flexbox 809,
+grid 668, writing modes 957 plus the 6 below, 0 lost).
+
+`Page::paint_document`, `paint_document_with_scrolls` and
+`dump_document` are given the document; `paint` and `dump` draw no
+text of such a page. The page records the document's mutation epoch
+(`Page::document_changed`) and a hash of the bytes under its spans: on
+a document changed since, it draws the document's text only if those
+bytes are still what they were (an attribute or another node changed),
+and none of it otherwise (the copies are drawn as laid out); every slice
+is checked, so a document that is not the one laid out cannot make it
+read out of range. Hit testing reads no text. `tests/document_text.rs`
+compares pixels and dumps with `keep_text` on eight pages of collapsed,
+preserved, transformed, generated, first-letter, bidi, vertical and form
+text, and checks a changed document.
+
+Layout memory per page, before and after (same tool and runs as above,
+2026-11-30; record = `Page::memory().bytes`; transient and Rust peak
+did not change):
+
+| Page (MB) | Record before | after | Private open before | after |
+| --- | ---: | ---: | ---: | ---: |
+| wikipedia-article | 0.63 | 0.62 | 15.54 | 16.09 |
+| wikipedia-table | 1.57 | 1.57 | 21.75 | 21.66 |
+| mdn-css-display | 0.31 | 0.30 | 16.65 | 16.31 |
+| novel-single-page | 2.23 | 1.63 | 15.98 | 15.29 |
+| whatwg-parsing | 3.23 | 3.15 | 18.13 | 18.05 |
+| bbc-news | 0.23 | 0.22 | 28.02 | 28.11 |
+
+(The novel: 626,803 bytes less, of the 0.69 MB its text took; its 5,480
+spans take 66 KB and the copies 0.3 KB. Private bytes move by a few
+hundred KB between runs.) Pages of short pieces save little:
+`whatwg-parsing` 85 KB, the Wikipedia pages 6 to 7 KB.
+
 Not done: advances stay `f32` per character while laying out (2.8 MB on
 the novel, freed after): 1/64 px fixed point would move text by up to a
 pixel over a line and change line breaks, and the pictures are compared
 to the pixel; text in right-to-left paragraphs is still one fragment per
-piece. The page also keeps its own copy of the text it draws
-(`Page::text`, collapsed and transformed: 0.7 MB on the novel), because
-`Page::paint` is not given the `Document`. A proposal for the owners of
-`crates/viewer` and `crates/runtime`, not made here:
-
-* `Input` gets `keep_text: bool` (true by default, so callers that
-  change nothing keep today's behaviour). Without it, each text command
-  of the display list names its source: `(node, byte range)` of the
-  document's text where the drawn string is that slice byte for byte
-  (most of a page: a joined run is already drawn piece by piece, a word
-  and its space, so collapsed white space between pieces is just a gap
-  in the range), and a range of a small owned string otherwise (white
-  space collapsed inside a piece, `text-transform`, generated content,
-  list markers, counters, quotes, password bullets, `::first-letter`
-  splits).
-* `Page::paint_document(&self, document: &Document, surface, scroll)`
-  and `paint_with_scrolls_document` draw from it; `Page::dump` takes the
-  document the same way; hit testing does not read text and keeps its
-  signature. The page records the document's mutation count when laid
-  out (`Document` would need one) and draws nothing but backgrounds if
-  it is given a document that changed since, so a script's edit before
-  the next layout cannot draw out of range; `paint` stays for
-  `keep_text` pages.
-* The viewer and the runtime keep the `Document` alive beside the
-  `Page` (they do now) and pass it in; the runtime already lays out
-  again after a mutation, before painting.
+piece.
 
 ## Speed
 
@@ -228,6 +369,9 @@ and after 2026-11-29, `tests/speed.rs`:
 | 10,000 grid items, `auto-fill` columns | 20,004 | 12.7 ms | 14.8 ms | 193 ms | 168 ms |
 | novel-single-page (1280x800) | 9,549 | 17.8 ms | 18.6 ms | 233 ms | 231 ms |
 | whatwg-parsing (1280x800) | 33,968 | 17.2 ms | 17.3 ms | 249 ms | 217 ms |
+| 10,000 nested `position: relative` (2026-11-30) | 10,004 | | 12.6 ms | 2.8 s | 50 ms |
+| 10,000 nested `position: absolute` (2026-11-30) | 10,004 | | 8.7 ms | 5.3 s | 57 ms |
+| 5,000 nested `ul > li` (2026-11-30) | 15,004 | | 12.3 ms | | 36 ms |
 
 "After" is the median of three runs, "before" one run; with other builds running on the machine, differences under about 30% are noise. `fifty_thousand_floats` in `tests/robust.rs` takes 0.7 s in a debug build (27 s before; its limit is 30 s). With the generated
 pages 2, 4 and 8 times as large, layout time grows by the same factor
@@ -245,11 +389,21 @@ reach a text, and a block's fragments are sorted by their positioned
 inline box once instead of being looked through again for each such
 box; in `build.rs` whether a `bidi-override` reaches a text. 10,000
 nested `<q>`: 33.4 s to 0.40 s (debug, layout and display list), 10,000
-nested `<span>`: 5.8 s to 75 ms. Still quadratic in the depth, not done:
-`Painter::chain_until` walks the containing-block chain of every
-positioned box (10,000 nested `position: relative` or `absolute` boxes:
-2.8 s and 5.3 s debug), and `Builder::settle_marker` walks down to the
-first line of every list item (10,000 nested `ul > li`: 1.9 s debug).
+nested `<span>`: 5.8 s to 75 ms. Then (2026-11-30) the last two:
+`Painter::chain_until` walked the containing-block chain of every
+positioned box to its stacking context; past 32 steps it now jumps over
+the containers that add nothing to the chain (no scroll offset, clip or
+`clip`, not fixed), each jump kept per box (`Memo::chain_skip`), and in
+a tree deeper than 32 tells whether a container is inside the stacking
+context by the depths of the two (both are ancestors of the box).
+`Builder::settle_marker` walked down to the first line of every list
+item; past 32 steps the block it reaches is kept for each block on the
+way (`first_line_block`). 10,000 nested `position: relative` boxes:
+2.8 s to 50 ms (debug; 12.6 ms release), `position: absolute`: 5.3 s to
+57 ms (8.7 ms release), 10,000 nested `ul > li`: 1.9 s to 89 ms (debug),
+`tests/speed.rs` `nested-relative`, `nested-absolute` and `nested-lists`
+(5,000 `ul > li`: 36 ms debug, 12.3 ms release); twice as deep takes
+twice as long.
 
 From `engine/`:
 
@@ -303,7 +457,10 @@ runs) and has its baseline snapped the same way as an edge.
   pictures and inline `<svg>` rasterised by the host at their drawn size
   (`Images::is_vector`, `inline_svg_size`, `inline_svg_scaled`);
   `background-image` with repeat, position and attachment;
-  `list-style-image`; `content: url()`.
+  `list-style-image`; `content: url()`. Under CSS `zoom` (lengths come
+  zoomed from `feather-style`) pictures' natural sizes, background
+  pictures and the 300 by 150 default object size are multiplied by the
+  element's effective zoom (`font.zoom`).
 * Lists and generated content: markers inside and outside, every
   `list-style-type` of CSS 2.1, `counter-reset`, `counter-increment`,
   `counter-set`, `counter()`, `counters()`, `quotes`, `::before`,
@@ -321,7 +478,7 @@ runs) and has its baseline snapped the same way as an edge.
   by a definite flex basis, negative margins, column-wrap containers broken
   into columns at their height or `max-height`), container baselines,
   replaced flex items (flex base sizes honour cross-size limits through the
-  ratio), tables as flex items (sizes of the table box with its padding,
+  ratio; only they have a transferred size suggestion), tables as flex items (sizes of the table box with its padding,
   border and captions, never below its min-content width or its rows,
   stretched and flexed tables fill their height), `aspect-ratio` items
   (cross size from the ratio, intrinsic widths from a stretched or definite
@@ -330,7 +487,11 @@ runs) and has its baseline snapped the same way as an edge.
   `min-content`, `max-content` and `fit-content` on blocks, floats,
   inline-blocks, absolutely positioned boxes and in intrinsic
   contributions; `aspect-ratio` on non-replaced blocks, flex and grid
-  containers (with an automatic minimum height); compressible replaced
+  containers (with an automatic minimum height), and widths from it: an
+  `auto` (or intrinsic keyword) width with a definite height takes the
+  ratio's width, never below the min-content width while `min-width` is
+  `auto` (Sizing 4 §4.5), in layout and as its intrinsic sizes and
+  contribution (`ratio_width`); compressible replaced
   elements (a percentage `width` or `max-width` gives a zero min-content
   contribution).
 * Grid (CSS Grid Layout Level 1): `grid` and `inline-grid`, anonymous grid
@@ -355,7 +516,11 @@ runs) and has its baseline snapped the same way as an edge.
   absolutely positioned boxes), `self-start`, `self-end` and the baseline
   values (as `start` and `end`),
   `order`-modified atomic painting, and static `z-index` stacking contexts.
-* Tables (chapter 17): anonymous table boxes, automatic and fixed layout,
+* Tables (chapter 17): anonymous table boxes, automatic and fixed layout
+  (columns with percentages make a table's own preferred width as wide
+  as their share needs, up to "infinite", but not what it contributes to
+  its container's intrinsic sizes, as in browsers; a fixed-layout table
+  with a percentage width prefers a million pixels),
   spans, separated and collapsing borders with conflict resolution,
   captions, `empty-cells`, `vertical-align` in cells, backgrounds of rows,
   columns and their groups.
@@ -380,9 +545,16 @@ runs) and has its baseline snapped the same way as an edge.
   `height` attributes (300 by 150 when missing or invalid, at most 8,192
   each). When it is painted, layout asks `Images::canvas_bitmap` for its
   backing bitmap at those dimensions scaled down to at most 4,096 × 4,096
-  pixels, and draws it over the content box; the default (and the viewer,
-  until scripts can draw) gives none, which is a transparent canvas that
-  holds no pixels.
+  pixels, and draws it over the content box, sized and centred by
+  `object-fit` (`contain`, `cover` clipped to the box, `none`,
+  `scale-down`) and placed by `object-position` (clipped to the box when
+  it reaches out of it); the default gives none, which is a transparent
+  canvas that holds no pixels (the viewer gives what the page's script
+  drew).
+* `<video>`: the same path. Its intrinsic size is its current frame's
+  (`Images::video_size`, 300 by 150 before it has one), its picture comes
+  from `Images::canvas_bitmap`, and the UA sheet's `object-fit: contain`
+  letterboxes it.
 * `::first-letter` (the letter with its punctuation, inline or floated).
 * Painting: canvas and root backgrounds (14.2), backgrounds (with
   `background-size`, `-origin`, `-clip`), linear and radial gradients,
@@ -402,17 +574,35 @@ break but draws no hyphen.
 
 * `::first-line` (only basic color and `line-height` overrides are handled).
 * Quirks mode differences.
-* Multi-column, subgrid, 3D transforms, `filter`, `clip-path`, blend modes.
-* Flexbox and grid in vertical writing modes; `flex-wrap: balance`; grid
-  masonry (`grid-lanes`); `justify-self: baseline` (as `start`).
+* The items of an orthogonal subgrid sizing its parent's tracks one by
+  one (it contributes as a whole, so text in it can end up squeezed into
+  tracks sized for its whole span: `subgrid/orthogonal-writing-mode-001`
+  to `-004`), baselines shared across a subgrid, the edge pseudo-items
+  spanning empty tracks (§9.5: the subgrid's edges go in its first and
+  last tracks).
+* Multi-column, 3D transforms, `filter`, `clip-path`, blend modes.
+* `flex-wrap: balance`; grid masonry (`grid-lanes`); `justify-self:
+  baseline` (as `start`).
+* Writing modes: table cells orthogonal to their table are not sized by
+  §7.3 against the row (`table-cell-align-006`); the
+  line-breaking rules of `text-combine-upright` (`text-combine-upright-break-inside-001`);
+  upright characters advance by ascent plus descent, not the font's `vmtx`
+  advance; `ch` on the upright `0` is one em unless the style's
+  `FontMetrics` provider answers `upright_zero_advance` (the viewer's
+  does since 2026-11-30, with the font's rounded ascent plus rounded
+  descent: `ch-units-vrl-001` to `-006` pass; `-007` and `-008` set
+  `width: 5ch` on a `col` in a vertical writing mode, which table
+  columns do not take yet); `unicode-bidi: plaintext` in vertical lines.
 * Form controls: no native theme (one fixed look); a click puts the caret at
   the end of the text, not under the pointer; a drop-down `<select>` has no
   menu (a click chooses the next option); `::placeholder`, `accent-color`
   and `appearance` are not read; a control in a flex or grid container
   aligns by its box, not its text baseline; `type=color` and the date and
   time types are plain text fields.
-* A canvas shows only what the host's `canvas_bitmap` gives (scripts do not
-  draw yet).
+* `image-rendering` is in the computed style but not in paint: pictures
+  are always scaled with bilinear filtering (`pixelated` and
+  `crisp-edges` need a nearest-neighbour mode in `feather-gfx`'s
+  `draw_image`). A `<video>`'s `poster` is not drawn.
 * `visibility: collapse` for table rows and columns; percentages of an
   `auto` table height; baseline of an inline-block with `overflow`.
 * `font-variant: small-caps` and other things the drawing layer does not
@@ -434,6 +624,20 @@ break but draws no hyphen.
   10.3, 10.6, 9.5, 9.4.2, 10.8, 10.3.7 and 17, with the Ahem font;
 * `tests/flexbox.rs` and `tests/grid.rs`: exact-pixel geometry, alignment,
   painting-order, and hostile robustness tests for CSS Flexbox and CSS Grid;
+  subgrids: tracks and gaps taken from the parent, items sizing the
+  parent's tracks with the subgrid's padding, line names, nested subgrids,
+  containment making a plain grid, and 200 nested subgrids; orthogonal
+  subgrids taking their parent's columns as rows (`vertical-lr` and
+  `vertical-rl`), clamped lines not sharing a cell, an abspos item ending
+  at a subgrid's content edge; tables with percentages as flex and grid
+  items, widths from `aspect-ratio` and a definite height, and a clipping
+  block's first baseline in a flex item;
+* `tests/writing_modes.rs`: vertical block flow both ways, vertical lines,
+  orthogonal flows sized by §7.3, the principal writing mode from `body`
+  and containment stopping it, logical properties, `text-combine-upright`
+  (`all` and `digits`), `ch` on the upright `0`, orthogonal table cells'
+  `vertical-align`, flex and grid containers in
+  vertical modes, central baselines;
 * `tests/controls.rs`: the size of every kind of control, text fields on
   the baseline, typed text, caret, placeholder and password bullets,
   checkboxes and radio buttons from attributes and from a `FormState`,
@@ -455,8 +659,11 @@ break but draws no hyphen.
   of the conformance suite cut short and garbled (`FEATHER_MUTATE=1`: all
   of them);
 * `tests/speed.rs`: `FEATHER_SPEED=1` prints how long large generated
-  pages and the saved novel and WHATWG pages take to lay out (see
-  "Speed");
+  pages (deep nesting of positioned boxes and lists among them) and the
+  saved novel and WHATWG pages take to lay out (see "Speed");
+* `tests/document_text.rs`: a page that draws its text from the document
+  draws and dumps what one that keeps a copy does, and none of a
+  document's text that changed since layout;
 * `tests/probe.rs`: `FEATHER_PROBE=<path or address>` prints the boxes of a
   page, its memory and timing; `FEATHER_PROBE_HTTP=floats/float-001.xht`
   does it for a page of the suite, served as the suite expects;

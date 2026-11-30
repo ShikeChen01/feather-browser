@@ -59,6 +59,8 @@ void* fv_window_hwnd(FvWindow* window);
 // The content size in device pixels.
 void fv_window_client_size(FvWindow* window, int* width, int* height);
 unsigned fv_window_dpi(FvWindow* window);
+// Nonzero while the window cannot be seen: minimized, hidden or cloaked.
+int fv_window_hidden(FvWindow* window);
 void fv_window_set_title(FvWindow* window, const wchar_t* title);
 void fv_window_set_cursor(FvWindow* window, int cursor);
 // Handles pending window messages and writes the next event to `out`.

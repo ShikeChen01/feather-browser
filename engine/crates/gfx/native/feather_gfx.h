@@ -212,6 +212,15 @@ FgStatus fg_font_family(const FgFont* font, char* buf, size_t cap, size_t* out_l
 FgStatus fg_font_measure(const FgFont* font, const char* utf8, size_t len, float* advances,
                          size_t cap, size_t* out_count, float* out_width);
 
+// The advance of each character of `text` set upright in vertical writing:
+// the advance height of its glyph (from the face's vmtx table, synthesized
+// by DirectWrite from the ascent and descent when there is none), its
+// vertical form when the face has one; 0 for the characters after the first
+// of a cluster. `out_count` receives the number of characters n; the first
+// min(cap, n) advances are written.
+FgStatus fg_font_upright_advances(const FgFont* font, const char* utf8, size_t len,
+                                  float* advances, size_t cap, size_t* out_count);
+
 // ---- Shaped runs and glyph outlines ----------------------------------------
 //
 // For callers that rasterise text themselves (the canvas): a run shaped as
@@ -430,8 +439,23 @@ FgStatus fg_surface_draw_rounded_border(FgSurface* surface, FgRect rect, const f
 FgStatus fg_surface_draw_text(FgSurface* surface, const FgFont* font, const char* utf8,
                               size_t len, float x, float baseline, FgColor color);
 
+// Draws a run of upright text in vertical writing, top to bottom from `top`,
+// each character's glyphs centred on `center_x` in a cell `advance` long
+// (their own advance height when `advance` is not positive). A glyph the
+// face has a vertical form for ('vert' / 'vrt2') is drawn as that form, and
+// it and any glyph of a face with vertical metrics are placed by their
+// vertical origin; other glyphs have their baseline `baseline` below the
+// top of their cell, as horizontal text centred in it would.
+FgStatus fg_surface_draw_text_upright(FgSurface* surface, const FgFont* font,
+                                      const char* utf8, size_t len, float center_x, float top,
+                                      float advance, float baseline, FgColor color);
+
 // Draws the whole image scaled into `dest` with bilinear filtering.
 FgStatus fg_surface_draw_image(FgSurface* surface, const FgImage* image, FgRect dest);
+// Like fg_surface_draw_image; nonzero `nearest` samples the nearest image
+// pixel instead of filtering (CSS image-rendering: pixelated, crisp-edges).
+FgStatus fg_surface_draw_image_sampled(FgSurface* surface, const FgImage* image, FgRect dest,
+                                       uint8_t nearest);
 
 // Restricts drawing to the intersection of `rect` and the current clip until
 // the matching pop. Clip edges snap to device pixels.

@@ -21,6 +21,7 @@ feather-security = { path = "../security" }
 feather-style = { path = "../style" }
 feather-svg = { path = "../svg" }
 feather-url = { path = "../url" }
+feather-webcore = { path = "../webcore" }
 feather-xml = { path = "../xml" }
 
 [dev-dependencies]

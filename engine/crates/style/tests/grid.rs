@@ -620,3 +620,66 @@ fn non_grid_elements_pay_zero_extra_allocation() {
     assert!(p2.style("#r").flex.grid.is_initial());
     assert!(Arc::ptr_eq(&p2.style("#r").flex, &p2.style("#plain").flex));
 }
+
+// ----- CSS Grid Level 2: subgrid -----
+
+#[test]
+fn subgrid_with_line_names_and_repeats() {
+    let s = styled(
+        "grid-template-columns: subgrid [a] [b c] repeat(2, [d]) [e]; \
+         grid-template-rows: subgrid repeat(auto-fill, [x] [y])",
+    );
+    let cols = s.grid_template_columns().subgrid().expect("subgrid columns");
+    let names: Vec<Vec<&str>> = cols
+        .names
+        .iter()
+        .map(|list| list.iter().map(|n| &**n).collect())
+        .collect();
+    assert_eq!(names, vec![vec!["a"], vec!["b", "c"], vec!["d"], vec!["d"], vec!["e"]]);
+    assert!(cols.fill.is_none());
+    assert!(s.grid_template_columns().template().is_none());
+    let rows = s.grid_template_rows().subgrid().expect("subgrid rows");
+    assert!(rows.names.is_empty());
+    let (at, unit) = rows.fill.as_ref().expect("auto-fill");
+    assert_eq!(*at, 0);
+    assert_eq!(unit.len(), 2);
+    // Auto-fill repeats whole units over the lines left, then pads.
+    let expanded = rows.expand(5);
+    assert_eq!(expanded.len(), 5);
+    assert_eq!(&*expanded[0][0], "x");
+    assert_eq!(&*expanded[3][0], "y");
+    assert!(expanded[4].is_empty());
+
+    let bare = styled("grid-template-columns: subgrid");
+    assert!(bare.grid_template_columns().subgrid().expect("bare").names.is_empty());
+    // Through the shorthands.
+    let both = styled("grid: subgrid / subgrid [a]");
+    assert!(both.grid_template_rows().subgrid().is_some());
+    assert!(both.grid_template_columns().subgrid().is_some());
+    let template = styled("grid-template: subgrid [r] / 10px 20px");
+    assert!(template.grid_template_rows().subgrid().is_some());
+    assert!(template.grid_template_columns().template().is_some());
+}
+
+#[test]
+fn invalid_subgrids_are_dropped() {
+    for bad in [
+        "subgrid 10px",
+        "subgrid [a] 1fr",
+        "subgrid repeat(auto-fill, [a]) repeat(auto-fill, [b])",
+        "subgrid repeat(0, [a])",
+        "subgrid repeat(2, 10px)",
+        "subgrid subgrid",
+        "[a] subgrid",
+    ] {
+        let s = styled(&format!("grid-template-columns: 5px; grid-template-columns: {bad}"));
+        assert!(
+            s.grid_template_columns().subgrid().is_none(),
+            "`{bad}` should be dropped"
+        );
+        assert!(s.grid_template_columns().template().is_some(), "`{bad}`");
+    }
+    // `grid-auto-*` and `grid-template-areas` never take it.
+    let s = styled("grid-auto-columns: subgrid");
+    assert!(s.grid_template_columns().subgrid().is_none());
+}

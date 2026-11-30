@@ -54,8 +54,8 @@ static STRING_PROTOTYPE: &[NativeSpec] = &[
     NativeSpec::function("substr", 2, substr),
     NativeSpec::function("substring", 2, substring),
     NativeSpec::function("sup", 0, html_sup),
-    NativeSpec::function("toLocaleLowerCase", 0, to_lower_case),
-    NativeSpec::function("toLocaleUpperCase", 0, to_upper_case),
+    NativeSpec::function("toLocaleLowerCase", 0, to_locale_lower_case),
+    NativeSpec::function("toLocaleUpperCase", 0, to_locale_upper_case),
     NativeSpec::function("toLowerCase", 0, to_lower_case),
     NativeSpec::function("toString", 0, string_value_of),
     NativeSpec::function("toUpperCase", 0, to_upper_case),
@@ -437,18 +437,16 @@ fn to_well_formed(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> 
     Ok(cx.string_from_units(&out))
 }
 
-/// 22.1.3.11 String.prototype.localeCompare ( that ).
+/// 22.1.3.11 String.prototype.localeCompare ( that [ , locales [ , options ] ] )
+/// (ECMA-402 19.1.1: an `Intl.Collator` comparison).
 fn locale_compare(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let (_, a) = this_units(cx, this, "localeCompare")?;
+    let (s, a) = this_units(cx, this, "localeCompare")?;
+    cx.root(Value::string(s));
     let that = cx.to_string(args.get(cx, 0))?;
     let b = cx.string_units(that);
-    let a_nfc = unicode_norm::normalize_utf16(&a, NormForm::Nfc);
-    let b_nfc = unicode_norm::normalize_utf16(&b, NormForm::Nfc);
-    Ok(Value::int(match a_nfc.cmp(&b_nfc) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }))
+    let locales = args.get(cx, 1);
+    let options = args.get(cx, 2);
+    super::intl::collator::locale_compare(cx, &a, &b, locales, options)
 }
 
 /// 22.1.3.14 String.prototype.normalize ( [ form ] ).
@@ -685,6 +683,39 @@ fn to_upper_case(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
         }
     }
     Ok(cx.string_from_units(&out))
+}
+
+/// TransformCase (ECMA-402 19.1.2.1): the language-sensitive mappings of
+/// Lithuanian, Turkish and Azeri come from ICU, the rest is Unicode's
+/// default case mapping.
+fn transform_case(cx: &mut Cx<'_>, this: Value, args: Args, upper: bool) -> JsResult<Value> {
+    let name = if upper {
+        "toLocaleUpperCase"
+    } else {
+        "toLocaleLowerCase"
+    };
+    let (s, units) = this_units(cx, this, name)?;
+    cx.root(Value::string(s));
+    let locales = args.get(cx, 0);
+    let language = super::intl::case_language(cx, locales)?;
+    if let Some(language) = language
+        && let Ok(mapped) = feather_icu::intl::case_map(language, &units, upper)
+    {
+        return Ok(cx.string_from_units(&mapped));
+    }
+    if upper {
+        to_upper_case(cx, Value::string(s), args)
+    } else {
+        to_lower_case(cx, Value::string(s), args)
+    }
+}
+
+fn to_locale_lower_case(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    transform_case(cx, this, args, false)
+}
+
+fn to_locale_upper_case(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    transform_case(cx, this, args, true)
 }
 
 fn trim(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {

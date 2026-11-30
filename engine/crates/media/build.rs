@@ -1,5 +1,6 @@
 //! Compiles the Windows Media Foundation C++ layer in `native/` and links the
-//! standard Windows Media Foundation and COM libraries.
+//! COM libraries it needs at load time (Media Foundation itself is loaded
+//! on first use).
 
 fn main() {
     println!("cargo:rerun-if-changed=native");
@@ -23,14 +24,11 @@ fn main() {
         .warnings(true)
         .compile("feather_media_native");
 
-    for lib in [
-        "mfplat",
-        "mfreadwrite",
-        "mfuuid",
-        "ole32",
-        "shlwapi",
-        "propsys",
-    ] {
+    // mfplat, mfreadwrite and shlwapi are loaded by `native/wmf.cpp` on
+    // first use (`LoadLibraryExW`), not linked, so a process that plays no
+    // media never maps them. `mfuuid` is a static library of GUIDs;
+    // `PropVariantClear` is in ole32.
+    for lib in ["mfuuid", "ole32"] {
         println!("cargo:rustc-link-lib={lib}");
     }
 }

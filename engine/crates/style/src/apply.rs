@@ -54,7 +54,7 @@ impl Context<'_> {
             return;
         }
         if let Some(factor) = style.font.size_keyword() {
-            let size = clean(self.medium(&style.font) * factor);
+            let size = clean(self.medium(&style.font) * factor * style.font.zoom);
             if style.font.size != size {
                 Arc::make_mut(&mut style.font).size = size;
             }
@@ -217,6 +217,16 @@ fn content(spec: &Spec, cx: &Context) -> Option<Content> {
 /// the cascade's business and never get here.
 pub(crate) fn apply(id: PropertyId, spec: &Spec, style: &mut ComputedStyle, cx: &Context) -> bool {
     use PropertyId as P;
+    if let Spec::Motion(value) = spec {
+        let mut motion = (*style.paint.motion).clone();
+        if !crate::motion::apply(id, value, &mut motion) {
+            return false;
+        }
+        if motion != *style.paint.motion {
+            *Arc::make_mut(&mut style.paint).motion = motion;
+        }
+        return true;
+    }
     match id {
         P::FontFamily => {
             let Spec::Families(list) = spec else {
@@ -231,12 +241,14 @@ pub(crate) fn apply(id: PropertyId, spec: &Spec, style: &mut ComputedStyle, cx: 
             // second value is the size as a multiple of `medium`, where
             // it still is one (`Font::size_keyword`). `font-family` has
             // been applied already: `medium` depends on it.
-            let parent = cx.parent.font.size;
+            // The parent's size in this element's zoom.
+            let zoom = cx.lengths.zoom;
+            let parent = cx.lengths.font_size * zoom;
             let inherited = cx.parent.font.size_keyword();
             let (size, keyword) = match spec {
                 Spec::Kw(index @ 0..=7) => {
                     let factor = FONT_SIZE_FACTORS[*index as usize];
-                    (cx.medium(&style.font) * factor, Some(factor))
+                    (cx.medium(&style.font) * factor * zoom, Some(factor))
                 }
                 Spec::Kw(8) => (
                     parent / FONT_SIZE_STEP,
@@ -521,6 +533,13 @@ pub(crate) fn apply(id: PropertyId, spec: &Spec, style: &mut ComputedStyle, cx: 
             };
             set!(style.paint.opacity = clean(number.clamp(0.0, 1.0)));
         }
+        P::Zoom => {
+            let Spec::Num(number) = spec else {
+                return false;
+            };
+            let value = if *number > 0.0 && number.is_finite() { clean(*number) } else { 1.0 };
+            set!(style.layout.zoom = value);
+        }
         P::TextDecorationLine => {
             let Spec::Kw(bits) = spec else {
                 return false;
@@ -594,6 +613,16 @@ pub(crate) fn apply(id: PropertyId, spec: &Spec, style: &mut ComputedStyle, cx: 
             };
             set!(style.paint.extra.transform = value);
         }
+        P::ObjectPosition => {
+            let Spec::Pair(pair) = spec else {
+                return false;
+            };
+            let value = BackgroundPosition {
+                x: pair.0.compute(&cx.lengths),
+                y: pair.1.compute(&cx.lengths),
+            };
+            set!(style.paint.extra.object_position = value);
+        }
         P::TransformOrigin => {
             let Spec::Pair(pair) = spec else {
                 return false;
@@ -654,6 +683,13 @@ pub(crate) fn apply(id: PropertyId, spec: &Spec, style: &mut ComputedStyle, cx: 
             if style.text.extra.quotes != *quotes {
                 Arc::make_mut(&mut style.text).extra.quotes = quotes.clone();
             }
+        }
+        P::Contain => {
+            let Spec::Int(bits) = spec else {
+                return false;
+            };
+            let value = Containment((*bits).clamp(0, 31) as u8);
+            set!(style.paint.extra.contain = value);
         }
         P::Orphans | P::Widows => {
             let Spec::Int(count) = spec else {
@@ -737,6 +773,7 @@ pub(crate) fn apply(id: PropertyId, spec: &Spec, style: &mut ComputedStyle, cx: 
                 Spec::GridTracks(template) => {
                     GridTrackList::Tracks(Arc::new(template.compute(&cx.lengths)))
                 }
+                Spec::Subgrid(names) => GridTrackList::Subgrid(names.clone()),
                 _ => return false,
             };
             if id == P::GridTemplateColumns {
@@ -787,6 +824,19 @@ pub(crate) fn apply(id: PropertyId, spec: &Spec, style: &mut ComputedStyle, cx: 
                 _ => set!(style.flex.grid.row_end = value),
             }
         }
+        P::Float | P::Clear
+            if matches!(spec, Spec::Kw(index) if *index >= crate::parse::LOGICAL_INLINE_START) =>
+        {
+            // `inline-start` and `inline-end` (CSS Logical 1, 2.1): the
+            // physical side for the element's direction.
+            let start = matches!(spec, Spec::Kw(index) if *index == crate::parse::LOGICAL_INLINE_START);
+            let left = start != (style.text.direction == Direction::Rtl);
+            if id == P::Float {
+                set!(style.layout.float = if left { Float::Left } else { Float::Right });
+            } else {
+                set!(style.layout.clear = if left { Clear::Left } else { Clear::Right });
+            }
+        }
         other => {
             let Spec::Kw(index) = spec else {
                 return false;
@@ -795,6 +845,116 @@ pub(crate) fn apply(id: PropertyId, spec: &Spec, style: &mut ComputedStyle, cx: 
         }
     }
     true
+}
+
+/// Multiplies the inherited lengths of `style` by `factor`: what an
+/// element whose effective zoom differs from its parent's does to the
+/// values it inherits (CSS Viewport 1, `zoom`).
+pub(crate) fn rescale_inherited(style: &mut ComputedStyle, factor: f32) {
+    for id in [
+        PropertyId::FontSize,
+        PropertyId::LineHeight,
+        PropertyId::TextIndent,
+        PropertyId::LetterSpacing,
+        PropertyId::WordSpacing,
+        PropertyId::BorderSpacing,
+    ] {
+        rescale_longhand(id, style, factor);
+    }
+}
+
+fn scale_lp(value: &LengthPercentage, factor: f32) -> LengthPercentage {
+    match value {
+        LengthPercentage::Px(px) => LengthPercentage::Px(clean(px * factor)),
+        LengthPercentage::Calc(node) => {
+            LengthPercentage::Calc(Arc::new(node.scaled_lengths(factor)))
+        }
+        other => other.clone(),
+    }
+}
+
+fn scale_lpa(value: &LengthPercentageAuto, factor: f32) -> LengthPercentageAuto {
+    match value {
+        LengthPercentageAuto::Px(px) => LengthPercentageAuto::Px(clean(px * factor)),
+        LengthPercentageAuto::Calc(node) => {
+            LengthPercentageAuto::Calc(Arc::new(node.scaled_lengths(factor)))
+        }
+        other => other.clone(),
+    }
+}
+
+fn scale_size(value: &Size, factor: f32) -> Size {
+    match value {
+        Size::Px(px) => Size::Px(clean(px * factor)),
+        Size::Calc(node) => Size::Calc(Arc::new(node.scaled_lengths(factor))),
+        other => other.clone(),
+    }
+}
+
+fn scale_max(value: &MaxSize, factor: f32) -> MaxSize {
+    match value {
+        MaxSize::Px(px) => MaxSize::Px(clean(px * factor)),
+        MaxSize::Calc(node) => MaxSize::Calc(Arc::new(node.scaled_lengths(factor))),
+        other => other.clone(),
+    }
+}
+
+/// Multiplies the lengths of property `id` in `style` by `factor`: a
+/// value inherited (explicitly, or by default) from a parent of another
+/// effective zoom. Properties without lengths, and the rarer ones, are
+/// left alone.
+pub(crate) fn rescale_longhand(id: PropertyId, style: &mut ComputedStyle, factor: f32) {
+    use PropertyId as P;
+    if factor == 1.0 || !factor.is_finite() {
+        return;
+    }
+    let f = factor;
+    match id {
+        P::FontSize => set!(style.font.size = clean(style.font.size * f)),
+        P::LineHeight => {
+            if let LineHeight::Px(px) = style.font.line_height {
+                set!(style.font.line_height = LineHeight::Px(clean(px * f)));
+            }
+        }
+        P::TextIndent => set!(style.text.text_indent = scale_lp(&style.text.text_indent, f)),
+        P::LetterSpacing => set!(style.text.letter_spacing = clean(style.text.letter_spacing * f)),
+        P::WordSpacing => set!(style.text.word_spacing = clean(style.text.word_spacing * f)),
+        P::BorderSpacing => {
+            let (x, y) = style.text.border_spacing;
+            set!(style.text.border_spacing = (clean(x * f), clean(y * f)));
+        }
+        P::Width => set!(style.size.width = scale_size(&style.size.width, f)),
+        P::Height => set!(style.size.height = scale_size(&style.size.height, f)),
+        P::MinWidth => set!(style.size.min_width = scale_size(&style.size.min_width, f)),
+        P::MinHeight => set!(style.size.min_height = scale_size(&style.size.min_height, f)),
+        P::MaxWidth => set!(style.size.max_width = scale_max(&style.size.max_width, f)),
+        P::MaxHeight => set!(style.size.max_height = scale_max(&style.size.max_height, f)),
+        P::Top => set!(style.layout.top = scale_lpa(&style.layout.top, f)),
+        P::Right => set!(style.layout.right = scale_lpa(&style.layout.right, f)),
+        P::Bottom => set!(style.layout.bottom = scale_lpa(&style.layout.bottom, f)),
+        P::Left => set!(style.layout.left = scale_lpa(&style.layout.left, f)),
+        P::MarginTop => set!(style.margin.top = scale_lpa(&style.margin.top, f)),
+        P::MarginRight => set!(style.margin.right = scale_lpa(&style.margin.right, f)),
+        P::MarginBottom => set!(style.margin.bottom = scale_lpa(&style.margin.bottom, f)),
+        P::MarginLeft => set!(style.margin.left = scale_lpa(&style.margin.left, f)),
+        P::PaddingTop => set!(style.padding.top = scale_lp(&style.padding.top, f)),
+        P::PaddingRight => set!(style.padding.right = scale_lp(&style.padding.right, f)),
+        P::PaddingBottom => set!(style.padding.bottom = scale_lp(&style.padding.bottom, f)),
+        P::PaddingLeft => set!(style.padding.left = scale_lp(&style.padding.left, f)),
+        P::BorderTopWidth => set!(style.border.top.width = clean(style.border.top.width * f)),
+        P::BorderRightWidth => {
+            set!(style.border.right.width = clean(style.border.right.width * f))
+        }
+        P::BorderBottomWidth => {
+            set!(style.border.bottom.width = clean(style.border.bottom.width * f))
+        }
+        P::BorderLeftWidth => set!(style.border.left.width = clean(style.border.left.width * f)),
+        P::OutlineWidth => set!(style.paint.outline_width = clean(style.paint.outline_width * f)),
+        P::OutlineOffset => {
+            set!(style.paint.outline_offset = clean(style.paint.outline_offset * f))
+        }
+        _ => {}
+    }
 }
 
 /// What the adjustments need to know about how the style came about.
@@ -816,6 +976,7 @@ pub(crate) struct Adjust {
 pub(crate) fn adjust(style: &mut ComputedStyle, parent: &ComputedStyle, how: &Adjust) {
     // CSS Backgrounds 3, section 3.3: a border with style `none` or
     // `hidden` has width 0; `medium` is the initial width otherwise.
+    let medium = BORDER_MEDIUM * style.font.zoom;
     let widths = [
         style.border.top,
         style.border.right,
@@ -830,7 +991,7 @@ pub(crate) fn adjust(style: &mut ComputedStyle, parent: &ComputedStyle, how: &Ad
         } else if how.border_width_set[index] {
             width
         } else {
-            BORDER_MEDIUM
+            medium
         };
     }
     if wanted[0] != style.border.top.width
@@ -849,7 +1010,7 @@ pub(crate) fn adjust(style: &mut ComputedStyle, parent: &ComputedStyle, how: &Ad
     } else if how.outline_width_set {
         style.paint.outline_width
     } else {
-        BORDER_MEDIUM
+        medium
     };
     set!(style.paint.outline_width = outline);
 

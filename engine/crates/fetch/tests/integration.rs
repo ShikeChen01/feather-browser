@@ -242,7 +242,7 @@ fn cookie_roundtrip_httponly_and_prefixes_over_http() {
 
     // 6. `Fetcher::from_client` also keeps strict cookie isolation without rotating sessions.
     let raw_client = feather_net::Client::new("FeatherFetchFromClient/1.0").unwrap();
-    let mut from_client = Fetcher::from_client(raw_client);
+    let from_client = Fetcher::from_client(raw_client);
     from_client
         .fetch_at(&FetchRequest::get(format!("{}/login", server.origin)), t0)
         .unwrap();
@@ -281,7 +281,7 @@ fn http_cache_fresh_hit_304_revalidation_and_post_invalidation() {
         _ => http_response("404 Not Found", &[], b"not found"),
     });
 
-    let mut fetcher = Fetcher::new("FeatherFetchIntegration/1.0").unwrap();
+    let fetcher = Fetcher::new("FeatherFetchIntegration/1.0").unwrap();
     let t0 = 1_700_000_000u64;
     let data_url = format!("{}/data", server.origin);
 
@@ -372,7 +372,7 @@ fn http_cache_vary_and_no_store_end_to_end() {
         _ => http_response("404 Not Found", &[], b"not found"),
     });
 
-    let mut fetcher = Fetcher::new("FeatherFetchIntegration/1.0").unwrap();
+    let fetcher = Fetcher::new("FeatherFetchIntegration/1.0").unwrap();
     let t0 = 1_700_000_000u64;
     let i18n_url = format!("{}/i18n", server.origin);
 

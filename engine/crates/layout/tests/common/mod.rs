@@ -16,7 +16,7 @@ pub struct Laid {
 
 impl Laid {
     pub fn dump(&self) -> String {
-        self.rendered.layout.dump()
+        self.rendered.layout.dump_document(&self.page.document)
     }
 
     /// The border box of the element with this `id`, as x, y, width,

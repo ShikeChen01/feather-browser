@@ -14,8 +14,13 @@ use std::sync::atomic::Ordering;
 /// as a string, or `!Name: message` for an exception, or `!!reason` for a
 /// termination.
 fn run_with(source: &str, limits: Limits, stress: bool) -> String {
+    run_in(source, limits, stress, false)
+}
+
+fn run_in(source: &str, limits: Limits, stress: bool, incremental: bool) -> String {
     let mut agent = Agent::new(limits);
     agent.set_gc_stress(stress);
+    agent.set_gc_stress_incremental(incremental);
     let mut host = NoHost;
     let mut cx = agent.cx(&mut host);
     let realm = cx.create_realm();
@@ -548,6 +553,106 @@ const PROGRAMS: &[(&str, &str)] = &[
         "try { using a = { [Symbol.dispose]() { throw 2; } }; throw 1; } catch (e) { [e.constructor.name, e.error, e.suppressed].join() }",
         "SuppressedError,2,1",
     ),
+    // The dense shortcuts of push, pop, indexOf, includes and splice.
+    (
+        "var a = [1, 2, 3]; a.push(4, 5); var p = a.pop(); var s = a.splice(1, 2, 'x', 'y', 'z');
+         [a.join(), p, s.join(), a.indexOf('y'), a.includes(4), [1, , 3].includes(undefined), [1, , 3].indexOf(undefined),
+          [NaN].includes(NaN), [NaN].indexOf(NaN), [0].includes(-0), a.indexOf(1, -10), a.indexOf(4, 10)].join('|')",
+        "1,x,y,z,4|5|2,3|2|true|true|-1|true|-1|true|0|-1",
+    ),
+    (
+        "Array.prototype[1] = 'P'; var h = [0, , 2]; var r = [h.indexOf('P'), h.includes('P'), h.pop(), h.pop(), h.length];
+         delete Array.prototype[1]; r.join()",
+        "1,true,2,P,1",
+    ),
+    (
+        "var f = Object.freeze([1]); var e = []; try { f.push(2); } catch (x) { e.push(x.constructor.name); }
+         try { f.pop(); } catch (x) { e.push(x.constructor.name); } e.join() + f.length",
+        "TypeError,TypeError1",
+    ),
+    (
+        "class A extends Array {} var a = A.from([1, 2, 3]); var r = a.splice(0, 1);
+         var b = [1, , 3, 4]; var q = b.splice(0, 2); var c = [1, 2]; c.splice(1, 0, 'a', 'b', 'c');
+         [r instanceof A, r.length, a.length, b.length, q.length, 1 in q, b.join(), c.join()].join('|')",
+        "true|1|2|2|2|false|3,4|1,a,b,c,2",
+    ),
+    (
+        "var o = { length: 2, 0: 'a', 1: 'b' }; Array.prototype.push.call(o, 'c');
+         [o.length, o[2], Array.prototype.indexOf.call(o, 'b'), Array.prototype.pop.call(o), o.length].join()",
+        "3,c,1,c,2",
+    ),
+    // Inline caches: each site runs warm, then what it cached changes.
+    (
+        "function P() { this.x = 1; } P.prototype.m = function () { return 'a'; };
+         function call(o) { return o.m(); } var p = new P(), out = [];
+         for (var i = 0; i < 50; i++) call(p); out.push(call(p));
+         P.prototype.m = function () { return 'b'; }; out.push(call(p));
+         p.m = function () { return 'own'; }; out.push(call(p));
+         delete p.m; out.push(call(p));
+         Object.setPrototypeOf(p, { m: function () { return 'other'; } }); out.push(call(p));
+         out.join()",
+        "a,b,own,b,other",
+    ),
+    (
+        "function mk() { var o = {}; o.v = 1; return o; } for (var i = 0; i < 50; i++) mk();
+         Object.defineProperty(Object.prototype, 'v', { set: function (x) { this.w = x * 10; }, configurable: true });
+         var o = mk(); var r = [o.hasOwnProperty('v'), o.w]; delete Object.prototype.v;
+         var q = mk(); r.push(q.hasOwnProperty('v'), q.v); r.join()",
+        "false,10,true,1",
+    ),
+    (
+        "function mk(proto) { var o = Object.create(proto); o.k = 5; return o; } var base = {};
+         for (var i = 0; i < 50; i++) mk(base);
+         Object.defineProperty(base, 'k', { value: 1, writable: false });
+         var o = mk(base); [o.hasOwnProperty('k'), o.k].join()",
+        "false,1",
+    ),
+    (
+        "function set(o, v) { o.a = v; } var r = [];
+         for (var i = 0; i < 50; i++) set({}, i);
+         var f = Object.freeze({}); set(f, 1); r.push(f.a);
+         var n = Object.preventExtensions({}); set(n, 2); r.push(n.a);
+         var ro = Object.defineProperty({}, 'a', { value: 3, writable: false }); set(ro, 4); r.push(ro.a);
+         r.join()",
+        ",,3",
+    ),
+    (
+        "function get(o) { return o.x; } var shapes = [{x: 1}, {y: 0, x: 2}, {z: 0, y: 0, x: 3}, {w: 0, x: 4}], s = 0;
+         for (var i = 0; i < 400; i++) s += get(shapes[i & 3]);
+         var d = {x: 5}; for (var j = 0; j < 40; j++) d['p' + j] = j;
+         for (var i = 0; i < 50; i++) s += get(d); delete d.x; s += get(d) === undefined ? 1 : 1000;
+         d.x = 7; s += get(d); s",
+        "1258",
+    ),
+    (
+        "function len(o) { return o.length; } var r = [];
+         for (var i = 0; i < 50; i++) len({length: i});
+         r.push(len([1, 2, 3]), len('abcd'), len(function (a, b) {}), len({length: 9}));
+         var a = [1]; for (var i = 0; i < 50; i++) len(a); a.push(2); r.push(len(a)); r.join()",
+        "3,4,2,9,2",
+    ),
+    (
+        "function name(f) { return f.name; } var r = [];
+         for (var i = 0; i < 50; i++) name(function g() {});
+         r.push(name(function h() {}), name(function k() {})); r.join()",
+        "h,k",
+    ),
+    (
+        "class A { get v() { return 'getter'; } } class B extends A {} var b = new B();
+         function get(o) { return o.v; } for (var i = 0; i < 50; i++) get(b); var r = [get(b)];
+         Object.defineProperty(A.prototype, 'v', { value: 'data', writable: true }); r.push(get(b));
+         B.prototype.v = 'near'; r.push(get(b)); r.join()",
+        "getter,data,near",
+    ),
+    (
+        "var proto = { m: 1 }; function get(o) { return o.m; }
+         var objs = []; for (var i = 0; i < 50; i++) objs.push(Object.create(proto));
+         var s = 0; for (var i = 0; i < 50; i++) s += get(objs[i]);
+         objs = null; proto = null;
+         var t = []; for (var i = 0; i < 2000; i++) t.push({ ['k' + i]: i });
+         var p2 = { m: 100 }; var o2 = Object.create(p2); s += get(o2); s",
+        "150",
+    ),
 ];
 
 #[test]
@@ -580,6 +685,22 @@ fn programs_with_a_collection_at_every_allocation() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn programs_with_incremental_marking_at_every_allocation() {
+    let mut wrong = Vec::new();
+    for &(source, _) in PROGRAMS.iter().chain(CHURN) {
+        let normal = run(source);
+        let sliced = run_in(source, Limits::default(), true, true);
+        if normal != sliced {
+            wrong.push(format!("{source}
+  normal {normal}
+  sliced {sliced}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("
+"));
 }
 
 /// Programs that allocate in every way the heap has, checked against a
@@ -1017,6 +1138,77 @@ fn realms_are_separate_and_can_share_values() {
     assert_eq!(text, Some(Ok("3 false true Array".to_string())));
 }
 
+#[test]
+fn a_disposed_realm_is_freed_unless_its_code_is_reachable() {
+    let mut agent = Agent::new(Limits::default());
+    let mut host = NoHost;
+    let mut cx = agent.cx(&mut host);
+    let main = cx.create_realm();
+    cx.collect();
+    let empty = cx.heap_bytes();
+    let frame = cx.create_realm();
+    assert!(
+        cx.eval_script(
+            "var big = []; for (var i = 0; i < 20000; i++) big.push({i: i, s: 'v' + i});              [1, 2].map(function (x) { return x; }); JSON.stringify({a: [1]});",
+            frame,
+        )
+        .is_ok()
+    );
+    // A function of the frame kept by the main realm keeps the frame's
+    // realm working after it is disposed of.
+    let Ok(keep) = cx.eval_script(
+        "(function () { return typeof big + ' ' + big.length + ' ' + [3].map(String)[0]; })",
+        frame,
+    ) else {
+        panic!("no function");
+    };
+    let Some(main_global) = cx.global(main).as_object() else {
+        panic!("no global object");
+    };
+    cx.define_value(main_global, "kept", keep, ATTR_HIDDEN);
+    cx.dispose_realm(frame);
+    assert!(cx.is_realm_disposed(frame));
+    cx.collect();
+    let text = cx.eval_script("kept()", main).ok().map(|v| cx.to_rust_string(v));
+    assert_eq!(text, Some(Ok("object 20000 3".to_string())));
+    let full = cx.heap_bytes();
+    assert!(full > empty + 400_000, "{full} {empty}");
+    // Once nothing of it is reachable, the next collection frees it.
+    assert!(cx.eval_script("kept = null", main).is_ok());
+    cx.collect();
+    cx.collect();
+    let after = cx.heap_bytes();
+    assert!(after < empty + 100_000, "{after} {empty} {full}
+{}", cx.heap_report());
+    let text = cx.eval_script("typeof kept", main).ok().map(|v| cx.to_rust_string(v));
+    assert_eq!(text, Some(Ok("object".to_string())));
+    // A nested run in a disposed realm is an error of the caller.
+    let script = compile_script("1").unwrap_or_else(|_| panic!("compiles"));
+    assert!(cx.run_script_nested(&script, frame).is_err());
+    let _ = cx.take_exception();
+}
+
+#[test]
+fn a_nested_run_gives_the_exception_back() {
+    let mut agent = Agent::new(Limits::default());
+    let mut host = NoHost;
+    let mut cx = agent.cx(&mut host);
+    let realm = cx.create_realm();
+    let script = compile_script("var x = 1; throw new TypeError('nested ' + x);")
+        .unwrap_or_else(|_| panic!("compiles"));
+    match cx.run_script_nested(&script, realm) {
+        Err(feather_js::Thrown::Exception) => {
+            let value = cx.take_exception();
+            let (name, message) = cx.describe_exception(value);
+            assert_eq!((name.as_str(), message.as_str()), ("TypeError", "nested 1"));
+        }
+        _ => panic!("no exception"),
+    }
+    let ok = compile_script("x + 1").unwrap_or_else(|_| panic!("compiles"));
+    let value = cx.run_script_nested(&ok, realm).ok().map(|v| cx.to_rust_string(v));
+    assert_eq!(value, Some(Ok("2".to_string())));
+}
+
 // ----- the native interface -----
 
 /// `repeatCall(f, n)`: calls `f(i)` for `i` below `n` and gives an array
@@ -1065,6 +1257,69 @@ fn a_host_function() {
             Some(Ok("50,n49,repeatCall,2,TypeError,stop3".to_string()))
         );
     }
+}
+
+/// A host that refuses to compile source text that mentions `nope`.
+struct Strict;
+
+impl Host for Strict {
+    fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
+    fn ensure_can_compile_strings(
+        &mut self,
+        _realm: feather_js::RealmId,
+        parameters: &str,
+        body: &str,
+        direct: bool,
+    ) -> Result<(), String> {
+        if body.contains("nope") || parameters.contains("nope") {
+            return Err(format!("refused ({})", if direct { "direct" } else { "other" }));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn the_host_decides_whether_strings_compile() {
+    let mut agent = Agent::new(Limits::default());
+    let mut host = Strict;
+    let mut cx = agent.cx(&mut host);
+    let realm = cx.create_realm();
+    let source = "var r = [eval('1 + 1'), Function('a', 'return a')(3)];
+                  function t(f) { try { f(); return 'ran'; } catch (e) { return e.name + ': ' + e.message; } }
+                  r.push(t(function () { eval('nope'); }), t(function () { (0, eval)('nope'); }),
+                         t(function () { Function('nope', ''); }), t(function () { new Function('return nope'); }),
+                         eval(5));
+                  r.join('|')";
+    let text = cx.eval_script(source, realm).ok().map(|v| cx.to_rust_string(v));
+    assert_eq!(
+        text,
+        Some(Ok("2|3|EvalError: refused (direct)|EvalError: refused (other)|EvalError: refused (other)|EvalError: refused (other)|5"
+            .to_string()))
+    );
+}
+
+#[test]
+fn the_host_hands_bytes_to_script() {
+    let mut agent = Agent::new(Limits::default());
+    let mut host = NoHost;
+    let mut cx = agent.cx(&mut host);
+    let realm = cx.create_realm();
+    let global = cx.global_object();
+    let Ok(bytes) = cx.new_uint8_array_from(vec![7, 8, 9]) else {
+        panic!("no array");
+    };
+    cx.define_value(global, "u", Value::object(bytes), ATTR_HIDDEN);
+    let Ok(buffer) = cx.new_array_buffer_from(vec![1; 10]) else {
+        panic!("no buffer");
+    };
+    cx.define_value(global, "b", Value::object(buffer), ATTR_HIDDEN);
+    let source = "[u.length, u[2], u instanceof Uint8Array, u.buffer.byteLength, b instanceof ArrayBuffer,
+                   b.byteLength, new Uint8Array(b)[9]].join()";
+    let text = cx.eval_script(source, realm).ok().map(|v| cx.to_rust_string(v));
+    assert_eq!(text, Some(Ok("3,9,true,3,true,10,1".to_string())));
+    assert_eq!(cx.buffer_bytes(Value::object(bytes)), Some(vec![7, 8, 9]));
 }
 
 #[test]
@@ -2025,4 +2280,158 @@ fn typed_arrays_buffers_and_views() {
         "dead buffers were kept: {} bytes held",
         agent.heap_bytes()
     );
+}
+
+/// Function bodies are compiled on first call; heads (`length`, `name`,
+/// `toString`) answer without a body, and a body made after the
+/// lazy-compilation state was dropped is the same.
+#[test]
+fn functions_are_compiled_when_first_called() {
+    let source = r#"
+        function outer(a, b) {
+            function inner(x) { return x * 2 + a; }
+            const arrow = (y, z = 1) => inner(y) + z;
+            return arrow(b);
+        }
+        class Point {
+            #x = 1;
+            y = this.#x + 1;
+            static count = 0;
+            constructor(x) { this.#x = x; Point.count++; }
+            get x() { return this.#x; }
+            sum() { return this.#x + this.y; }
+        }
+        function* gen(n) { for (let i = 0; i < n; i++) yield i * i; }
+        async function later() { return 5; }
+        function unused(p, q, r) { return `${p}${q}${r}`; }
+        var head = [outer.length, outer.name, unused.length, unused.name, String(unused).length].join();
+    "#;
+    let Ok(script) = compile_script(source) else {
+        panic!("does not compile");
+    };
+    let code = script.code();
+    let total = code.function_count();
+    assert!(total > 8, "{total} functions");
+    assert_eq!(code.compiled_count(), 1, "only the top level is compiled up front");
+    let mut agent = Agent::new(Limits::default());
+    let mut host = NoHost;
+    let mut cx = agent.cx(&mut host);
+    let realm = cx.create_realm();
+    let show = |cx: &mut Cx<'_>, r: Result<Value, Failure>| match r {
+        Ok(v) => cx.to_rust_string(v).unwrap_or_default(),
+        Err(_) => "failed".to_string(),
+    };
+    let r = cx.run_script(&script, realm);
+    assert_eq!(show(&mut cx, r), "undefined");
+    // The top level ran the static field initialiser of `Point`.
+    let after_run = script.code().compiled_count();
+    assert_eq!(after_run, 2);
+    let r = cx.eval_script("head", realm);
+    assert_eq!(show(&mut cx, r), "2,outer,3,unused,51");
+    assert_eq!(script.code().compiled_count(), after_run, "heads need no body");
+    let r = cx.eval_script("outer(3, 4)", realm);
+    assert_eq!(show(&mut cx, r), "12");
+    assert_eq!(script.code().compiled_count(), after_run + 3, "outer, inner and arrow");
+    assert_eq!(script.code().compile_state_bytes(), 0, "let go of when the run ended");
+    // Drop the state: the next body parses the script again.
+    cx.collect();
+    assert_eq!(script.code().compile_state_bytes(), 0);
+    let r = cx.eval_script(
+        "var p = new Point(5); [p.x, p.y, p.sum(), Point.count, [...gen(4)].join('-')].join()",
+        realm,
+    );
+    assert_eq!(show(&mut cx, r), "5,2,7,1,0-1-4-9");
+    // That was the third parse (the static field initialiser, `outer`,
+    // `Point`): every remaining body was made at once.
+    assert_eq!(script.code().compiled_count(), total);
+    let r = cx.eval_script("var v; later().then(x => v = x); 0", realm);
+    assert_eq!(show(&mut cx, r), "0");
+    let _ = cx.run_jobs();
+    let r = cx.eval_script("v", realm);
+    assert_eq!(show(&mut cx, r), "5");
+}
+
+/// Deeply nested functions compile lazily without overflowing the stack.
+#[test]
+fn deeply_nested_functions_compile_lazily() {
+    for depth in [50usize, 400] {
+        let mut source = String::new();
+        for i in 0..depth {
+            source.push_str(&format!("function f{i}() {{ "));
+        }
+        source.push_str("return 1;");
+        for i in (1..depth).rev() {
+            source.push_str(&format!(" }} return f{i}() + 1;"));
+        }
+        source.push_str(" } f0()");
+        let r = run(&source);
+        assert!(r == depth.to_string() || r.starts_with("!SyntaxError"), "{depth}: {r}");
+    }
+}
+
+/// `WeakRef`s let go of their targets at a collection once nothing else
+/// holds them (and not while the run that made them goes on), and a
+/// `FinalizationRegistry` calls its callback for them from the job queue.
+#[test]
+fn weak_refs_and_finalization_registries() {
+    for stress in [false, true] {
+        let mut agent = Agent::new(Limits::default());
+        agent.set_gc_stress(stress);
+        let mut host = NoHost;
+        let mut cx = agent.cx(&mut host);
+        let realm = cx.create_realm();
+        let eval = |cx: &mut Cx<'_>, source: &str| match cx.eval_script(source, realm) {
+            Ok(value) => cx.to_rust_string(value).unwrap_or_default(),
+            Err(Failure::Thrown(value)) => {
+                let (name, message) = cx.describe_exception(value);
+                format!("!{name}: {message}")
+            }
+            Err(Failure::Terminated(why)) => format!("!!{why}"),
+        };
+        let made = eval(
+            &mut cx,
+            "var log = []; var kept = {k: 1};
+             var registry = new FinalizationRegistry(held => log.push(held));
+             var token = {};
+             var strong = new WeakRef(kept);
+             (function () {
+                 var gone = {g: 1};
+                 globalThis.weak = new WeakRef(gone);
+                 registry.register(gone, 'gone');
+                 registry.register({u: 1}, 'unregistered', token);
+                 registry.register(kept, 'kept');
+             })();
+             typeof weak.deref()",
+        );
+        assert_eq!(made, "object");
+        cx.collect();
+        let _ = cx.run_jobs();
+        let after = eval(
+            &mut cx,
+            "[typeof weak.deref(), strong.deref() === kept, registry.unregister(token), log.sort().join()].join()",
+        );
+        assert_eq!(after, "undefined,true,false,gone,unregistered", "stress {stress}");
+        let errors = eval(
+            &mut cx,
+            "var e = []; for (const f of [() => new WeakRef(1), () => new FinalizationRegistry(1),
+               () => registry.register(kept, kept), () => registry.register(kept, 1, 2),
+               () => registry.unregister(1), () => WeakRef.prototype.deref.call({})]) {
+               try { f(); e.push('no'); } catch (x) { e.push(x.constructor.name); } }
+             e.join()",
+        );
+        assert_eq!(errors, "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError");
+    }
+}
+
+/// `Error.prototype.stack` gives V8's text, from the positions of the
+/// frames the error was made in.
+#[test]
+fn error_stacks() {
+    let source = "function inner(x) {\n  return new TypeError('bad ' + x);\n}\nconst outer = (y) => inner(y);\nouter(3).stack";
+    assert_eq!(
+        run(source),
+        "TypeError: bad 3\n    at inner (<anonymous>:2:3)\n    at outer (<anonymous>:4:22)\n    at <anonymous>:5:1"
+    );
+    assert_eq!(run_with(source, Limits::default(), true), run(source));
+    assert_eq!(run("var o = {stack: 1}; typeof Object.getOwnPropertyDescriptor(Error.prototype, 'stack').get.call(o)"), "undefined");
 }

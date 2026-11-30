@@ -394,11 +394,8 @@ pub(crate) struct Tree {
     /// The page has vertical text (`vertical.rs`): fonts of vertical
     /// styles are set on their central baseline.
     pub vertical: bool,
-    /// Vertical pages: the horizontal advance of every upright character,
-    /// by its index in `advances` (which then holds its vertical one).
-    pub upright: std::collections::HashMap<u32, f32>,
     /// Vertical pages: the horizontal width of text set with
-    /// `text-combine-upright`, by the index of its first advance.
+    /// `text-combine-upright`, by the offset of its text in `text`.
     pub combined: std::collections::HashMap<u32, f32>,
 }
 

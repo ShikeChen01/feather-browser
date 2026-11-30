@@ -44,6 +44,29 @@ primitives with zero third-party runtime dependencies and zero child processes.
   - `DateTimeFormatter` (`udatpg_*` + `udat_*`: skeletons, preset styles, custom patterns, IANA time zones + `format_to_parts`)
   - `RelativeTimeFormatter` (`ureldatefmt_*`: long/short/narrow, always/auto + `format_to_parts`)
   - `Segmenter` (`ubrk_*`: grapheme/word/sentence/line with UTF-8 + UTF-16 offsets and `is_word_like`)
+- `intl` (`native/intl_ext.cpp`, `native/feather_icu_intl.h`): the lower-level
+  primitives feather-js builds ECMA-402 on. All formatters return UTF-16 text
+  with ICU's field positions (`Formatted`, `Field`), which feather-js turns
+  into `formatToParts` parts.
+  - Locale data: `available_locales`, `keyword_values` (calendars,
+    collations, currencies with `UCURR_ALL`, numbering systems, a region's
+    zones), `default_numbering_system`, `default_hour_cycle`, `week_info`,
+    `character_orientation`, `currency_digits`, `field_display_name`,
+    `resource_pairs` (ICU's own `metadata`/`likelySubtags`/`keyTypeData`
+    tables, for UTS 35 canonicalization).
+  - Dates: `best_pattern` (`udatpg`), `styles_pattern`, `PatternFormatter`
+    (`udat` with a pattern, a zone and a `-u-ca`), `IntervalFormatter`
+    (`udtitvfmt`, for `formatRange`).
+  - Numbers: `NumberFormatter::format_f64_raw` / `format_decimal_raw`
+    (any skeleton, decimal strings of any length), `NumberRangeFormatter`
+    (`unumrf`), `PluralSelector` (`uplrules` with a number skeleton).
+  - Text: `case_map` (`ucasemap`, for tr/az/lt), `Segmenter::segment_utf16`
+    (boundaries with rule status, lone surrogates kept).
+- `tz` also has `TimeZone::offset_transition_ms` (`ucal_getTimeZoneTransitionDate`)
+  for Temporal's `getTimeZoneTransition`.
+
+Handles are freed when their Rust owner drops; feather-js keeps them in the
+`Intl` object's state, which the collector frees with the object.
 
 ## Verified Environment & Test Results
 
@@ -60,7 +83,10 @@ Verified on Windows 11 with preinstalled `C:\Windows\System32\icu.dll`:
   cargo test -p feather-icu --target-dir target/icu -j 1 -- --test-threads=2 --nocapture
   ```
 - **Results:** `cargo clippy` 0 warnings (including MSVC `/W4` on `icu_bridge.cpp`),
-  `tests/icu_suite.rs` 13 passed, 0 failed.
+  `tests/icu_suite.rs` 15 passed, 0 failed (`intl_module_primitives` covers
+  `intl`, `timezone_offset_transitions` the transitions).
+- On this machine (short of memory) run them through the build-slot lock:
+  `bash target/cargo-locked.sh test -p feather-icu --target-dir target/js -j 2 -- --test-threads=2`.
 
 ## Notes on Windows `icudtl.dat` & Not Done
 
@@ -75,10 +101,13 @@ Verified on Windows 11 with preinstalled `C:\Windows\System32\icu.dll`:
     `Asia/Calcutta` for `Asia/Kolkata`, `Etc/UTC` for `UTC`). Higher layers
     implementing ECMA-402 / Temporal canonicalization should normalize those
     links according to the ECMAScript spec if needed.
-- **Not done (left for higher ECMA-402 / `feather-js` layers):**
-  - `Intl.DurationFormat`, `formatRange` / `formatRangeToParts` (not exposed in
-    the ICU 72 C API subset used here), `Intl.DateTimeFormat` `hourCycle` /
-    non-Gregorian calendar option negotiation, and `Intl.DisplayNames`
-    `dateTimeField` kind.
+  - ICU 72's data is older than test262's expectations in a few places:
+    `und-150` maximizes to `ru-Cyrl-RU` (CLDR 44: `en-Latn-150`),
+    `hy-arevmda` to `hyw-Armn-AM`, en-IN compact gives `1T`, there is no
+    `gara` numbering system and no `LSM` currency name, `islamic-civil` has
+    one era, `pl` relative times group `1 000`. The Windows build lacks
+    `Asia/Urumqi` and `Asia/Kashgar`, and its skeleton patterns use U+202F
+    before the day period where its style patterns use a space.
+- **Not done:**
   - Non-Windows platform backends (this crate currently targets Windows
     `System32\icu.dll`).

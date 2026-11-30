@@ -560,3 +560,131 @@ bash target/cargo-locked.sh run -p feather-js --release --example test262 --targ
 - **GC stress**: `--engine interp-stress --threads 2` over the nine directories above passes exactly the tests normal mode passes, 0 crashes. `tests/interp.rs::typed_arrays_buffers_and_views` runs a set of buffer, view, conversion, base64 and Atomics programs normally and under stress, checks that a buffer over the heap limit is a `RangeError`, the `a = f(a)` cases, and that 200 dead 128 KiB buffers are freed by a collection.
 
 Not done: immutable buffers (`transferToImmutable`, `sliceToImmutable`, `immutable`; stage 9 in `stages.py`), `$262.agent` and real cross-thread `Atomics.wait`/`notify` (no threads), timeouts on `waitAsync` promises.
+
+## 20. J4 as built: memory first (lazy compilation, compaction), weak references, stacks
+
+Built on 2026-11-30 (`J4`). The owner's goal is a small engine, and the measurement said where the memory was: in the viewer, the JS runtime held 16.8 of 50.5 MB idle on bbc-news, mostly compiled code (memreg: 3.0 MB of source became 15.9 MB kept).
+
+- **Lazy function compilation** (`bytecode::ScriptCode`, `compile::compile_lazily`). `compile_script` and `compile_module` still parse the whole script, run the scope analysis and compile every function once, so every early error is reported at compile time exactly as before and every function's *head* is fixed: flags, parameter count, `length`, name, source span and number of scopes (`FunctionHead`, 28 bytes), and the script's name table is complete. Then only the top-level body is kept. Every other body is a `OnceLock<Box<FunctionCode>>`, made the first time the machine needs it (`ScriptCode::function`: a call, a generator resume, an exception handler, a template or regexp site). Making a body parses and analyses the source again (both deterministic), seeds the name table and the name hints and spans from the heads, compiles that one unit and checks that it came out with the same head and added no name; anything else (a bug) gives a body that stops the script with an internal error rather than running wrong code. The parsed script and analysis are kept for the next body (behind a `Mutex`, since a `Script` is shared between agents) and dropped when the host's piece of work ends (`Cx::finish` at depth 0: a script run, a task, a job), after two collections without use, at a host `Cx::collect`, or at `Agent::release_compile_state`: that state is large (47.7 MB for the 3.2 MB of the saved pages' scripts, 15 bytes per source byte), so it must never be what an idle page holds. The third time a script has to be parsed again, all its remaining bodies are made while the state is there, so a script is parsed at most four times in all and never keeps more than eager compilation did. Creating a closure, `length`, `name`, `toString` and constructor checks read the head and never compile. Deep nesting follows `compile_program`: inline with a stack check, then a 256 MiB thread. `eval` code and `Function()` bodies stay eager. Per-agent environment-shape caches became one flat table (`LinkedScript::env_shapes`, indexed through `ScriptCode::scope_base`), so a script costs nothing per uncompiled function there.
+- **Compact tables**: every kept body is `shrink_to_fit` (capacity was 40% over the length for bytecode), and the `(pc, source offset)` table is packed as LEB128 varints of the pc step and the zigzag offset step (`encode_positions`, about 2.5 bytes a pair instead of 8).
+- **Collector**: the slot store is compacted when at least half of it (and 32 KiB) is free: blocks slide down in address order, oversized dense element blocks are cut to their class, the free lists are rebuilt and the vector's capacity given back (`Heap::compact_slots`). Object, string and shape tables cut their dead tail and reuse the lowest free ids first, so the tail can be cut next time (`trim_objects`, `StringTable::trim`, `ShapeTable::sweep`). A sparse array that became dense enough (half full, at most 2^18, default attributes) goes back to a dense block at a collection (`densify_sparse`); `new Array(n)` with `n <= 2^18` is a dense block of holes rather than a sparse table. The trace allocates nothing once its scratch buffers have grown (dictionary keys, sparse values and private elements go through reused vectors). A register file grown by deep recursion is cut back after a collection. `Cx::gc_time`, `GcStats::pause_ns`, `Cx::heap_peak_bytes`, `Cx::heap_report` measure it.
+- **Lookup cache**: `ShapeTable::lookup` keeps a 1024-entry direct-mapped cache of (transition shape, key) to slot and attributes, hits and misses (16 KiB per agent). Transition shapes never change while they live, so the only invalidation is emptying the cache when a sweep frees a shape; dictionaries are not cached.
+- **`WeakRef` and `FinalizationRegistry`** (26.1, 26.2; `heap/weak.rs`, `builtins/weak_ref.rs`): side tables the trace does not follow. After marking, a `WeakRef` whose target is unmarked is emptied; a registry's cell whose target died moves its held value to the registry's pending list, and the collection queues a `JobKind::Cleanup` job (9.10.4.1 HostEnqueueFinalizationRegistryCleanupJob) on the agent's job queue that calls the callback for each. Held values are strong while the registry lives, targets and tokens weak (dead tokens are forgotten). `[[KeptAlive]]` is a list of the agent cleared when the host's work ends (`Cx::finish` at depth 0).
+- **`Error.prototype.stack`**: an error records the innermost 10 frames (script, function, pc; 12 bytes each, in a side table keyed by the object, which keeps those scripts alive) when it is made; the getter formats V8's text, `Name: message` then `    at name (file:line:column)` lines, with the offset from the packed position table and the line and UTF-16 column counted in the source. `Script::set_file_name` names a script (the `js` example names its files; `<anonymous>` otherwise).
+
+Measured (`bench`, `bench page`, the window with `FEATHER_MEM_REPORT=1` and `tools/memory-baseline.ps1 -Runs 3`; "before" is the tree when J4 started, `target/js/bench-before-j4.exe`):
+
+| | before | after |
+| --- | ---: | ---: |
+| saved pages' scripts (57 files, 3,194 KB of source) kept after compiling | 16,563 KB (5.18 per source byte) | **5,141 KB** (1.61) |
+| the same with every body made | 16,563 KB | 13,727 KB (4.30; `shrink_to_fit`, packed positions) |
+| compiling them | 155 to 188 ms | 124 to 146 ms |
+| bbc-news in the window, idle private bytes (median of 3) | 46.6 MB (`FEATHER_JS_EAGER=1`, same build) | **40.0 MB** |
+| bbc-news script runtime given back when freed | 16.1 MB | **8.7 MB** |
+| wikipedia-article / wikipedia-table, idle private bytes | 32.7 / 43.4 MB (eager) | 32.8 / 43.2 MB |
+| heap after the `retained` test's last collection (35 KB live) | 59,584 KB | **12,550 KB** |
+| churn of 3M objects: total pause, longest | 437 ms, 3.45 ms | 288 to 463 ms, 1.35 to 5.2 ms (a loaded machine) |
+| array element (`new Array(n)` filled) | not counted (sparse) | 10.5 bytes |
+| `prop_get` / `construct` / `call_loop` / `fib` | 50.0 / 393 / 51.9 / 35.0 ns | 47.9 / 350 / 43.8 / 33.2 ns |
+
+The wikipedia pages scripts mostly run their code, so lazy compilation saves little there; their rise over memreg's 25.5 / 33.1 MB is the runtime running more of them now (10 scripts, 760 wrappers, 260 listeners against 7, 33 and 2), the same with eager compilation.
+
+test262: **44,889 / 53,801** (+82: `WeakRef`, `FinalizationRegistry` 76/76, `Error.prototype.stack`), 0 regressions against `interp.baseline-j4.status.txt`, 0 crashes. GC stress over `built-ins/{WeakRef,FinalizationRegistry,Error,Function/prototype/toString}` and `language/{statements/class/elements,expressions/arrow-function,statements/generators,expressions/async-function,statements/function}` matches normal mode exactly.
+
+Not done: per-site inline caches (property get/set/call on shapes; the global lookup cache is the stand-in), incremental marking (the longest pause measured is 7.7 ms, on the synthetic page), a movable object-record table (nearly all of the 12.5 MB retained above is the record table's high-water mark: records never move, and the live ones sit at its end), fast paths for dense `indexOf`/`splice`, and writing into holes of a sparse array before the next collection densifies it.
+
+## 21. J5b as built: local time, ECMA-402 `Intl` over feather-icu, `Temporal`
+
+Built on 2026-11-30 (`J5b`). Three parts. Each has its own module, and the FFI lives only in `feather-icu` (feather-js stays `#![forbid(unsafe_code)]`).
+
+- **Local time and time zones** (`builtins/timezone.rs`). `Date` local time comes from the host's IANA zone through `feather_icu::TimeZone`. `FEATHER_TZ` names another zone, and `FEATHER_TZ=UTC` makes local time UTC, so test runs are reproducible. Zone identifiers are matched case-insensitively against ICU's list. That list drops `Etc/Unknown`, the Java-style three-letter ids, and `SystemV/`. CLDR's frozen names are mapped to IANA's (`Asia/Calcutta` to `Asia/Kolkata`), and every UTC alias becomes `UTC`. Temporal's transitions use `TimeZone::offset_transition_ms`.
+- **`Intl`** (`builtins/intl/`, one file per service). Each service object is a `Kind::Intl` object whose slot 0 indexes `Heap::intl`, a `Box<dyn Any>` holding the resolved options and the ICU handles. `free_object` drops that box, so the collector frees the handles together with the object; locale data stays ICU's. Locale identifiers are handled in feather-js (`locale_id.rs`, UTS 35 canonicalization), using ICU's own `metadata`, `likelySubtags` and `keyTypeData` tables read through `resource_pairs`, so no data is copied in. ResolveLocale, the option getters and SetNumberFormatDigitOptions follow the spec text (`mod.rs`, `number_format.rs`). NumberFormat v3 builds ICU number skeletons and formats exact decimals from strings (`format_decimal_raw`). DateTimeFormat builds a skeleton and gets its pattern from `udatpg`. `hour12`/`hourCycle` rewrite the hour letters, and `formatRange` uses `udtitvfmt`. Every `formatToParts` maps ICU's field positions to parts. DurationFormat follows the spec's PartitionDurationFormatPattern on top of NumberFormat and ListFormat. Formatters made without locales or options (`toLocaleString`, `localeCompare`) are cached once per process. `Intl.DateTimeFormat` formats Temporal objects: a plain type's wall-clock time is given to ICU as UTC, and an Instant or ZonedDateTime its exact time in the format's zone or its own. Every Temporal `toLocaleString` goes through it, and `Duration`'s goes through DurationFormat.
+- **`Temporal`** (`builtins/temporal/`, about 6.5k lines, ISO 8601 calendar only). Every Temporal value is a `Kind::Temporal` object whose slots hold its fields as numbers (a ZonedDateTime also holds its zone id). The conversions return Rust records, so no Temporal object is held while script runs. Exact times are `i128` nanoseconds. Parsing (`parse.rs`), rounding and differences (`round.rs`) and zone disambiguation (`zone.rs`) follow the current proposal text, including the recent fixes that test262 already checks: rounding past a short month's end, a zero calendar duration's origin, midnight repeated by a transition, and `total()` rounded exactly.
+
+test262 went from **44,889 to 51,066 of 53,801** (94.92%), with 0 regressions against `interp.baseline-j5b.status.txt` and 0 crashes. Stage 7 is **4,629 / 4,629** (`built-ins/Temporal` 4,616 / 4,616) and stage 8 is **1,341 / 1,663**. `intl402` went from 25 to **1,575 / 3,394**. Without `intl402/Temporal`, which needs non-ISO calendars, it is 1,314 / 1,354. Under `interp-stress`, `intl402` scores the same, except one quadratic test over every zone pair that runs out of budget. feather-date's Node differential is unchanged: 45,942 / 46,028.
+
+What is left, and why:
+- **ICU 72 data age.** Windows' `icu.dll` is CLDR 42, so a few results differ from what test262 expects: `und-150` and `hy-arevmda` likely subtags, en-IN compact `1T`, the `gara` digits, the `LSM` currency name, the `islamic-civil` eras and Polish grouping in relative times. The Windows data also lacks `Asia/Urumqi` and `Asia/Kashgar`. Its skeleton patterns put U+202F before the day period where its style patterns put a space, which three tests that compare the two notice.
+- **Non-ISO calendars in Temporal** (`chinese`, `hebrew`, `islamic-*`, `japanese`, `gregory` and the rest: most of the 1,779 failing `intl402/Temporal` tests), plus formatting Temporal values outside `Date`'s range.
+- `PluralRules.prototype.selectRange` takes the end's category instead of CLDR's plural ranges. `Intl.Locale.prototype.getWeekInfo` gives `firstDay` and `weekend` only.
+
+Commands (from `engine/`, every cargo command through the build-slot lock):
+
+```text
+bash target/cargo-locked.sh build -p feather-js --release --example test262 --example js --target-dir target/js -j 2
+cp target/js/release/examples/test262.exe target/js/t262-intl.exe
+./target/js/t262-intl.exe --engine interp --threads 2 --compare target/js/test262/interp.baseline-j5b.status.txt
+./target/js/t262-intl.exe --engine interp --threads 2 intl402 built-ins/Temporal
+./target/js/t262-intl.exe --engine interp-stress --threads 2 intl402
+python -I crates/js/tools/score.py conformance/test262 target/js/test262/interp.status.txt
+bash target/cargo-locked.sh test -p feather-icu --target-dir target/js -j 2 -- --test-threads=2
+```
+
+## 22. J6 as built: record tables that shrink, inline caches, incremental marking
+
+Built on 2026-11-30 (`J6`). Four parts and some host hooks. "Before" is the tree when J6 started (`target/js/bench-before-j6.exe`).
+
+- **Record tables that give memory back** (`heap/objtable.rs`). Object and string records never move: an `ObjRef` or `StrRef` is an index plus a generation. Until J6 a table was a `Vec` that could only lose its free tail, so one live record near the end kept the whole high-water mark (12.5 MB after the `retained` test). Now `Table<T, P>` is a flat `Vec` until a sweep finds at least 256 KiB and a quarter of the table in pages with no live record (256 objects or 128 strings a page). Then it becomes a directory of boxed pages, and those empty pages are dropped. An absent page keeps only its next generation, so a stale reference to it still fails the generation check. Allocation fills the lowest free records first. When the free list is empty it makes the lowest absent page present again. When no page is absent, the table goes back to one `Vec`. A sweep lets go only of the empty pages above where allocation reached since the last collection, keeping an eighth of the used pages spare. A collection the host asks for (`Cx::collect`) lets go of every empty page. This rule keeps a program that frees and allocates the same amount every cycle from paging each cycle; a first version did that and made `closures` 40% slower. The heap's byte count now uses capacity: records present, the page directory, sparse-table entries, error stacks and weak tables.
+- **Inline caches** (`vm/ic.rs`). Every `GetField`/`SetField` site has two ways of four words, kept in a per-function table beside the code. The table is made only after the function's sites have missed 8 times, so code that runs once pays nothing. It lives in `LinkedScript::ics`, per agent; `Script` is shared between agents and stays immutable. A frame looks its table up at its first property access. An entry holds:
+  - the receiver's shape;
+  - its kind and slot;
+  - where the property is: own, a prototype by index, or a transition that adds it;
+  - the holder's shape or the shape after the transition.
+
+  Transition shapes are immutable, so a shape match proves the slot. What a shape id cannot show is covered by `ShapeTable::ic_epoch`, kept in word 0 of every table. The epoch is bumped:
+  - when a sweep frees a shape;
+  - when a dictionary shape loses a property or changes attributes;
+  - on any `[[SetPrototypeOf]]`;
+  - when an accessor or read-only property is added to an object that is some shape's prototype (`ShapeTable::protos`).
+
+  A store is cached only if it was a plain data write and the receiver has no setter or read-only property on its chain (64 links). Proxies, typed arrays, environments, namespaces, lazily-built objects, array `length` and accessors always take the slow path. Global lookups keep their per-script name cache (`GlobalCache`).
+- **Incremental marking** (`heap/gc.rs`, `vm/mod.rs`, "incremental marking"). A heap whose threshold is at least 4 MiB is marked in slices of about 200,000 slots (about a millisecond). The program runs between slices and may allocate 256 KiB before the next one. Marking uses a Dijkstra insertion barrier, and new records start unmarked. The barrier hooks are:
+  - `SlotStore::set` (every slot store) records the stored value;
+  - `Heap::shade` covers maps, sets, private elements and registries;
+  - `retrace` re-traces an already-traced object whose elements change through a borrowed slice;
+  - `shade_shape`/`shade_key` cover shape changes;
+  - `shade_generator` covers saved frames.
+
+  The barrier bodies are out of line, so a store costs one flag test. The last slice is one pause. It marks the roots again, plus the templates and environment shapes of marked scripts and realms, traces to the fixpoint, then handles ephemerons, the host's weak tables, weak refs and the sweep. A cycle is finished at once if the program allocates more than the heap held when it began, or if the heap passes half its limit, so the heap cannot run away. `Cx::collect_slice` lets a host's idle event loop advance a cycle. `Agent::set_incremental_gc(false)` turns slicing off. `Agent::set_gc_stress_incremental(true)` (`--engine interp-istress`) runs every stress collection as a 16-slot slice, which finds a missing barrier on the first run. That mode found one: realms reached during marking were not rescanned at the end.
+- **Dense array shortcuts** (`builtins/array.rs`). `push`, `pop`, `indexOf`, `includes` and `splice` work on the element block directly for an extensible `Array` with a writable length, no sparse part, and only ordinary objects or arrays with no indexed elements on its chain. Everything else (holes reaching the prototype, frozen arrays, species, array-likes) takes the specification's steps.
+- **Host hooks**, all additive:
+  - `Host::ensure_can_compile_strings(realm, parameters, body, direct)` is HostEnsureCanCompileStrings, asked before `eval` and the four function constructors. `Err(message)` becomes an `EvalError`, so CSP without 'unsafe-eval' needs no script wrapper.
+  - `Cx::new_array_buffer_from(Vec<u8>)` and `Cx::new_uint8_array_from(Vec<u8>)` move bytes in without copying.
+  - `Cx::dispose_realm` and `Cx::run_script_nested` are for the runtime (w2d).
+
+Measured (from `engine/`; the bench loops are the best of 5 × 5 runs, alternating with the before build on a loaded machine):
+
+| | before | after |
+| --- | ---: | ---: |
+| heap after the `retained` test's last collection (43 KB live) | 12,550 KB | **87 KB** |
+| `prop_get` / `method_call` / `construct` | 44.4 / 86.6 / 278.9 ns | **35.9 / 69.2 / 138.8** |
+| `int_loop` / `float_loop` / `call_loop` / `fib` / `closures` | 16.7 / 20.9 / 41.0 / 32.2 / 189.2 | 17.2 / 21.0 / 41.5 / 32.8 / 193.8 (within noise: two copies of the before build differ by as much) |
+| building a 300k-object tree: longest pause | 14.17 ms (every collection whole) | **4.45 ms** (8 collections, 23 more slices) |
+| churn of 3M short-lived objects: total pause, longest | 383 ms, 3.75 ms | 386 ms, 2.65 ms |
+| the window, idle private bytes, bbc-news / wikipedia-article / wikipedia-table (median of 3; before is the 03:33 viewer build in `target/membase-w3b`) | 27.8 / 14.5 / 20.6 MB | 28.0 / 14.7 / 20.9 MB |
+
+The windowed pages do not change. An idle page makes no large free, and these pages' JS heaps are small, so the record tables stay flat. Paging pays off where a lot dies at once: the `retained` test, a disposed realm, a page that drops a large structure.
+
+The longest pause left is the final sweep of a large heap (3.4 ms for 300k objects). A host-forced `Cx::collect` is still one whole pause (16 to 21 ms for 900k objects).
+
+test262: **51,066 / 53,801**, 0 regressions against `interp.baseline-j6.status.txt`, 0 crashes. `built-ins/Temporal/Now/instant/return-value-value.js` had started to fail on the clock: `ms * 1e6` as a double put the instant up to 128 ns before `Date.now()`. It is now computed in integers. Under `--engine interp-istress`, `built-ins/{Array,Map,Set,WeakMap,WeakSet,Object,Proxy,Reflect,JSON,Promise,Function}` and `language/{statements/class,expressions/object,statements/generators,expressions/async-function,statements/for-of,eval-code}` give exactly the normal results: 16,365 / 16,494, 0 crashes. Under `interp-stress`, `built-ins/{Array,Object/setPrototypeOf,Object/defineProperty,eval,ArrayBuffer}` and `language/statements/class/elements` also match: 6,040 / 6,069. `tests/interp.rs` runs every program and churn case again under `set_gc_stress_incremental`. It also tests:
+  - nine invalidation programs for the inline caches;
+  - five for the dense array shortcuts;
+  - the compile-strings hook;
+  - the byte hooks.
+
+Commands:
+
+```text
+bash target/cargo-locked.sh build -p feather-js --release --example bench --example test262 --example js --target-dir target/js -j 2
+./target/js/release/examples/bench.exe int_loop float_loop call_loop fib prop_get method_call construct closures
+./target/js/release/examples/bench.exe gc retained
+bash target/cargo-locked.sh run -p feather-js --release --example test262 --target-dir target/js -j 2 -- --engine interp --threads 2 --compare target/js/test262/interp.baseline-j6.status.txt
+bash target/cargo-locked.sh run -p feather-js --release --example test262 --target-dir target/js -j 2 -- --engine interp-istress --threads 2 <directories>
+```
+
+Not done:
+- Moving records: pages give memory back, but one live record pins its page.
+- Caches for calls themselves: the callee's code and frame setup.
+- Element (`GetIndex`) caches.
+- Concurrent or incremental sweeping.

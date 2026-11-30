@@ -476,7 +476,7 @@ pub struct FormattedNumber {
 
 /// Immutable, thread-safe ICU number formatter (`unumf_*`).
 pub struct NumberFormatter {
-    handle: *mut c_void,
+    pub(crate) handle: *mut c_void,
 }
 
 // SAFETY: `UNumberFormatter` is explicitly immutable and thread-safe in ICU 60+;
@@ -1395,7 +1395,7 @@ pub struct Segment {
 /// Internal `UBreakIterator` access is mutex-guarded in C++, so [`Segmenter`]
 /// is safely `Send + Sync`.
 pub struct Segmenter {
-    handle: *mut c_void,
+    pub(crate) handle: *mut c_void,
     granularity: Granularity,
 }
 

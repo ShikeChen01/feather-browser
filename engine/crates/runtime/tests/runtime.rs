@@ -584,3 +584,155 @@ fn scrolling_fires_scroll_at_the_document() {
     settle(&mut rt, &mut doc);
     assert_eq!(eval(&mut rt, &mut doc, "n + ' ' + y"), "1 120");
 }
+
+#[test]
+fn documents_can_be_made_parsed_and_serialized() {
+    let (mut rt, mut doc) = load("<p>x</p>");
+    assert_eq!(
+        eval(&mut rt, &mut doc, "const d = document.implementation.createHTMLDocument('t'); d.body.innerHTML = '<b>1</b>'; d.title + d.body.firstChild.ownerDocument.title + (d.body.ownerDocument === d)"),
+        "tttrue"
+    );
+    assert_eq!(
+        eval(&mut rt, &mut doc, "const x = new DOMParser().parseFromString('<r xmlns=\"urn:a\"><c/></r>', 'application/xml'); new XMLSerializer().serializeToString(x)"),
+        "<r xmlns=\"urn:a\"><c/></r>"
+    );
+    assert_eq!(
+        eval(&mut rt, &mut doc, "const n = document.importNode(x.documentElement, true); n.ownerDocument === document && n.namespaceURI"),
+        "urn:a"
+    );
+}
+
+#[test]
+fn an_iframe_has_a_document_and_a_window_of_its_own() {
+    let (mut rt, mut doc) = load("<iframe id=f srcdoc=\"<p id=q>in</p><script>parent.seen = typeof document.getElementById('q')</script>\"></iframe>");
+    assert_eq!(eval(&mut rt, &mut doc, "f.contentDocument.getElementById('q').textContent"), "in");
+    assert_eq!(eval(&mut rt, &mut doc, "seen"), "object");
+    assert_eq!(eval(&mut rt, &mut doc, "f.contentWindow !== window && f.contentWindow.Node !== Node"), "true");
+    assert_eq!(eval(&mut rt, &mut doc, "f.contentWindow.frameElement === f"), "true");
+}
+
+#[test]
+fn computed_style_comes_from_the_sheets() {
+    let (mut rt, mut doc) = load("<style>p { color: rgb(1, 2, 3); margin-top: 7px } p::before { content: 'x'; display: block }</style><p id=p>t</p>");
+    assert_eq!(eval(&mut rt, &mut doc, "getComputedStyle(p).color"), "rgb(1, 2, 3)");
+    assert_eq!(eval(&mut rt, &mut doc, "getComputedStyle(p).getPropertyValue('margin-top')"), "7px");
+    assert_eq!(eval(&mut rt, &mut doc, "getComputedStyle(p, '::before').display"), "block");
+    assert_eq!(eval(&mut rt, &mut doc, "const s = document.createElement('style'); s.textContent = 'p { color: red }'; document.head.append(s); getComputedStyle(p).color"), "rgb(255, 0, 0)");
+    assert_eq!(eval(&mut rt, &mut doc, "try { getComputedStyle(p).color = 'blue'; 'no' } catch (e) { e.name }"), "NoModificationAllowedError");
+}
+
+#[test]
+fn document_write_after_loading_replaces_the_document() {
+    let (mut rt, mut doc) = load("<p id=old>old</p>");
+    assert_eq!(
+        eval(&mut rt, &mut doc, "document.write('<p id=new>new</p><script>window.ran = (window.ran || 0) + 1</script>'); document.close(); [document.getElementById('old'), document.getElementById('new').textContent, ran].join()"),
+        ",new,1"
+    );
+}
+
+#[test]
+fn too_few_arguments_throw_a_type_error() {
+    let (mut rt, mut doc) = load("<p>x</p>");
+    assert_eq!(eval(&mut rt, &mut doc, "try { document.createEvent('Event').initEvent(); 'no' } catch (e) { e.constructor.name }"), "TypeError");
+    assert_eq!(eval(&mut rt, &mut doc, "try { document.body.appendChild(); 'no' } catch (e) { e.constructor.name }"), "TypeError");
+}
+
+#[test]
+fn a_selection_holds_one_range() {
+    let (mut rt, mut doc) = load("<p id=p>hello</p>");
+    assert_eq!(
+        eval(&mut rt, &mut doc, "const s = getSelection(); s.selectAllChildren(p); [s.rangeCount, s.toString(), s.type, document.getSelection() === s].join()"),
+        "1,hello,Range,true"
+    );
+}
+
+#[test]
+fn error_stacks_name_the_script() {
+    let (mut rt, mut doc) = load_with(
+        "<script src=a.js></script><script>try { null.x } catch (e) { window.inline = e.stack }</script>",
+        &[("http://test.local/dir/a.js", "try { null.y } catch (e) { window.external = e.stack }")],
+    );
+    assert_eq!(eval(&mut rt, &mut doc, "external.includes('http://test.local/dir/a.js')"), "true");
+    assert_eq!(eval(&mut rt, &mut doc, "inline.includes('http://test.local/dir/page.html')"), "true");
+}
+
+#[test]
+fn cssom_sheets_change_the_styles() {
+    let (mut rt, mut doc) = load("<style>p { color: rgb(255, 0, 0) }</style><p id=p>t</p>");
+    assert_eq!(eval(&mut rt, &mut doc, "document.styleSheets.length + ':' + document.styleSheets[0].cssRules[0].selectorText"), "1:p");
+    assert_eq!(
+        eval(&mut rt, &mut doc, "document.styleSheets[0].insertRule('p { color: rgb(0, 0, 255) }', 1); getComputedStyle(p).color"),
+        "rgb(0, 0, 255)"
+    );
+    assert_eq!(
+        eval(&mut rt, &mut doc, "document.styleSheets[0].cssRules[1].style.color = 'rgb(0, 128, 0)'; getComputedStyle(p).color"),
+        "rgb(0, 128, 0)"
+    );
+    assert_eq!(eval(&mut rt, &mut doc, "document.styleSheets[0].deleteRule(1); getComputedStyle(p).color"), "rgb(255, 0, 0)");
+    assert_eq!(
+        eval(&mut rt, &mut doc, "const s = new CSSStyleSheet(); s.replaceSync('p { color: rgb(1, 1, 1) }'); document.adoptedStyleSheets = [s]; getComputedStyle(p).color"),
+        "rgb(1, 1, 1)"
+    );
+    assert_eq!(
+        eval(&mut rt, &mut doc, "document.adoptedStyleSheets = []; document.querySelector('style').sheet.disabled = true; getComputedStyle(p).color"),
+        "rgb(0, 0, 0)"
+    );
+    assert_eq!(eval(&mut rt, &mut doc, "try { document.styleSheets[0].insertRule('p', 0); 'no' } catch (e) { e.name }"), "SyntaxError");
+    let sheets = rt.script_sheets(&mut doc).expect("script changed sheets");
+    assert!(sheets.overrides.iter().any(|o| o.disabled), "{:?}", sheets.overrides.iter().map(|o| (o.disabled, o.text.clone(), o.media.clone())).collect::<Vec<_>>());
+    // A page that never touches the CSSOM holds nothing for it.
+    let (mut rt2, mut doc2) = load("<style>p { color: red }</style><p>t</p>");
+    assert!(rt2.script_sheets(&mut doc2).is_none());
+}
+
+#[test]
+fn computed_calc_serializes_per_css_values_4() {
+    let (mut rt, mut doc) = load("<p id=p style='text-indent: calc(10px + 50%)'>t</p>");
+    assert_eq!(eval(&mut rt, &mut doc, "getComputedStyle(p).textIndent"), "calc(50% + 10px)");
+}
+
+#[test]
+fn css_animations_fire_events_and_are_listed() {
+    let html = "<style>@keyframes f { from { opacity: 0 } to { opacity: 1 } } #a { animation: f 100s linear }</style>\
+        <div id=a></div><div id=b></div>\
+        <script>window.log = []; a.addEventListener('animationstart', (e) => log.push(e.type + ':' + e.animationName + ':' + (e instanceof AnimationEvent)));</script>";
+    let (mut rt, mut doc) = load(html);
+    assert_eq!(eval(&mut rt, &mut doc, "log.join()"), "animationstart:f:true");
+    assert_eq!(eval(&mut rt, &mut doc, "const l = document.getAnimations(); l.length + ':' + l[0].animationName + ':' + (l[0] instanceof CSSAnimation) + ':' + (l[0] === a.getAnimations()[0])"), "1:f:true:true");
+    assert_eq!(eval(&mut rt, &mut doc, "const x = a.getAnimations()[0]; x.pause(); x.playState"), "paused");
+    assert_eq!(eval(&mut rt, &mut doc, "const y = a.getAnimations()[0]; y.currentTime = 50000; getComputedStyle(a).opacity"), "0.5");
+    assert_eq!(eval(&mut rt, &mut doc, "a.getAnimations()[0].cancel(); a.getAnimations().length + ':' + getComputedStyle(a).opacity"), "0:1");
+    // Element.animate().
+    assert_eq!(
+        eval(&mut rt, &mut doc, "window.an = b.animate([{ opacity: 0.25 }, { opacity: 0.25 }], 100000); getComputedStyle(b).opacity + ':' + an.playState + ':' + an.effect.getTiming().duration"),
+        "0.25:running:100000"
+    );
+    assert_eq!(eval(&mut rt, &mut doc, "an.finish(); an.playState"), "finished");
+    assert_eq!(eval(&mut rt, &mut doc, "an.cancel(); getComputedStyle(b).opacity + ':' + an.playState"), "1:idle");
+    assert_eq!(eval(&mut rt, &mut doc, "try { b.animate(null, -1); 'no' } catch (e) { e.name }"), "TypeError");
+}
+
+#[test]
+fn transitions_start_on_style_change() {
+    let (mut rt, mut doc) = load("<div id=d style='transition: opacity 100s linear'></div>");
+    assert_eq!(
+        eval(&mut rt, &mut doc, "getComputedStyle(d).opacity; d.style.opacity = '0'; const t = d.getAnimations(); t.length + ':' + t[0].transitionProperty + ':' + (t[0] instanceof CSSTransition)"),
+        "1:opacity:true"
+    );
+}
+
+#[test]
+fn script_navigates_frames_and_cross_origin_ones_are_opaque() {
+    let pages = [
+        ("http://test.local/dir/a.html", "<p id=q>a</p>"),
+        ("http://test.local/dir/b.html", "<p id=q>b</p>"),
+    ];
+    let (mut rt, mut doc) = load_with("<iframe id=f src=a.html></iframe><iframe id=g src='http://other.test/x.html'></iframe>", &pages);
+    assert_eq!(eval(&mut rt, &mut doc, "f.contentDocument.getElementById('q').textContent"), "a");
+    eval(&mut rt, &mut doc, "f.contentWindow.location.href = 'b.html'");
+    settle(&mut rt, &mut doc);
+    assert_eq!(eval(&mut rt, &mut doc, "f.contentDocument.getElementById('q').textContent"), "b");
+    assert_eq!(eval(&mut rt, &mut doc, "String(g.contentDocument)"), "null");
+    assert_eq!(eval(&mut rt, &mut doc, "try { g.contentWindow.document; 'no' } catch (e) { e.name }"), "SecurityError");
+    assert_eq!(eval(&mut rt, &mut doc, "g.contentWindow.parent === window && g.contentWindow === g.contentWindow.self"), "true");
+}

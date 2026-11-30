@@ -108,7 +108,9 @@ pub use outline::{
     FontFeature, FontStretch, InkBounds, MAX_OUTLINE_COMMANDS, MAX_RUN_FEATURES, PathCommand,
     RunOptions, ShapedRun,
 };
-pub use surface::{Color, DisplayItem, GradientStop, LayerStats, Rect, Sides, Surface};
+pub use surface::{
+    Color, DisplayItem, GradientStop, LayerStats, Rect, Sampling, Sides, Surface,
+};
 pub use text::{Font, FontDesc, FontMetrics, TextMetrics};
 
 /// Private bytes committed by this process, for memory measurements.

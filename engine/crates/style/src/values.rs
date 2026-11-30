@@ -234,6 +234,136 @@ impl CalcNode {
         };
         if value.is_finite() { value } else { 0.0 }
     }
+
+    /// The same expression with every length multiplied by `factor`
+    /// (percentages unchanged): for a change of effective zoom.
+    pub fn scaled_lengths(&self, factor: f32) -> CalcNode {
+        let list = |items: &[CalcNode]| -> Box<[CalcNode]> {
+            items.iter().map(|item| item.scaled_lengths(factor)).collect()
+        };
+        match self {
+            CalcNode::Px(px) => CalcNode::Px(clean(px * factor)),
+            CalcNode::Percent(percent) => CalcNode::Percent(*percent),
+            CalcNode::Sum(terms) => CalcNode::Sum(list(terms)),
+            CalcNode::Scale(by, node) => CalcNode::Scale(*by, Box::new(node.scaled_lengths(factor))),
+            CalcNode::Min(items) => CalcNode::Min(list(items)),
+            CalcNode::Max(items) => CalcNode::Max(list(items)),
+            CalcNode::Clamp(parts) => {
+                let [min, value, max] = &**parts;
+                CalcNode::Clamp(Box::new([
+                    min.scaled_lengths(factor),
+                    value.scaled_lengths(factor),
+                    max.scaled_lengths(factor),
+                ]))
+            }
+        }
+    }
+}
+
+impl CalcNode {
+    /// The computed value as CSS text (CSS Values 4 §10.12): `calc(100% -
+    /// 16px)`, `min(320px, 100%)`; a lone length or percentage as itself.
+    pub fn to_css(&self) -> String {
+        let mut out = String::new();
+        match self {
+            CalcNode::Px(_) | CalcNode::Percent(_) | CalcNode::Min(_) | CalcNode::Max(_) | CalcNode::Clamp(_) => {
+                self.write_css(&mut out, 0)
+            }
+            _ => {
+                out.push_str("calc(");
+                self.write_css(&mut out, 0);
+                out.push(')');
+            }
+        }
+        out
+    }
+
+    fn write_css(&self, out: &mut String, depth: usize) {
+        if depth > 32 {
+            out.push_str("0px");
+            return;
+        }
+        match self {
+            CalcNode::Px(v) => {
+                out.push_str(&css_number(*v));
+                out.push_str("px");
+            }
+            CalcNode::Percent(v) => {
+                out.push_str(&css_number(*v));
+                out.push('%');
+            }
+            CalcNode::Sum(terms) => {
+                // Percentages first, then lengths, then the rest.
+                let mut sorted: Vec<&CalcNode> = terms.iter().filter(|t| matches!(t, CalcNode::Percent(_))).collect();
+                sorted.extend(terms.iter().filter(|t| matches!(t, CalcNode::Px(_))));
+                sorted.extend(terms.iter().filter(|t| !matches!(t, CalcNode::Percent(_) | CalcNode::Px(_))));
+                for (i, term) in sorted.into_iter().enumerate() {
+                    let negative = match term {
+                        CalcNode::Px(v) | CalcNode::Percent(v) => *v < 0.0,
+                        CalcNode::Scale(f, _) => *f < 0.0,
+                        _ => false,
+                    };
+                    if i > 0 {
+                        out.push_str(if negative { " - " } else { " + " });
+                        match term {
+                            CalcNode::Px(v) if negative => CalcNode::Px(-*v).write_css(out, depth + 1),
+                            CalcNode::Percent(v) if negative => CalcNode::Percent(-*v).write_css(out, depth + 1),
+                            CalcNode::Scale(f, n) if negative => CalcNode::Scale(-*f, n.clone()).write_css(out, depth + 1),
+                            other => other.write_css(out, depth + 1),
+                        }
+                    } else {
+                        term.write_css(out, depth + 1);
+                    }
+                }
+            }
+            CalcNode::Scale(f, node) => match &**node {
+                CalcNode::Px(v) => CalcNode::Px(f * v).write_css(out, depth + 1),
+                CalcNode::Percent(v) => CalcNode::Percent(f * v).write_css(out, depth + 1),
+                other => {
+                    out.push_str(&css_number(*f));
+                    out.push_str(" * ");
+                    let wrap = matches!(other, CalcNode::Sum(_));
+                    if wrap {
+                        out.push('(');
+                    }
+                    other.write_css(out, depth + 1);
+                    if wrap {
+                        out.push(')');
+                    }
+                }
+            },
+            CalcNode::Min(items) | CalcNode::Max(items) => {
+                out.push_str(if matches!(self, CalcNode::Min(_)) { "min(" } else { "max(" });
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    item.write_css(out, depth + 1);
+                }
+                out.push(')');
+            }
+            CalcNode::Clamp(parts) => {
+                out.push_str("clamp(");
+                for (i, item) in parts.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    item.write_css(out, depth + 1);
+                }
+                out.push(')');
+            }
+        }
+    }
+}
+
+/// A number as CSS serializes it: up to six decimals, no trailing zeros.
+fn css_number(v: f32) -> String {
+    if !v.is_finite() {
+        return "0".into();
+    }
+    let rounded = (f64::from(v) * 1e6).round() / 1e6;
+    let s = format!("{rounded}");
+    if s == "-0" { "0".into() } else { s }
 }
 
 impl HashBits for CalcNode {
@@ -982,10 +1112,25 @@ keyword_enum! {
 }
 
 keyword_enum! {
-    /// `text-combine-upright` (`digits` is not supported, as in Chrome).
+    /// `text-combine-upright`. `digits` alone is `digits 2`.
     TextCombineUpright {
         None = "none",
         All = "all",
+        Digits2 = "digits 2",
+        Digits3 = "digits 3",
+        Digits4 = "digits 4",
+    }
+}
+
+impl TextCombineUpright {
+    /// For `digits <n>`: the longest run of ASCII digits combined.
+    pub fn digits(self) -> Option<usize> {
+        match self {
+            TextCombineUpright::Digits2 => Some(2),
+            TextCombineUpright::Digits3 => Some(3),
+            TextCombineUpright::Digits4 => Some(4),
+            _ => None,
+        }
     }
 }
 
@@ -1076,6 +1221,25 @@ keyword_enum! {
     TextOverflow {
         Clip = "clip",
         Ellipsis = "ellipsis",
+    }
+}
+
+keyword_enum! {
+    /// `image-rendering`: how a scaled picture is filtered.
+    ImageRendering {
+        Auto = "auto",
+        Smooth = "smooth",
+        HighQuality = "high-quality",
+        Pixelated = "pixelated",
+        CrispEdges = "crisp-edges",
+    }
+}
+
+impl ImageRendering {
+    /// Whether the picture is scaled without filtering (each pixel a
+    /// sharp-edged block).
+    pub fn is_sharp(self) -> bool {
+        matches!(self, ImageRendering::Pixelated | ImageRendering::CrispEdges)
     }
 }
 
@@ -1887,6 +2051,14 @@ impl BackgroundPosition {
 
 hash_struct!(BackgroundPosition { x, y });
 
+impl BackgroundPosition {
+    /// `50% 50%`: the initial `object-position`.
+    pub const CENTER: BackgroundPosition = BackgroundPosition {
+        x: LengthPercentage::Percent(50.0),
+        y: LengthPercentage::Percent(50.0),
+    };
+}
+
 /// The four edges of `clip: rect(top, right, bottom, left)`, in pixels
 /// from the top left corner of the element's border box (so `right` and
 /// `bottom` are positions, not insets). `None` is `auto`: the border
@@ -2056,6 +2228,52 @@ keyword_enum! {
     }
 }
 
+// ----- CSS Containment -----
+
+/// `contain` (CSS Containment 2 §2): which containments the element asks
+/// for, as bits. `strict` and `content` are kept as the bits they stand for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Containment(pub u8);
+
+impl Containment {
+    /// `none`.
+    pub const NONE: Containment = Containment(0);
+    /// `size`.
+    pub const SIZE: u8 = 1;
+    /// `inline-size`.
+    pub const INLINE_SIZE: u8 = 2;
+    /// `layout`.
+    pub const LAYOUT: u8 = 4;
+    /// `style`.
+    pub const STYLE: u8 = 8;
+    /// `paint`.
+    pub const PAINT: u8 = 16;
+
+    /// Has every containment of `bits`.
+    pub fn has(self, bits: u8) -> bool {
+        self.0 & bits == bits
+    }
+
+    /// Layout or paint containment: the element establishes an independent
+    /// formatting context (§3.2, §3.3), and the body's `writing-mode`,
+    /// `direction` and `overflow` do not propagate past it.
+    pub fn is_independent(self) -> bool {
+        self.0 & (Containment::LAYOUT | Containment::PAINT) != 0
+    }
+}
+
+hash_bits_via_hash!(Containment);
+
+keyword_enum! {
+    /// `container-type` (CSS Containment 3 §6.1). `size` and `inline-size`
+    /// apply size (or inline-size), layout and style containment.
+    ContainerType {
+        Normal = "normal",
+        Size = "size",
+        InlineSize = "inline-size",
+    }
+}
+
 keyword_enum! {
     /// `page-break-inside`. Parsed and kept; nothing paginates yet.
     PageBreakInside {
@@ -2216,12 +2434,80 @@ pub struct GridTrackTemplate {
 
 hash_struct!(GridTrackTemplate { items, line_names });
 
+/// Lists of line names, one per line.
+pub type LineNameLists = Box<[Box<[Arc<str>]>]>;
+
+/// `subgrid <line-name-list>?` (CSS Grid Level 2 §9): the line names a
+/// subgrid gives its lines, in order, `repeat(N, ...)` expanded.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct SubgridNames {
+    /// One list of names per line, from the first line on.
+    pub names: LineNameLists,
+    /// `repeat(auto-fill, ...)`: the index in `names` it stands at and the
+    /// lists it repeats (as often as whole repetitions fit the lines left).
+    pub fill: Option<(u32, LineNameLists)>,
+}
+
+impl SubgridNames {
+    /// The names of each of the `lines` lines of a subgrid (CSS Grid 2 §9:
+    /// names past the last line are ignored; `auto-fill` repeats its lists
+    /// in whole repetitions over the lines the other lists leave).
+    pub fn expand(&self, lines: usize) -> Vec<Vec<Arc<str>>> {
+        let mut out: Vec<Vec<Arc<str>>> = Vec::with_capacity(lines);
+        let mut push = |names: &[Arc<str>]| {
+            if out.len() < lines {
+                out.push(names.to_vec());
+            }
+        };
+        match &self.fill {
+            Some((at, unit)) if !unit.is_empty() => {
+                let at = (*at as usize).min(self.names.len());
+                let reps = lines.saturating_sub(self.names.len()) / unit.len();
+                for names in &self.names[..at] {
+                    push(names);
+                }
+                for _ in 0..reps {
+                    for names in unit.iter() {
+                        push(names);
+                    }
+                }
+                for names in &self.names[at..] {
+                    push(names);
+                }
+            }
+            _ => {
+                for names in self.names.iter() {
+                    push(names);
+                }
+            }
+        }
+        out.resize(lines, Vec::new());
+        out
+    }
+}
+
+impl HashBits for SubgridNames {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        self.names.hash_bits(state);
+        match &self.fill {
+            None => state.write_u8(0),
+            Some((at, unit)) => {
+                state.write_u8(1);
+                state.write_u32(*at);
+                unit.hash_bits(state);
+            }
+        }
+    }
+}
+
 /// `grid-template-columns` and `grid-template-rows`.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub enum GridTrackList {
     #[default]
     None,
     Tracks(Arc<GridTrackTemplate>),
+    /// `subgrid` (CSS Grid Level 2 §9), with the names it gives its lines.
+    Subgrid(Arc<SubgridNames>),
 }
 
 impl GridTrackList {
@@ -2231,8 +2517,16 @@ impl GridTrackList {
 
     pub fn template(&self) -> Option<&GridTrackTemplate> {
         match self {
-            GridTrackList::None => None,
+            GridTrackList::None | GridTrackList::Subgrid(_) => None,
             GridTrackList::Tracks(t) => Some(t),
+        }
+    }
+
+    /// The line names of a `subgrid` value.
+    pub fn subgrid(&self) -> Option<&SubgridNames> {
+        match self {
+            GridTrackList::Subgrid(names) => Some(names),
+            _ => None,
         }
     }
 }
@@ -2244,6 +2538,10 @@ impl HashBits for GridTrackList {
             GridTrackList::Tracks(t) => {
                 state.write_u8(1);
                 t.hash_bits(state);
+            }
+            GridTrackList::Subgrid(names) => {
+                state.write_u8(2);
+                names.hash_bits(state);
             }
         }
     }

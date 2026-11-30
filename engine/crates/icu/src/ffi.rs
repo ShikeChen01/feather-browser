@@ -597,3 +597,14 @@ pub fn tzdata_version() -> Result<String, IcuError> {
     check_status(unsafe { feather_icu_tzdata_version(&mut buf.0) })?;
     Ok(buf.to_string_lossy())
 }
+
+// ---- Temporal / time-zone transitions ----
+unsafe extern "C" {
+    pub fn feather_icu_tz_transition(
+        handle: *mut c_void,
+        utc_ms: f64,
+        direction: i32,
+        out_found: *mut i32,
+        out_ms: *mut f64,
+    ) -> i32;
+}

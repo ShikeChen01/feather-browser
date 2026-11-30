@@ -165,6 +165,13 @@ impl Path {
     /// syntax error are preserved, and non-finite inputs or excessive segment
     /// counts terminate safely without panicking.
     pub fn parse(d: &str) -> Self {
+        Self::parse_marked(d, None)
+    }
+
+    /// As [`Path::parse`], also listing in `inner` the indices of segments
+    /// that end inside one command (all but the last cubic of an arc),
+    /// which are not marker vertices.
+    pub(crate) fn parse_marked(d: &str, mut inner: Option<&mut Vec<u32>>) -> Self {
         let mut path = Self::new();
         let mut cursor = PathCursor::new(d);
 
@@ -411,7 +418,21 @@ impl Path {
                     {
                         break;
                     }
-                    arc_to_cubics(cur, end, rx, ry, x_rot, large_arc, sweep, &mut path.segments);
+                    let before = path.segments.len();
+                    arc_to_cubics(
+                        cur,
+                        end,
+                        rx,
+                        ry,
+                        x_rot,
+                        large_arc,
+                        sweep,
+                        &mut path.segments,
+                    );
+                    if let Some(inner) = inner.as_deref_mut() {
+                        let last = path.segments.len().saturating_sub(1);
+                        inner.extend((before..last).map(|i| i as u32));
+                    }
                     cur = end;
                     last_cubic_ctrl = None;
                     last_quad_ctrl = None;

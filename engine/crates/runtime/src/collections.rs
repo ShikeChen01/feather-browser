@@ -11,8 +11,8 @@
 use feather_dom::{Document, Namespace, NodeId, NodeKind, QuirksMode, atom};
 use feather_js::{Args, Cx, Descriptor, JsResult, NativeSpec, ObjRef, PropKey, Value};
 
-use crate::binding::{
-    Iface, Interface, host, host_object, host_opt, method, proto_of, ro, rw, this_tagged, wrap,
+use crate::binding::{op, 
+    Iface, Interface, host, host_object, host_opt, proto_of, ro, rw, this_tagged, wrap,
     wrap_opt,
 };
 use crate::host::{HostState, TAG_ATTR, TAG_COLLECTION, split, word};
@@ -46,6 +46,10 @@ pub(crate) enum CollectionKind {
     RowCells,
     SelectedOptions,
     MapAreas,
+    /// `getComputedStyle(element, pseudo)` (a `cssom::Pseudo` code).
+    Computed(u8),
+    /// A CSS rule's declarations (`rule.style`): a block of `sheets`.
+    Block(u32),
 }
 
 impl CollectionKind {
@@ -71,6 +75,8 @@ impl CollectionKind {
             CollectionKind::RowCells => 17,
             CollectionKind::SelectedOptions => 18,
             CollectionKind::MapAreas => 19,
+            CollectionKind::Computed(_) => 20,
+            CollectionKind::Block(_) => 21,
         }
     }
 
@@ -155,7 +161,7 @@ pub(crate) fn finish_new(cx: &mut Cx<'_>, slot: u32, iface: Iface) -> JsResult<V
             .and_then(Option::as_ref)
             .map(|c| c.kind.clone());
         (
-            !matches!(kind, Some(CollectionKind::Style) | None),
+            !matches!(kind, Some(CollectionKind::Style | CollectionKind::Computed(_) | CollectionKind::Block(_)) | None),
             h.realm.collection_handler,
         )
     };
@@ -352,6 +358,8 @@ fn compute(h: &HostState, kind: &CollectionKind, root: NodeId) -> Vec<NodeId> {
         CollectionKind::Attributes
         | CollectionKind::TokenList(_)
         | CollectionKind::Style
+        | CollectionKind::Computed(_)
+        | CollectionKind::Block(_)
         | CollectionKind::Dataset
         | CollectionKind::Storage(_) => Vec::new(),
     }
@@ -421,8 +429,16 @@ fn length(h: &mut HostState, slot: u32) -> usize {
         Some((CollectionKind::Attributes, root)) => h.doc.attributes(root).len(),
         Some((CollectionKind::TokenList(attr), root)) => tokens(h, root, &attr).len(),
         Some((CollectionKind::Style, root)) => style_declarations(h, root).len(),
+        Some((CollectionKind::Block(b), _)) => crate::sheets::block_decls(h, b).len(),
+        Some((CollectionKind::Computed(p), root)) => {
+            if h.doc.is_connected(root) {
+                crate::cssom::listed(crate::cssom::Pseudo::from_code(p)).len()
+            } else {
+                0
+            }
+        }
         Some((CollectionKind::Dataset, _)) => 0,
-        Some((CollectionKind::Storage(local), _)) => storage(h, local).len(),
+        Some((CollectionKind::Storage(local), _)) => crate::storage::len(h, local),
         Some(_) => node_count(h, slot),
         None => 0,
     }
@@ -448,6 +464,18 @@ fn indexed_value(cx: &mut Cx<'_>, slot: u32, index: usize) -> JsResult<Option<Va
         (CollectionKind::Style, root) => {
             let t = style_declarations(host!(cx), root).get(index).map(|d| d.0.clone());
             Ok(t.map(|t| cx.string(&t)))
+        }
+        (CollectionKind::Block(b), _) => {
+            let t = crate::sheets::block_decls(host!(cx), b).get(index).map(|d| d.0.clone());
+            Ok(t.map(|t| cx.string(&t)))
+        }
+        (CollectionKind::Computed(p), root) => {
+            let connected = host!(cx).doc.is_connected(root);
+            let t = crate::cssom::listed(crate::cssom::Pseudo::from_code(p))
+                .get(index)
+                .copied()
+                .filter(|_| connected);
+            Ok(t.map(|t| cx.string(t)))
         }
         (CollectionKind::Dataset | CollectionKind::Storage(_), _) => Ok(None),
         _ => {
@@ -477,10 +505,7 @@ fn named_keys(h: &mut HostState, slot: u32) -> Vec<String> {
                 Some(camel_from_data(rest))
             })
             .collect(),
-        CollectionKind::Storage(local) => {
-            let area = storage(h, local);
-            (0..area.len()).filter_map(|i| area.key(i).map(str::to_string)).collect()
-        }
+        CollectionKind::Storage(local) => crate::storage::keys(h, local),
         k if k.is_html_collection() => {
             let list = nodes(h, slot);
             let doc = &h.doc;
@@ -537,7 +562,7 @@ fn named_value(cx: &mut Cx<'_>, slot: u32, name: &str) -> JsResult<Option<Value>
             Ok(value.map(|v| cx.string(&v)))
         }
         CollectionKind::Storage(local) => {
-            let value = storage(host!(cx), local).get_item(name).map(str::to_string);
+            let value = crate::storage::get(host!(cx), local, name);
             Ok(value.map(|v| cx.string(&v)))
         }
         k if k.is_html_collection() => {
@@ -722,9 +747,9 @@ fn trap_delete(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
                     return Ok(Value::TRUE);
                 }
                 CollectionKind::Storage(local) => {
-                    let present = storage(host!(cx), local).get_item(&name).is_some();
+                    let present = crate::storage::get(host!(cx), local, &name).is_some();
                     if present {
-                        let _ = storage_mut(host!(cx), local).remove_item(&name);
+                        crate::storage::remove(host!(cx), local, &name);
                         return Ok(Value::TRUE);
                     }
                 }
@@ -965,13 +990,13 @@ fn c_named_item(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 
 pub(crate) static NODE_LIST: Interface = Interface {
     attrs: &[ro("length", c_length)],
-    methods: &[method("item", 1, c_item)],
+    methods: &[op!("item", 1, c_item)],
     ..Interface::new("NodeList", None)
 };
 
 pub(crate) static HTML_COLLECTION: Interface = Interface {
     attrs: &[ro("length", c_length)],
-    methods: &[method("item", 1, c_item), method("namedItem", 1, c_named_item)],
+    methods: &[op!("item", 1, c_item), op!("namedItem", 1, c_named_item)],
     ..Interface::new("HTMLCollection", None)
 };
 
@@ -1189,14 +1214,14 @@ fn tl_set_value(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 pub(crate) static DOM_TOKEN_LIST: Interface = Interface {
     attrs: &[ro("length", c_length), rw("value", tl_value, tl_set_value)],
     methods: &[
-        method("item", 1, c_item),
-        method("contains", 1, tl_contains),
-        method("add", 0, tl_add),
-        method("remove", 0, tl_remove),
-        method("toggle", 1, tl_toggle),
-        method("replace", 2, tl_replace),
-        method("supports", 1, tl_supports),
-        method("toString", 0, tl_value),
+        op!("item", 1, c_item),
+        op!("contains", 1, tl_contains),
+        op!("add", 0, tl_add),
+        op!("remove", 0, tl_remove),
+        op!("toggle", 1, tl_toggle),
+        op!("replace", 2, tl_replace),
+        op!("supports", 1, tl_supports),
+        op!("toString", 0, tl_value),
     ],
     ..Interface::new("DOMTokenList", None)
 };
@@ -1545,13 +1570,13 @@ fn nm_remove_ns(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 pub(crate) static NAMED_NODE_MAP: Interface = Interface {
     attrs: &[ro("length", c_length)],
     methods: &[
-        method("item", 1, c_item),
-        method("getNamedItem", 1, nm_get),
-        method("getNamedItemNS", 2, nm_get_ns),
-        method("setNamedItem", 1, nm_set),
-        method("setNamedItemNS", 1, nm_set),
-        method("removeNamedItem", 1, nm_remove),
-        method("removeNamedItemNS", 2, nm_remove_ns),
+        op!("item", 1, c_item),
+        op!("getNamedItem", 1, nm_get),
+        op!("getNamedItemNS", 2, nm_get_ns),
+        op!("setNamedItem", 1, nm_set),
+        op!("setNamedItemNS", 1, nm_set),
+        op!("removeNamedItem", 1, nm_remove),
+        op!("removeNamedItemNS", 2, nm_remove_ns),
     ],
     ..Interface::new("NamedNodeMap", None)
 };
@@ -1715,12 +1740,84 @@ fn write_style(cx: &mut Cx<'_>, element: NodeId, list: &[(String, String, bool)]
     crate::misc::schedule_mutation_observers(cx);
 }
 
-fn this_style(cx: &mut Cx<'_>, this: Value) -> JsResult<NodeId> {
+/// Where a declaration block lives: an element's `style` attribute, or
+/// a rule's block.
+#[derive(Clone, Copy)]
+enum Decls {
+    Inline(NodeId),
+    Block(u32),
+}
+
+fn this_style(cx: &mut Cx<'_>, this: Value) -> JsResult<Decls> {
     let slot = this_collection(cx, this)?;
     match kind_of(host!(cx), slot) {
-        Some((CollectionKind::Style, root)) => Ok(root),
+        Some((CollectionKind::Style, root)) => Ok(Decls::Inline(root)),
+        Some((CollectionKind::Block(b), _)) => Ok(Decls::Block(b)),
         _ => Err(cx.type_error("Illegal invocation")),
     }
+}
+
+fn read_decls(h: &HostState, d: Decls) -> Vec<(String, String, bool)> {
+    match d {
+        Decls::Inline(element) => style_declarations(h, element),
+        Decls::Block(b) => crate::sheets::block_decls(h, b),
+    }
+}
+
+fn write_decls(cx: &mut Cx<'_>, d: Decls, list: &[(String, String, bool)]) -> JsResult<()> {
+    match d {
+        Decls::Inline(element) => {
+            write_style(cx, element, list);
+            Ok(())
+        }
+        Decls::Block(b) => crate::sheets::write_block(cx, b, list.to_vec()),
+    }
+}
+
+/// `rule.style` for block `slot` of `sheets` (a new object).
+pub(crate) fn block_style(cx: &mut Cx<'_>, slot: u32) -> JsResult<Value> {
+    let root = host!(cx).doc.root();
+    live(cx, CollectionKind::Block(slot), root, slot, Iface::CSSStyleDeclaration)
+}
+
+/// The block of a `rule.style` object.
+pub(crate) fn block_slot(cx: &mut Cx<'_>, value: Value) -> Option<u32> {
+    let data = cx.host_data(value)?;
+    let (tag, slot) = crate::host::split(data);
+    if tag != crate::host::TAG_COLLECTION {
+        return None;
+    }
+    match kind_of(host_opt(cx)?, slot) {
+        Some((CollectionKind::Block(b), _)) => Some(b),
+        _ => None,
+    }
+}
+
+/// The element and pseudo-element of a computed style declaration.
+fn computed_of(cx: &mut Cx<'_>, this: Value) -> Option<(NodeId, crate::cssom::Pseudo)> {
+    let data = cx.host_data(this)?;
+    let (tag, slot) = crate::host::split(data);
+    if tag != crate::host::TAG_COLLECTION {
+        return None;
+    }
+    match kind_of(host_opt(cx)?, slot) {
+        Some((CollectionKind::Computed(p), root)) => Some((root, crate::cssom::Pseudo::from_code(p))),
+        _ => None,
+    }
+}
+
+fn read_only_style(cx: &mut Cx<'_>) -> feather_js::Thrown {
+    dom_error(
+        cx,
+        "NoModificationAllowedError",
+        "Failed to modify 'CSSStyleDeclaration': These styles are computed, and therefore read-only.",
+    )
+}
+
+/// `getComputedStyle(element, pseudo)`.
+pub(crate) fn computed_style(cx: &mut Cx<'_>, element: NodeId, pseudo: crate::cssom::Pseudo) -> JsResult<Value> {
+    let code = pseudo as u8;
+    live(cx, CollectionKind::Computed(code), element, u32::from(code), Iface::CSSStyleDeclaration)
 }
 
 /// `element.style`.
@@ -1734,23 +1831,43 @@ fn css_name(cx: &mut Cx<'_>, args: &Args, i: usize) -> JsResult<String> {
 }
 
 fn st_css_text(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
+    if computed_of(cx, this).is_some() {
+        return Ok(cx.string(""));
+    }
     let element = this_style(cx, this)?;
-    let text = serialize_style(&style_declarations(host!(cx), element));
+    let text = serialize_style(&read_decls(host!(cx), element));
     Ok(cx.string(&text))
 }
 
 fn st_set_css_text(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    if computed_of(cx, this).is_some() {
+        return Err(read_only_style(cx));
+    }
     let element = this_style(cx, this)?;
     let text = arg_string(cx, &args, 0)?;
-    let list = parse_style(&text);
-    write_style(cx, element, &list);
+    let list = match element {
+        Decls::Inline(_) => parse_style(&text),
+        Decls::Block(b) => {
+            let descriptors = crate::sheets::block_is_descriptors(host!(cx), b);
+            feather_style::cssom_declarations(&text, descriptors)
+                .into_iter()
+                .map(|d| (d.name, d.value, d.important))
+                .collect()
+        }
+    };
+    write_decls(cx, element, &list)?;
     Ok(Value::UNDEFINED)
 }
 
 fn st_get(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    if let Some((element, pseudo)) = computed_of(cx, this) {
+        let name = css_name(cx, &args, 0)?;
+        let v = crate::cssom::resolved_value(host!(cx), element, pseudo, &name);
+        return Ok(cx.string(&v));
+    }
     let element = this_style(cx, this)?;
     let name = css_name(cx, &args, 0)?;
-    let v = style_declarations(host!(cx), element)
+    let v = read_decls(host!(cx), element)
         .into_iter()
         .find(|d| d.0 == name)
         .map(|d| d.1)
@@ -1759,16 +1876,19 @@ fn st_get(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 }
 
 fn st_priority(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    if computed_of(cx, this).is_some() {
+        return Ok(cx.string(""));
+    }
     let element = this_style(cx, this)?;
     let name = css_name(cx, &args, 0)?;
-    let important = style_declarations(host!(cx), element)
+    let important = read_decls(host!(cx), element)
         .into_iter()
         .any(|d| d.0 == name && d.2);
     Ok(cx.string(if important { "important" } else { "" }))
 }
 
-fn set_property(cx: &mut Cx<'_>, element: NodeId, name: &str, value: &str, important: bool) {
-    let mut list = host_opt(cx).map_or_else(Vec::new, |h| style_declarations(h, element));
+fn set_property(cx: &mut Cx<'_>, element: Decls, name: &str, value: &str, important: bool) -> JsResult<()> {
+    let mut list = host_opt(cx).map_or_else(Vec::new, |h| read_decls(h, element));
     let value = value.trim();
     if value.is_empty() {
         list.retain(|d| d.0 != name);
@@ -1778,7 +1898,7 @@ fn set_property(cx: &mut Cx<'_>, element: NodeId, name: &str, value: &str, impor
     } else {
         list.push((name.to_string(), value.to_string(), important));
     }
-    write_style(cx, element, &list);
+    write_decls(cx, element, &list)
 }
 
 fn known_property(name: &str) -> bool {
@@ -1786,6 +1906,9 @@ fn known_property(name: &str) -> bool {
 }
 
 fn st_set_property(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    if computed_of(cx, this).is_some() {
+        return Err(read_only_style(cx));
+    }
     let element = this_style(cx, this)?;
     let name = css_name(cx, &args, 0)?;
     let value = nullable_string(cx, args.get(cx, 1), false)?.unwrap_or_default();
@@ -1793,36 +1916,50 @@ fn st_set_property(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> 
     if !priority.is_empty() && !priority.eq_ignore_ascii_case("important") {
         return Ok(Value::UNDEFINED);
     }
-    if known_property(&name) {
-        set_property(cx, element, &name, &value, !priority.is_empty());
+    if known_property(&name) || matches!(element, Decls::Block(b) if crate::sheets::block_is_descriptors(host!(cx), b)) {
+        set_property(cx, element, &name, &value, !priority.is_empty())?;
     }
     Ok(Value::UNDEFINED)
 }
 
 fn st_remove_property(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    if computed_of(cx, this).is_some() {
+        return Err(read_only_style(cx));
+    }
     let element = this_style(cx, this)?;
     let name = css_name(cx, &args, 0)?;
-    let mut list = style_declarations(host!(cx), element);
+    let mut list = read_decls(host!(cx), element);
     let old = list.iter().find(|d| d.0 == name).map(|d| d.1.clone());
     if old.is_some() {
         list.retain(|d| d.0 != name);
-        write_style(cx, element, &list);
+        write_decls(cx, element, &list)?;
     }
     Ok(cx.string(old.as_deref().unwrap_or("")))
 }
 
 fn st_parent_rule(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_style(cx, this)?;
-    Ok(Value::NULL)
+    if computed_of(cx, this).is_some() {
+        return Ok(Value::NULL);
+    }
+    match this_style(cx, this)? {
+        Decls::Inline(_) => Ok(Value::NULL),
+        Decls::Block(b) => Ok(crate::sheets::block_owner(host!(cx), b)),
+    }
 }
 
 /// The getter and setter behind every camel-cased and dashed property
 /// attribute; the CSS name is the captured value.
 fn st_prop_get(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    if let Some((element, pseudo)) = computed_of(cx, this) {
+        let name = args.captured(cx, 0);
+        let name = cx.to_rust_string(name)?;
+        let v = crate::cssom::resolved_value(host!(cx), element, pseudo, &name);
+        return Ok(cx.string(&v));
+    }
     let element = this_style(cx, this)?;
     let name = args.captured(cx, 0);
     let name = cx.to_rust_string(name)?;
-    let v = style_declarations(host!(cx), element)
+    let v = read_decls(host!(cx), element)
         .into_iter()
         .find(|d| d.0 == name)
         .map(|d| d.1)
@@ -1831,11 +1968,14 @@ fn st_prop_get(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 }
 
 fn st_prop_set(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    if computed_of(cx, this).is_some() {
+        return Err(read_only_style(cx));
+    }
     let element = this_style(cx, this)?;
     let name = args.captured(cx, 0);
     let name = cx.to_rust_string(name)?;
     let value = nullable_string(cx, args.get(cx, 0), false)?.unwrap_or_default();
-    set_property(cx, element, &name, &value, false);
+    set_property(cx, element, &name, &value, false)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -1846,11 +1986,11 @@ pub(crate) static CSS_STYLE_DECLARATION: Interface = Interface {
         ro("parentRule", st_parent_rule),
     ],
     methods: &[
-        method("item", 1, c_item),
-        method("getPropertyValue", 1, st_get),
-        method("getPropertyPriority", 1, st_priority),
-        method("setProperty", 2, st_set_property),
-        method("removeProperty", 1, st_remove_property),
+        op!("item", 1, c_item),
+        op!("getPropertyValue", 1, st_get),
+        op!("getPropertyPriority", 1, st_priority),
+        op!("setProperty", 2, st_set_property),
+        op!("removeProperty", 1, st_remove_property),
     ],
     ..Interface::new("CSSStyleDeclaration", None)
 };
@@ -1910,16 +2050,8 @@ fn install_style_properties(cx: &mut Cx<'_>) {
 
 // ----- Storage -----
 
-fn storage(h: &HostState, local: bool) -> &feather_webcore::StorageArea {
-    if local { &h.local_storage } else { &h.session_storage }
-}
-
-fn storage_mut(h: &mut HostState, local: bool) -> &mut feather_webcore::StorageArea {
-    if local { &mut h.local_storage } else { &mut h.session_storage }
-}
-
 fn storage_set(cx: &mut Cx<'_>, local: bool, key: &str, value: &str) -> JsResult<()> {
-    let result = storage_mut(host!(cx), local).set_item(key, value);
+    let result = crate::storage::set(host!(cx), local, key, value);
     match result {
         Ok(_) => Ok(()),
         Err(_) => Err(dom_error(cx, "QuotaExceededError", "The quota has been exceeded.")),
@@ -1937,14 +2069,14 @@ fn this_storage(cx: &mut Cx<'_>, this: Value) -> JsResult<bool> {
 fn sto_key(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let local = this_storage(cx, this)?;
     let index = cx.to_uint32(args.get(cx, 0))?;
-    let k = storage(host!(cx), local).key(index as usize).map(str::to_string);
+    let k = crate::storage::key(host!(cx), local, index as usize);
     Ok(string_or_null(cx, k.as_deref()))
 }
 
 fn sto_get(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let local = this_storage(cx, this)?;
     let key = arg_string(cx, &args, 0)?;
-    let v = storage(host!(cx), local).get_item(&key).map(str::to_string);
+    let v = crate::storage::get(host!(cx), local, &key);
     Ok(string_or_null(cx, v.as_deref()))
 }
 
@@ -1959,24 +2091,24 @@ fn sto_set(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 fn sto_remove(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let local = this_storage(cx, this)?;
     let key = arg_string(cx, &args, 0)?;
-    let _ = storage_mut(host!(cx), local).remove_item(&key);
+    crate::storage::remove(host!(cx), local, &key);
     Ok(Value::UNDEFINED)
 }
 
 fn sto_clear(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     let local = this_storage(cx, this)?;
-    storage_mut(host!(cx), local).clear();
+    crate::storage::clear(host!(cx), local);
     Ok(Value::UNDEFINED)
 }
 
 pub(crate) static STORAGE: Interface = Interface {
     attrs: &[ro("length", c_length)],
     methods: &[
-        method("key", 1, sto_key),
-        method("getItem", 1, sto_get),
-        method("setItem", 2, sto_set),
-        method("removeItem", 1, sto_remove),
-        method("clear", 0, sto_clear),
+        op!("key", 1, sto_key),
+        op!("getItem", 1, sto_get),
+        op!("setItem", 2, sto_set),
+        op!("removeItem", 1, sto_remove),
+        op!("clear", 0, sto_clear),
     ],
     ..Interface::new("Storage", None)
 };

@@ -67,7 +67,7 @@ impl Suite {
 }
 
 /// Every suite the tools know. The first is the default.
-pub const SUITES: [Suite; 13] = [
+pub const SUITES: [Suite; 16] = [
     Suite::new("css2", "wpt-css2", "css/CSS2", true),
     Suite::new("css-flexbox", "wpt-features", "css/css-flexbox", true),
     Suite::new("css-grid", "wpt-features", "css/css-grid", true),
@@ -85,12 +85,15 @@ pub const SUITES: [Suite; 13] = [
         true,
     ),
     Suite::new("css-logical", "wpt-features", "css/css-logical", true),
+    Suite::new("css-transitions", "wpt-features", "css/css-transitions", true),
+    Suite::new("css-animations", "wpt-features", "css/css-animations", true),
     Suite::new("dom", "wpt-features", "dom", false),
     Suite::new("canvas", "wpt-features", "html/canvas", false),
     Suite::new("forms", "wpt-features", "html/semantics/forms", false),
     Suite::new("fetch", "wpt-features", "fetch", false),
     Suite::new("csp", "wpt-features", "content-security-policy", false),
     Suite::new("sri", "wpt-features", "subresource-integrity", false),
+    Suite::new("svg", "wpt-features", "svg", true),
 ];
 
 /// Takes `--suite NAME` out of the arguments: the suite named (the first
@@ -244,14 +247,15 @@ pub fn scan(root: &Path) -> Manifest {
                 manifest.other_tests.script_tests += usize::from(counted && wrapped);
                 continue;
             }
-            if !matches!(extension.as_str(), "html" | "htm" | "xht" | "xhtml") {
+            if !matches!(extension.as_str(), "html" | "htm" | "xht" | "xhtml" | "svg") {
                 continue;
             }
             let Ok(bytes) = std::fs::read(&path) else {
                 manifest.unreadable += 1;
                 continue;
             };
-            let xhtml = matches!(extension.as_str(), "xht" | "xhtml");
+            // SVG documents are XML too.
+            let xhtml = matches!(extension.as_str(), "xht" | "xhtml" | "svg");
             let crash = name.contains("-crash.")
                 || relative.split('/').any(|folder| folder == "crashtests");
             let manual = name.contains("-manual.");
@@ -354,7 +358,11 @@ fn read_page(bytes: &[u8], path: String, xhtml: bool) -> Page {
             test.needs_script = true;
             testharness |= attribute(atom::SRC)
                 .is_some_and(|src| src.trim().ends_with("/resources/testharness.js"));
-        } else if document.is_html_element(node, atom::HTML) {
+        } else if is_svg_element(&document, node, "script") {
+            test.needs_script = true;
+        } else if document.is_html_element(node, atom::HTML)
+            || is_svg_element(&document, node, "svg")
+        {
             let waits = attribute(atom::CLASS).is_some_and(|class| {
                 class
                     .split_ascii_whitespace()
@@ -371,6 +379,14 @@ fn read_page(bytes: &[u8], path: String, xhtml: bool) -> Page {
     } else {
         Page::Reftest(test)
     }
+}
+
+/// `node` is the SVG element `name`.
+fn is_svg_element(document: &feather_dom::Document, node: feather_dom::NodeId, name: &str) -> bool {
+    document.known_namespace(node) == Some(feather_dom::Namespace::Svg)
+        && document
+            .element_name(node)
+            .is_some_and(|n| document.atom_str(n.local) == name)
 }
 
 /// The group a path below a suite is counted in: its first folder, or for a

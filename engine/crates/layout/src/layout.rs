@@ -321,6 +321,9 @@ pub(crate) struct Layout<'t> {
     pub grid_area: Option<(BoxId, f32, bool)>,
     /// Writing modes of a page with vertical text (`vertical.rs`).
     pub v: Option<Box<crate::vertical::State>>,
+    /// Subgrids (CSS Grid 2 §9): what each takes from its parent grid.
+    /// Empty (no allocation) on pages without subgrids.
+    pub subgrids: std::collections::HashMap<BoxId, crate::grid::SubgridInfo>,
 }
 
 impl<'t> Layout<'t> {
@@ -348,6 +351,7 @@ impl<'t> Layout<'t> {
             probe_depth: 0,
             grid_area: None,
             v: None,
+            subgrids: std::collections::HashMap::new(),
         }
     }
 
@@ -536,9 +540,18 @@ impl<'t> Layout<'t> {
         available: f32,
     ) -> (Option<f32>, f32, Option<f32>) {
         let (mut width, mut min, mut max) = self.widths(id, cb_w, inset);
-        if width.is_none() && self.is_boundary(id) {
-            // An orthogonal flow root is as wide as its contents are long.
+        if width.is_none() && self.is_boundary(id) && !self.abspos_stretched(id) {
+            // An orthogonal flow root is as wide as its contents are long,
+            // unless it is positioned with both left and right set.
             width = Some(self.content_intrinsic(id)[1]);
+        }
+        let ratio = if width.is_none() && !self.abspos_stretched(id) {
+            self.ratio_width(id)
+        } else {
+            None
+        };
+        if width.is_none() && size_keyword(&self.t.style(id).size.width).is_none() {
+            width = ratio;
         }
         let (w_kw, min_kw, max_kw) = {
             let size = &self.t.style(id).size;
@@ -551,7 +564,10 @@ impl<'t> Layout<'t> {
         if w_kw.is_none() && min_kw.is_none() && max_kw.is_none() {
             return (width, min, max);
         }
-        let [cmin, cmax] = self.content_intrinsic(id);
+        let [cmin, cmax] = match ratio {
+            Some(w) if w_kw.is_some() => [w, w],
+            _ => self.content_intrinsic(id),
+        };
         let pick = |keyword: u8| match keyword {
             0 => cmin,
             1 => cmax,
@@ -1194,8 +1210,12 @@ impl<'t> Layout<'t> {
                         let clips = style.layout.overflow_x != feather_style::Overflow::Visible
                             || style.layout.overflow_y != feather_style::Overflow::Visible;
                         if clips {
+                            // CSS 2.1 10.8.1 for the inline-block it may
+                            // be in: a clipping block's last baseline is
+                            // its bottom margin edge. Its first is its own
+                            // (flex and grid baseline alignment).
                             let edge = c.h + c.margin[BOTTOM];
-                            (edge, edge)
+                            (c.first_baseline, edge)
                         } else {
                             (c.first_baseline, c.last_baseline)
                         }

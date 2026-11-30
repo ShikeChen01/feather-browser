@@ -55,6 +55,7 @@ mod ffi {
         pub fn fv_window_hwnd(window: *mut FvWindow) -> *mut c_void;
         pub fn fv_window_client_size(window: *mut FvWindow, width: *mut i32, height: *mut i32);
         pub fn fv_window_dpi(window: *mut FvWindow) -> u32;
+        pub fn fv_window_hidden(window: *mut FvWindow) -> i32;
         pub fn fv_window_set_title(window: *mut FvWindow, title: *const u16);
         pub fn fv_window_set_cursor(window: *mut FvWindow, cursor: i32);
         pub fn fv_window_next_event(window: *mut FvWindow, out: *mut FvEvent, wait_ms: i32) -> i32;
@@ -166,6 +167,13 @@ impl Window {
         // SAFETY: `raw` is a live window; both pointers are valid for a write.
         unsafe { ffi::fv_window_client_size(self.raw.as_ptr(), &mut width, &mut height) };
         (width.max(0) as u32, height.max(0) as u32)
+    }
+
+    /// Whether the window cannot be seen: minimized, hidden, or cloaked
+    /// (on another virtual desktop).
+    pub fn is_hidden(&self) -> bool {
+        // SAFETY: `raw` is a live window made by `fv_window_open`.
+        unsafe { ffi::fv_window_hidden(self.raw.as_ptr()) != 0 }
     }
 
     /// Device pixels per CSS pixel on the window's display.
@@ -347,6 +355,7 @@ impl View {
     ) -> Result<View, String> {
         let mut page = page;
         let mut cache = RenderCache::new();
+        cache.start_animation_clock();
         let interaction = Interaction::for_page(&page);
         let drawn = draw(&page, session, window, &mut cache, &interaction)?;
         if let Some(script) = page.script.as_mut() {
@@ -449,7 +458,12 @@ impl View {
         let scrolls = self.container_scroll_pairs();
         self.drawn
             .layout
-            .paint_with_scrolls(&mut self.drawn.surface, (0.0, self.scroll), &scrolls)
+            .paint_document_with_scrolls(
+                &self.page.document,
+                &mut self.drawn.surface,
+                (0.0, self.scroll),
+                &scrolls,
+            )
             .map_err(|error| error.to_string())?;
         self.present(window)
     }
@@ -563,8 +577,18 @@ impl View {
         };
         let changed = script.run_due(&mut page.document, true);
         let navigation = script.take_navigation_request();
+        let scrolled = script.take_scroll_request();
+        if let Some((_, y)) = scrolled {
+            self.scroll = y as f32;
+            if !changed {
+                let furthest = (self.drawn.layout.size().1 - self.height()).max(0.0);
+                self.scroll = self.scroll.clamp(0.0, furthest);
+                self.repaint(window)?;
+            }
+        }
         if changed {
             self.script_frames += 1;
+            session.refresh_sheets(&mut self.page);
             self.interaction.sync(&self.page);
             self.drawn = session
                 .render_interactive(
@@ -585,6 +609,28 @@ impl View {
             window.set_title(&window_title(&self.page));
         }
         Ok(navigation)
+    }
+
+    /// Draws the page again if its CSS animations moved on.
+    fn run_animations(&mut self, session: &mut BrowserSession, window: &Window) -> Result<(), String> {
+        if self.cache.animation_wakeup().is_none_or(|wait| wait > Duration::from_millis(16))
+            || !self.cache.tick_animations()
+        {
+            return Ok(());
+        }
+        let options = window_options(window);
+        self.drawn = session
+            .render_interactive(&self.page, &options, &mut self.cache, &self.interaction, None)
+            .map_err(|error| error.to_string())?;
+        self.repaint(window)
+    }
+
+    /// Gives script the events of the animations the last renderings ran.
+    fn send_animation_events(&mut self) {
+        let events = self.cache.animations.take_events();
+        if let Some(script) = self.page.script.as_mut() {
+            script.dispatch_animation_events(&mut self.page.document, events);
+        }
     }
 
     /// How long until the page's scripts have something to do.
@@ -817,8 +863,20 @@ pub fn show_session(
     // When something last happened, and whether memory was trimmed since.
     let mut active = Instant::now();
     let mut trimmed = false;
+    // Whether the page is in the background (the window minimized or
+    // hidden): its videos stop decoding.
+    let mut hidden = false;
     loop {
+        let now_hidden = window.is_hidden();
+        if now_hidden != hidden {
+            hidden = now_hidden;
+            if let Some(script) = view.page.script.as_mut() {
+                script.set_hidden(hidden);
+            }
+        }
         let frames = view.script_frames;
+        view.run_animations(session, &window)?;
+        view.send_animation_events();
         if let Some(address) = view.run_scripts(session, &window)?
             && let Ok(next) = session.navigate(&address)
         {
@@ -831,6 +889,10 @@ pub fn show_session(
         }
         if !trimmed && active.elapsed() >= IDLE_TRIM_AFTER {
             mem_step("idle, before trim");
+            if let Some(script) = view.page.script.as_ref() {
+                script.release_compile_state();
+                mem_step("  compile state");
+            }
             trim_idle_memory();
             trimmed = true;
             mem_step("trimmed when idle");
@@ -851,7 +913,8 @@ pub fn show_session(
         // Script's next timer or animation frame wakes the loop too, and
         // so does the time to trim memory.
         let idle = (!trimmed).then(|| IDLE_TRIM_AFTER.saturating_sub(active.elapsed()));
-        let wait = [wait, view.script_wakeup(), idle].into_iter().flatten().min();
+        let animation = view.cache.animation_wakeup();
+        let wait = [wait, view.script_wakeup(), idle, animation].into_iter().flatten().min();
         let Some(event) = window.next_event(wait) else {
             continue;
         };

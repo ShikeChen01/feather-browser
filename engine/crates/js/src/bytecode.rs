@@ -11,6 +11,7 @@
 //! name table, so one compiled script can be linked into any number of
 //! agents (`vm::Agent::link`).
 
+use std::sync::{Mutex, OnceLock};
 use std::sync::Arc;
 
 macro_rules! opcodes {
@@ -674,15 +675,91 @@ pub(crate) struct FunctionCode {
     /// Parameter index -> environment slot, for a mapped arguments object
     /// (`u32::MAX`: not mapped).
     pub mapped: Vec<u32>,
-    /// `(pc, source offset)` pairs in increasing pc order.
-    pub positions: Vec<(u32, u32)>,
+    /// `(pc, source offset)` pairs in increasing pc order, packed
+    /// (`encode_positions`): each pair is the pc step and the zigzag offset
+    /// step as LEB128 varints, two or three bytes a pair for most code.
+    pub positions: Vec<u8>,
     /// Bytecode PC ranges `[start, end)` that execute in strict mode inside an
     /// otherwise sloppy function (e.g. class heritage & computed keys).
     pub strict_ranges: Vec<(u32, u32)>,
     pub decls: Option<Box<TopDeclarations>>,
 }
 
+/// Packs `(pc, source offset)` pairs (pc increasing) for
+/// `FunctionCode::positions`.
+pub(crate) fn encode_positions(pairs: &[(u32, u32)]) -> Vec<u8> {
+    fn varint(out: &mut Vec<u8>, mut value: u32) {
+        while value >= 0x80 {
+            out.push((value as u8 & 0x7f) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    let mut out = Vec::with_capacity(pairs.len() * 3);
+    let (mut pc, mut offset) = (0u32, 0u32);
+    for &(at, source) in pairs {
+        varint(&mut out, at.wrapping_sub(pc));
+        let step = source.wrapping_sub(offset) as i32;
+        varint(&mut out, ((step << 1) ^ (step >> 31)) as u32);
+        pc = at;
+        offset = source;
+    }
+    out
+}
+
+fn read_varint(bytes: &[u8], at: &mut usize) -> Option<u32> {
+    let mut value = 0u32;
+    let mut shift = 0;
+    loop {
+        let byte = *bytes.get(*at)?;
+        *at += 1;
+        value |= u32::from(byte & 0x7f).checked_shl(shift)?;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+        if shift > 28 {
+            return None;
+        }
+    }
+}
+
 impl FunctionCode {
+    /// The source offset of the instruction at `pc`: that of the last
+    /// position recorded at or before it.
+    pub(crate) fn source_offset(&self, pc: u32) -> Option<u32> {
+        let (mut at, mut cur_pc, mut offset) = (0usize, 0u32, 0u32);
+        let mut found = None;
+        while at < self.positions.len() {
+            let step = read_varint(&self.positions, &mut at)?;
+            let zig = read_varint(&self.positions, &mut at)?;
+            cur_pc = cur_pc.wrapping_add(step);
+            offset = offset.wrapping_add(((zig >> 1) as i32 ^ -((zig & 1) as i32)) as u32);
+            if cur_pc > pc {
+                break;
+            }
+            found = Some(offset);
+        }
+        found
+    }
+
+    /// Gives back the spare capacity of the tables.
+    pub(crate) fn shrink(&mut self) {
+        self.templates.shrink_to_fit();
+        self.regexps.shrink_to_fit();
+        self.code.shrink_to_fit();
+        self.numbers.shrink_to_fit();
+        self.handlers.shrink_to_fit();
+        for scope in &mut self.scopes {
+            scope.bindings.shrink_to_fit();
+        }
+        self.scopes.shrink_to_fit();
+        self.sites.shrink_to_fit();
+        self.mapped.shrink_to_fit();
+        self.positions.shrink_to_fit();
+        self.strict_ranges.shrink_to_fit();
+    }
+
     /// Whether the instruction whose `pc` was just incremented to `pc_after`
     /// lies inside an inline strict-mode range (class definition in sloppy code).
     #[cold]
@@ -695,18 +772,281 @@ impl FunctionCode {
     }
 }
 
+/// What is known of a function without its body: enough to make a
+/// closure of it and to answer `length`, `name` and `toString`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FunctionHead {
+    pub flags: CodeFlags,
+    pub nparams: u32,
+    pub length: u32,
+    pub name: u32,
+    pub span: (u32, u32),
+    /// Number of scope descriptions of the body.
+    pub nscopes: u32,
+}
+
+impl FunctionHead {
+    pub(crate) fn of(code: &FunctionCode) -> FunctionHead {
+        FunctionHead {
+            flags: code.flags,
+            nparams: code.nparams,
+            length: code.length,
+            name: code.name,
+            span: code.span,
+            nscopes: code.scopes.len() as u32,
+        }
+    }
+}
+
 /// A compiled script: every function in it, their names, and the source.
-#[derive(Debug)]
+///
+/// Function bodies are compiled when first needed (lazy compilation): the
+/// whole script is parsed, checked for early errors and compiled once when
+/// it is compiled, which fixes every function's head and the name table;
+/// then only the top-level code is kept. A body is made again from the
+/// source the first time it is needed (`function`), by parsing and
+/// analysing the script again (kept for further bodies until the host's
+/// piece of work ends, or two collections without use) and compiling that
+/// one function, which must give the same head; it is then kept for the
+/// life of the script. The third time a script is parsed again, all its
+/// remaining bodies are made.
 pub struct ScriptCode {
     pub(crate) source: Box<str>,
     /// Function 0 is the top-level code.
-    pub(crate) functions: Vec<FunctionCode>,
+    pub(crate) heads: Vec<FunctionHead>,
+    bodies: Vec<OnceLock<Box<FunctionCode>>>,
+    /// Where the scopes of each function start in a flat per-script
+    /// table (`LinkedScript::env_shapes`); one more entry than functions.
+    pub(crate) scope_base: Vec<u32>,
     /// Name texts (WTF-8, lone surrogates as three-byte sequences),
     /// concatenated; `name_ends[i]` is where name `i` ends.
     pub(crate) name_bytes: Vec<u8>,
     pub(crate) name_ends: Vec<u32>,
     /// For a module: its requests, imports and exports.
     pub(crate) module: Option<Box<ModuleInfo>>,
+    /// How to make the bodies not yet made; `None` when every body is.
+    lazy: Option<Mutex<LazyCompile>>,
+    /// The script's file name or address, for stack traces.
+    file: OnceLock<Box<str>>,
+}
+
+/// After this many parses for lazy compilation, a script's remaining
+/// bodies are all made at once.
+const REBUILDS_BEFORE_ALL: u8 = 3;
+
+/// The lazy-compilation state of a script.
+pub(crate) struct LazyCompile {
+    pub(crate) kind: crate::compile::LazyKind,
+    /// The script parsed and analysed again, while it is being used.
+    pub(crate) state: Option<Box<crate::compile::LazyState>>,
+    /// Collections since the state was last used.
+    pub(crate) idle: u8,
+    /// How many times the state was made.
+    pub(crate) rebuilds: u8,
+    /// A name of the table: the message of a body that cannot be made.
+    pub(crate) error_name: u32,
+}
+
+impl std::fmt::Debug for ScriptCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScriptCode")
+            .field("functions", &self.heads.len())
+            .field("names", &self.name_ends.len())
+            .field("lazy", &self.lazy.is_some())
+            .finish()
+    }
+}
+
+impl ScriptCode {
+    pub(crate) fn new(
+        source: Box<str>,
+        functions: Vec<FunctionCode>,
+        name_bytes: Vec<u8>,
+        name_ends: Vec<u32>,
+        module: Option<Box<ModuleInfo>>,
+        lazy: Option<LazyCompile>,
+    ) -> ScriptCode {
+        let heads: Vec<FunctionHead> = functions.iter().map(FunctionHead::of).collect();
+        let mut scope_base = Vec::with_capacity(heads.len() + 1);
+        let mut total = 0u32;
+        for head in &heads {
+            scope_base.push(total);
+            total = total.saturating_add(head.nscopes);
+        }
+        scope_base.push(total);
+        let keep_all = lazy.is_none();
+        let mut bodies: Vec<OnceLock<Box<FunctionCode>>> = functions
+            .into_iter()
+            .enumerate()
+            .map(|(index, mut code)| {
+                let cell = OnceLock::new();
+                if keep_all || index == 0 {
+                    code.shrink();
+                    let _ = cell.set(Box::new(code));
+                }
+                cell
+            })
+            .collect();
+        // Collected in place, the vector would keep the room of the
+        // function records it was made from.
+        bodies.shrink_to_fit();
+        let mut name_bytes = name_bytes;
+        let mut name_ends = name_ends;
+        name_bytes.shrink_to_fit();
+        name_ends.shrink_to_fit();
+        ScriptCode {
+            source,
+            heads,
+            bodies,
+            scope_base,
+            name_bytes,
+            name_ends,
+            module,
+            lazy: lazy.map(Mutex::new),
+            file: OnceLock::new(),
+        }
+    }
+
+    /// The file name given by `Script::set_file_name`.
+    pub(crate) fn file_name(&self) -> Option<&str> {
+        self.file.get().map(|name| &**name)
+    }
+
+    /// The body of function `index` if it has been made.
+    pub(crate) fn function_if_compiled(&self, index: u32) -> Option<&FunctionCode> {
+        self.bodies.get(index as usize)?.get().map(|body| &**body)
+    }
+
+    /// The 1-based line and column (in UTF-16 units) of a source offset.
+    pub(crate) fn line_and_column(&self, offset: u32) -> (usize, usize) {
+        let mut end = (offset as usize).min(self.source.len());
+        while !self.source.is_char_boundary(end) {
+            end -= 1;
+        }
+        let before = &self.source[..end];
+        let mut line = 1;
+        let mut start = 0;
+        for (at, ch) in before.char_indices() {
+            if matches!(ch, '\n' | '\u{2028}' | '\u{2029}')
+                || (ch == '\r' && !before[at + 1..].starts_with('\n'))
+            {
+                line += 1;
+                start = at + ch.len_utf8();
+            }
+        }
+        let column = before[start..].encode_utf16().count() + 1;
+        (line, column)
+    }
+
+    /// The head of function `index`.
+    #[inline]
+    pub(crate) fn head(&self, index: u32) -> Option<&FunctionHead> {
+        self.heads.get(index as usize)
+    }
+
+    /// The body of function `index`, made now if it has not been yet.
+    #[inline]
+    pub(crate) fn function(&self, index: u32) -> Option<&FunctionCode> {
+        let slot = self.bodies.get(index as usize)?;
+        if let Some(body) = slot.get() {
+            return Some(body);
+        }
+        self.make_body(index)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_body(&self, index: u32) -> Option<&FunctionCode> {
+        let slot = self.bodies.get(index as usize)?;
+        let lazy = self.lazy.as_ref()?;
+        let mut guard = lazy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.get().is_none() {
+            let mut code = crate::compile::compile_lazily(self, &mut guard, index);
+            code.shrink();
+            let _ = slot.set(Box::new(code));
+            if guard.rebuilds >= REBUILDS_BEFORE_ALL && guard.state.is_some() {
+                // A script that keeps needing new bodies after its state
+                // was let go of has every remaining body made now, while
+                // the state is there, so it is not parsed again and again.
+                for other in 1..self.bodies.len() {
+                    if let Some(cell) = self.bodies.get(other)
+                        && cell.get().is_none()
+                    {
+                        let mut code = crate::compile::compile_lazily(self, &mut guard, other as u32);
+                        code.shrink();
+                        let _ = cell.set(Box::new(code));
+                    }
+                }
+                guard.state = None;
+            }
+        }
+        slot.get().map(|body| &**body)
+    }
+
+    /// Makes the body of function `index` now if it has not been made
+    /// (for a host that wants to compile ahead, and for measurement).
+    /// False if there is no such function.
+    pub fn compile_body(&self, index: u32) -> bool {
+        self.function(index).is_some()
+    }
+
+    /// Whether the body of function `index` has been made.
+    pub fn is_compiled(&self, index: u32) -> bool {
+        self.bodies
+            .get(index as usize)
+            .is_some_and(|slot| slot.get().is_some())
+    }
+
+    /// Ages the lazy-compilation state, after a collection (`gc`) or when
+    /// the host's piece of work ends: the state (about 15 bytes per source
+    /// byte) is dropped when work ends, or once it has gone unused for two
+    /// collections.
+    pub(crate) fn age(&self, gc: bool) {
+        if let Some(lazy) = &self.lazy
+            && let Ok(mut guard) = lazy.try_lock()
+            && guard.state.is_some()
+        {
+            let stale = if gc {
+                guard.idle = guard.idle.saturating_add(1);
+                guard.idle >= 2
+            } else {
+                true
+            };
+            if stale {
+                guard.state = None;
+            }
+        }
+    }
+
+    /// Drops the lazy-compilation state now (bodies made later parse the
+    /// script again).
+    pub fn release_compile_state(&self) {
+        if let Some(lazy) = &self.lazy
+            && let Ok(mut guard) = lazy.try_lock()
+        {
+            guard.state = None;
+        }
+    }
+
+    /// Bytes the lazy-compilation state holds (the parsed script and its
+    /// analysis), 0 when there is none.
+    pub fn compile_state_bytes(&self) -> usize {
+        match &self.lazy {
+            Some(lazy) => match lazy.try_lock() {
+                Ok(guard) => guard.state.as_ref().map_or(0, |s| s.heap_bytes()),
+                Err(_) => 0,
+            },
+            None => 0,
+        }
+    }
+
+    /// The bodies made so far, with their index.
+    pub(crate) fn compiled_functions(&self) -> impl Iterator<Item = (usize, &FunctionCode)> {
+        self.bodies
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| slot.get().map(|body| (index, &**body)))
+    }
 }
 
 /// What a module imports and exports (16.2.1.6 Source Text Module Records,
@@ -754,29 +1094,99 @@ impl ScriptCode {
 
     /// Bytes of bytecode and tables, for memory accounting.
     pub fn heap_bytes(&self) -> usize {
-        let mut total = self.source.len() + self.name_bytes.len() + self.name_ends.len() * 4;
-        for f in &self.functions {
+        let mut total = self.source.len()
+            + self.name_bytes.len()
+            + self.name_ends.len() * 4
+            + self.heads.len()
+                * (std::mem::size_of::<FunctionHead>()
+                    + std::mem::size_of::<OnceLock<Box<FunctionCode>>>()
+                    + 4);
+        for (_, f) in self.compiled_functions() {
             total += f.code.len() * 4
                 + f.numbers.len() * 8
                 + f.handlers.len() * std::mem::size_of::<Handler>()
                 + f.sites.len() * 4
-                + f.positions.len() * 8
+                + f.positions.len()
                 + f.mapped.len() * 4
                 + std::mem::size_of::<FunctionCode>();
         }
         total
     }
 
+    /// What the compiled script keeps, by part, counting the capacity of
+    /// every vector: `(part, bytes)` pairs, for diagnostics.
+    pub fn memory_parts(&self) -> Vec<(&'static str, usize)> {
+        fn cap<T>(v: &Vec<T>) -> usize {
+            v.capacity() * std::mem::size_of::<T>()
+        }
+        let mut parts = vec![
+            ("source", self.source.len()),
+            ("names", cap(&self.name_bytes) + cap(&self.name_ends)),
+            (
+                "function heads",
+                self.heads.capacity() * std::mem::size_of::<FunctionHead>()
+                    + self.bodies.capacity() * std::mem::size_of::<OnceLock<Box<FunctionCode>>>()
+                    + self.scope_base.capacity() * 4,
+            ),
+            (
+                "function records",
+                self.compiled_functions().count() * std::mem::size_of::<FunctionCode>(),
+            ),
+            ("compile state", self.compile_state_bytes()),
+        ];
+        let (mut code, mut numbers, mut handlers, mut scopes, mut sites, mut positions, mut other) =
+            (0, 0, 0, 0, 0, 0, 0);
+        for (_, f) in self.compiled_functions() {
+            code += cap(&f.code);
+            numbers += cap(&f.numbers);
+            handlers += cap(&f.handlers);
+            scopes += cap(&f.scopes)
+                + f.scopes.iter().map(|s| cap(&s.bindings)).sum::<usize>();
+            sites += cap(&f.sites);
+            positions += cap(&f.positions);
+            other += cap(&f.templates)
+                + cap(&f.regexps)
+                + cap(&f.mapped)
+                + cap(&f.strict_ranges)
+                + f.decls.as_ref().map_or(0, |d| {
+                    cap(&d.vars) + cap(&d.functions) + cap(&d.lexical) + cap(&d.annex_functions) + 96
+                });
+        }
+        parts.extend([
+            ("bytecode", code),
+            ("numbers", numbers),
+            ("handlers", handlers),
+            ("scopes", scopes),
+            ("sites", sites),
+            ("positions", positions),
+            ("other tables", other),
+        ]);
+        parts
+    }
+
+    /// Number of functions (the top-level code included).
+    pub fn function_count(&self) -> usize {
+        self.heads.len()
+    }
+
+    /// Number of function bodies made so far.
+    pub fn compiled_count(&self) -> usize {
+        self.compiled_functions().count()
+    }
+
     /// Number of instruction words in the whole script.
     pub fn instruction_words(&self) -> usize {
-        self.functions.iter().map(|f| f.code.len()).sum()
+        self.compiled_functions().map(|(_, f)| f.code.len()).sum()
     }
 
     /// A listing of the bytecode, for tests and debugging.
     pub fn disassemble(&self) -> String {
         use std::fmt::Write as _;
         let mut out = String::new();
-        for (index, f) in self.functions.iter().enumerate() {
+        for index in 0..self.heads.len() {
+            let Some(f) = self.function(index as u32) else {
+                continue;
+            };
             let name = String::from_utf8_lossy(self.name(f.name)).into_owned();
             let _ = writeln!(
                 out,
@@ -827,11 +1237,33 @@ impl Script {
     pub fn code(&self) -> &ScriptCode {
         &self.0
     }
+
+    /// Names the script (its file name or address) for the stack traces
+    /// of errors made in it; only the first name given counts.
+    pub fn set_file_name(&self, name: &str) {
+        let _ = self.0.file.set(name.into());
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positions_round_trip() {
+        let pairs = [(0, 5), (3, 2), (4, 300), (200, 70_000), (100_000, 1), (100_001, u32::MAX)];
+        let code = FunctionCode {
+            positions: encode_positions(&pairs),
+            ..FunctionCode::default()
+        };
+        assert!(code.positions.len() < pairs.len() * 8);
+        for &(pc, offset) in &pairs {
+            assert_eq!(code.source_offset(pc), Some(offset));
+        }
+        assert_eq!(code.source_offset(1), Some(5));
+        assert_eq!(code.source_offset(150), Some(300));
+        assert_eq!(FunctionCode::default().source_offset(0), None);
+    }
 
     #[test]
     fn encoding_round_trips() {

@@ -8,8 +8,8 @@ use feather_html::{ParseOptions};
 use feather_js::{Args, Cx, JsResult, NativeSpec, Thrown, Value};
 use feather_webcore::{CharacterDataError, MutationObservers, TreeHooks};
 
-use crate::binding::{
-    Attr, Iface, Interface, host, host_opt, method, node_of, proto_for_new, ro, rw, this_element,
+use crate::binding::{op, 
+    Attr, Iface, Interface, host, host_opt, node_of, proto_for_new, ro, rw, this_element,
     this_node, wrap, wrap_opt,
 };
 use crate::collections::{self, Collection, CollectionKind};
@@ -31,7 +31,10 @@ pub(crate) fn mutate<R>(
     let result = {
         let h = host_opt(cx)?;
         let mut hooks = (&mut h.ranges, &mut h.iterators);
-        f(&mut h.observers, &mut h.doc, &mut hooks)
+        let r = f(&mut h.observers, &mut h.doc, &mut hooks);
+        crate::frames::after_mutation(h);
+        crate::media::after_mutation(h);
+        r
     };
     crate::misc::schedule_mutation_observers(cx);
     Some(result)
@@ -133,8 +136,26 @@ pub(crate) fn document_element(doc: &Document) -> Option<NodeId> {
         .find(|&c| doc.kind(c) == NodeKind::Element)
 }
 
-fn head_element(doc: &Document) -> Option<NodeId> {
-    let html = document_element(doc)?;
+/// The document element of document node `d`.
+pub(crate) fn document_element_of(doc: &Document, d: NodeId) -> Option<NodeId> {
+    doc.children(d).find(|&c| doc.kind(c) == NodeKind::Element)
+}
+
+/// The body of document node `d`.
+pub(crate) fn body_element_of(doc: &Document, d: NodeId) -> Option<NodeId> {
+    let html = document_element_of(doc, d)?;
+    if !doc.is_html_element(html, atom::HTML) {
+        return None;
+    }
+    doc.children(html)
+        .find(|&c| doc.is_html_element(c, atom::BODY) || doc.is_html_element(c, atom::FRAMESET))
+}
+
+pub(crate) fn head_element_of(doc: &Document, d: NodeId) -> Option<NodeId> {
+    let html = document_element_of(doc, d)?;
+    if !doc.is_html_element(html, atom::HTML) {
+        return None;
+    }
     doc.children(html).find(|&c| doc.is_html_element(c, atom::HEAD))
 }
 
@@ -161,7 +182,7 @@ fn arg_node_opt(cx: &mut Cx<'_>, args: &Args, i: usize, what: &str) -> JsResult<
 /// Whether the node lives in an HTML document's HTML namespace (for the
 /// name lowercasing rules).
 fn is_html_in_html(h: &HostState, node: NodeId) -> bool {
-    !h.xml_document
+    h.in_html_document(node)
         && h.doc
             .element_name(node)
             .is_some_and(|n| n.ns == Namespace::Html && h.doc.known_namespace(node) == Some(Namespace::Html))
@@ -236,17 +257,17 @@ fn n_base_uri(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 fn n_is_connected(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     let node = this_node(cx, this)?;
     let h = host!(cx);
-    Ok(Value::boolean(node == h.doc.root() || h.doc.is_connected(node)))
+    Ok(Value::boolean(h.in_a_document(node)))
 }
 
 fn n_owner_document(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     let node = this_node(cx, this)?;
     let root = {
         let h = host!(cx);
-        if node == h.doc.root() {
+        if h.doc.kind(node) == NodeKind::Document {
             return Ok(Value::NULL);
         }
-        h.doc.root()
+        h.node_document(node)
     };
     Ok(wrap(cx, root))
 }
@@ -433,6 +454,9 @@ fn n_normalize(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 
 /// Clones `node` (deep or not) and returns the copy.
 pub(crate) fn clone_node(h: &mut HostState, node: NodeId, deep: bool) -> Option<NodeId> {
+    if h.doc.kind(node) == NodeKind::Document {
+        return Some(clone_document(h, node, deep));
+    }
     let doc = &mut h.doc;
     let copy = match doc.kind(node) {
         NodeKind::Document => return None,
@@ -466,19 +490,30 @@ pub(crate) fn clone_node(h: &mut HostState, node: NodeId, deep: bool) -> Option<
     if h.started.contains(&node) {
         h.started.insert(copy);
     }
+    let owner = h.node_document(node);
+    crate::docs::adopt(h, copy, owner);
     Some(copy)
+}
+
+/// A copy of document `node`, with copies of its children if `deep`.
+fn clone_document(h: &mut HostState, node: NodeId, deep: bool) -> NodeId {
+    let copy = crate::docs::clone_document_node(h, node);
+    if deep {
+        let kids: Vec<NodeId> = h.doc.children(node).collect();
+        for k in kids {
+            if let Some(c) = clone_node(h, k, true) {
+                crate::docs::adopt(h, c, copy);
+                h.doc.append_child(copy, c);
+            }
+        }
+    }
+    copy
 }
 
 fn n_clone_node(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let node = this_node(cx, this)?;
     let deep = cx.to_boolean(args.get(cx, 0));
-    let copy = {
-        let h = host!(cx);
-        if node == h.doc.root() {
-            return Err(dom_error(cx, "NotSupportedError", "Cloning a document is not supported."));
-        }
-        clone_node(h, node, deep)
-    };
+    let copy = clone_node(host!(cx), node, deep);
     Ok(wrap_opt(cx, copy))
 }
 
@@ -794,21 +829,21 @@ pub(crate) static NODE: Interface = Interface {
         rw("textContent", n_text_content, n_set_text_content),
     ],
     methods: &[
-        method("getRootNode", 0, n_get_root_node),
-        method("hasChildNodes", 0, n_has_child_nodes),
-        method("normalize", 0, n_normalize),
-        method("cloneNode", 0, n_clone_node),
-        method("isEqualNode", 1, n_is_equal_node),
-        method("isSameNode", 1, n_is_same_node),
-        method("compareDocumentPosition", 1, n_compare_document_position),
-        method("contains", 1, n_contains),
-        method("lookupPrefix", 1, n_lookup_prefix),
-        method("lookupNamespaceURI", 1, n_lookup_namespace_uri),
-        method("isDefaultNamespace", 1, n_is_default_namespace),
-        method("insertBefore", 2, n_insert_before),
-        method("appendChild", 1, n_append_child),
-        method("replaceChild", 2, n_replace_child),
-        method("removeChild", 1, n_remove_child),
+        op!("getRootNode", 0, n_get_root_node),
+        op!("hasChildNodes", 0, n_has_child_nodes),
+        op!("normalize", 0, n_normalize),
+        op!("cloneNode", 0, n_clone_node),
+        op!("isEqualNode", 1, n_is_equal_node),
+        op!("isSameNode", 1, n_is_same_node),
+        op!("compareDocumentPosition", 1, n_compare_document_position),
+        op!("contains", 1, n_contains),
+        op!("lookupPrefix", 1, n_lookup_prefix),
+        op!("lookupNamespaceURI", 1, n_lookup_namespace_uri),
+        op!("isDefaultNamespace", 1, n_is_default_namespace),
+        op!("insertBefore", 2, n_insert_before),
+        op!("appendChild", 1, n_append_child),
+        op!("replaceChild", 2, n_replace_child),
+        op!("removeChild", 1, n_remove_child),
     ],
     consts: NODE_CONSTS,
     ..Interface::new("Node", Some(Iface::EventTarget))
@@ -1189,7 +1224,7 @@ static PARENT_NODE_ATTRS: [Attr; 4] = [
 
 // ----- Document -----
 
-fn this_document(cx: &mut Cx<'_>, this: Value) -> JsResult<NodeId> {
+pub(crate) fn this_document(cx: &mut Cx<'_>, this: Value) -> JsResult<NodeId> {
     let node = this_node(cx, this)?;
     if host!(cx).doc.kind(node) == NodeKind::Document {
         Ok(node)
@@ -1199,39 +1234,40 @@ fn this_document(cx: &mut Cx<'_>, this: Value) -> JsResult<NodeId> {
 }
 
 fn d_implementation(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
-    let existing = host!(cx).realm.implementation;
-    if existing.is_object() {
-        return Ok(existing);
-    }
-    let proto = crate::binding::proto_of(cx, Iface::DOMImplementation);
-    let object = cx.new_host_object(proto, crate::host::word(crate::host::TAG_PLAIN, 0), &[]);
-    host!(cx).realm.implementation = Value::object(object);
-    Ok(Value::object(object))
+    let doc = this_document(cx, this)?;
+    crate::docs::implementation_of(cx, doc)
 }
 
 fn d_url(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
-    let url = host!(cx).url.href().to_string();
+    let doc = this_document(cx, this)?;
+    let url = host!(cx).document_url(doc).href().to_string();
     Ok(cx.string(&url))
 }
 
 fn d_compat_mode(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
-    let quirks = host!(cx).doc.quirks_mode() == feather_dom::QuirksMode::Quirks;
+    let doc = this_document(cx, this)?;
+    let quirks = host!(cx).document_quirks(doc) == feather_dom::QuirksMode::Quirks;
     Ok(cx.string(if quirks { "BackCompat" } else { "CSS1Compat" }))
 }
 
 fn d_character_set(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
-    let name = host!(cx).character_set.clone();
+    let doc = this_document(cx, this)?;
+    let name = {
+        let h = host!(cx);
+        if doc == h.doc.root() { h.character_set.clone() } else { "UTF-8".to_string() }
+    };
     Ok(cx.string(&name))
 }
 
 fn d_content_type(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
-    let xml = host!(cx).xml_document;
-    Ok(cx.string(if xml { "application/xhtml+xml" } else { "text/html" }))
+    let doc = this_document(cx, this)?;
+    let t = host!(cx).content_type(doc);
+    Ok(cx.string(t))
+}
+
+/// Whether `doc` is the page's own document.
+fn is_main(cx: &mut Cx<'_>, doc: NodeId) -> bool {
+    host_opt(cx).is_some_and(|h| doc == h.doc.root())
 }
 
 fn d_doctype(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
@@ -1244,25 +1280,25 @@ fn d_doctype(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 }
 
 fn d_document_element(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
-    let n = document_element(&host!(cx).doc);
+    let d = this_document(cx, this)?;
+    let n = document_element_of(&host!(cx).doc, d);
     Ok(wrap_opt(cx, n))
 }
 
 fn d_head(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
-    let n = head_element(&host!(cx).doc);
+    let d = this_document(cx, this)?;
+    let n = head_element_of(&host!(cx).doc, d);
     Ok(wrap_opt(cx, n))
 }
 
 fn d_body(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
-    let n = body_element(&host!(cx).doc);
+    let d = this_document(cx, this)?;
+    let n = body_element_of(&host!(cx).doc, d);
     Ok(wrap_opt(cx, n))
 }
 
 fn d_set_body(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
     let value = args.get(cx, 0);
     let node = node_of(cx, value);
     let ok = node.is_some_and(|n| {
@@ -1275,7 +1311,7 @@ fn d_set_body(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     };
     let (old, html) = {
         let doc = &host!(cx).doc;
-        (body_element(doc), document_element(doc))
+        (body_element_of(doc, d), document_element_of(doc, d))
     };
     if old == Some(node) {
         return Ok(Value::UNDEFINED);
@@ -1300,8 +1336,13 @@ fn d_set_body(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     Ok(Value::UNDEFINED)
 }
 
-fn title_element(doc: &Document) -> Option<NodeId> {
-    let root = doc.root();
+fn title_element(doc: &Document, root: NodeId) -> Option<NodeId> {
+    // In an SVG document, the first `title` child of the root element.
+    if let Some(e) = document_element_of(doc, root)
+        && doc.is_element(e, Namespace::Svg, atom::SVG)
+    {
+        return doc.children(e).find(|&c| doc.is_element(c, Namespace::Svg, atom::TITLE));
+    }
     let mut at = doc.first_child(root);
     while let Some(n) = at {
         if doc.is_html_element(n, atom::TITLE) {
@@ -1313,10 +1354,10 @@ fn title_element(doc: &Document) -> Option<NodeId> {
 }
 
 fn d_title(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
     let text = {
         let doc = &host!(cx).doc;
-        let raw = title_element(doc).map(|t| descendant_text(doc, t)).unwrap_or_default();
+        let raw = title_element(doc, d).map(|t| descendant_text(doc, t)).unwrap_or_default();
         raw.split(['\t', '\n', '\x0C', '\r', ' '])
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
@@ -1326,21 +1367,29 @@ fn d_title(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 }
 
 fn d_set_title(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
     let value = arg_string(cx, &args, 0)?;
-    let (title, head) = {
+    let (title, head, svg_root) = {
         let doc = &host!(cx).doc;
-        (title_element(doc), head_element(doc))
+        let root = document_element_of(doc, d).filter(|&e| doc.is_element(e, Namespace::Svg, atom::SVG));
+        (title_element(doc, d), head_element_of(doc, d), root)
     };
     let title = match title {
         Some(t) => t,
         None => {
-            let Some(head) = head else {
-                return Ok(Value::UNDEFINED);
-            };
-            let t = host!(cx).doc.create_element(Namespace::Html, atom::TITLE);
-            insert(cx, head, t, None)?;
-            t
+            if let Some(svg) = svg_root {
+                let t = host!(cx).doc.create_element(Namespace::Svg, atom::TITLE);
+                let first = host!(cx).doc.first_child(svg);
+                insert(cx, svg, t, first)?;
+                t
+            } else {
+                let Some(head) = head else {
+                    return Ok(Value::UNDEFINED);
+                };
+                let t = host!(cx).doc.create_element(Namespace::Html, atom::TITLE);
+                insert(cx, head, t, None)?;
+                t
+            }
         }
     };
     string_replace_all(cx, title, &value)?;
@@ -1348,7 +1397,10 @@ fn d_set_title(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 }
 
 fn d_ready_state(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
+    if !is_main(cx, d) {
+        return Ok(cx.string("complete"));
+    }
     let s = match host!(cx).ready_state {
         crate::host::ReadyState::Loading => "loading",
         crate::host::ReadyState::Interactive => "interactive",
@@ -1358,33 +1410,77 @@ fn d_ready_state(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 }
 
 fn d_current_script(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
+    if !is_main(cx, d) {
+        return Ok(Value::NULL);
+    }
     let n = host!(cx).current_script;
     Ok(wrap_opt(cx, n))
 }
 
 fn d_default_view(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
+    if !is_main(cx, d) {
+        return Ok(Value::NULL);
+    }
     Ok(host!(cx).realm.window)
 }
 
 fn d_location(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
+    if !is_main(cx, d) {
+        return Ok(Value::NULL);
+    }
     Ok(host!(cx).realm.location)
 }
 
+/// The URL a document's cookies are for: the page's or a frame's
+/// document (others are "cookie-averse": no cookies).
+fn cookie_url(cx: &mut Cx<'_>, d: NodeId) -> JsResult<Option<feather_url::Url>> {
+    if !is_main(cx, d) && host!(cx).frame_of_doc(d).is_none() {
+        return Ok(None);
+    }
+    let h = host!(cx);
+    let url = h.document_url(d).clone();
+    Ok(matches!(url.scheme(), "http" | "https" | "file").then_some(url))
+}
+
+fn cookie_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 fn d_cookie(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
-    let c = host!(cx).cookie.clone();
+    let d = this_document(cx, this)?;
+    let Some(url) = cookie_url(cx, d)? else {
+        return Ok(cx.string(""));
+    };
+    let h = host!(cx);
+    let c = match h.net.fetcher.as_ref() {
+        // The session's jar; HttpOnly cookies stay hidden.
+        Some(f) if url.scheme() != "file" => f.document_cookie(&url, cookie_now()),
+        _ => h.cookie.clone(),
+    };
     Ok(cx.string(&c))
 }
 
 fn d_set_cookie(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
     let value = arg_string(cx, &args, 0)?;
-    // Kept for this page only: name=value pairs, no attributes.
-    let pair = value.split(';').next().unwrap_or("").trim().to_string();
+    let Some(url) = cookie_url(cx, d)? else {
+        return Ok(Value::UNDEFINED);
+    };
     let h = host!(cx);
+    if let Some(f) = h.net.fetcher.as_ref()
+        && url.scheme() != "file"
+    {
+        f.set_document_cookie(&url, &value, cookie_now());
+        return Ok(Value::UNDEFINED);
+    }
+    // Without a jar: kept for this page only, name=value pairs, no
+    // attributes.
+    let pair = value.split(';').next().unwrap_or("").trim().to_string();
     if let Some((name, _)) = pair.split_once('=') {
         let name = name.trim().to_string();
         let mut pairs: Vec<String> = h
@@ -1426,24 +1522,28 @@ fn d_hidden(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 }
 
 fn d_active_element(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
     let n = {
         let h = host!(cx);
-        crate::forms::focused(h).or_else(|| body_element(&h.doc)).or_else(|| document_element(&h.doc))
+        if d == h.doc.root() {
+            crate::forms::focused(h).or_else(|| body_element(&h.doc)).or_else(|| document_element(&h.doc))
+        } else {
+            body_element_of(&h.doc, d).or_else(|| document_element_of(&h.doc, d))
+        }
     };
     Ok(wrap_opt(cx, n))
 }
 
 fn d_has_focus(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
-    Ok(Value::TRUE)
+    let d = this_document(cx, this)?;
+    Ok(Value::boolean(is_main(cx, d)))
 }
 
 fn d_dir(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
     let dir = {
         let doc = &host!(cx).doc;
-        document_element(doc)
+        document_element_of(doc, d)
             .and_then(|e| doc.attribute(e, atom::DIR))
             .map(|d| d.to_ascii_lowercase())
             .filter(|d| d == "ltr" || d == "rtl" || d == "auto")
@@ -1453,10 +1553,10 @@ fn d_dir(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 }
 
 fn d_set_dir(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
     let value = arg_string(cx, &args, 0)?;
     let h = host!(cx);
-    if let Some(e) = document_element(&h.doc) {
+    if let Some(e) = document_element_of(&h.doc, d) {
         h.observers.set_attribute(&mut h.doc, e, atom::DIR, &value);
     }
     Ok(Value::UNDEFINED)
@@ -1478,23 +1578,36 @@ fn d_get_elements_by_name(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<
     collections::finish_new(cx, id, Iface::NodeList)
 }
 
-pub(crate) fn create_element_named(h: &mut HostState, name: &str) -> NodeId {
-    let lower = if h.xml_document { name.to_string() } else { name.to_ascii_lowercase() };
+/// `createElement(name)` of document `d`: an HTML element (its name
+/// lowercased) in an HTML document or one whose content type is
+/// `application/xhtml+xml`, otherwise an element in no namespace.
+pub(crate) fn create_element_in(h: &mut HostState, d: NodeId, name: &str) -> NodeId {
+    let html_doc = h.is_html_document(d);
+    let lower = if html_doc { name.to_ascii_lowercase() } else { name.to_string() };
     let atom = h.doc.intern(&lower);
-    if h.xml_document {
-        h.doc.create_element_ns("", "", atom)
-    } else {
+    let node = if html_doc || h.content_type(d) == "application/xhtml+xml" {
         h.doc.create_element(Namespace::Html, atom)
+    } else {
+        h.doc.create_element_ns("", "", atom)
+    };
+    owned_by(h, node, d);
+    node
+}
+
+/// Records that the new node `node` belongs to document `d`.
+pub(crate) fn owned_by(h: &mut HostState, node: NodeId, d: NodeId) {
+    if d != h.doc.root() {
+        h.owners.insert(node.get(), d);
     }
 }
 
 fn d_create_element(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
     let name = arg_string(cx, &args, 0)?;
     if !crate::util::is_valid_element_name(&name) {
         return Err(dom_error(cx, "InvalidCharacterError", &format!("'{name}' is not a valid name.")));
     }
-    let node = create_element_named(host!(cx), &name);
+    let node = create_element_in(host!(cx), d, &name);
     Ok(wrap(cx, node))
 }
 
@@ -1520,48 +1633,57 @@ pub(crate) fn create_element_ns(
 }
 
 fn d_create_element_ns(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
     let ns = nullable_string(cx, args.get(cx, 0), true)?;
     let qualified = arg_string(cx, &args, 1)?;
     let node = create_element_ns(cx, ns, &qualified)?;
+    owned_by(host!(cx), node, d);
     Ok(wrap(cx, node))
 }
 
 fn d_create_fragment(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
-    let n = host!(cx).doc.create_fragment();
+    let d = this_document(cx, this)?;
+    let h = host!(cx);
+    let n = h.doc.create_fragment();
+    owned_by(h, n, d);
     Ok(wrap(cx, n))
 }
 
 fn d_create_text_node(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
     let data = arg_string(cx, &args, 0)?;
-    let n = host!(cx).doc.create_text(&data);
+    let h = host!(cx);
+    let n = h.doc.create_text(&data);
+    owned_by(h, n, d);
     Ok(wrap(cx, n))
 }
 
 fn d_create_comment(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
     let data = arg_string(cx, &args, 0)?;
-    let n = host!(cx).doc.create_comment(&data);
+    let h = host!(cx);
+    let n = h.doc.create_comment(&data);
+    owned_by(h, n, d);
     Ok(wrap(cx, n))
 }
 
 fn d_create_cdata(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
     let data = arg_string(cx, &args, 0)?;
-    if !host!(cx).xml_document {
+    if host!(cx).is_html_document(d) {
         return Err(dom_error(cx, "NotSupportedError", "CDATA sections are not allowed in HTML documents."));
     }
     if data.contains("]]>") {
         return Err(dom_error(cx, "InvalidCharacterError", "The data contains ']]>'."));
     }
-    let n = host!(cx).doc.create_text(&data);
+    let h = host!(cx);
+    let n = h.doc.create_text(&data);
+    owned_by(h, n, d);
     Ok(wrap(cx, n))
 }
 
 fn d_create_pi(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
     let target = arg_string(cx, &args, 0)?;
     let data = arg_string(cx, &args, 1)?;
     if !crate::util::is_valid_element_name(&target) || target.contains(|c: char| c.is_ascii_whitespace()) {
@@ -1570,30 +1692,41 @@ fn d_create_pi(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     if data.contains("?>") {
         return Err(dom_error(cx, "InvalidCharacterError", "The data contains '?>'."));
     }
-    let n = host!(cx).doc.create_processing_instruction(&target, &data);
+    let h = host!(cx);
+    let n = h.doc.create_processing_instruction(&target, &data);
+    owned_by(h, n, d);
     Ok(wrap(cx, n))
 }
 
 fn d_import_node(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
     let node = arg_node(cx, &args, 0, "importNode")?;
     let deep_arg = args.get(cx, 1);
     let deep = match deep_arg.as_object() {
-        Some(_) => false,
+        // `ImportNodeOptions`: a dictionary, deep unless `selfOnly`.
+        Some(o) => {
+            let key = cx.key("selfOnly");
+            let v = cx.get(o, key, deep_arg)?;
+            !cx.to_boolean(v)
+        }
         None => cx.to_boolean(deep_arg),
     };
     let copy = {
         let h = host!(cx);
-        if node == h.doc.root() {
+        if h.doc.kind(node) == NodeKind::Document {
             return Err(dom_error(cx, "NotSupportedError", "Documents cannot be imported."));
         }
-        clone_node(h, node, deep)
+        let copy = clone_node(h, node, deep);
+        if let Some(c) = copy {
+            crate::docs::adopt(h, c, d);
+        }
+        copy
     };
     Ok(wrap_opt(cx, copy))
 }
 
 fn d_adopt_node(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
     let node = arg_node(cx, &args, 0, "adoptNode")?;
     if host!(cx).doc.kind(node) == NodeKind::Document {
         return Err(dom_error(cx, "NotSupportedError", "Documents cannot be adopted."));
@@ -1601,6 +1734,7 @@ fn d_adopt_node(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     if let Some(parent) = host!(cx).doc.parent(node) {
         remove(cx, parent, node)?;
     }
+    crate::docs::adopt(host!(cx), node, d);
     Ok(args.get(cx, 0))
 }
 
@@ -1642,12 +1776,12 @@ fn d_create_event(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 }
 
 fn d_create_attribute(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let d = this_document(cx, this)?;
     let mut name = arg_string(cx, &args, 0)?;
     if !crate::util::is_valid_attribute_name(&name) {
         return Err(dom_error(cx, "InvalidCharacterError", "The name is not a valid attribute name."));
     }
-    if !host!(cx).xml_document {
+    if host!(cx).is_html_document(d) {
         name.make_ascii_lowercase();
     }
     crate::collections::new_detached_attr(cx, None, None, &name, "")
@@ -1665,7 +1799,7 @@ fn d_create_attribute_ns(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<V
 }
 
 fn d_write(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let doc = this_document(cx, this)?;
     let newline = args.captured(cx, 0).as_boolean().unwrap_or(false);
     let mut text = String::new();
     for i in 0..args.len() {
@@ -1675,40 +1809,157 @@ fn d_write(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
         text.push('\n');
     }
     let h = host!(cx);
-    if h.xml_document {
+    if !h.is_html_document(doc) {
         return Err(dom_error(cx, "InvalidStateError", "document.write is not allowed in XML documents."));
     }
-    match &mut h.write_buffer {
-        Some(buffer) => {
+    let parser_active = doc == h.doc.root() && h.write_buffer.is_some();
+    if doc == h.doc.root() && !parser_active && (h.parsing || h.ready_state == crate::host::ReadyState::Loading) {
+        // An async script while the page is parsed: no insertion point.
+        h.log(
+            crate::ConsoleLevel::Warn,
+            "document.write from a script the parser did not insert is ignored".to_string(),
+        );
+        return Ok(Value::UNDEFINED);
+    }
+    if parser_active {
+        if let Some(buffer) = &mut h.write_buffer {
             if h.write_total.saturating_add(text.len()) > crate::script::MAX_WRITTEN_BYTES {
                 return Ok(Value::UNDEFINED);
             }
             h.write_total += text.len();
             buffer.push_str(&text);
         }
-        None => {
-            h.log(
-                crate::ConsoleLevel::Warn,
-                "document.write outside a parser-inserted script is ignored".to_string(),
-            );
-        }
+        return Ok(Value::UNDEFINED);
     }
+    // No parser: the document is opened (emptied) first, and what is
+    // written is parsed as the document's whole markup.
+    if !h.open_writes.contains_key(&doc) {
+        open_document(cx, doc)?;
+    }
+    let h = host!(cx);
+    let Some(entry) = h.open_writes.get_mut(&doc) else {
+        return Ok(Value::UNDEFINED);
+    };
+    if entry.0.len().saturating_add(text.len()) > crate::script::MAX_WRITTEN_BYTES {
+        return Ok(Value::UNDEFINED);
+    }
+    entry.0.push_str(&text);
+    flush_written(cx, doc)?;
     Ok(Value::UNDEFINED)
 }
 
-fn d_open(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+/// HTML "document open steps": the document's children are removed and
+/// it takes what is written next (no-op while its parser runs).
+fn open_document(cx: &mut Cx<'_>, doc: NodeId) -> JsResult<()> {
+    {
+        let h = host!(cx);
+        if !h.is_html_document(doc) {
+            return Err(dom_error(cx, "InvalidStateError", "Only HTML documents can be opened."));
+        }
+        if doc == h.doc.root() && h.write_buffer.is_some() {
+            return Ok(());
+        }
+        if h.open_writes.contains_key(&doc) {
+            return Ok(());
+        }
+    }
+    replace_all(cx, doc, None)?;
+    host!(cx).open_writes.insert(doc, (String::new(), 0));
+    Ok(())
+}
+
+/// Parses what was written to the opened `doc` and makes it the
+/// document's children; the scripts not run before run now.
+fn flush_written(cx: &mut Cx<'_>, doc: NodeId) -> JsResult<()> {
+    if host!(cx).flushing_writes {
+        // A script the last flush ran wrote more: the flush goes on.
+        return Ok(());
+    }
+    host!(cx).flushing_writes = true;
+    let mut result = Ok(());
+    for _ in 0..16 {
+        let fragment = {
+            let h = host!(cx);
+            let Some((text, ran)) = h.open_writes.get(&doc).cloned() else {
+                break;
+            };
+            let url = h.document_url(doc);
+            let temp = crate::docs::parse_html_document(h, &text, url.clone(), true);
+            let quirks = h.docs.get(&temp.get()).map(|d| d.quirks);
+            if doc == h.doc.root() {
+                if let Some(q) = quirks {
+                    h.doc.set_quirks_mode(q);
+                }
+            } else if let (Some(q), Some(d)) = (quirks, h.docs.get_mut(&doc.get())) {
+                d.quirks = q;
+            }
+            let fragment = h.doc.create_fragment();
+            crate::docs::adopt(h, fragment, doc);
+            while let Some(c) = h.doc.first_child(temp) {
+                h.doc.detach(c);
+                h.doc.append_child(fragment, c);
+            }
+            crate::docs::adopt(h, fragment, doc);
+            // The scripts that ran from an earlier flush do not again;
+            // the rest run as they are inserted.
+            let mut seen = 0usize;
+            let mut at = h.doc.first_child(fragment);
+            while let Some(n) = at {
+                if h.doc.is_html_element(n, atom::SCRIPT) || h.doc.is_element(n, feather_dom::Namespace::Svg, atom::SCRIPT) {
+                    if seen < ran {
+                        h.started.insert(n);
+                    } else {
+                        h.started.remove(&n);
+                    }
+                    seen += 1;
+                }
+                at = crate::util::next_in_tree(&h.doc, fragment, n);
+            }
+            if let Some(entry) = h.open_writes.get_mut(&doc) {
+                entry.1 = seen;
+            }
+            (fragment, text.len())
+        };
+        let (fragment, length) = fragment;
+        result = replace_all(cx, doc, Some(fragment));
+        if result.is_err() {
+            break;
+        }
+        // Done unless a script wrote more meanwhile.
+        let more = host!(cx).open_writes.get(&doc).is_some_and(|e| e.0.len() != length);
+        if !more {
+            break;
+        }
+    }
+    host!(cx).flushing_writes = false;
+    result
+}
+
+fn d_open(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let doc = this_document(cx, this)?;
+    // `open(url, name, features)` opens a window.
+    if args.len() >= 3 {
+        let window = cx.global_object();
+        let open = cx.get_named(window, "open")?;
+        let a: Vec<Value> = (0..3).map(|i| args.get(cx, i)).collect();
+        return cx.call(open, Value::object(window), &a);
+    }
+    open_document(cx, doc)?;
     Ok(this)
 }
 
 fn d_close(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
+    let doc = this_document(cx, this)?;
+    if !host!(cx).is_html_document(doc) {
+        return Err(dom_error(cx, "InvalidStateError", "Only HTML documents can be closed."));
+    }
+    host!(cx).open_writes.remove(&doc);
     Ok(Value::UNDEFINED)
 }
 
 fn d_create_range(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
-    crate::misc::new_range(cx)
+    let d = this_document(cx, this)?;
+    crate::misc::new_range_at(cx, d)
 }
 
 fn d_get_selection(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
@@ -1716,20 +1967,12 @@ fn d_get_selection(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     Ok(Value::NULL)
 }
 
-fn d_element_from_point(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_document(cx, this)?;
-    Ok(Value::NULL)
-}
 
 static WRITE: NativeSpec = NativeSpec::function("write", 1, d_write);
 static WRITELN: NativeSpec = NativeSpec::function("writeln", 1, d_write);
 
-fn document_ctor(cx: &mut Cx<'_>, _this: Value, _args: Args) -> JsResult<Value> {
-    Err(dom_error(cx, "NotSupportedError", "Creating another document is not supported yet."))
-}
-
 pub(crate) static DOCUMENT: Interface = Interface {
-    ctor: Some(NativeSpec::constructor("Document", 0, document_ctor)),
+    ctor: Some(NativeSpec::constructor("Document", 0, crate::docs::document_ctor)),
     attrs: &[
         ro("implementation", d_implementation),
         ro("URL", d_url),
@@ -1755,6 +1998,7 @@ pub(crate) static DOCUMENT: Interface = Interface {
         ro("visibilityState", d_visibility_state),
         ro("hidden", d_hidden),
         ro("activeElement", d_active_element),
+        ro("scrollingElement", crate::cssom::d_scrolling_element),
         rw("dir", d_dir, d_set_dir),
         ro("children", p_children),
         ro("firstElementChild", p_first_element_child),
@@ -1762,36 +2006,37 @@ pub(crate) static DOCUMENT: Interface = Interface {
         ro("childElementCount", p_child_element_count),
     ],
     methods: &[
-        method("getElementById", 1, get_element_by_id),
-        method("getElementsByTagName", 1, get_elements_by_tag_name),
-        method("getElementsByTagNameNS", 2, get_elements_by_tag_name_ns),
-        method("getElementsByClassName", 1, get_elements_by_class_name),
-        method("getElementsByName", 1, d_get_elements_by_name),
-        method("createElement", 1, d_create_element),
-        method("createElementNS", 2, d_create_element_ns),
-        method("createDocumentFragment", 0, d_create_fragment),
-        method("createTextNode", 1, d_create_text_node),
-        method("createCDATASection", 1, d_create_cdata),
-        method("createComment", 1, d_create_comment),
-        method("createProcessingInstruction", 2, d_create_pi),
-        method("importNode", 1, d_import_node),
-        method("adoptNode", 1, d_adopt_node),
-        method("createAttribute", 1, d_create_attribute),
-        method("createAttributeNS", 2, d_create_attribute_ns),
-        method("createEvent", 1, d_create_event),
-        method("createRange", 0, d_create_range),
-        method("createNodeIterator", 1, crate::misc::create_node_iterator),
-        method("createTreeWalker", 1, crate::misc::create_tree_walker),
-        method("querySelector", 1, p_query_selector),
-        method("querySelectorAll", 1, p_query_selector_all),
-        method("append", 0, p_append),
-        method("prepend", 0, p_prepend),
-        method("replaceChildren", 0, p_replace_children),
-        method("open", 0, d_open),
-        method("close", 0, d_close),
-        method("hasFocus", 0, d_has_focus),
-        method("getSelection", 0, d_get_selection),
-        method("elementFromPoint", 2, d_element_from_point),
+        op!("getElementById", 1, get_element_by_id),
+        op!("getElementsByTagName", 1, get_elements_by_tag_name),
+        op!("getElementsByTagNameNS", 2, get_elements_by_tag_name_ns),
+        op!("getElementsByClassName", 1, get_elements_by_class_name),
+        op!("getElementsByName", 1, d_get_elements_by_name),
+        op!("createElement", 1, d_create_element),
+        op!("createElementNS", 2, d_create_element_ns),
+        op!("createDocumentFragment", 0, d_create_fragment),
+        op!("createTextNode", 1, d_create_text_node),
+        op!("createCDATASection", 1, d_create_cdata),
+        op!("createComment", 1, d_create_comment),
+        op!("createProcessingInstruction", 2, d_create_pi),
+        op!("importNode", 1, d_import_node),
+        op!("adoptNode", 1, d_adopt_node),
+        op!("createAttribute", 1, d_create_attribute),
+        op!("createAttributeNS", 2, d_create_attribute_ns),
+        op!("createEvent", 1, d_create_event),
+        op!("createRange", 0, d_create_range),
+        op!("createNodeIterator", 1, crate::misc::create_node_iterator),
+        op!("createTreeWalker", 1, crate::misc::create_tree_walker),
+        op!("querySelector", 1, p_query_selector),
+        op!("querySelectorAll", 1, p_query_selector_all),
+        op!("append", 0, p_append),
+        op!("prepend", 0, p_prepend),
+        op!("replaceChildren", 0, p_replace_children),
+        op!("open", 0, d_open),
+        op!("close", 0, d_close),
+        op!("hasFocus", 0, d_has_focus),
+        op!("getSelection", 0, d_get_selection),
+        op!("elementFromPoint", 2, crate::cssom::element_from_point),
+        op!("elementsFromPoint", 2, crate::cssom::elements_from_point),
     ],
     ..Interface::new("Document", Some(Iface::Node))
 };
@@ -1849,12 +2094,12 @@ pub(crate) static DOCUMENT_FRAGMENT: Interface = Interface {
     ctor: Some(NativeSpec::constructor("DocumentFragment", 0, fragment_ctor)),
     attrs: &PARENT_NODE_ATTRS,
     methods: &[
-        method("getElementById", 1, get_element_by_id),
-        method("querySelector", 1, p_query_selector),
-        method("querySelectorAll", 1, p_query_selector_all),
-        method("append", 0, p_append),
-        method("prepend", 0, p_prepend),
-        method("replaceChildren", 0, p_replace_children),
+        op!("getElementById", 1, get_element_by_id),
+        op!("querySelector", 1, p_query_selector),
+        op!("querySelectorAll", 1, p_query_selector_all),
+        op!("append", 0, p_append),
+        op!("prepend", 0, p_prepend),
+        op!("replaceChildren", 0, p_replace_children),
     ],
     ..Interface::new("DocumentFragment", Some(Iface::Node))
 };
@@ -1883,10 +2128,10 @@ fn dt_system(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 }
 
 static CHILD_NODE_METHODS: [NativeSpec; 4] = [
-    method("before", 0, c_before),
-    method("after", 0, c_after),
-    method("replaceWith", 0, c_replace_with),
-    method("remove", 0, c_remove),
+    op!("before", 0, c_before),
+    op!("after", 0, c_after),
+    op!("replaceWith", 0, c_replace_with),
+    op!("remove", 0, c_remove),
 ];
 
 pub(crate) static DOCUMENT_TYPE: Interface = Interface {
@@ -1990,15 +2235,15 @@ pub(crate) static CHARACTER_DATA: Interface = Interface {
         ro("nextElementSibling", c_next_element_sibling),
     ],
     methods: &[
-        method("substringData", 2, cd_substring),
-        method("appendData", 1, cd_append),
-        method("insertData", 2, cd_insert),
-        method("deleteData", 2, cd_delete),
-        method("replaceData", 3, cd_replace),
-        method("before", 0, c_before),
-        method("after", 0, c_after),
-        method("replaceWith", 0, c_replace_with),
-        method("remove", 0, c_remove),
+        op!("substringData", 2, cd_substring),
+        op!("appendData", 1, cd_append),
+        op!("insertData", 2, cd_insert),
+        op!("deleteData", 2, cd_delete),
+        op!("replaceData", 3, cd_replace),
+        op!("before", 0, c_before),
+        op!("after", 0, c_after),
+        op!("replaceWith", 0, c_replace_with),
+        op!("remove", 0, c_remove),
     ],
     ..Interface::new("CharacterData", Some(Iface::Node))
 };
@@ -2070,7 +2315,7 @@ fn t_assigned_slot(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 pub(crate) static TEXT: Interface = Interface {
     ctor: Some(NativeSpec::constructor("Text", 0, text_ctor)),
     attrs: &[ro("wholeText", t_whole_text), ro("assignedSlot", t_assigned_slot)],
-    methods: &[method("splitText", 1, t_split_text)],
+    methods: &[op!("splitText", 1, t_split_text)],
     ..Interface::new("Text", Some(Iface::CharacterData))
 };
 
@@ -2444,8 +2689,12 @@ fn e_inner_html(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     let node = this_node(cx, this)?;
     let text = {
         let h = host!(cx);
-        let target = h.doc.template_contents(node).unwrap_or(node);
-        feather_webcore::serialize_children(&h.doc, target).unwrap_or_default()
+        if h.in_html_document(node) {
+            let target = h.doc.template_contents(node).unwrap_or(node);
+            feather_webcore::serialize_children(&h.doc, target).unwrap_or_default()
+        } else {
+            crate::docs::xml_serialize(h, node, true).unwrap_or_default()
+        }
     };
     Ok(cx.string(&text))
 }
@@ -2454,8 +2703,9 @@ fn e_inner_html(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 /// already started so they never run.
 pub(crate) fn parse_fragment(cx: &mut Cx<'_>, context: NodeId, markup: &str) -> JsResult<NodeId> {
     let h = host!(cx);
-    let fragment = if h.xml_document {
-        let parsed = feather_xml_fragment(h, markup);
+    let owner = h.node_document(context);
+    let fragment = if !h.is_html_document(owner) {
+        let parsed = crate::docs::parse_xml_fragment(h, context, markup, owner);
         match parsed {
             Some(f) => f,
             None => {
@@ -2467,7 +2717,9 @@ pub(crate) fn parse_fragment(cx: &mut Cx<'_>, context: NodeId, markup: &str) -> 
             scripting: true,
             ..ParseOptions::default()
         };
-        feather_html::parse_fragment_into(&mut h.doc, context, markup, &options).0
+        let fragment = feather_html::parse_fragment_into(&mut h.doc, context, markup, &options).0;
+        crate::docs::adopt(h, fragment, owner);
+        fragment
     };
     let mut at = h.doc.first_child(fragment);
     while let Some(n) = at {
@@ -2477,14 +2729,6 @@ pub(crate) fn parse_fragment(cx: &mut Cx<'_>, context: NodeId, markup: &str) -> 
         at = next_in_tree(&h.doc, fragment, n);
     }
     Ok(fragment)
-}
-
-fn feather_xml_fragment(h: &mut HostState, markup: &str) -> Option<NodeId> {
-    // Without an XML fragment parser the markup is taken as text.
-    let fragment = h.doc.create_fragment();
-    let text = h.doc.create_text(markup);
-    h.doc.append_child(fragment, text);
-    Some(fragment)
 }
 
 fn e_set_inner_html(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
@@ -2509,7 +2753,11 @@ fn e_outer_html(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     let node = this_node(cx, this)?;
     let text = {
         let h = host!(cx);
-        feather_webcore::serialize_node(&h.doc, node).unwrap_or_default()
+        if h.in_html_document(node) {
+            feather_webcore::serialize_node(&h.doc, node).unwrap_or_default()
+        } else {
+            crate::docs::xml_serialize(h, node, false).unwrap_or_default()
+        }
     };
     Ok(cx.string(&text))
 }
@@ -2609,30 +2857,10 @@ fn e_insert_adjacent_html(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<
     Ok(Value::UNDEFINED)
 }
 
-fn e_rect(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_element(cx, this)?;
-    crate::window::empty_rect(cx)
-}
 
-fn e_rects(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_element(cx, this)?;
-    Ok(Value::object(cx.new_array(0)))
-}
 
-fn e_zero(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_element(cx, this)?;
-    Ok(Value::int(0))
-}
 
-fn e_ignore_set(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_element(cx, this)?;
-    Ok(Value::UNDEFINED)
-}
 
-fn e_noop(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_element(cx, this)?;
-    Ok(Value::UNDEFINED)
-}
 
 fn e_shadow_root(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     this_element(cx, this)?;
@@ -2682,57 +2910,58 @@ pub(crate) static ELEMENT: Interface = Interface {
         ro("childElementCount", p_child_element_count),
         ro("previousElementSibling", c_previous_element_sibling),
         ro("nextElementSibling", c_next_element_sibling),
-        rw("scrollTop", e_zero, e_ignore_set),
-        rw("scrollLeft", e_zero, e_ignore_set),
-        ro("scrollWidth", e_zero),
-        ro("scrollHeight", e_zero),
-        ro("clientTop", e_zero),
-        ro("clientLeft", e_zero),
-        ro("clientWidth", e_zero),
-        ro("clientHeight", e_zero),
+        rw("scrollTop", crate::cssom::scroll_top, crate::cssom::set_scroll_top),
+        rw("scrollLeft", crate::cssom::scroll_left, crate::cssom::set_scroll_left),
+        ro("scrollWidth", crate::cssom::scroll_width),
+        ro("scrollHeight", crate::cssom::scroll_height),
+        ro("clientTop", crate::cssom::client_top),
+        ro("clientLeft", crate::cssom::client_left),
+        ro("clientWidth", crate::cssom::client_width),
+        ro("clientHeight", crate::cssom::client_height),
+        ro("currentCSSZoom", crate::cssom::current_css_zoom),
     ],
     methods: &[
-        method("hasAttributes", 0, e_has_attributes),
-        method("getAttributeNames", 0, e_get_attribute_names),
-        method("getAttribute", 1, e_get_attribute),
-        method("getAttributeNS", 2, e_get_attribute_ns),
-        method("setAttribute", 2, e_set_attribute),
-        method("setAttributeNS", 3, e_set_attribute_ns),
-        method("removeAttribute", 1, e_remove_attribute),
-        method("removeAttributeNS", 2, e_remove_attribute_ns),
-        method("toggleAttribute", 1, e_toggle_attribute),
-        method("hasAttribute", 1, e_has_attribute),
-        method("hasAttributeNS", 2, e_has_attribute_ns),
-        method("getAttributeNode", 1, e_get_attribute_node),
-        method("getAttributeNodeNS", 2, e_get_attribute_node_ns),
-        method("setAttributeNode", 1, e_set_attribute_node),
-        method("setAttributeNodeNS", 1, e_set_attribute_node),
-        method("removeAttributeNode", 1, e_remove_attribute_node),
-        method("attachShadow", 1, e_attach_shadow),
-        method("closest", 1, e_closest),
-        method("matches", 1, e_matches),
-        method("webkitMatchesSelector", 1, e_matches),
-        method("getElementsByTagName", 1, get_elements_by_tag_name),
-        method("getElementsByTagNameNS", 2, get_elements_by_tag_name_ns),
-        method("getElementsByClassName", 1, get_elements_by_class_name),
-        method("insertAdjacentElement", 2, e_insert_adjacent_element),
-        method("insertAdjacentText", 2, e_insert_adjacent_text),
-        method("insertAdjacentHTML", 2, e_insert_adjacent_html),
-        method("querySelector", 1, p_query_selector),
-        method("querySelectorAll", 1, p_query_selector_all),
-        method("append", 0, p_append),
-        method("prepend", 0, p_prepend),
-        method("replaceChildren", 0, p_replace_children),
-        method("before", 0, c_before),
-        method("after", 0, c_after),
-        method("replaceWith", 0, c_replace_with),
-        method("remove", 0, c_remove),
-        method("getBoundingClientRect", 0, e_rect),
-        method("getClientRects", 0, e_rects),
-        method("scrollIntoView", 0, e_noop),
-        method("scroll", 0, e_noop),
-        method("scrollTo", 0, e_noop),
-        method("scrollBy", 0, e_noop),
+        op!("hasAttributes", 0, e_has_attributes),
+        op!("getAttributeNames", 0, e_get_attribute_names),
+        op!("getAttribute", 1, e_get_attribute),
+        op!("getAttributeNS", 2, e_get_attribute_ns),
+        op!("setAttribute", 2, e_set_attribute),
+        op!("setAttributeNS", 3, e_set_attribute_ns),
+        op!("removeAttribute", 1, e_remove_attribute),
+        op!("removeAttributeNS", 2, e_remove_attribute_ns),
+        op!("toggleAttribute", 1, e_toggle_attribute),
+        op!("hasAttribute", 1, e_has_attribute),
+        op!("hasAttributeNS", 2, e_has_attribute_ns),
+        op!("getAttributeNode", 1, e_get_attribute_node),
+        op!("getAttributeNodeNS", 2, e_get_attribute_node_ns),
+        op!("setAttributeNode", 1, e_set_attribute_node),
+        op!("setAttributeNodeNS", 1, e_set_attribute_node),
+        op!("removeAttributeNode", 1, e_remove_attribute_node),
+        op!("attachShadow", 1, e_attach_shadow),
+        op!("closest", 1, e_closest),
+        op!("matches", 1, e_matches),
+        op!("webkitMatchesSelector", 1, e_matches),
+        op!("getElementsByTagName", 1, get_elements_by_tag_name),
+        op!("getElementsByTagNameNS", 2, get_elements_by_tag_name_ns),
+        op!("getElementsByClassName", 1, get_elements_by_class_name),
+        op!("insertAdjacentElement", 2, e_insert_adjacent_element),
+        op!("insertAdjacentText", 2, e_insert_adjacent_text),
+        op!("insertAdjacentHTML", 2, e_insert_adjacent_html),
+        op!("querySelector", 1, p_query_selector),
+        op!("querySelectorAll", 1, p_query_selector_all),
+        op!("append", 0, p_append),
+        op!("prepend", 0, p_prepend),
+        op!("replaceChildren", 0, p_replace_children),
+        op!("before", 0, c_before),
+        op!("after", 0, c_after),
+        op!("replaceWith", 0, c_replace_with),
+        op!("remove", 0, c_remove),
+        op!("getBoundingClientRect", 0, crate::cssom::bounding_client_rect),
+        op!("getClientRects", 0, crate::cssom::client_rects),
+        op!("scrollIntoView", 0, crate::cssom::scroll_into_view),
+        op!("scroll", 0, crate::cssom::e_scroll_to),
+        op!("scrollTo", 0, crate::cssom::e_scroll_to),
+        op!("scrollBy", 0, crate::cssom::e_scroll_by),
     ],
     ..Interface::new("Element", Some(Iface::Node))
 };
@@ -2795,36 +3024,3 @@ pub(crate) fn install_attr_fields(cx: &mut Cx<'_>) {
     }
 }
 
-// ----- DOMImplementation -----
-
-fn impl_has_feature(_cx: &mut Cx<'_>, _this: Value, _: Args) -> JsResult<Value> {
-    Ok(Value::TRUE)
-}
-
-fn impl_create_document_type(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
-    let name = arg_string(cx, &args, 0)?;
-    let public = arg_string(cx, &args, 1)?;
-    let system = arg_string(cx, &args, 2)?;
-    if !crate::util::is_valid_element_name(&name) && !name.is_empty() {
-        return Err(dom_error(cx, "InvalidCharacterError", "The name is not valid."));
-    }
-    if name.chars().any(|c| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ' | '\0' | '>')) {
-        return Err(dom_error(cx, "InvalidCharacterError", "The name is not valid."));
-    }
-    let n = host!(cx).doc.create_doctype(&name, &public, &system);
-    Ok(wrap(cx, n))
-}
-
-fn impl_unsupported(cx: &mut Cx<'_>, _this: Value, _: Args) -> JsResult<Value> {
-    Err(dom_error(cx, "NotSupportedError", "Creating another document is not supported yet."))
-}
-
-pub(crate) static DOM_IMPLEMENTATION: Interface = Interface {
-    methods: &[
-        method("hasFeature", 0, impl_has_feature),
-        method("createDocumentType", 3, impl_create_document_type),
-        method("createDocument", 2, impl_unsupported),
-        method("createHTMLDocument", 0, impl_unsupported),
-    ],
-    ..Interface::new("DOMImplementation", None)
-};

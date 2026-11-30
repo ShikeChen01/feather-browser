@@ -668,3 +668,181 @@ fn fixed_rows_make_item_heights_definite_for_column_sizing() {
     );
     same(p.at("s"), [0.0, 0.0, 100.0, 50.0]);
 }
+
+// ----- CSS Grid Level 2: subgrid -----
+
+#[test]
+fn subgrid_takes_its_parent_tracks_and_gaps() {
+    let p = page(
+        "",
+        "<div style='display:grid;width:200px;grid-template-columns:50px 100px 30px;column-gap:10px'>\
+           <div id=s style='display:grid;grid-column:1/4;grid-template-columns:subgrid'>\
+             <div id=a>X</div><div id=b>X</div><div id=c>X</div><div id=d>X</div>\
+           </div>\
+         </div>",
+    );
+    same(p.at("s"), [0.0, 0.0, 200.0, 40.0]);
+    same(p.at("a"), [0.0, 0.0, 50.0, 20.0]);
+    same(p.at("b"), [60.0, 0.0, 100.0, 20.0]);
+    same(p.at("c"), [170.0, 0.0, 30.0, 20.0]);
+    // No implicit columns in a subgridded axis: the fourth item wraps.
+    same(p.at("d"), [0.0, 20.0, 50.0, 20.0]);
+}
+
+#[test]
+fn subgrid_items_size_the_parent_tracks() {
+    let p = page(
+        "",
+        "<div id=g style='display:inline-grid;grid-template-columns:auto auto'>\
+           <div style='display:grid;grid-column:span 2;grid-template-columns:subgrid;padding-left:10px'>\
+             <div id=a>XX</div><div id=b>XXX</div>\
+           </div>\
+         </div>",
+    );
+    // The first column holds the subgrid's padding and its first item.
+    same(p.at("g"), [0.0, 0.0, 110.0, 20.0]);
+    same(p.at("a"), [10.0, 0.0, 40.0, 20.0]);
+    same(p.at("b"), [50.0, 0.0, 60.0, 20.0]);
+}
+
+#[test]
+fn subgrid_line_names_and_nested_subgrids() {
+    let p = page(
+        "",
+        "<div style='display:grid;width:200px;grid-template-columns:30px 40px 50px'>\
+           <div style='display:grid;grid-column:1/4;grid-template-columns:subgrid [x] [y] [z]'>\
+             <div id=named style='grid-column:y/z'>X</div>\
+             <div style='display:grid;grid-row:2;grid-column:2/4;grid-template-columns:subgrid'>\
+               <div id=inner style='grid-column:2'>X</div>\
+             </div>\
+           </div>\
+         </div>",
+    );
+    same(p.at("named"), [30.0, 0.0, 40.0, 20.0]);
+    same(p.at("inner"), [70.0, 20.0, 50.0, 20.0]);
+}
+
+#[test]
+fn orthogonal_subgrid_takes_parent_columns_as_its_rows() {
+    // A vertical-lr subgrid's rows run along its parent's columns; its
+    // own columns (down the page) are its own 8px tracks.
+    let p = page(
+        "",
+        "<div style='display:inline-grid;vertical-align:top;grid-template-columns:[a] 15px [b] 20px [c] 25px'>\
+           <div style='display:grid;grid-column:1/4;writing-mode:vertical-lr;\
+                       grid-template-rows:subgrid;grid-auto-columns:8px;grid-auto-flow:column'>\
+             <div id=x style='grid-row:c;writing-mode:horizontal-tb'></div>\
+             <div id=y style='grid-row:b;writing-mode:horizontal-tb'></div>\
+             <div id=z style='grid-row:a / span 9;writing-mode:horizontal-tb'></div>\
+           </div>\
+         </div>",
+    );
+    same(p.at("x"), [35.0, 0.0, 25.0, 8.0]);
+    same(p.at("y"), [15.0, 8.0, 20.0, 8.0]);
+    // No implicit tracks: the span is clamped to the three it has.
+    same(p.at("z"), [0.0, 16.0, 60.0, 8.0]);
+
+    // vertical-rl: its first row is the parent's last column.
+    let p = page(
+        "",
+        "<div style='display:inline-grid;vertical-align:top;grid-template-columns:15px 20px 25px'>\
+           <div style='display:grid;grid-column:1/4;writing-mode:vertical-rl;\
+                       grid-template-rows:subgrid;grid-auto-columns:8px'>\
+             <div id=x style='grid-row:1;writing-mode:horizontal-tb'></div>\
+             <div id=y style='grid-row:3;writing-mode:horizontal-tb'></div>\
+           </div>\
+         </div>",
+    );
+    same(p.at("x"), [35.0, 0.0, 25.0, 8.0]);
+    same(p.at("y"), [0.0, 0.0, 15.0, 8.0]);
+}
+
+#[test]
+fn clamped_subgrid_items_do_not_share_a_cell() {
+    // Lines past the subgrid's span are clamped before auto-placement,
+    // so the second item, clamped onto the first's track, moves on.
+    let p = page(
+        "",
+        "<div style='display:grid;grid-template-columns:20px 20px;grid-auto-rows:10px'>\
+           <div style='display:grid;grid-column:1/3;grid-row:1/4;grid-template-columns:subgrid;\
+                       grid-template-rows:subgrid'>\
+             <div id=a style='grid-column:2'></div>\
+             <div id=b style='grid-column:5'></div>\
+           </div>\
+         </div>",
+    );
+    same(p.at("a"), [20.0, 0.0, 20.0, 10.0]);
+    same(p.at("b"), [20.0, 10.0, 20.0, 10.0]);
+}
+
+#[test]
+fn abspos_in_subgrid_ends_at_its_content_edge() {
+    // The subgrid's end padding is more than its last track holds: its
+    // last line is its content edge, not past it.
+    let p = page(
+        "",
+        "<div style='display:grid;grid-template-columns:repeat(3,30px)'>\
+           <div style='position:relative;display:grid;grid-column:1/4;grid-template-columns:subgrid;\
+                       padding-right:40px;height:10px'>\
+             <div id=x style='position:absolute;top:0;left:0;right:0;grid-column:1/-1;height:5px'></div>\
+           </div>\
+         </div>",
+    );
+    same(p.at("x"), [0.0, 0.0, 50.0, 5.0]);
+}
+
+#[test]
+fn table_items_do_not_take_percentage_inflated_widths() {
+    // A cell of width 100% beside another makes a table "infinitely" wide
+    // when it fills its own line, but adds nothing of that to an item's
+    // max-content contribution.
+    let p = page(
+        "",
+        "<div style='display:grid;width:100px;grid-template-columns:auto 1fr'>\
+           <table id=t cellpadding=0 cellspacing=0 style='font-size:10px'><tr>\
+             <td style='width:100%'>X</td><td>X</td></tr></table>\
+           <div id=rest></div>\
+         </div>",
+    );
+    same(p.at("t"), [0.0, 0.0, 20.0, 10.0]);
+}
+
+#[test]
+fn contained_grids_are_not_subgrids() {
+    for style in ["contain: paint", "contain: layout", "container-type: inline-size"] {
+        let p = page(
+            "",
+            &format!(
+                "<div style='display:grid;width:200px;grid-template-columns:50px 50px'>\
+                   <div style='display:grid;grid-column:1/3;grid-template-columns:subgrid;{style}'>\
+                     <div id=a>X</div><div id=b>X</div>\
+                   </div>\
+                 </div>"
+            ),
+        );
+        // `subgrid` is then `none`: one implicit column, as wide as the grid.
+        same(p.at("a"), [0.0, 0.0, 100.0, 20.0]);
+        same(p.at("b"), [0.0, 20.0, 100.0, 20.0]);
+    }
+}
+
+#[test]
+fn hostile_subgrids_do_not_panic_or_recurse() {
+    // Subgrids nested far deeper than the limit, each spanning its parent.
+    let depth = 200;
+    let mut body = String::from("<div style='display:grid;grid-template-columns:repeat(3,10px)'>");
+    for _ in 0..depth {
+        body.push_str(
+            "<div style='display:grid;grid-column:1/-1;grid-template-columns:subgrid;\
+             grid-template-rows:subgrid;padding:1px'>",
+        );
+    }
+    body.push_str("<div id=deep>X</div>");
+    for _ in 0..=depth {
+        body.push_str("</div>");
+    }
+    let started = Instant::now();
+    let p = page("", &body);
+    assert!(p.rect("deep").is_some());
+    assert!(started.elapsed().as_secs() < 20);
+}

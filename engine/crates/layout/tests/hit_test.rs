@@ -311,6 +311,7 @@ fn inline_svg_replaced_sizing_and_vector_scale_hook() {
             images: &mock,
             forms: None,
             focus: None,
+            keep_text: true,
         },
         2.0,
     );

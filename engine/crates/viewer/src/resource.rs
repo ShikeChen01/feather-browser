@@ -62,6 +62,12 @@ pub(crate) trait ResourceFetcher {
             .map(|(from, url, referer)| self.fetch_subresource(from, url, *referer))
             .collect()
     }
+
+    /// The session's fetcher (its cookie jar and cache), for the page's
+    /// scripts; `None` for a bare client.
+    fn session_fetcher(&self) -> Option<Fetcher> {
+        None
+    }
 }
 
 impl ResourceFetcher for &Client {
@@ -123,6 +129,10 @@ pub(crate) struct FetcherTransport<'a> {
 }
 
 impl ResourceFetcher for FetcherTransport<'_> {
+    fn session_fetcher(&self) -> Option<Fetcher> {
+        Some(self.fetcher.clone())
+    }
+
     fn fetch_document(&mut self, url: &Url) -> Result<FetchedDocument, LoadError> {
         match url.scheme() {
             "http" | "https" => {

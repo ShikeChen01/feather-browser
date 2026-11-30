@@ -97,6 +97,7 @@ let mut doc = Document::new();          // holds the document node, doc.root()
 doc.create_element(ns, atom) / create_text(&str) / create_comment(&str)
 doc.create_doctype(name, public_id, system_id)
 doc.create_processing_instruction(target, data) / create_fragment()
+doc.create_document_node()   // a second document node (feather-runtime: one per extra document); not connected to root
 doc.clone_element_shallow(element) / clone_subtree(node)
 doc.destroy_node(node) / destroy_subtree(node)
 

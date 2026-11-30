@@ -5,12 +5,13 @@
 use feather_dom::{Document, Namespace, NodeId, NodeKind, atom};
 use feather_js::{Args, Cx, Intrinsic, JsResult, Value};
 
-use crate::binding::{
-    Iface, Interface, Reflect, ReflectKind, host, host_opt, method, reflect, ro, rw, this_element,
+use crate::binding::{op, 
+    Iface, Interface, Reflect, ReflectKind, host, host_opt, reflect, ro, rw, this_element,
     wrap, wrap_opt,
 };
 use crate::collections::{self, CollectionKind};
 use crate::host::HostState;
+use crate::media;
 use crate::util::{arg_string, descendant_text, dom_error, next_in_tree, nullable_string};
 
 use ReflectKind::{Bool, Long, NullableStr, Str, ULong, Url};
@@ -236,11 +237,6 @@ fn he_false(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     Ok(Value::FALSE)
 }
 
-fn he_true(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_element(cx, this)?;
-    Ok(Value::TRUE)
-}
-
 fn he_noop(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     this_element(cx, this)?;
     Ok(Value::UNDEFINED)
@@ -263,11 +259,11 @@ pub(crate) static HTML_ELEMENT: Interface = Interface {
         rw("style", he_style, he_set_style),
         ro("dataset", he_dataset),
         rw("tabIndex", he_tab_index, he_set_tab_index),
-        ro("offsetParent", he_null),
-        ro("offsetTop", he_zero),
-        ro("offsetLeft", he_zero),
-        ro("offsetWidth", he_zero),
-        ro("offsetHeight", he_zero),
+        ro("offsetParent", crate::cssom::offset_parent),
+        ro("offsetTop", crate::cssom::offset_top),
+        ro("offsetLeft", crate::cssom::offset_left),
+        ro("offsetWidth", crate::cssom::offset_width),
+        ro("offsetHeight", crate::cssom::offset_height),
         ro("isContentEditable", he_false),
     ],
     reflects: &[
@@ -285,9 +281,9 @@ pub(crate) static HTML_ELEMENT: Interface = Interface {
         s("popover", "popover"),
     ],
     methods: &[
-        method("click", 0, crate::forms::he_click),
-        method("focus", 0, crate::forms::he_focus),
-        method("blur", 0, crate::forms::he_blur),
+        op!("click", 0, crate::forms::he_click),
+        op!("focus", 0, crate::forms::he_focus),
+        op!("blur", 0, crate::forms::he_blur),
     ],
     ..Interface::new("HTMLElement", Some(Iface::Element))
 };
@@ -331,7 +327,7 @@ fn rel_list(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 }
 
 pub(crate) static HTML_LINK: Interface = Interface {
-    attrs: &[ro("relList", rel_list), ro("sheet", he_null)],
+    attrs: &[ro("relList", rel_list)],
     reflects: &[
         u("href", "href"),
         s("rel", "rel"),
@@ -356,8 +352,7 @@ pub(crate) static HTML_META: Interface = html(
 );
 
 pub(crate) static HTML_STYLE: Interface = Interface {
-    attrs: &[ro("sheet", he_null)],
-    reflects: &[s("media", "media"), s("type", "type"), b("disabled", "disabled")],
+    reflects: &[s("media", "media"), s("type", "type")],
     ..Interface::new("HTMLStyleElement", Some(Iface::HTMLElement))
 };
 
@@ -545,14 +540,37 @@ fn img_current_src(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     Ok(cx.string(&url))
 }
 
+fn img_natural_width(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
+    let e = this_element(cx, this)?;
+    Ok(Value::number(f64::from(crate::images::natural_size(host!(cx), e).0)))
+}
+
+fn img_natural_height(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
+    let e = this_element(cx, this)?;
+    Ok(Value::number(f64::from(crate::images::natural_size(host!(cx), e).1)))
+}
+
+fn img_complete(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
+    let e = this_element(cx, this)?;
+    Ok(Value::boolean(crate::images::complete(host!(cx), e)))
+}
+
+/// `decode()`: a promise resolved with undefined.
+fn img_decode(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
+    this_element(cx, this)?;
+    let promise = cx.intrinsic(Intrinsic::Promise);
+    let resolve = cx.get_named(promise, "resolve")?;
+    cx.call(resolve, Value::object(promise), &[])
+}
+
 pub(crate) static HTML_IMAGE: Interface = Interface {
     attrs: &[
-        ro("naturalWidth", he_zero),
-        ro("naturalHeight", he_zero),
-        ro("complete", he_true),
+        ro("naturalWidth", img_natural_width),
+        ro("naturalHeight", img_natural_height),
+        ro("complete", img_complete),
         ro("currentSrc", img_current_src),
-        ro("x", he_zero),
-        ro("y", he_zero),
+        ro("x", crate::cssom::image_x),
+        ro("y", crate::cssom::image_y),
     ],
     reflects: &[
         s("alt", "alt"),
@@ -575,12 +593,15 @@ pub(crate) static HTML_IMAGE: Interface = Interface {
         u("longDesc", "longdesc"),
         s("border", "border"),
     ],
-    methods: &[method("decode", 0, media_play)],
+    methods: &[op!("decode", 0, img_decode)],
     ..Interface::new("HTMLImageElement", Some(Iface::HTMLElement))
 };
 
 pub(crate) static HTML_IFRAME: Interface = Interface {
-    attrs: &[ro("contentWindow", he_null), ro("contentDocument", he_null)],
+    attrs: &[
+        ro("contentWindow", crate::frames::content_window),
+        ro("contentDocument", crate::frames::content_document),
+    ],
     reflects: &[
         u("src", "src"),
         s("srcdoc", "srcdoc"),
@@ -627,37 +648,22 @@ pub(crate) static HTML_OBJECT: Interface = Interface {
     ..Interface::new("HTMLObjectElement", Some(Iface::HTMLElement))
 };
 
-/// A promise resolved with undefined (`play()`, `decode()`).
-fn media_play(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_element(cx, this)?;
-    let promise = cx.intrinsic(Intrinsic::Promise);
-    let resolve = cx.get_named(promise, "resolve")?;
-    cx.call(resolve, Value::object(promise), &[])
-}
-
-fn media_nan(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_element(cx, this)?;
-    Ok(Value::NAN)
-}
-
-fn media_one(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_element(cx, this)?;
-    Ok(Value::int(1))
-}
-
 pub(crate) static HTML_MEDIA: Interface = Interface {
     attrs: &[
-        ro("currentSrc", img_current_src),
-        ro("paused", he_true),
-        ro("ended", he_false),
-        ro("seeking", he_false),
-        ro("readyState", he_zero),
-        ro("networkState", he_zero),
-        ro("duration", media_nan),
-        rw("currentTime", he_zero, he_noop),
-        rw("volume", media_one, he_noop),
-        rw("playbackRate", media_one, he_noop),
-        ro("error", he_null),
+        ro("currentSrc", media::m_current_src),
+        ro("paused", media::m_paused),
+        ro("ended", media::m_ended),
+        ro("seeking", media::m_seeking),
+        ro("readyState", media::m_ready_state),
+        ro("networkState", media::m_network_state),
+        ro("duration", media::m_duration),
+        rw("currentTime", media::m_current_time, media::m_set_current_time),
+        rw("volume", media::m_volume, media::m_set_volume),
+        rw("muted", media::m_muted, media::m_set_muted),
+        rw("playbackRate", media::m_rate, media::m_set_rate),
+        rw("defaultPlaybackRate", media::m_default_rate, media::m_set_default_rate),
+        rw("preservesPitch", media::m_preserves_pitch, media::m_set_preserves_pitch),
+        ro("error", media::m_error),
     ],
     reflects: &[
         u("src", "src"),
@@ -669,10 +675,11 @@ pub(crate) static HTML_MEDIA: Interface = Interface {
         b("defaultMuted", "muted"),
     ],
     methods: &[
-        method("play", 0, media_play),
-        method("pause", 0, he_noop),
-        method("load", 0, he_noop),
-        method("canPlayType", 1, he_empty_string),
+        op!("play", 0, media::m_play),
+        op!("pause", 0, media::m_pause),
+        op!("load", 0, media::m_load),
+        op!("canPlayType", 1, media::m_can_play_type),
+        op!("fastSeek", 1, media::m_fast_seek),
     ],
     consts: &[
         ("NETWORK_EMPTY", 0.0),
@@ -688,7 +695,7 @@ pub(crate) static HTML_MEDIA: Interface = Interface {
     ..Interface::new("HTMLMediaElement", Some(Iface::HTMLElement))
 };
 pub(crate) static HTML_VIDEO: Interface = Interface {
-    attrs: &[ro("videoWidth", he_zero), ro("videoHeight", he_zero)],
+    attrs: &[ro("videoWidth", media::m_video_width), ro("videoHeight", media::m_video_height)],
     reflects: &[reflect("width", "width", ULong(0)), reflect("height", "height", ULong(0)), u("poster", "poster"), b("playsInline", "playsinline")],
     ..Interface::new("HTMLVideoElement", Some(Iface::HTMLMediaElement))
 };
@@ -903,9 +910,9 @@ pub(crate) static HTML_TABLE: Interface = Interface {
         s("cellSpacing", "cellspacing"),
     ],
     methods: &[
-        method("createTBody", 0, t_create_tbody),
-        method("insertRow", 0, insert_row),
-        method("deleteRow", 1, delete_row),
+        op!("createTBody", 0, t_create_tbody),
+        op!("insertRow", 0, insert_row),
+        op!("deleteRow", 1, delete_row),
     ],
     ..Interface::new("HTMLTableElement", Some(Iface::HTMLElement))
 };
@@ -938,7 +945,7 @@ fn section_rows(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 pub(crate) static HTML_TABLE_SECTION: Interface = Interface {
     attrs: &[ro("rows", section_rows)],
     reflects: &[s("align", "align"), s("ch", "char"), s("chOff", "charoff"), s("vAlign", "valign")],
-    methods: &[method("insertRow", 0, insert_row), method("deleteRow", 1, delete_row)],
+    methods: &[op!("insertRow", 0, insert_row), op!("deleteRow", 1, delete_row)],
     ..Interface::new("HTMLTableSectionElement", Some(Iface::HTMLElement))
 };
 
@@ -1006,7 +1013,7 @@ fn delete_cell(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 pub(crate) static HTML_TABLE_ROW: Interface = Interface {
     attrs: &[ro("cells", row_cells)],
     reflects: &[s("align", "align"), s("ch", "char"), s("chOff", "charoff"), s("vAlign", "valign"), s("bgColor", "bgcolor")],
-    methods: &[method("insertCell", 0, insert_cell), method("deleteCell", 1, delete_cell)],
+    methods: &[op!("insertCell", 0, insert_cell), op!("deleteCell", 1, delete_cell)],
     ..Interface::new("HTMLTableRowElement", Some(Iface::HTMLElement))
 };
 
@@ -1310,12 +1317,12 @@ pub(crate) static HTML_INPUT: Interface = Interface {
     ],
     reflects: CONTROL_REFLECTS_INPUT,
     methods: &[
-        method("select", 0, in_select),
-        method("setSelectionRange", 2, he_noop),
-        method("setRangeText", 1, he_noop),
-        method("stepUp", 0, he_noop),
-        method("stepDown", 0, he_noop),
-        method("showPicker", 0, he_noop),
+        op!("select", 0, in_select),
+        op!("setSelectionRange", 2, he_noop),
+        op!("setRangeText", 1, he_noop),
+        op!("stepUp", 0, he_noop),
+        op!("stepDown", 0, he_noop),
+        op!("showPicker", 0, he_noop),
     ],
     ..Interface::new("HTMLInputElement", Some(Iface::HTMLElement))
 };
@@ -1634,9 +1641,9 @@ pub(crate) static HTML_SELECT: Interface = Interface {
         reflect("size", "size", ULong(0)),
     ],
     methods: &[
-        method("item", 1, sel_item),
-        method("add", 1, sel_add),
-        method("remove", 0, sel_remove),
+        op!("item", 1, sel_item),
+        op!("add", 1, sel_add),
+        op!("remove", 0, sel_remove),
     ],
     ..Interface::new("HTMLSelectElement", Some(Iface::HTMLElement))
 };
@@ -1697,9 +1704,9 @@ pub(crate) static HTML_TEXTAREA: Interface = Interface {
         s("wrap", "wrap"),
     ],
     methods: &[
-        method("select", 0, in_select),
-        method("setSelectionRange", 2, he_noop),
-        method("setRangeText", 1, he_noop),
+        op!("select", 0, in_select),
+        op!("setSelectionRange", 2, he_noop),
+        op!("setRangeText", 1, he_noop),
     ],
     ..Interface::new("HTMLTextAreaElement", Some(Iface::HTMLElement))
 };
@@ -1864,10 +1871,10 @@ pub(crate) static HTML_DIALOG: Interface = Interface {
     attrs: &[rw("returnValue", dialog_return_value, dialog_set_return_value)],
     reflects: &[b("open", "open")],
     methods: &[
-        method("show", 0, dialog_show),
-        method("showModal", 0, dialog_show),
-        method("close", 0, dialog_close),
-        method("requestClose", 0, dialog_close),
+        op!("show", 0, dialog_show),
+        op!("showModal", 0, dialog_show),
+        op!("close", 0, dialog_close),
+        op!("requestClose", 0, dialog_close),
     ],
     ..Interface::new("HTMLDialogElement", Some(Iface::HTMLElement))
 };
@@ -1939,24 +1946,52 @@ pub(crate) static HTML_TEMPLATE: Interface = Interface {
 
 pub(crate) static HTML_SLOT: Interface = Interface {
     reflects: &[s("name", "name")],
-    methods: &[method("assignedNodes", 0, he_empty_array), method("assignedElements", 0, he_empty_array), method("assign", 0, he_noop)],
+    methods: &[op!("assignedNodes", 0, he_empty_array), op!("assignedElements", 0, he_empty_array), op!("assign", 0, he_noop)],
     ..Interface::new("HTMLSlotElement", Some(Iface::HTMLElement))
 };
 
-fn canvas_data_url(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_element(cx, this)?;
-    Ok(cx.string("data:,"))
+/// `width` / `height` of a canvas: reflected `unsigned long`s whose
+/// setting (even to the same value) resets the bitmap and its context.
+fn canvas_width(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    canvas_size_of(cx, this, args, 0)
+}
+fn canvas_height(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    canvas_size_of(cx, this, args, 1)
+}
+fn canvas_set_width(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    canvas_set_size_of(cx, this, args, 0)
+}
+fn canvas_set_height(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    canvas_set_size_of(cx, this, args, 1)
+}
+
+fn canvas_size_of(cx: &mut Cx<'_>, this: Value, _args: Args, which: u8) -> JsResult<Value> {
+    let e = this_element(cx, this)?;
+    let (w, h) = crate::canvas::element_size(host!(cx), e);
+    Ok(Value::number(f64::from(if which == 0 { w } else { h })))
+}
+
+fn canvas_set_size_of(cx: &mut Cx<'_>, this: Value, args: Args, which: u8) -> JsResult<Value> {
+    let e = this_element(cx, this)?;
+    let v = args.get(cx, 0);
+    let n = cx.to_uint32(v)?;
+    let n = if n > i32::MAX as u32 { if which == 0 { 300 } else { 150 } } else { n };
+    set_attr(cx, e, if which == 0 { "width" } else { "height" }, Some(&n.to_string()));
+    crate::canvas::dimensions_changed(host!(cx), e);
+    Ok(Value::UNDEFINED)
 }
 
 pub(crate) static HTML_CANVAS: Interface = Interface {
-    reflects: &[reflect("width", "width", ULong(300)), reflect("height", "height", ULong(150))],
-    methods: &[method("getContext", 1, he_null), method("toDataURL", 0, canvas_data_url), method("toBlob", 1, he_noop)],
+    attrs: &[rw("width", canvas_width, canvas_set_width), rw("height", canvas_height, canvas_set_height)],
     ..Interface::new("HTMLCanvasElement", Some(Iface::HTMLElement))
 };
 
 pub(crate) static HTML_FRAMESET: Interface = html("HTMLFrameSetElement", &[s("cols", "cols"), s("rows", "rows")]);
 pub(crate) static HTML_FRAME: Interface = Interface {
-    attrs: &[ro("contentDocument", he_null), ro("contentWindow", he_null)],
+    attrs: &[
+        ro("contentDocument", crate::frames::content_document),
+        ro("contentWindow", crate::frames::content_window),
+    ],
     reflects: &[
         s("name", "name"),
         s("scrolling", "scrolling"),
@@ -1985,7 +2020,7 @@ pub(crate) static HTML_MARQUEE: Interface = Interface {
         reflect("vspace", "vspace", ULong(0)),
         s("width", "width"),
     ],
-    methods: &[method("start", 0, he_noop), method("stop", 0, he_noop)],
+    methods: &[op!("start", 0, he_noop), op!("stop", 0, he_noop)],
     ..Interface::new("HTMLMarqueeElement", Some(Iface::HTMLElement))
 };
 pub(crate) static HTML_PARAM: Interface = html("HTMLParamElement", &[s("name", "name"), s("value", "value"), s("type", "type"), s("valueType", "valuetype")]);
@@ -2019,11 +2054,11 @@ pub(crate) static SVG_ELEMENT: Interface = Interface {
         rw("tabIndex", he_tab_index, he_set_tab_index),
     ],
     reflects: &[b("autofocus", "autofocus"), s("nonce", "nonce")],
-    methods: &[method("focus", 0, crate::forms::he_focus), method("blur", 0, crate::forms::he_blur)],
+    methods: &[op!("focus", 0, crate::forms::he_focus), op!("blur", 0, crate::forms::he_blur)],
     ..Interface::new("SVGElement", Some(Iface::Element))
 };
 pub(crate) static SVG_GRAPHICS: Interface = Interface {
-    methods: &[method("getBBox", 0, svg_bbox)],
+    methods: &[op!("getBBox", 0, svg_bbox)],
     ..Interface::new("SVGGraphicsElement", Some(Iface::SVGElement))
 };
 pub(crate) static SVG_SVG: Interface = Interface::new("SVGSVGElement", Some(Iface::SVGGraphicsElement));
@@ -2040,6 +2075,6 @@ pub(crate) static MATHML_ELEMENT: Interface = Interface {
         rw("tabIndex", he_tab_index, he_set_tab_index),
     ],
     reflects: &[b("autofocus", "autofocus"), s("nonce", "nonce")],
-    methods: &[method("focus", 0, crate::forms::he_focus), method("blur", 0, crate::forms::he_blur)],
+    methods: &[op!("focus", 0, crate::forms::he_focus), op!("blur", 0, crate::forms::he_blur)],
     ..Interface::new("MathMLElement", Some(Iface::Element))
 };

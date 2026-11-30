@@ -1,6 +1,7 @@
 //! A tool more than a test: how long large pages take to lay out.
 //! `FEATHER_SPEED=1` lays out generated pages (50,000 floats, a table of
-//! 100,000 rows, 10,000 flex and grid items) and the saved pages of
+//! 100,000 rows, 10,000 flex and grid items, 10,000 nested
+//! `position: relative` boxes, `absolute` boxes and `ul > li`) and the saved pages of
 //! `conformance-local/memory-pages` that are there, and prints the
 //! layout steps of each (`Page::timing`). `FEATHER_SPEED=<names>` (comma
 //! separated) picks some of them; `FEATHER_SPEED_SCALE=<n>` makes the
@@ -54,6 +55,30 @@ fn generated(name: &str, scale: usize) -> Option<String> {
             }
             html.push_str("</div>");
         }
+        "nested-relative" | "nested-absolute" | "nested-lists" => {
+            let (open, close) = match name {
+                "nested-relative" => ("<div style=position:relative>", "</div>"),
+                "nested-absolute" => ("<div style=position:absolute>", "</div>"),
+                _ => ("<ul><li>", "</li></ul>"),
+            };
+            html.push_str("<body>");
+            // 10,000 levels of elements (`ul > li` is two). Boxes deeper
+            // than 20,000 are attached at that depth: past scale 2 the
+            // nesting grows no more.
+            let levels = if name == "nested-lists" {
+                5_000
+            } else {
+                10_000
+            };
+            let depth = levels * scale;
+            for _ in 0..depth {
+                html.push_str(open);
+            }
+            html.push_str("text in the deepest box");
+            for _ in 0..depth {
+                html.push_str(close);
+            }
+        }
         _ => return None,
     }
     Some(html)
@@ -82,7 +107,16 @@ fn speed() {
         .unwrap_or(1usize)
         .clamp(1, 100);
     let picked = |name: &str| wanted == "1" || wanted.split(',').any(|w| w == name);
-    for name in ["floats", "floats-in-text", "table", "flex", "grid"] {
+    for name in [
+        "floats",
+        "floats-in-text",
+        "table",
+        "flex",
+        "grid",
+        "nested-relative",
+        "nested-absolute",
+        "nested-lists",
+    ] {
         if !picked(name) {
             continue;
         }

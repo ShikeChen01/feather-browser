@@ -92,6 +92,10 @@ pub(crate) struct Builder<'a, 'r> {
     /// through inline boxes (0 not known, 1 no, 2 yes). Made the first
     /// time the walk up is long (text deep in nested inline boxes).
     override_memo: Vec<u8>,
+    /// By block: the block whose first line an outside marker before it
+    /// moves into (0 not known, 1 none, the box plus 2). Made the first
+    /// time the walk down is long (list items nested in list items).
+    marker_memo: Vec<u32>,
 }
 
 fn style_key(style: &ComputedStyle) -> [usize; 9] {
@@ -194,7 +198,6 @@ impl<'a, 'r> Builder<'a, 'r> {
             controls: Vec::new(),
             joins: Vec::new(),
             vertical: false,
-            upright: std::collections::HashMap::new(),
             combined: std::collections::HashMap::new(),
         };
         Builder {
@@ -220,6 +223,7 @@ impl<'a, 'r> Builder<'a, 'r> {
             focused: None,
             empty_forms: FormState::new(),
             override_memo: Vec::new(),
+            marker_memo: Vec::new(),
         }
     }
 
@@ -283,9 +287,20 @@ impl<'a, 'r> Builder<'a, 'r> {
             let style = &self.t.styles[index];
             if let BackgroundImage::Url(address) = &style.paint.background_image {
                 let repeat = style.paint.background_repeat;
-                self.t.style_bg[index] =
-                    self.res
-                        .background(address, repeat.repeats_x(), repeat.repeats_y());
+                let zoom = style.font.zoom;
+                let mut bg = self
+                    .res
+                    .background(address, repeat.repeats_x(), repeat.repeats_y());
+                // A picture's size is in CSS pixels at zoom 1.
+                if zoom != 1.0
+                    && let Some(bg) = bg.as_mut()
+                {
+                    bg.w *= zoom;
+                    bg.h *= zoom;
+                    bg.tile_w *= zoom;
+                    bg.tile_h *= zoom;
+                }
+                self.t.style_bg[index] = bg;
             }
         }
     }
@@ -950,7 +965,11 @@ impl<'a, 'r> Builder<'a, 'r> {
             let height = dimension(atom::HEIGHT, 150);
             return Some(Replaced::Image(self.res.canvas(node, width, height)));
         }
-        if self.html(node, atom::IFRAME) || self.html(node, atom::VIDEO) {
+        if self.html(node, atom::VIDEO) {
+            // Its current frame, through the same path as a canvas's.
+            return Some(Replaced::Image(self.res.video(node)));
+        }
+        if self.html(node, atom::IFRAME) {
             return Some(Replaced::Empty { default_size: true });
         }
         None
@@ -1957,19 +1976,52 @@ impl<'a, 'r> Builder<'a, 'r> {
         if next == NIL || !self.is_block_level(next) {
             return;
         }
-        let mut target = next;
+        let Some(target) = self.first_line_block(next) else {
+            return;
+        };
+        // A marker already there (a nested list item's) stays first.
+        self.t.unlink(marker);
+        let first = self.t.boxes[target as usize].first_child;
+        self.t.insert_before(target, marker, first);
+    }
+
+    /// The block whose first line holds the first line of block `start`:
+    /// down through first in-flow children that are plain blocks, to one
+    /// with inline children (or an empty one, which is given them).
+    /// `None` when a child that is not a plain block is in the way.
+    ///
+    /// Nested list items each walk down to the deepest one's line: past
+    /// `SHORT_WALK` steps the answer is kept for each block on the way
+    /// (the blocks below a list item are finished when it is, and the
+    /// marker put on the line goes into a block that ends every walk).
+    fn first_line_block(&mut self, start: BoxId) -> Option<BoxId> {
+        const SHORT_WALK: u32 = 32;
+        let mut target = start;
         let mut guard = 0u32;
-        loop {
+        let mut path: Vec<BoxId> = Vec::new();
+        let found = loop {
             guard += 1;
+            if guard > SHORT_WALK {
+                if self.marker_memo.len() != self.t.boxes.len() {
+                    self.marker_memo.resize(self.t.boxes.len(), 0);
+                }
+                match self.marker_memo[target as usize] {
+                    0 => path.push(target),
+                    1 => break None,
+                    known => break Some(known - 2),
+                }
+            }
             let b = &self.t.boxes[target as usize];
-            if guard > MAX_BOX_DEPTH
-                || b.kind != Kind::Block
-                || b.has(flag::BFC | flag::INLINE_LEVEL)
-            {
-                return;
+            if guard > MAX_BOX_DEPTH {
+                // Too deep to say: not kept.
+                path.clear();
+                break None;
+            }
+            if b.kind != Kind::Block || b.has(flag::BFC | flag::INLINE_LEVEL) {
+                break None;
             }
             if b.has(flag::INLINE_KIDS) {
-                break;
+                break Some(target);
             }
             let mut child = b.first_child;
             while child != NIL && self.t.boxes[child as usize].out_of_flow() {
@@ -1980,14 +2032,15 @@ impl<'a, 'r> Builder<'a, 'r> {
                 // its first line so the marker does not create an anonymous
                 // line box pushing the block down.
                 self.t.boxes[target as usize].flags |= flag::INLINE_KIDS;
-                break;
+                break Some(target);
             }
             target = child;
+        };
+        let known = found.map_or(1, |target| target.saturating_add(2));
+        for step in path {
+            self.marker_memo[step as usize] = known;
         }
-        // A marker already there (a nested list item's) stays first.
-        self.t.unlink(marker);
-        let first = self.t.boxes[target as usize].first_child;
-        self.t.insert_before(target, marker, first);
+        found
     }
 
     // ----- finishing a box: the fix-ups of 9.2.1.1 and 17.2.1 -----

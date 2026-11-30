@@ -21,6 +21,8 @@
 #
 # Programs:
 #   viewer          feather-viewer --window (the engine), one process
+#   viewer-min      the same, minimized after -SettleMs and read -MinimizedMs
+#                   later (what a page in a background window holds)
 #   webview2[-nojs] tools/webview2-host: one window with one WebView2, scripts
 #                   on or off (ICoreWebView2Settings::IsScriptEnabled); the
 #                   host and every msedgewebview2.exe of its data folder
@@ -40,6 +42,7 @@ param(
   [string[]]$Programs = @("viewer", "webview2-nojs", "webview2", "chrome-nojs", "chrome"),
   [int]$Runs = 3,
   [int]$SettleMs = 10000,
+  [int]$MinimizedMs = 4000,
   [string]$Size = "1280x800",
   [string]$WindowAt = "2600,40",
   [string]$Viewer = "target\membase\feather-viewer.exe",
@@ -69,6 +72,7 @@ public static class FeatherMemory {
   }
   [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int command);
   [DllImport("psapi.dll")] static extern bool GetProcessMemoryInfo(IntPtr process, out Counters counters, uint size);
   // { private bytes, private working set, working set, peak working set, peak private } or null.
   public static long[] Read(int pid) {
@@ -126,13 +130,20 @@ function Stop-Folder([string]$Folder, [string[]]$Names) {
   }
 }
 
-function Measure-Viewer([string]$File) {
+function Measure-Viewer([string]$File, [bool]$Minimize = $false) {
   $before = $env:FEATHER_TEST_WINDOW
   $env:FEATHER_TEST_WINDOW = $WindowAt
   try {
+    $extra = if ($Minimize) { $MinimizedMs } else { 0 }
     $process = Start-Process -FilePath $Viewer -PassThru -ArgumentList @(
-      "--window", "--size", $Size, "--close-after-ms", ($SettleMs + 6000), "`"$File`"")
+      "--window", "--size", $Size, "--close-after-ms", ($SettleMs + $extra + 6000), "`"$File`"")
     Start-Sleep -Milliseconds $SettleMs
+    if ($Minimize) {
+      $process.Refresh()
+      # SW_MINIMIZE
+      [FeatherMemory]::ShowWindow($process.MainWindowHandle, 6) | Out-Null
+      Start-Sleep -Milliseconds $MinimizedMs
+    }
     $found = @(Get-CimInstance Win32_Process -Filter "ProcessId=$($process.Id)")
     $total = Measure-Processes $found
     if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
@@ -196,6 +207,7 @@ foreach ($name in $Pages) {
     foreach ($run in 1..$Runs) {
       $reading = switch ($program) {
         "viewer" { Measure-Viewer $file }
+        "viewer-min" { Measure-Viewer $file $true }
         "webview2" { Measure-WebView2 $url $true }
         "webview2-nojs" { Measure-WebView2 $url $false }
         "chrome" { Measure-Chrome $url $true }

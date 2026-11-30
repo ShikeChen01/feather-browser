@@ -40,6 +40,7 @@ fn lay_out(
         images,
         forms,
         focus,
+        keep_text: true,
     })
 }
 
@@ -435,4 +436,50 @@ fn hostile_controls_do_not_hurt() {
     let size = p.size();
     assert!(size.0.is_finite() && size.1.is_finite());
     let _ = paint(&p);
+}
+
+/// One video whose frames are 40 by 20 pixels of red.
+struct Video;
+
+impl Images for Video {
+    fn image(&self, _address: &str) -> Option<&Image> {
+        None
+    }
+
+    fn canvas_bitmap(&self, _node: NodeId, _width: u32, _height: u32) -> Option<Image> {
+        Image::from_rgba(40, 20, &[255, 0, 0, 255].repeat(800)).ok()
+    }
+
+    fn video_size(&self, _node: NodeId) -> Option<(u32, u32)> {
+        Some((40, 20))
+    }
+}
+
+#[test]
+fn video_frames_are_painted_and_placed_by_object_position() {
+    let d = doc(
+        "<video id=a></video><br>\
+         <video id=b style='width:100px;height:100px'></video><br>\
+         <video id=c style='width:100px;height:100px;object-position:0 0'></video>",
+    );
+    // Without frames a video is 300 by 150, empty.
+    let p = page(&d);
+    let a = rect(&p, &d, "#a");
+    assert_eq!((a.width, a.height), (300.0, 150.0));
+
+    let p = lay_out(&d, None, None, &Video);
+    let a = rect(&p, &d, "#a");
+    assert_eq!((a.width, a.height), (40.0, 20.0));
+    let pixels = paint(&p);
+    let (x, y) = center(a);
+    assert!(near(pixel(&pixels, x, y), [255, 0, 0], 4));
+    // `object-fit: contain` letterboxes: 100 by 50, centred.
+    let b = rect(&p, &d, "#b");
+    assert!(near(pixel(&pixels, b.x + 50.0, b.y + 50.0), [255, 0, 0], 4));
+    assert!(near(pixel(&pixels, b.x + 50.0, b.y + 10.0), [255, 255, 255], 4));
+    assert!(near(pixel(&pixels, b.x + 50.0, b.y + 90.0), [255, 255, 255], 4));
+    // At the top with `object-position: 0 0`.
+    let c = rect(&p, &d, "#c");
+    assert!(near(pixel(&pixels, c.x + 50.0, c.y + 10.0), [255, 0, 0], 4));
+    assert!(near(pixel(&pixels, c.x + 50.0, c.y + 90.0), [255, 255, 255], 4));
 }

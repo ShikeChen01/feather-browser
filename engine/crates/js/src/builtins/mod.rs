@@ -25,6 +25,7 @@ mod error;
 mod function;
 mod generator;
 mod global;
+pub(crate) mod intl;
 mod iterator;
 mod json;
 mod math;
@@ -34,7 +35,10 @@ pub(crate) mod promise;
 mod proxy;
 pub(crate) mod regexp;
 mod string;
+pub(crate) mod temporal;
+pub(crate) mod timezone;
 mod typed_array;
+mod weak_ref;
 
 use crate::heap::shape::ATTR_HIDDEN;
 use crate::heap::{Kind, PropKey, WellKnown};
@@ -79,6 +83,8 @@ const GLOBALS: &[(&str, Intrinsic)] = &[
     ("Set", Intrinsic::Set),
     ("WeakMap", Intrinsic::WeakMap),
     ("WeakSet", Intrinsic::WeakSet),
+    ("WeakRef", Intrinsic::WeakRef),
+    ("FinalizationRegistry", Intrinsic::FinalizationRegistry),
     ("Proxy", Intrinsic::Proxy),
     ("Iterator", Intrinsic::Iterator),
     ("Promise", Intrinsic::Promise),
@@ -102,6 +108,8 @@ const GLOBALS: &[(&str, Intrinsic)] = &[
     ("Float16Array", Intrinsic::Float16Array),
     ("Float32Array", Intrinsic::Float32Array),
     ("Float64Array", Intrinsic::Float64Array),
+    ("Intl", Intrinsic::Intl),
+    ("Temporal", Intrinsic::Temporal),
 ];
 
 fn function_prototype(_cx: &mut Cx<'_>, _this: Value, _args: Args) -> JsResult<Value> {
@@ -188,6 +196,8 @@ pub(crate) fn create(cx: &mut Cx<'_>, id: Intrinsic) {
         Set | SetPrototype | SetIteratorPrototype => collections::create_set(cx),
         WeakMap | WeakMapPrototype => collections::create_weak_map(cx),
         WeakSet | WeakSetPrototype => collections::create_weak_set(cx),
+        WeakRef | WeakRefPrototype => weak_ref::create_weak_ref(cx),
+        FinalizationRegistry | FinalizationRegistryPrototype => weak_ref::create_registry(cx),
         Proxy => proxy::create(cx),
         Promise | PromisePrototype => promise::create(cx),
         AggregateError | AggregateErrorPrototype => error::create_aggregate(cx),
@@ -211,6 +221,48 @@ pub(crate) fn create(cx: &mut Cx<'_>, id: Intrinsic) {
             array_buffer::create_shared_array_buffer(cx);
         }
         DataView | DataViewPrototype => array_buffer::create_data_view(cx),
+        Intl
+        | IntlCollator
+        | IntlCollatorPrototype
+        | IntlNumberFormat
+        | IntlNumberFormatPrototype
+        | IntlDateTimeFormat
+        | IntlDateTimeFormatPrototype
+        | IntlPluralRules
+        | IntlPluralRulesPrototype
+        | IntlRelativeTimeFormat
+        | IntlRelativeTimeFormatPrototype
+        | IntlListFormat
+        | IntlListFormatPrototype
+        | IntlDisplayNames
+        | IntlDisplayNamesPrototype
+        | IntlSegmenter
+        | IntlSegmenterPrototype
+        | IntlSegmentsPrototype
+        | IntlSegmentIteratorPrototype
+        | IntlLocale
+        | IntlLocalePrototype
+        | IntlDurationFormat
+        | IntlDurationFormatPrototype
+        | IntlFallbackSymbol => intl::create(cx),
+        Temporal
+        | TemporalNow
+        | TemporalDuration
+        | TemporalDurationPrototype
+        | TemporalInstant
+        | TemporalInstantPrototype
+        | TemporalPlainDate
+        | TemporalPlainDatePrototype
+        | TemporalPlainTime
+        | TemporalPlainTimePrototype
+        | TemporalPlainDateTime
+        | TemporalPlainDateTimePrototype
+        | TemporalPlainYearMonth
+        | TemporalPlainYearMonthPrototype
+        | TemporalPlainMonthDay
+        | TemporalPlainMonthDayPrototype
+        | TemporalZonedDateTime
+        | TemporalZonedDateTimePrototype => temporal::create(cx),
         Atomics => atomics::create(cx),
         TypedArray | TypedArrayPrototype => typed_array::create_base(cx),
         Int8Array | Int8ArrayPrototype | Uint8Array | Uint8ArrayPrototype | Uint8ClampedArray

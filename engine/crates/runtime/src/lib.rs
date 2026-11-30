@@ -28,16 +28,27 @@
 #![forbid(unsafe_code)]
 
 mod binding;
+mod canvas;
 mod collections;
+mod csp;
+mod cssom;
+mod docs;
 mod dom;
 mod elements;
 mod event;
 mod forms;
+mod frames;
 mod host;
+mod images;
 mod input;
+mod media;
 mod misc;
+mod net;
 mod prelude;
 mod script;
+mod sheets;
+mod anim;
+mod storage;
 mod util;
 mod window;
 
@@ -86,9 +97,100 @@ pub struct ConsoleMessage {
     pub text: String,
 }
 
+/// `localStorage` / `sessionStorage` shared by the runtimes of a session
+/// (keyed by origin inside).
+pub type SharedStorage = Arc<std::sync::Mutex<feather_webcore::StorageManager>>;
+
+/// What happened on a WebSocket, for the runtime (pushed by the embedder's
+/// socket from any thread).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SocketEvent {
+    /// The handshake succeeded.
+    Open { protocol: String, extensions: String },
+    Text(String),
+    Binary(Vec<u8>),
+    /// The connection failed (an `error` event; a `Close` follows).
+    Error(String),
+    /// The connection is closed.
+    Close { code: u16, reason: String, clean: bool },
+}
+
+/// Where a socket reports its events; cheap to clone, usable from any
+/// thread.
+#[derive(Clone)]
+pub struct SocketEvents {
+    pub(crate) id: u32,
+    pub(crate) queue: Arc<std::sync::Mutex<Vec<(u32, SocketEvent)>>>,
+}
+
+impl SocketEvents {
+    pub fn push(&self, event: SocketEvent) {
+        if let Ok(mut q) = self.queue.lock()
+            && q.len() < 1 << 16
+        {
+            q.push((self.id, event));
+        }
+    }
+}
+
+/// An open WebSocket (RFC 6455), as the embedder implements it.
+pub trait Socket: Send {
+    fn send_text(&mut self, text: &str);
+    fn send_binary(&mut self, bytes: &[u8]);
+    /// Starts the closing handshake.
+    fn close(&mut self, code: u16, reason: &str);
+}
+
+/// Opens WebSockets for script.
+pub trait SocketConnector: Send + Sync {
+    /// Connects to `url` (`ws:` / `wss:`) offering `protocols`, with
+    /// `origin` as the `Origin` header; reports to `events`. `Err`: the
+    /// connection fails at once.
+    fn connect(&self, url: &str, protocols: &[String], origin: &str, events: SocketEvents) -> Result<Box<dyn Socket>, String>;
+}
+
+/// The page's network and its policies, from the embedder.
+#[derive(Clone, Default)]
+pub struct Network {
+    /// For `fetch`, `XMLHttpRequest`, `EventSource`, external scripts and
+    /// `document.cookie` (the session's cookie jar and cache).
+    pub fetcher: Option<feather_fetch::Fetcher>,
+    pub sockets: Option<Arc<dyn SocketConnector>>,
+    /// `Content-Security-Policy` header values, and whether each is
+    /// report-only.
+    pub csp: Vec<(String, bool)>,
+    /// The `Referrer-Policy` header.
+    pub referrer_policy: Option<String>,
+    pub local_storage: Option<SharedStorage>,
+    pub session_storage: Option<SharedStorage>,
+}
+
 /// Fetches the source of external scripts (blocking).
 pub trait ScriptLoader {
     fn fetch(&mut self, url: &str) -> Result<String, String>;
+}
+
+/// The embedder's layout of the page, for CSSOM View (`getBoundingClientRect`,
+/// `offsetTop`, `elementFromPoint`, ...) and the used values of
+/// `getComputedStyle`. The runtime styles the document itself (with the
+/// sheets of its `<style>` and `<link>` elements) and asks for a layout
+/// with those styles only when script reads geometry.
+pub trait PageLayout {
+    /// Lays `document` out with `styles` in a window of `viewport` CSS
+    /// pixels, unless it already did for this `generation` (which changes
+    /// whenever the document, its styles or the viewport do).
+    fn update(&mut self, document: &Document, styles: &feather_style::Styles, viewport: (u32, u32), generation: u64);
+    /// The border boxes of `node` in page coordinates (x, y, width,
+    /// height), one per fragment; empty when it makes no box.
+    fn boxes(&self, node: NodeId) -> Vec<[f32; 4]>;
+    /// The topmost element at `(x, y)` of the viewport when the page is
+    /// scrolled by `scroll` and the containers by `scrolls`.
+    fn element_at(&self, x: f32, y: f32, scroll: (f32, f32), scrolls: &[(NodeId, (f32, f32))]) -> Option<NodeId>;
+    /// The size of what the page can scroll to (at least the viewport).
+    fn page_size(&self) -> (f32, f32);
+    /// A scroll container's scrollport (page coordinates) and the size of
+    /// its content.
+    fn scroll_area(&self, node: NodeId) -> Option<([f32; 4], (f32, f32))>;
 }
 
 /// How a runtime is set up.
@@ -146,6 +248,48 @@ pub struct RuntimeStats {
     pub timers: usize,
     pub scripts_run: usize,
     pub gc_count: u64,
+    /// Bytes held by canvas bitmaps, patterns and image bitmaps.
+    pub canvas_bytes: usize,
+    /// Bytes of pictures decoded for script.
+    pub image_bytes: usize,
+}
+
+/// A canvas element's bitmap as the embedder paints it.
+#[derive(Clone, Debug)]
+pub struct CanvasFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Straight-alpha RGBA, rows top to bottom.
+    pub rgba: Vec<u8>,
+}
+
+pub use crate::canvas::{MAX_CANVAS_PIXELS, MAX_PAGE_PIXELS};
+
+/// What script did to the page's style sheets through the CSSOM
+/// ([`Runtime::script_sheets`]), for a host that styles the page with
+/// sheets of its own making.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScriptSheets {
+    /// Bumps with every change.
+    pub epoch: u64,
+    /// Owners (`<style>`, `<link rel=stylesheet>`) whose sheet script
+    /// changed, in no order.
+    pub overrides: Vec<SheetOverride>,
+    /// The document's `adoptedStyleSheets`: their text and media, after
+    /// every other sheet.
+    pub adopted: Vec<(String, Option<String>)>,
+}
+
+/// One owner's sheet as script left it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SheetOverride {
+    pub owner: NodeId,
+    /// The sheet's rules as text (`None`: its own, unchanged).
+    pub text: Option<String>,
+    /// `sheet.media` as script set it (`None`: the owner's).
+    pub media: Option<String>,
+    /// `disabled` was set: the sheet does not apply.
+    pub disabled: bool,
 }
 
 pub struct Runtime {
@@ -167,7 +311,7 @@ fn drain_jobs(cx: &mut Cx<'_>) {
                 break;
             }
         }
-    }
+    }    frames::dispose_pending(cx);
 }
 
 fn report_termination(cx: &mut Cx<'_>, why: &Termination) {
@@ -203,6 +347,13 @@ fn run_task(cx: &mut Cx<'_>, task: Task) {
         Task::Fire(FireEvent::Scroll(element)) => fire_scroll(cx, element),
         Task::Message(slot) => post_message(cx, slot),
         Task::HashChange => hash_change(cx),
+        Task::FrameLoad(frame) => frames::load(cx, frame),
+        Task::Net(id) => net::deliver(cx, id),
+        Task::Socket => net::deliver_socket(cx),
+        Task::Violation => csp::fire_next(cx),
+        Task::Storage => storage::fire_next(cx),
+        Task::ImageLoad(node) => images::run_load(cx, node),
+        Task::Media(node, load_id, job) => media::run(cx, node, load_id, job),
     };
     finish(cx, result);
     drain_jobs(cx);
@@ -351,6 +502,10 @@ impl Runtime {
             let mut cx = runtime.agent.cx(&mut *runtime.host);
             // The page's realm is the agent's first, and so its current one.
             let realm = cx.create_realm();
+            if let Some(h) = binding::host_opt(&mut cx) {
+                h.realm_ids.push(realm);
+                h.parked.push(binding::RealmData::default());
+            }
             let automation = options.automation;
             cx.in_realm(realm, |cx| {
                 binding::install(cx);
@@ -377,6 +532,27 @@ impl Runtime {
         runtime.host.load_fired = true;
         runtime.host.forms = forms;
         Ok(runtime)
+    }
+
+    /// Gives the page its network (the session's fetcher, sockets) and
+    /// its policies (CSP and referrer policy headers, shared storage).
+    /// Call before parsing.
+    pub fn set_network(&mut self, network: Network) {
+        let h = &mut *self.host;
+        h.net.fetcher = network.fetcher;
+        h.net.sockets_connector = network.sockets;
+        for (value, report_only) in &network.csp {
+            h.csp.add(value, *report_only, feather_security::csp::CspSource::HttpHeader);
+        }
+        if let Some(p) = network.referrer_policy {
+            h.referrer_policy = p;
+        }
+        if network.local_storage.is_some() {
+            h.shared_local = network.local_storage;
+        }
+        if network.session_storage.is_some() {
+            h.shared_session = network.session_storage;
+        }
     }
 
     /// The flag that stops running script from another thread.
@@ -429,6 +605,11 @@ impl Runtime {
     fn run_parser_script(&mut self, document: &mut Document, script: NodeId) -> Option<String> {
         self.host.write_buffer = Some(String::new());
         self.with_cx(document, |cx| {
+            if let Some(h) = binding::host_opt(cx) {
+                media::scan_new(h);
+            }
+        });
+        self.with_cx(document, |cx| {
             let r = script::prepare(cx, script, true);
             finish(cx, r);
         });
@@ -440,6 +621,10 @@ impl Runtime {
     pub fn finish_parsing(&mut self, doc: &mut Document) {
         self.with_cx(doc, |cx| {
             let result = (|| {
+                if let Some(h) = binding::host_opt(cx) {
+                    media::scan_new(h);
+                }
+                frames::after_parsing(cx)?;
                 let root = match binding::host_opt(cx) {
                     Some(h) => {
                         h.ready_state = host::ReadyState::Interactive;
@@ -468,6 +653,11 @@ impl Runtime {
         let mut more = false;
         let mut turns = 0u64;
         loop {
+            {
+                let h = &mut *self.host;
+                h.net.poll(&h.event_loop);
+                media::poll(h);
+            }
             let now = self.host.now_ms() as u64;
             if !self.host.event_loop.has_immediate_work(now) {
                 break;
@@ -493,6 +683,15 @@ impl Runtime {
     /// Runs the animation frame callbacks (the "update the rendering"
     /// step); returns how many ran.
     pub fn run_animation_frame(&mut self, doc: &mut Document) -> usize {
+        if !self.host.anim_external {
+            // Update animations and send events: styling moves the
+            // timeline and finds what started, iterated and ended.
+            self.with_cx(doc, |cx| {
+                let r = anim::update_rendering(cx);
+                finish(cx, r);
+                drain_jobs(cx);
+            });
+        }
         if self.host.event_loop.pending_raf_count() == 0 {
             return 0;
         }
@@ -520,17 +719,60 @@ impl Runtime {
         if self.host.event_loop.has_immediate_work(now) {
             return Some(0);
         }
-        self.host.event_loop.next_due_ms().map(|due| due.saturating_sub(now))
+        let timer = self.host.event_loop.next_due_ms().map(|due| due.saturating_sub(now));
+        if self.host.net.in_flight() {
+            // The network answers on other threads: come back soon.
+            return Some(timer.map_or(5, |t| t.min(5)));
+        }
+        if self.host.media.active() {
+            // So do media players.
+            return Some(timer.map_or(10, |t| t.min(10)));
+        }
+        timer
     }
 
-    /// Whether script asked for an animation frame.
+    /// Whether script asked for an animation frame, or (when the runtime
+    /// keeps the timeline) animations run or have events to send.
     pub fn wants_animation_frame(&self) -> bool {
-        self.host.event_loop.pending_raf_count() > 0
+        self.host.event_loop.pending_raf_count() > 0 || self.animating()
+    }
+
+    fn animating(&self) -> bool {
+        !self.host.anim_external && (!self.host.anim_events.is_empty() || !self.host.animations.is_idle())
     }
 
     /// Whether any task, timer or frame is pending.
     pub fn has_pending_work(&self) -> bool {
         self.host.event_loop.has_pending_work()
+            || self.host.net.busy()
+            || self.host.media.active()
+            || self.animating()
+    }
+
+    /// The embedder renders the page with an animation timeline of its
+    /// own and gives its events ([`dispatch_animation_events`](Self::dispatch_animation_events)):
+    /// the runtime's timeline then serves only `getComputedStyle`, and
+    /// animation frames do not style the page.
+    pub fn set_host_animations(&mut self) {
+        self.host.anim_external = true;
+        self.host.anim_events.clear();
+    }
+
+    /// Dispatches the events of the host's own animation timeline (the
+    /// one it renders with) as `AnimationEvent`s and `TransitionEvent`s,
+    /// and has the runtime's timeline serve only `getComputedStyle` from
+    /// then on. Call after each rendering with
+    /// `feather_style::Animations::take_events`.
+    pub fn dispatch_animation_events(&mut self, doc: &mut Document, events: Vec<feather_style::AnimationEvent>) {
+        self.host.anim_external = true;
+        if events.is_empty() {
+            return;
+        }
+        self.with_cx(doc, |cx| {
+            let r = anim::dispatch(cx, events);
+            finish(cx, r);
+            drain_jobs(cx);
+        });
     }
 
     /// Whether the `load` event has been fired.
@@ -699,6 +941,13 @@ impl Runtime {
         self.with_cx(doc, |cx| cx.collect());
     }
 
+    /// Drops the compiled scripts' re-parse state (about 15 bytes per
+    /// source byte), for an embedder whose page went idle; functions first
+    /// called later parse their script again.
+    pub fn release_compile_state(&self) {
+        self.agent.release_compile_state();
+    }
+
     /// The console messages written since the last call.
     pub fn take_console(&mut self) -> Vec<ConsoleMessage> {
         std::mem::take(&mut self.host.console)
@@ -722,7 +971,39 @@ impl Runtime {
     /// Changes to form control state that layout does not see in the
     /// tree (`input.value = ...`); bumps with each.
     pub fn state_epoch(&self) -> u64 {
-        self.host.value_epoch
+        self.host
+            .value_epoch
+            .wrapping_add(sheets::epoch(&self.host))
+            .wrapping_add(anim::epoch(&self.host))
+    }
+
+    /// Bumps whenever script changes the page's style sheets through the
+    /// CSSOM (`insertRule`, `disabled`, `replaceSync`,
+    /// `adoptedStyleSheets`, ...); 0 while it touched none.
+    pub fn script_sheets_epoch(&self) -> u64 {
+        sheets::epoch(&self.host)
+    }
+
+    /// What script did to the page's style sheets, for a host that styles
+    /// the page itself; `None` while script touched none.
+    pub fn script_sheets(&mut self, doc: &mut Document) -> Option<ScriptSheets> {
+        self.host.cssom.as_ref()?;
+        self.enter(doc);
+        let r = sheets::script_sheets(&self.host);
+        self.leave(doc);
+        r
+    }
+
+    /// Gives the runtime the embedder's layout, for CSSOM View. Without
+    /// one, script sees every element without a box.
+    pub fn set_layout(&mut self, layout: Box<dyn PageLayout>) {
+        self.host.layout = Some(layout);
+    }
+
+    /// Where script scrolled the page to (`window.scrollTo` and the like)
+    /// since the last call, for the embedder to show.
+    pub fn take_scroll_request(&mut self) -> Option<(f64, f64)> {
+        self.host.scroll_request.take()
     }
 
     pub fn stats(&self) -> RuntimeStats {
@@ -735,7 +1016,55 @@ impl Runtime {
             timers: h.timers.len(),
             scripts_run: h.scripts_run,
             gc_count: self.agent.collections(),
+            canvas_bytes: h.canvas.backing_bytes(),
+            image_bytes: h.images.bytes() + h.media.bytes(),
         }
+    }
+
+    /// Bumps whenever a canvas element's pixels may have changed (drawing,
+    /// a resize, a context made or collected): the embedder paints again
+    /// only when it moved.
+    pub fn canvas_epoch(&self) -> u64 {
+        self.host.canvas.epoch
+    }
+
+    /// The bitmap of canvas element `node`, if script drew on it (`None`:
+    /// a transparent canvas with no pixels).
+    pub fn canvas_frame(&self, node: NodeId) -> Option<CanvasFrame> {
+        canvas::frame(&self.host, node)
+    }
+
+    /// The frame video element `node` shows now (`None` before it has one,
+    /// or while the page is hidden). Asking keeps its player decoding for
+    /// a moment: the embedder asks only for videos it paints.
+    pub fn video_frame(&self, node: NodeId) -> Option<CanvasFrame> {
+        media::embedder_frame(&self.host, node)
+    }
+
+    /// The canvas elements with a context and the video elements with a
+    /// picture: what [`canvas_frame`](Self::canvas_frame) and
+    /// [`video_frame`](Self::video_frame) can give pixels for.
+    pub fn bitmap_nodes(&self) -> (Vec<NodeId>, Vec<NodeId>) {
+        (self.host.canvas.nodes(), self.host.media.video_nodes())
+    }
+
+    /// [`canvas_epoch`](Self::canvas_epoch) and
+    /// [`media_epoch`](Self::media_epoch) together: moves when a canvas
+    /// or a video may show something new.
+    pub fn paint_epoch(&self) -> u64 {
+        self.host.canvas.epoch.wrapping_add(self.host.media.epoch)
+    }
+
+    /// Bumps when a video shows a new frame or a media element's resource
+    /// changed: the embedder paints again only when it moved.
+    pub fn media_epoch(&self) -> u64 {
+        self.host.media.epoch
+    }
+
+    /// The page went into the background (or came back): its media
+    /// elements decode nothing while it is hidden.
+    pub fn set_page_hidden(&mut self, hidden: bool) {
+        self.host.media.set_hidden(hidden);
     }
 
     /// Bytes of host-side tables per wrapper (the wrapper table's entry),

@@ -288,6 +288,24 @@ HRESULT surface_regenerate(FgSurface* surface);
 // Measuring and drawing both go through this, so they always agree.
 HRESULT make_layout(const FgFont* font, const Utf16& text, IDWriteTextLayout** out);
 
+// One glyph of upright text in vertical writing (upright.cpp): its face
+// (the font's or a fallback's), the glyph with its vertical form when the
+// face has one ('vert' / 'vrt2'), and its vertical metrics.
+struct UprightGlyph {
+    ComPtr<IDWriteFontFace> face;
+    float em = 0.0f;              // font size in px
+    uint16_t glyph = 0;           // the glyph drawn
+    bool vertical = false;        // `glyph` is a vertical form, or the face has vmtx
+    uint32_t cell = 0;            // the character (Unicode scalar index) it belongs to
+    float advance_width = 0.0f;   // px
+    float advance_height = 0.0f;  // px: vmtx, or synthesized by DirectWrite
+    float origin_y = 0.0f;        // px from the vertical origin down to the baseline
+};
+
+// Shapes `text` as make_layout does (with fallback) and returns its glyphs
+// in logical order, each with its vertical form and metrics.
+HRESULT upright_glyphs(const FgFont* font, const Utf16& text, std::vector<UprightGlyph>* out);
+
 // Surfaces and images are premultiplied BGRA inside and straight-alpha RGBA
 // at the ABI. Both conversions round to nearest, which makes going out and
 // coming back in exact: premultiply(unpremultiply(p)) == p for every stored

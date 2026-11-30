@@ -417,6 +417,8 @@ impl Heap {
     }
 
     pub(crate) fn map_set(&mut self, id: u32, key: Value, value: Value) {
+        self.shade(key);
+        self.shade(value);
         let key = canonicalize_key(key);
         let hash = hash_key(&mut self.strings, &self.bigints, &self.poison, key);
 
@@ -924,6 +926,7 @@ impl Heap {
     }
 
     pub(crate) fn set_add(&mut self, id: u32, key: Value) {
+        self.shade(key);
         let key = canonicalize_key(key);
         let hash = hash_key(&mut self.strings, &self.bigints, &self.poison, key);
 

@@ -99,6 +99,7 @@ version = "0.1.0"
 dependencies = [
  "feather-bigint",
  "feather-date",
+ "feather-icu",
  "feather-regexp",
  "unicode-id-start",
 ]
@@ -149,14 +150,24 @@ version = "0.1.0"
 name = "feather-runtime"
 version = "0.1.0"
 dependencies = [
+ "feather-canvas",
  "feather-css",
  "feather-dom",
+ "feather-encoding",
+ "feather-fetch",
  "feather-forms",
+ "feather-gfx",
  "feather-html",
  "feather-js",
+ "feather-media",
+ "feather-net",
+ "feather-security",
  "feather-style",
  "feather-url",
+ "feather-viewer",
  "feather-webcore",
+ "feather-wincrypto",
+ "feather-xml",
 ]
 
 [[package]]
@@ -193,8 +204,11 @@ dependencies = [
 name = "feather-svg"
 version = "0.1.0"
 dependencies = [
+ "feather-canvas",
  "feather-css",
  "feather-dom",
+ "feather-gfx",
+ "feather-style",
  "feather-xml",
 ]
 
@@ -226,6 +240,7 @@ dependencies = [
  "feather-style",
  "feather-svg",
  "feather-url",
+ "feather-webcore",
  "feather-xml",
 ]
 

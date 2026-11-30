@@ -15,6 +15,7 @@
 
 mod ffi;
 pub mod format;
+pub mod intl;
 pub mod locale;
 pub mod tz;
 

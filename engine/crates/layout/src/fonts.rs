@@ -268,6 +268,17 @@ impl<'a> Resources<'a> {
         id
     }
 
+    /// A `<video>` element: its frame, drawn like a canvas's bitmap, at its
+    /// natural size (300 by 150 before it has a frame).
+    pub(crate) fn video(&mut self, node: NodeId) -> u32 {
+        let (width, height) = self
+            .images_source
+            .video_size(node)
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .unwrap_or((300, 150));
+        self.canvas(node, width, height)
+    }
+
     /// The background picture at an address, ready to be tiled the way
     /// it repeats.
     pub(crate) fn background(

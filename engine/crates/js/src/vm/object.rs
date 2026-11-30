@@ -179,7 +179,87 @@ impl Cx<'_> {
     pub(crate) fn new_object_of(&mut self, kind: Kind, proto: Value, reserved: usize) -> ObjRef {
         let heap = &mut self.agent.heap;
         let shape = heap.shapes.root(proto, reserved as u8);
-        heap.alloc_object(kind, shape, reserved)
+        let object = heap.alloc_object(kind, shape, reserved);
+        if kind == Kind::Error && object.index != 0 {
+            self.capture_stack(object);
+        }
+        object
+    }
+
+    /// Records where the script is, for the `stack` of a new error: the
+    /// innermost frames, at most `STACK_FRAMES`.
+    fn capture_stack(&mut self, error: ObjRef) {
+        const STACK_FRAMES: usize = 10;
+        let a = &mut *self.agent;
+        if a.frames.is_empty() {
+            return;
+        }
+        let frames: Box<[crate::heap::StackFrame]> = a
+            .frames
+            .iter()
+            .rev()
+            .take(STACK_FRAMES)
+            .map(|f| crate::heap::StackFrame {
+                script: f.script,
+                func: f.func,
+                pc: f.pc,
+            })
+            .collect();
+        let bytes = crate::heap::stack_bytes(frames.len());
+        if !a.heap.reserve_outside(bytes) {
+            return;
+        }
+        a.heap.stack_bytes += bytes;
+        a.heap.retrace(error.index as usize);
+        if let Some(old) = a.heap.error_stacks.insert(error.index, frames) {
+            a.heap.stack_bytes = a
+                .heap
+                .stack_bytes
+                .saturating_sub(crate::heap::stack_bytes(old.len()));
+        }
+    }
+
+    /// The text of an error's recorded stack, V8's way: a line
+    /// `    at name (file:line:column)` per frame.
+    pub(crate) fn stack_text(&self, error: ObjRef) -> String {
+        let mut text = String::new();
+        let Some(frames) = self.agent.heap.error_stacks.get(&error.index) else {
+            return text;
+        };
+        for frame in frames.iter() {
+            let Some(Some(linked)) = self.agent.scripts.get(frame.script as usize) else {
+                continue;
+            };
+            let code = &linked.code;
+            let file = code.file_name().unwrap_or("<anonymous>");
+            let name = match code.head(frame.func) {
+                Some(head) if frame.func != 0 && head.name != u32::MAX => {
+                    String::from_utf8_lossy(code.name(head.name)).into_owned()
+                }
+                _ => String::new(),
+            };
+            let offset = code
+                .function_if_compiled(frame.func)
+                .and_then(|f| f.source_offset(frame.pc.saturating_sub(1)));
+            let place = match offset {
+                Some(offset) => {
+                    let (line, column) = code.line_and_column(offset);
+                    format!("{file}:{line}:{column}")
+                }
+                None => file.to_string(),
+            };
+            text.push_str("
+    at ");
+            if name.is_empty() {
+                text.push_str(&place);
+            } else {
+                text.push_str(&name);
+                text.push_str(" (");
+                text.push_str(&place);
+                text.push(')');
+            }
+        }
+        text
     }
 
     /// `{}`.
@@ -336,7 +416,7 @@ impl Cx<'_> {
         let Some(Some(linked)) = self.agent.scripts.get(script as usize) else {
             return;
         };
-        let Some(code) = linked.code.functions.get(func as usize) else {
+        let Some(code) = linked.code.head(func) else {
             return;
         };
         let (length, flags, name) = (code.length, code.flags, code.name);
@@ -541,7 +621,7 @@ impl Cx<'_> {
             .as_code()
             .and_then(|(script, func)| {
                 let linked = agent.scripts.get(script as usize)?.as_ref()?;
-                let code = linked.code.functions.get(func as usize)?;
+                let code = linked.code.head(func)?;
                 Some(code.flags.has(CodeFlags::CONSTRUCTOR) && !code.flags.has(CodeFlags::STRICT))
             })
             .unwrap_or(false);
@@ -1322,7 +1402,7 @@ impl Cx<'_> {
                     .scripts
                     .get(script as usize)
                     .and_then(|s| s.as_ref())
-                    .and_then(|s| s.code.functions.get(func as usize))
+                    .and_then(|s| s.code.head(func))
                     .is_some_and(|f| f.flags.has(CodeFlags::CONSTRUCTOR)),
                 None => false,
             },

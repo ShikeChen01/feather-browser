@@ -221,3 +221,109 @@ fn values_set_by_script_are_what_the_controls_show() {
     assert!(used.state.forms.is_checked(doc, c));
     assert_eq!(used.state.forms.selected_option_indices(doc, s), vec![1]);
 }
+
+/// Serves a page whose script uses `XMLHttpRequest` and `document.cookie`
+/// against a cookie the server set, on a local server.
+fn serve_session_page() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let path = request.split(' ').nth(1).unwrap_or("/").to_string();
+            let cookie = request
+                .lines()
+                .find_map(|l| l.strip_prefix("Cookie: ").or_else(|| l.strip_prefix("cookie: ")))
+                .unwrap_or("")
+                .to_string();
+            let (headers, body) = if path == "/data" {
+                ("Content-Type: text/plain\r\n".to_string(), format!("cookie={cookie}"))
+            } else {
+                (
+                    "Content-Type: text/html\r\nSet-Cookie: s=1; Path=/\r\nSet-Cookie: h=2; Path=/; HttpOnly\r\n".to_string(),
+                    "<script>const x = new XMLHttpRequest(); x.open('GET', '/data', false); x.send(); document.title = x.responseText + '|' + document.cookie;</script>".to_string(),
+                )
+            };
+            let reply = format!("HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    origin
+}
+
+#[test]
+fn a_session_page_s_scripts_use_the_session_s_cookies() {
+    let origin = serve_session_page();
+    let mut session = feather_viewer::BrowserSession::new("FeatherViewerTest/1.0").unwrap();
+    let mut page = session.load(&format!("{origin}/")).unwrap();
+    let script = page.script.as_mut().unwrap();
+    let title = script.evaluate(&mut page.document, "document.title").text;
+    // The request carried both cookies; script sees only the one that is
+    // not HttpOnly.
+    assert!(title.contains("s=1") && title.contains("h=2"), "{title}");
+    assert!(title.ends_with("|s=1"), "{title}");
+}
+
+#[test]
+fn what_script_draws_on_a_canvas_is_painted() {
+    let dir = folder("canvas");
+    let page_html = "<!doctype html><style>body { margin: 0 } canvas { display: block }
+        #fit { width: 100px; height: 50px; object-fit: contain; background: rgb(0, 0, 255) }</style>
+        <canvas id=c width=100 height=50></canvas><canvas id=fit width=10 height=10></canvas>
+        <script>
+          var x = c.getContext('2d');
+          x.fillStyle = 'rgb(0, 128, 0)'; x.fillRect(0, 0, 50, 50);
+          var f = fit.getContext('2d'); f.fillStyle = 'rgb(255, 0, 0)'; f.fillRect(0, 0, 10, 10);
+        </script>";
+    std::fs::write(dir.join("page.html"), page_html).unwrap();
+    let address = address_of_file(&dir.join("page.html")).unwrap();
+    let client = feather_net::Client::new("FeatherViewerTest/1.0").unwrap();
+    let options = RenderOptions {
+        width: 200,
+        height: 200,
+        scale: 1.0,
+    };
+    let mut page = load_scripted(&client, &address, &Scripting::default()).unwrap();
+    let script = page.script.as_mut().expect("scripts");
+    assert!(script.errors().is_empty(), "{:?}", script.errors());
+    let drawn = render(&page, &client, &options).unwrap();
+    assert_eq!(color_at(&drawn, 25, 25), [0, 128, 0], "drawn by script");
+    assert_eq!(color_at(&drawn, 75, 25), [255, 255, 255], "transparent where nothing was drawn");
+    // `object-fit: contain`: a 50 by 50 square in the middle of the 100 by 50 box.
+    assert_eq!(color_at(&drawn, 50, 75), [255, 0, 0], "the fitted bitmap");
+    assert_eq!(color_at(&drawn, 10, 75), [0, 0, 255], "the box's background beside it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn what_script_does_to_the_sheets_is_drawn() {
+    let dir = folder("cssom");
+    let page_html = "<!doctype html><style>body { margin: 0 } div { width: 50px; height: 50px; background: rgb(255, 0, 0) }</style>
+        <style id=off>#b { background: rgb(255, 0, 0) !important }</style>
+        <div id=a></div><div id=b></div><div id=c></div>
+        <script>
+          document.styleSheets[0].insertRule('#a { background: rgb(0, 128, 0) }', 1);
+          document.getElementById('off').sheet.disabled = true;
+          document.styleSheets[0].cssRules[2].style.background = 'rgb(0, 0, 255)';
+          const s = new CSSStyleSheet(); s.replaceSync('#c { background: rgb(0, 0, 0) }');
+          document.adoptedStyleSheets = [s];
+        </script>";
+    std::fs::write(dir.join("page.html"), page_html).unwrap();
+    let address = address_of_file(&dir.join("page.html")).unwrap();
+    let client = feather_net::Client::new("FeatherViewerTest/1.0").unwrap();
+    let options = RenderOptions {
+        width: 100,
+        height: 200,
+        scale: 1.0,
+    };
+    let page = load_scripted(&client, &address, &Scripting::default()).unwrap();
+    assert!(page.script.as_ref().expect("scripts").errors().is_empty());
+    let drawn = render(&page, &client, &options).unwrap();
+    assert_eq!(color_at(&drawn, 25, 25), [0, 128, 0], "an inserted rule");
+    assert_eq!(color_at(&drawn, 25, 75), [0, 0, 255], "a rule script changed; a disabled sheet");
+    assert_eq!(color_at(&drawn, 25, 125), [0, 0, 0], "an adopted sheet");
+    let _ = std::fs::remove_dir_all(&dir);
+}

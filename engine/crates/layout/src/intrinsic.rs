@@ -120,8 +120,17 @@ impl Layout<'_> {
                 max_keyword(&size.max_width),
             )
         };
+        let ratio = if width.is_none() {
+            self.ratio_width(id)
+        } else {
+            None
+        };
         let [mut min, mut max] = match (kind, width) {
-            (Kind::Replaced | Kind::TableWrapper, _) | (_, None) => self.content_intrinsic(id),
+            (Kind::Replaced | Kind::TableWrapper, _) => self.content_intrinsic(id),
+            (_, None) => match ratio {
+                Some(w) => [w, w],
+                None => self.content_intrinsic(id),
+            },
             (_, Some(width)) => [width, width],
         };
         if kind == Kind::Replaced && self.compressible_replaced(id) {
@@ -133,7 +142,10 @@ impl Layout<'_> {
             let mut max_width = max_width;
             let mut min_width = min_width;
             if w_kw.is_some() || min_kw.is_some() || max_kw.is_some() {
-                let [cmin, cmax] = self.content_intrinsic(id);
+                let [cmin, cmax] = match ratio {
+                    Some(w) => [w, w],
+                    None => self.content_intrinsic(id),
+                };
                 let kw = |keyword: u8| if keyword == 0 { cmin } else { cmax };
                 match w_kw {
                     Some(0) => [min, max] = [cmin, cmin],
@@ -394,6 +406,52 @@ impl Layout<'_> {
             return self.definite_content_height(p, 0);
         }
         None
+    }
+
+    /// CSS Sizing 4 §3.1 and §4.5: the content width a non-replaced box
+    /// with an `auto` (or intrinsic keyword) width takes from its
+    /// `aspect-ratio` and a definite height. With an automatic minimum
+    /// width (`min-width: auto`, contents not scrolled) it is never less
+    /// than its min-content width: that is both its min-content and its
+    /// max-content size, and what it contributes. `None` for every other
+    /// box, at the cost of one look at its style.
+    pub(crate) fn ratio_width(&mut self, id: BoxId) -> Option<f32> {
+        let kind = self.t.boxes[id as usize].kind;
+        if matches!(kind, Kind::Replaced | Kind::TableWrapper | Kind::Inline) {
+            return None;
+        }
+        let (r, border_box, min_auto) = {
+            let style = self.t.style(id);
+            let r = style
+                .size
+                .aspect_ratio
+                .ratio
+                .filter(|r| r.is_finite() && *r > 0.0)?;
+            if !(style.size.width.is_auto() || size_keyword(&style.size.width).is_some()) {
+                return None;
+            }
+            let border_box =
+                style.size.box_sizing == BoxSizing::BorderBox && !style.size.aspect_ratio.auto;
+            let min_auto = style.size.min_width.is_auto()
+                && matches!(
+                    style.layout.overflow_x,
+                    feather_style::Overflow::Visible | feather_style::Overflow::Clip
+                );
+            (r, border_box, min_auto)
+        };
+        let h = self.definite_content_height(id, 0)?;
+        let w = if border_box {
+            let edges = self.edges(id, 0.0);
+            ((h + edges.v_inset()) * r - edges.h_inset()).max(0.0)
+        } else {
+            h * r
+        };
+        let w = fin(w).max(0.0);
+        Some(if min_auto {
+            w.max(self.content_intrinsic(id)[0])
+        } else {
+            w
+        })
     }
 
     /// The content height of a box when it is definite without laying it

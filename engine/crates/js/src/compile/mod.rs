@@ -24,8 +24,8 @@ mod stmt;
 use crate::ast::{FuncId, FunctionFlags, NodeId, NodeKind, Program};
 use crate::atom::{Atom, atoms};
 use crate::bytecode::{
-    self, BIND_LEXICAL, BIND_MUTABLE, BIND_STRICT, BIND_VAR, CodeFlags, FunctionCode, Handler,
-    ScopeDesc, Script, ScriptCode, TopDeclarations, op,
+    self, BIND_LEXICAL, BIND_MUTABLE, BIND_STRICT, BIND_VAR, CodeFlags, FunctionCode, FunctionHead,
+    Handler, LazyCompile, ScopeDesc, Script, ScriptCode, TopDeclarations, op,
 };
 use crate::{EvalContext, SyntaxError};
 use scope::{Analysis, NONE, Res, ScopeKind, Storage, SynthUnit, TopKind, VarKind};
@@ -61,7 +61,7 @@ const DEEP_STACK_BYTES: usize = 128 * 1024 * 1024;
 /// times, and shared between threads.
 pub fn compile_script(source: &str) -> Result<Script, CompileError> {
     let program = crate::parse_script(source).map_err(first_error)?;
-    compile_program(&program, source, TopKind::Script, CodeFlags(0))
+    compile_program_with(&program, source, TopKind::Script, CodeFlags(0), Some(LazyKind::Script))
 }
 
 fn first_error(errors: Vec<SyntaxError>) -> CompileError {
@@ -74,7 +74,7 @@ fn first_error(errors: Vec<SyntaxError>) -> CompileError {
 /// Compiles a module (the Module goal). Run it with [`crate::Cx::load_module`].
 pub fn compile_module(source: &str) -> Result<Script, CompileError> {
     let program = crate::parse(source, crate::SourceKind::Module).map_err(first_error)?;
-    compile_program(&program, source, TopKind::Module, CodeFlags(0))
+    compile_program_with(&program, source, TopKind::Module, CodeFlags(0), Some(LazyKind::Module))
 }
 
 /// Compiles eval code with its lexical/class context and visible private names.
@@ -119,7 +119,24 @@ pub(crate) fn compile_program(
     top: TopKind,
     top_flags: CodeFlags,
 ) -> Result<Script, CompileError> {
-    let code = match compile_with_stack(program, source, top, top_flags, INLINE_STACK_BYTES) {
+    compile_program_with(program, source, top, top_flags, None)
+}
+
+/// How the source of a lazily compiled script is parsed again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LazyKind {
+    Script,
+    Module,
+}
+
+fn compile_program_with(
+    program: &Program,
+    source: &str,
+    top: TopKind,
+    top_flags: CodeFlags,
+    lazy: Option<LazyKind>,
+) -> Result<Script, CompileError> {
+    let code = match compile_with_stack(program, source, top, top_flags, INLINE_STACK_BYTES, lazy) {
         Ok(code) => code,
         Err(Overflow) => {
             // Too deep for the caller's stack: once more with a large one.
@@ -129,7 +146,7 @@ pub(crate) fn compile_program(
                     .name("feather-js-compiler".to_string())
                     .stack_size(DEEP_STACK_BYTES)
                     .spawn_scoped(scope, move || {
-                        compile_with_stack(program, source, top, top_flags, limit)
+                        compile_with_stack(program, source, top, top_flags, limit, lazy)
                     })
                     .ok()
                     .and_then(|handle| handle.join().ok())
@@ -156,6 +173,7 @@ fn compile_with_stack(
     top: TopKind,
     top_flags: CodeFlags,
     stack_limit: usize,
+    lazy: Option<LazyKind>,
 ) -> Result<ScriptCode, Overflow> {
     let analysis = scope::analyse(program, top, stack_limit).map_err(|()| Overflow)?;
     let units = analysis.funcs.len();
@@ -176,6 +194,7 @@ fn compile_with_stack(
         top,
         top_flags,
         module: None,
+        out: None,
     };
     c.compile_top();
     while let Some(unit) = c.queue.pop() {
@@ -199,13 +218,196 @@ fn compile_with_stack(
             c.functions[unit].name = NONE;
         }
     }
-    Ok(ScriptCode {
-        source: source.into(),
-        functions: c.functions,
-        name_bytes: c.names.bytes,
-        name_ends: c.names.ends,
-        module: c.module.take(),
-    })
+    // Every body was compiled, so the name table is complete and every
+    // head is known; a lazy script keeps only the top-level body and makes
+    // the others again when they are needed (`compile_lazily`).
+    let lazy = lazy.filter(|_| c.functions.len() > 1 && !eager_requested()).map(|kind| LazyCompile {
+        kind,
+        state: None,
+        idle: 0,
+        rebuilds: 0,
+        error_name: c.names.text("internal error: a function could not be compiled again"),
+    });
+    let module = c.module.take();
+    Ok(ScriptCode::new(
+        source.into(),
+        c.functions,
+        c.names.bytes,
+        c.names.ends,
+        module,
+        lazy,
+    ))
+}
+
+/// `FEATHER_JS_EAGER` set in the environment keeps every body compiled
+/// up front (for measuring what lazy compilation saves).
+fn eager_requested() -> bool {
+    static EAGER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EAGER.get_or_init(|| std::env::var_os("FEATHER_JS_EAGER").is_some())
+}
+
+/// A lazily compiled script parsed and analysed again, from which bodies
+/// are compiled one at a time.
+pub(crate) struct LazyState {
+    program: Program,
+    analysis: Option<Analysis>,
+    names: Names,
+    hints: Vec<u32>,
+    spans: Vec<(u32, u32)>,
+    top: TopKind,
+}
+
+impl LazyState {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let analysis = self.analysis.as_ref().map_or(0, |a| {
+            a.scopes.capacity() * std::mem::size_of::<scope::ScopeData>()
+                + a.vars.capacity() * std::mem::size_of::<scope::VarData>()
+                + a.funcs.capacity() * std::mem::size_of::<scope::FuncInfo>()
+                + self.program.node_count() * 24
+        });
+        self.program.heap_bytes()
+            + analysis
+            + self.names.bytes.capacity()
+            + self.names.ends.capacity() * 4
+            + self.names.by_text.len() * 48
+            + self.names.by_atom.capacity() * 4
+            + self.hints.capacity() * 4
+            + self.spans.capacity() * 8
+    }
+}
+
+/// Makes the body of function `unit` of a lazily compiled script: parses
+/// and analyses the source again if the state was dropped, compiles the
+/// one function, and checks that it came out with the head and the names
+/// the first compilation gave it. Anything else (which would be a bug)
+/// gives a body that stops the script with an internal error.
+pub(crate) fn compile_lazily(code: &ScriptCode, lazy: &mut LazyCompile, unit: u32) -> FunctionCode {
+    lazy.idle = 0;
+    let made = match lazily_with_stack(code, lazy, unit, INLINE_STACK_BYTES) {
+        Ok(made) => made,
+        Err(Overflow) => {
+            // Too deep for the caller's stack: start again with a large one.
+            lazy.state = None;
+            let limit = DEEP_STACK_BYTES - DEEP_STACK_BYTES / 8;
+            std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .name("feather-js-compiler".to_string())
+                    .stack_size(DEEP_STACK_BYTES)
+                    .spawn_scoped(scope, || lazily_with_stack(code, lazy, unit, limit).ok().flatten())
+                    .ok()
+                    .and_then(|handle| handle.join().ok())
+                    .flatten()
+            })
+        }
+    };
+    let head = code.head(unit).copied().unwrap_or_default();
+    match made {
+        Some(body) if FunctionHead::of(&body) == head => body,
+        _ => {
+            lazy.state = None;
+            FunctionCode {
+                code: vec![bytecode::abc(op::Unsupported, 0, 0, 0), lazy.error_name],
+                nregs: head.nparams.max(1),
+                nparams: head.nparams,
+                length: head.length,
+                name: head.name,
+                flags: head.flags,
+                span: head.span,
+                scopes: vec![ScopeDesc::default(); head.nscopes as usize],
+                ..FunctionCode::default()
+            }
+        }
+    }
+}
+
+fn lazily_with_stack(
+    code: &ScriptCode,
+    lazy: &mut LazyCompile,
+    unit: u32,
+    stack_limit: usize,
+) -> Result<Option<FunctionCode>, Overflow> {
+    if lazy.state.is_none() {
+        let (program, top) = match lazy.kind {
+            LazyKind::Script => (crate::parse_script(&code.source), TopKind::Script),
+            LazyKind::Module => (
+                crate::parse(&code.source, crate::SourceKind::Module),
+                TopKind::Module,
+            ),
+        };
+        lazy.rebuilds = lazy.rebuilds.saturating_add(1);
+        let Ok(program) = program else {
+            return Ok(None);
+        };
+        if program.functions().len() + 1 > code.heads.len() {
+            return Ok(None);
+        }
+        let analysis = scope::analyse(&program, top, stack_limit).map_err(|()| Overflow)?;
+        let mut names = Names::new(&program);
+        names.bytes = code.name_bytes.clone();
+        names.ends = code.name_ends.clone();
+        let mut start = 0usize;
+        for (id, &end) in code.name_ends.iter().enumerate() {
+            if let Some(text) = code.name_bytes.get(start..end as usize) {
+                names.by_text.entry(text.into()).or_insert(id as u32);
+            }
+            start = end as usize;
+        }
+        lazy.state = Some(Box::new(LazyState {
+            hints: code.heads.iter().map(|h| h.name).collect(),
+            spans: code.heads.iter().map(|h| h.span).collect(),
+            program,
+            analysis: Some(analysis),
+            names,
+            top,
+        }));
+    }
+    let Some(state) = lazy.state.as_deref_mut() else {
+        return Ok(None);
+    };
+    let Some(analysis) = state.analysis.take() else {
+        return Ok(None);
+    };
+    let units = analysis.funcs.len();
+    if units != code.heads.len() || unit as usize >= units || unit == 0 {
+        state.analysis = Some(analysis);
+        return Ok(None);
+    }
+    let names_before = state.names.ends.len();
+    let mut c = Compiler {
+        p: &state.program,
+        source: &code.source,
+        a: analysis,
+        names: std::mem::replace(&mut state.names, Names::empty()),
+        functions: Vec::new(),
+        compiled: vec![false; units],
+        queue: Vec::new(),
+        hints: std::mem::take(&mut state.hints),
+        spans: std::mem::take(&mut state.spans),
+        s: FnState::default(),
+        stack_base: scope::stack_pointer(),
+        stack_limit,
+        overflow: false,
+        top: state.top,
+        top_flags: CodeFlags(0),
+        module: None,
+        out: None,
+    };
+    c.compile_function(unit);
+    let overflow = c.overflow;
+    let out = c.out.take();
+    state.analysis = Some(c.a);
+    state.names = c.names;
+    state.hints = c.hints;
+    state.spans = c.spans;
+    if overflow {
+        return Err(Overflow);
+    }
+    if state.names.ends.len() != names_before {
+        // The body named something the first compilation did not: the
+        // agents' interned names would not cover it.
+        return Ok(None);
+    }
+    Ok(out)
 }
 
 /// The script's name table under construction.
@@ -218,6 +420,15 @@ struct Names {
 }
 
 impl Names {
+    fn empty() -> Names {
+        Names {
+            bytes: Vec::new(),
+            ends: Vec::new(),
+            by_text: HashMap::new(),
+            by_atom: Vec::new(),
+        }
+    }
+
     fn new(program: &Program) -> Names {
         Names {
             bytes: Vec::new(),
@@ -343,6 +554,8 @@ pub(crate) struct Compiler<'p> {
     top_flags: CodeFlags,
     /// What the module imports and exports, once its top level is compiled.
     module: Option<Box<bytecode::ModuleInfo>>,
+    /// The body compiled by `compile_lazily` (which has no `functions`).
+    out: Option<FunctionCode>,
 }
 
 /// Registers of one frame.
@@ -818,15 +1031,20 @@ impl Compiler<'_> {
             code.sites = state.sites;
             code.templates = state.templates;
             code.regexps = state.regexps;
-            code.positions = state.positions;
+            code.positions = bytecode::encode_positions(&state.positions);
             if !state.strict_ranges.is_empty() {
                 code.flags.0 |= CodeFlags::HAS_STRICT_RANGES;
             }
             code.strict_ranges = state.strict_ranges;
             code.nregs = state.max_reg.max(1);
         }
-        self.functions[unit as usize] = code;
-        self.compiled[unit as usize] = true;
+        match self.functions.get_mut(unit as usize) {
+            Some(slot) => *slot = code,
+            None => self.out = Some(code),
+        }
+        if let Some(done) = self.compiled.get_mut(unit as usize) {
+            *done = true;
+        }
     }
 
     fn top_declarations(&mut self) -> TopDeclarations {

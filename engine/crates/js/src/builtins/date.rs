@@ -2,8 +2,8 @@
 //! `feather-date`.
 //!
 //! Local wall-clock time and local time-zone offset come from the [`Host`]
-//! hooks (defaulting to the OS clock and, on Windows, the registry
-//! `TimeZoneInformation` read once per process without `unsafe`).
+//! hooks (defaulting to the OS clock and the process's IANA time zone from
+//! `feather-icu`, `builtins::timezone`).
 
 use crate::heap::shape::{ATTR_CONFIGURABLE, ATTR_HIDDEN};
 use crate::heap::{Kind, WellKnown};
@@ -11,8 +11,7 @@ use crate::value::{ObjRef, Value};
 use crate::vm::convert::Hint;
 use crate::vm::native::{Args, NativeSpec};
 use crate::vm::{Cx, Host, Intrinsic, JsResult};
-use feather_date::{MS_PER_DAY, MS_PER_MINUTE, TimeZone};
-use std::sync::OnceLock;
+use feather_date::TimeZone;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // ----- System clock & local time zone (safe Rust) -----
@@ -25,284 +24,15 @@ pub(crate) fn system_now_ms() -> f64 {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct TransitionRule {
-    year: u16,
-    month: u16,
-    dow: u16,
-    day: u16,
-    hour: u16,
-    minute: u16,
-    second: u16,
-    ms: u16,
-}
-
-impl TransitionRule {
-    fn from_hex_le(hex: &str) -> Option<Self> {
-        let s = hex.trim();
-        if s.len() < 32 {
-            return None;
-        }
-        let mut bytes = [0u8; 16];
-        for (i, slot) in bytes.iter_mut().enumerate() {
-            *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
-        }
-        let u = |k: usize| u16::from_le_bytes([bytes[k * 2], bytes[k * 2 + 1]]);
-        Some(Self {
-            year: u(0),
-            month: u(1),
-            dow: u(2),
-            day: u(3),
-            hour: u(4),
-            minute: u(5),
-            second: u(6),
-            ms: u(7),
-        })
-    }
-
-    fn local_ms_for_year(self, year: f64) -> f64 {
-        let month0 = f64::from(self.month.saturating_sub(1));
-        let dom = if self.year != 0 {
-            f64::from(self.day)
-        } else {
-            let first_day = feather_date::make_day(year, month0, 1.0);
-            let first_dow = feather_date::week_day(first_day * MS_PER_DAY) as i32;
-            let target_dow = i32::from(self.dow);
-            let offset = (target_dow - first_dow).rem_euclid(7);
-            if self.day < 5 {
-                f64::from(1 + offset + (i32::from(self.day) - 1) * 7)
-            } else {
-                // 5 means the last occurrence of `dow` in the month.
-                let mut d = 1 + offset + 3 * 7;
-                let dim = days_in_month(year, self.month);
-                if d + 7 <= dim {
-                    d += 7;
-                }
-                f64::from(d)
-            }
-        };
-        let day = feather_date::make_day(year, month0, dom);
-        let time = feather_date::make_time(
-            f64::from(self.hour),
-            f64::from(self.minute),
-            f64::from(self.second),
-            f64::from(self.ms),
-        );
-        feather_date::make_date(day, time)
-    }
-}
-
-fn days_in_month(year: f64, month1: u16) -> i32 {
-    match month1 {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if feather_date::days_in_year(year) == 366.0 {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 30,
-    }
-}
-
-#[derive(Debug)]
-struct SystemTz {
-    /// Standard offset `local - utc` in milliseconds.
-    std_offset_ms: f64,
-    /// Daylight offset `local - utc` in milliseconds.
-    dst_offset_ms: f64,
-    dst: Option<(TransitionRule, TransitionRule)>,
-    std_name: Option<String>,
-    dst_name: Option<String>,
-}
-
-impl SystemTz {
-    fn utc() -> Self {
-        Self {
-            std_offset_ms: 0.0,
-            dst_offset_ms: 0.0,
-            dst: None,
-            std_name: Some("Coordinated Universal Time".to_string()),
-            dst_name: None,
-        }
-    }
-
-    fn is_dst(&self, utc_ms: f64) -> bool {
-        let Some((daylight_start, standard_start)) = self.dst else {
-            return false;
-        };
-        if !utc_ms.is_finite() {
-            return false;
-        }
-        let approx_year = feather_date::year_from_time(utc_ms + self.std_offset_ms);
-        if !approx_year.is_finite() {
-            return false;
-        }
-        // Windows `DaylightStart` is in standard local time; `StandardStart` is in daylight local time.
-        let dst_start_utc = daylight_start.local_ms_for_year(approx_year) - self.std_offset_ms;
-        let std_start_utc = standard_start.local_ms_for_year(approx_year) - self.dst_offset_ms;
-        if dst_start_utc < std_start_utc {
-            // Northern hemisphere.
-            utc_ms >= dst_start_utc && utc_ms < std_start_utc
-        } else {
-            // Southern hemisphere.
-            utc_ms >= dst_start_utc || utc_ms < std_start_utc
-        }
-    }
-
-    fn offset_ms(&self, utc_ms: f64) -> f64 {
-        if self.is_dst(utc_ms) {
-            self.dst_offset_ms
-        } else {
-            self.std_offset_ms
-        }
-    }
-
-    fn name(&self, utc_ms: f64) -> Option<String> {
-        if self.is_dst(utc_ms) {
-            self.dst_name.clone().or_else(|| self.std_name.clone())
-        } else {
-            self.std_name.clone()
-        }
-    }
-}
-
-#[cfg(windows)]
-fn parse_reg_i32(val: &str) -> Option<i32> {
-    let s = val.trim();
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).ok().map(|u| u as i32)
-    } else {
-        s.parse::<i32>().ok()
-    }
-}
-
-#[cfg(windows)]
-fn read_windows_tz() -> Option<SystemTz> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let output = Command::new("reg")
-        .args([
-            "query",
-            r"HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut bias: Option<i32> = None;
-    let mut std_bias: i32 = 0;
-    let mut dst_bias: i32 = 0;
-    let mut dst_disabled: i32 = 0;
-    let mut std_start: Option<TransitionRule> = None;
-    let mut dst_start: Option<TransitionRule> = None;
-    let mut key_name: Option<String> = None;
-    let mut std_name: Option<String> = None;
-    let mut dst_name: Option<String> = None;
-
-    for line in text.lines() {
-        let trimmed = line.trim();
-        let mut parts = trimmed.splitn(3, "    ");
-        let Some(name) = parts.next().map(str::trim) else {
-            continue;
-        };
-        let Some(_kind) = parts.next().map(str::trim) else {
-            continue;
-        };
-        let Some(value) = parts.next().map(str::trim) else {
-            continue;
-        };
-        match name {
-            "Bias" => bias = parse_reg_i32(value),
-            "StandardBias" => {
-                if let Some(v) = parse_reg_i32(value) {
-                    std_bias = v;
-                }
-            }
-            "DaylightBias" => {
-                if let Some(v) = parse_reg_i32(value) {
-                    dst_bias = v;
-                }
-            }
-            "DynamicDaylightTimeDisabled" => {
-                if let Some(v) = parse_reg_i32(value) {
-                    dst_disabled = v;
-                }
-            }
-            "StandardStart" => std_start = TransitionRule::from_hex_le(value),
-            "DaylightStart" => dst_start = TransitionRule::from_hex_le(value),
-            "TimeZoneKeyName" if !value.is_empty() => key_name = Some(value.to_string()),
-            "StandardName" if !value.is_empty() && !value.starts_with('@') => {
-                std_name = Some(value.to_string());
-            }
-            "DaylightName" if !value.is_empty() && !value.starts_with('@') => {
-                dst_name = Some(value.to_string());
-            }
-            _ => {}
-        }
-    }
-
-    let bias = bias?;
-    // Windows sign is `utc - local` in minutes; negate for `local - utc` in ms.
-    let std_offset_ms = -f64::from(bias.saturating_add(std_bias)) * MS_PER_MINUTE;
-    let dst_offset_ms = -f64::from(bias.saturating_add(dst_bias)) * MS_PER_MINUTE;
-    let dst = if dst_disabled == 0
-        && let (Some(ds), Some(ss)) = (dst_start, std_start)
-        && ds.month != 0
-        && ss.month != 0
-    {
-        Some((ds, ss))
-    } else {
-        None
-    };
-
-    let resolved_std = std_name.or_else(|| key_name.clone());
-    let resolved_dst = dst_name.or_else(|| {
-        resolved_std.as_ref().map(|s| {
-            if let Some(prefix) = s.strip_suffix(" Standard Time") {
-                format!("{prefix} Daylight Time")
-            } else {
-                s.clone()
-            }
-        })
-    });
-
-    Some(SystemTz {
-        std_offset_ms,
-        dst_offset_ms,
-        dst,
-        std_name: resolved_std,
-        dst_name: resolved_dst,
-    })
-}
-
-fn system_tz() -> &'static SystemTz {
-    static TZ: OnceLock<SystemTz> = OnceLock::new();
-    TZ.get_or_init(|| {
-        #[cfg(windows)]
-        {
-            read_windows_tz().unwrap_or_else(SystemTz::utc)
-        }
-        #[cfg(not(windows))]
-        {
-            SystemTz::utc()
-        }
-    })
-}
-
+/// Signed local offset (`local - utc`, ms) of the process's time zone at
+/// `utc_ms`, with its historical transitions (`builtins::timezone`).
 pub(crate) fn system_timezone_offset_ms(utc_ms: f64) -> f64 {
-    system_tz().offset_ms(utc_ms)
+    super::timezone::system_offset_ms(utc_ms)
 }
 
+/// The long name of the process's time zone at `utc_ms`.
 pub(crate) fn system_timezone_name(utc_ms: f64) -> Option<String> {
-    system_tz().name(utc_ms)
+    super::timezone::system_zone_name(utc_ms)
 }
 
 struct HostTz<'a>(&'a dyn Host);
@@ -370,6 +100,7 @@ static PROTOTYPE: &[NativeSpec] = &[
     NativeSpec::function("toLocaleString", 0, to_locale_string),
     NativeSpec::function("toLocaleTimeString", 0, to_locale_time_string),
     NativeSpec::function("toString", 0, to_string),
+    NativeSpec::function("toTemporalInstant", 0, to_temporal_instant),
     NativeSpec::function("toTimeString", 0, to_time_string),
     NativeSpec::function("valueOf", 0, value_of),
 ];
@@ -819,22 +550,34 @@ fn to_iso_string(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
     }
 }
 
-fn to_locale_string(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
+/// Date.prototype.toTemporalInstant (Temporal).
+fn to_temporal_instant(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
+    let (_, t) = this_time_value(cx, this, "toTemporalInstant")?;
+    super::temporal::instant_from_epoch_ms(cx, t)
+}
+
+fn to_locale_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let (_, t) = this_time_value(cx, this, "toLocaleString")?;
-    let text = feather_date::to_string(t, &HostTz(cx.host));
-    Ok(cx.string(&text))
+    let locales = args.get(cx, 0);
+    let options = args.get(cx, 1);
+    use super::intl::date_time_format::{Which, date_to_locale_string};
+    date_to_locale_string(cx, t, locales, options, Which::Any, Which::All)
 }
 
-fn to_locale_date_string(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
+fn to_locale_date_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let (_, t) = this_time_value(cx, this, "toLocaleDateString")?;
-    let text = feather_date::to_date_string(t, &HostTz(cx.host));
-    Ok(cx.string(&text))
+    let locales = args.get(cx, 0);
+    let options = args.get(cx, 1);
+    use super::intl::date_time_format::{Which, date_to_locale_string};
+    date_to_locale_string(cx, t, locales, options, Which::Date, Which::Date)
 }
 
-fn to_locale_time_string(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
+fn to_locale_time_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let (_, t) = this_time_value(cx, this, "toLocaleTimeString")?;
-    let text = feather_date::to_time_string(t, &HostTz(cx.host));
-    Ok(cx.string(&text))
+    let locales = args.get(cx, 0);
+    let options = args.get(cx, 1);
+    use super::intl::date_time_format::{Which, date_to_locale_string};
+    date_to_locale_string(cx, t, locales, options, Which::Time, Which::Time)
 }
 
 /// 21.4.4.37 Date.prototype.toJSON ( key ).

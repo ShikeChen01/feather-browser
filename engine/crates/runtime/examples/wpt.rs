@@ -34,7 +34,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use feather_runtime::{Runtime, RuntimeOptions, ScriptLoader};
+use feather_runtime::{Network, Runtime, RuntimeOptions, ScriptLoader};
+
+#[path = "wpt_support/server.rs"]
+mod server;
 
 const ORIGIN: &str = "http://web-platform.test:8000";
 
@@ -320,120 +323,26 @@ fn classify(root: &Path, rel: &str) -> Option<TestFile> {
     Some(TestFile { path: rel.into(), page: rel.into(), long })
 }
 
-/// The values of `// META: key=value` lines.
-fn meta(text: &str, key: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix("// META:") else {
-            if !line.is_empty() && !line.starts_with("//") {
-                break;
-            }
-            continue;
-        };
-        if let Some((k, v)) = rest.trim().split_once('=')
-            && k.trim() == key
-        {
-            out.push(v.trim().to_string());
-        }
-    }
-    out
-}
+use server::meta;
 
-/// The page of a `.any.js` / `.window.js` test.
-fn js_page(root: &Path, test: &TestFile) -> String {
-    let text = std::fs::read_to_string(root.join(&test.path)).unwrap_or_default();
-    let mut page = String::from("<!doctype html>\n<meta charset=utf-8>\n");
-    if let Some(title) = meta(&text, "title").first() {
-        page.push_str(&format!("<title>{title}</title>\n"));
-    }
-    page.push_str("<script src=/resources/testharness.js></script>\n<script src=/resources/testharnessreport.js></script>\n");
-    for script in meta(&text, "script") {
-        page.push_str(&format!("<script src=\"{script}\"></script>\n"));
-    }
-    let file = test.path.rsplit('/').next().unwrap_or(&test.path);
-    page.push_str(&format!("<div id=log></div>\n<script src=\"{file}\"></script>\n"));
-    page
-}
-
-/// `{{host}}`-style substitutions of `.sub.` files.
-fn substitute(text: &str) -> String {
-    text.replace("{{host}}", "web-platform.test")
-        .replace("{{hosts[][]}}", "web-platform.test")
-        .replace("{{domains[]}}", "web-platform.test")
-        .replace("{{domains[www]}}", "www.web-platform.test")
-        .replace("{{hosts[][www]}}", "www.web-platform.test")
-        .replace("{{ports[http][0]}}", "8000")
-        .replace("{{ports[http][1]}}", "8001")
-        .replace("{{ports[https][0]}}", "8443")
-        .replace("{{location[host]}}", "web-platform.test:8000")
-        .replace("{{location[scheme]}}", "http")
-}
-
+/// Frames and other loads through the runtime's loader go to the same
+/// server.
 struct WptLoader {
-    root: PathBuf,
-    cache: Arc<Mutex<HashMap<String, Arc<String>>>>,
+    server: Arc<server::Server>,
 }
 
 impl ScriptLoader for WptLoader {
     fn fetch(&mut self, url: &str) -> Result<String, String> {
-        let Some(rest) = url.strip_prefix(ORIGIN) else {
-            return Err(format!("not on the test server: {url}"));
-        };
-        let path = rest.split(['?', '#']).next().unwrap_or("").trim_start_matches('/');
-        let path = percent_decode(path);
-        if path == "resources/testharnessreport.js" {
-            return Ok(REPORT.to_string());
+        // Same-origin only: the loader has no content types to check a
+        // cross-origin stylesheet's against (frames load same-origin only).
+        if !url.starts_with(&format!("{ORIGIN}/")) {
+            return Err(format!("cross-origin: {url}"));
         }
-        if path == "resources/testdriver-vendor.js" {
-            return Ok(VENDOR.to_string());
+        match self.server.get(url) {
+            Some(a) if a.status == 200 => Ok(String::from_utf8_lossy(&a.body).into_owned()),
+            Some(a) => Err(format!("{url}: status {}", a.status)),
+            None => Err(format!("not on the test server: {url}")),
         }
-        if path.split('/').any(|p| p == "..") {
-            return Err("bad path".into());
-        }
-        if let Ok(cache) = self.cache.lock()
-            && let Some(text) = cache.get(&path)
-        {
-            return Ok(text.as_str().to_string());
-        }
-        let bytes = std::fs::read(self.root.join(&path)).map_err(|e| format!("{path}: {e}"))?;
-        let mut text = String::from_utf8_lossy(&bytes).into_owned();
-        if path.contains(".sub.") {
-            text = substitute(&text);
-        }
-        if (path.starts_with("resources/") || path.starts_with("common/"))
-            && let Ok(mut cache) = self.cache.lock()
-        {
-            cache.insert(path, Arc::new(text.clone()));
-        }
-        Ok(text)
-    }
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let (Some(a), Some(b)) = (hex(bytes.get(i + 1)), hex(bytes.get(i + 2)))
-        {
-            out.push(a * 16 + b);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex(b: Option<&u8>) -> Option<u8> {
-    match b? {
-        b @ b'0'..=b'9' => Some(b - b'0'),
-        b @ b'a'..=b'f' => Some(b - b'a' + 10),
-        b @ b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
     }
 }
 
@@ -483,15 +392,13 @@ struct FileResult {
     elapsed: Duration,
 }
 
-fn run_file(root: &Path, cache: &Arc<Mutex<HashMap<String, Arc<String>>>>, test: &TestFile, timeout: Duration) -> FileResult {
+fn run_file(config: &Arc<server::Config>, test: &TestFile, timeout: Duration) -> FileResult {
     let started = Instant::now();
     let url = format!("{ORIGIN}/{}", test.page);
-    let loader = WptLoader {
-        root: root.to_path_buf(),
-        cache: Arc::clone(cache),
-    };
+    let server = Arc::new(server::Server::new(Arc::clone(config)));
+    let loader = WptLoader { server: Arc::clone(&server) };
     let options = RuntimeOptions {
-        url,
+        url: url.clone(),
         task_time: Duration::from_secs(3),
         heap_bytes: 256 << 20,
         viewport: (800, 600),
@@ -508,13 +415,30 @@ fn run_file(root: &Path, cache: &Arc<Mutex<HashMap<String, Arc<String>>>>, test:
         Ok(rt) => rt,
         Err(e) => return fail(Status::Error, e),
     };
-    let html = if test.path.ends_with(".js") {
-        js_page(root, test)
-    } else {
-        let bytes = std::fs::read(root.join(&test.path)).unwrap_or_default();
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        if test.path.contains(".sub.") { substitute(&text) } else { text }
+    rt.set_layout(Box::new(feather_viewer::ScriptLayout::new()));
+    // The page comes from the server too, with its headers.
+    let Some(page) = server.get(&url) else {
+        return fail(Status::Error, "the page is not on the test server".into());
     };
+    if page.status != 200 {
+        return fail(Status::Error, format!("the page answered {}", page.status));
+    }
+    let header = |name: &str| -> Vec<String> { page.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()).collect() };
+    let charset = header("content-type").pop().and_then(|t| t.split(';').find_map(|p| p.trim().strip_prefix("charset=").map(|c| c.trim_matches('"').to_string())));
+    let (html, _) = feather_encoding::decode_html(&page.body, charset.as_deref());
+    let mut csp: Vec<(String, bool)> = header("content-security-policy").into_iter().map(|v| (v, false)).collect();
+    csp.extend(header("content-security-policy-report-only").into_iter().map(|v| (v, true)));
+    let fetcher = match feather_fetch::Fetcher::new("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Feather") {
+        Ok(f) => f.with_transport(server.clone()),
+        Err(e) => return fail(Status::Error, format!("no fetcher: {e}")),
+    };
+    rt.set_network(Network {
+        fetcher: Some(fetcher),
+        sockets: Some(Arc::new(server::Sockets)),
+        csp,
+        referrer_policy: header("referrer-policy").pop(),
+        ..Network::default()
+    });
     let mut doc = rt.parse_document(&html);
     rt.finish_parsing(&mut doc);
     let limit = if test.long { timeout * 3 } else { timeout };
@@ -639,11 +563,14 @@ fn main() {
     let tests = Arc::new(tests);
     let next = Arc::new(AtomicUsize::new(0));
     let results: Arc<Mutex<Vec<FileResult>>> = Arc::new(Mutex::new(Vec::new()));
-    let cache = Arc::new(Mutex::new(HashMap::new()));
+    let config = Arc::new(server::Config {
+        root: options.root.clone(),
+        replace: vec![("/resources/testharnessreport.js", REPORT), ("/resources/testdriver-vendor.js", VENDOR)],
+        cache: Arc::new(Mutex::new(HashMap::new())),
+    });
     let mut workers = Vec::new();
     for _ in 0..options.threads {
-        let (tests, next, results, cache) = (Arc::clone(&tests), Arc::clone(&next), Arc::clone(&results), Arc::clone(&cache));
-        let root = options.root.clone();
+        let (tests, next, results, config) = (Arc::clone(&tests), Arc::clone(&next), Arc::clone(&results), Arc::clone(&config));
         let timeout = options.timeout;
         let worker = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
             loop {
@@ -651,7 +578,7 @@ fn main() {
                 let Some(test) = tests.get(i) else {
                     break;
                 };
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_file(&root, &cache, test, timeout)));
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_file(&config, test, timeout)));
                 let result = outcome.unwrap_or_else(|_| FileResult {
                     path: test.path.clone(),
                     harness: Some((Status::Crash, "panic".into())),

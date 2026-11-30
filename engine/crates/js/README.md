@@ -2,7 +2,7 @@
 
 The JavaScript engine of the Feather engine, written from ECMA-262 (current edition): a lexer, parser and early errors (clauses 12 to 16 and Annex B) that turn source text into a compact syntax tree, and an interpreter that compiles the tree to register bytecode and runs it on a garbage-collected heap. `std` plus our own `feather-regexp`, `feather-bigint` and `feather-date` crates and the data-only `unicode-id-start` crate; `#![forbid(unsafe_code)]`.
 
-The interpreter implements stage 1 (1a language core + 1b core library), stage 2 (classes, generators, `Map`/`Set`/`WeakMap`/`WeakSet`, `Proxy`/`Reflect`, ES2025/ES2026 `Iterator` helpers & `Iterator.concat`), `RegExp`, `BigInt` and `Date`, and stage 3 (`Promise`, the job queue, async functions and `await`, `AggregateError`, `Array.fromAsync`, async generators, `for await`, ES modules with top-level `await` and `import()`, `using`/`await using`, `DisposableStack`, `AsyncDisposableStack`, `SuppressedError`), and stage 5 (`ArrayBuffer` with resizing and `transfer`, growable `SharedArrayBuffer`, the twelve typed arrays including `Float16Array`, `DataView`, single-threaded `Atomics`, `Math.f16round`, the `Uint8Array` base64/hex methods) of the plan in [`DESIGN.md`](DESIGN.md). It passes **44,807 of the 53,801** tests of test262 (**83.28%**): **16,067 of 16,067** stage 1 tests (**100%**), **11,622 of 11,622** stage 2 tests (**100%**), **8,192 of 8,192** stage 3 tests (**100%**), **3,254 of 3,260** stage 4 tests (**99.82%**) and **3,856 of 3,968** stage 5 tests (**97.18%**; the 112 left need `$262.agent`, that is threads), with **0 crashes**. `WeakRef`/`FinalizationRegistry`, `Temporal` and `Intl` come in later stages and stop a script with an error (never a wrong answer).
+The interpreter implements stage 1 (1a language core + 1b core library), stage 2 (classes, generators, `Map`/`Set`/`WeakMap`/`WeakSet`, `Proxy`/`Reflect`, ES2025/ES2026 `Iterator` helpers & `Iterator.concat`), `RegExp`, `BigInt` and `Date`, and stage 3 (`Promise`, the job queue, async functions and `await`, `AggregateError`, `Array.fromAsync`, async generators, `for await`, ES modules with top-level `await` and `import()`, `using`/`await using`, `DisposableStack`, `AsyncDisposableStack`, `SuppressedError`), and stage 5 (`ArrayBuffer` with resizing and `transfer`, growable `SharedArrayBuffer`, the twelve typed arrays including `Float16Array`, `DataView`, single-threaded `Atomics`, `Math.f16round`, the `Uint8Array` base64/hex methods) of the plan in [`DESIGN.md`](DESIGN.md), `WeakRef`/`FinalizationRegistry`, stage 7 (`Temporal`, ISO 8601 calendar) and stage 8 (ECMA-402 `Intl` over `feather-icu`). It passes **51,066 of the 53,801** tests of test262 (**94.92%**): **16,067 of 16,067** stage 1 tests (**100%**), **11,622 of 11,622** stage 2 tests (**100%**), **8,192 of 8,192** stage 3 tests (**100%**), **3,254 of 3,260** stage 4 tests (**99.82%**), **3,856 of 3,968** stage 5 tests (**97.18%**; the 112 left need `$262.agent`, that is threads), **4,629 of 4,629** stage 7 tests (**100%**) and **1,341 of 1,663** stage 8 tests (**80.64%**), with **0 crashes**; `intl402` as a whole is **1,575 of 3,394** (its `intl402/Temporal` tests need calendars other than ISO 8601).
 
 ```rust
 let program = feather_js::parse_script("let answer = 6 * 7;")?;
@@ -35,6 +35,10 @@ cargo run -p feather-js --release --example js --target-dir target/js -- [--dump
 cargo run -p feather-js --release --example bench --target-dir target/js
 ```
 
+Function bodies are compiled when first called (the whole script is still parsed and checked when it is compiled, so early errors are unchanged): the saved pages' 3.2 MB of scripts keep 5.0 MB after compiling instead of 16.2 MB (`bench page`; `FEATHER_JS_EAGER=1` in the environment compiles every body up front, for comparison). `Agent::release_compile_state` lets go of the parse state a host may still hold; `Cx::collect` does it too.
+
+The object and string record tables give back pages with no live record. After the `bench retained` test's last collection, the heap is 87 KB instead of 12.5 MB. Property reads and writes go through per-site inline caches. A table is made for a function once its sites have missed 8 times. `prop_get` takes 36 ns instead of 44, `method_call` 69 instead of 87, and `construct` 139 instead of 279. A heap of 4 MiB or more is marked incrementally, in slices of about a millisecond. Building a 300k-object tree used to give a 14 ms longest pause and now gives 4.5 ms. `Cx::collect_slice` lets an idle host event loop advance the marking, and `Agent::set_incremental_gc(false)` turns it off. See `DESIGN.md`, section 22.
+
 `js` runs files and snippets in one realm (`print` is defined; `--dump` prints the bytecode instead; `--module` runs the files as modules, whose imports are paths relative to the importing file).
 
 Modules go through the host: `Host::resolve_module(referrer, specifier)` gives a key (the same key is the same module record in a realm), `Host::fetch_module(key)` its source, `Host::import_meta_properties(key)` the string properties of `import.meta`; all three have defaults, so a host without modules compiles unchanged.
@@ -53,30 +57,30 @@ let namespace = cx.module_namespace(module)?;
 ```text
 cd engine
 cargo run -p feather-js --release --example test262 --target-dir target/js -- --engine interp [path ...]
-bash target/cargo-locked.sh run -p feather-js --release --example test262 --target-dir target/js -j 2 -- --engine interp --threads 2 --compare target/js/test262/interp.baseline-j3.status.txt   # the numbers below
+bash target/cargo-locked.sh run -p feather-js --release --example test262 --target-dir target/js -j 2 -- --engine interp --threads 2 --compare target/js/test262/interp.baseline-j5b.status.txt   # the numbers below
 cargo run -p feather-js --release --example test262 --target-dir target/js -- --engine interp-stress language annexB/language harness
 python -I crates/js/tools/score.py conformance/test262 target/js/test262/interp.status.txt
 python -I crates/js/tools/failures.py target/js/test262/interp.json [--stage1a] [--dir <prefix>] [--list <text>]
 ```
 
-`--engine interp` runs every test to completion in a fresh agent and realm: the harness files, then the test (a `[module]` test with `load_module` and `evaluate_module`, its imports read from the files beside it; an error while loading or linking is a resolution-phase error), then the job queue until it is empty (`cx.run_jobs()`; an `async` test reports `Test262:AsyncTestComplete` or its failure through `print` from a job), with `print` and `$262` (`createRealm`, `evalScript`, `gc`, `global`, `detachArrayBuffer`; no `agent`; `Atomics.wait` may block only where the test does not say `CanBlockIsFalse`, set with `Agent::set_can_block`). Results go to `target/js/test262/interp.json` and `interp.status.txt`; `--compare <status file>` lists what changed. `interp-stress` is the same with a collection at every allocation. Each run has a deadline (looked at with the budget, at loops and calls) and a heap cap; running out is a failure, never a hang, and a panic would be counted as a crash. `score.py` adds the per-stage view (the stage of each test comes from `tools/stages.py`), `failures.py` groups failures by reason.
+`--engine interp` runs every test to completion in a fresh agent and realm: the harness files, then the test (a `[module]` test with `load_module` and `evaluate_module`, its imports read from the files beside it; an error while loading or linking is a resolution-phase error), then the job queue until it is empty (`cx.run_jobs()`; an `async` test reports `Test262:AsyncTestComplete` or its failure through `print` from a job), with `print` and `$262` (`createRealm`, `evalScript`, `gc`, `global`, `detachArrayBuffer`; no `agent`; `Atomics.wait` may block only where the test does not say `CanBlockIsFalse`, set with `Agent::set_can_block`). Results go to `target/js/test262/interp.json` and `interp.status.txt`; `--compare <status file>` lists what changed. `interp-stress` is the same with a collection at every allocation; `interp-istress` makes each of those a slice of 16 slots of incremental marking, which tests the write barrier. Each run has a deadline (looked at with the budget, at loops and calls) and a heap cap; running out is a failure, never a hang, and a panic would be counted as a crash. `score.py` adds the per-stage view (the stage of each test comes from `tools/stages.py`), `failures.py` groups failures by reason.
 
 ```text
-test262 at 4db99ac4dc89, engine interp (through the runtime phase), 257.9 s (--threads 2)
+test262 at 4db99ac4dc89, engine interp (through the runtime phase), 256.5 s (--threads 2)
 harness files that parse  43/43
 
-tests       44807/53801   83.28%   (a test passes when all of its runs pass; up from 41103, +3704, 0 regressions)
-runs        85559/103360  82.78%   (sloppy and strict counted separately)
+tests       51066/53801   94.92%   (a test passes when all of its runs pass; up from 44889, +6177, 0 regressions)
+runs        98077/103360  94.89%   (sloppy and strict counted separately)
 skipped         0
 crashes         0
 
 by top-level folder
   annexB                                         1059/1086    97.51%
-  built-ins                                     18639/23885   78.04%
+  built-ins                                     23343/23885   97.73%
   harness                                         117/117    100.00%
-  intl402                                          25/3394     0.74%
-  language                                      23505/23832   98.63%
-  staging                                        1462/1487    98.32%
+  intl402                                        1575/3394    46.41%   (was 25; without intl402/Temporal 1314/1354)
+  language                                      23507/23832   98.64%
+  staging                                        1465/1487    98.52%
 ```
 
 By stage (`python -I crates/js/tools/score.py conformance/test262 target/js/test262/interp.status.txt`):
@@ -88,10 +92,37 @@ By stage (`python -I crates/js/tools/score.py conformance/test262 target/js/test
   stage 4 (RegExp, Date)                         3254/3260    99.82%
   stage 5 (TypedArray, ArrayBuffer, BigInt)      3856/3968    97.18%   (was 332 before J3)
   stage 6 (WeakRef, FinalizationRegistry, sm)    1467/1591    92.21%
-  stage 7 (Temporal)                               12/4629     0.26%
-  stage 8 (Intl)                                   26/1663     1.56%
-  stage 9 (not planned)                           311/2809    11.07%
+  stage 6 now                                    1549/1591    97.36%   (J4: WeakRef, FinalizationRegistry)
+  stage 7 (Temporal)                             4629/4629   100.00%   (was 12 before J5b)
+  stage 8 (Intl)                                 1341/1663    80.64%   (was 26 before J5b; intl402/Temporal is stage 9)
+  stage 9 (not planned)                           556/2809    19.79%
 ```
+
+Intl and Temporal (`J5b`, 2026-11-30), against `interp.baseline-j5b.status.txt` (the 44,889 of `J4`): 0 newly failing, 6,177 newly passing. `Intl` is `builtins/intl/` over `feather-icu` (all FFI stays there; feather-js keeps `#![forbid(unsafe_code)]`), `Temporal` is `builtins/temporal/` (ISO 8601 calendar), local time and time zones are `builtins/timezone.rs`. `FEATHER_TZ=UTC` makes local time UTC and `FEATHER_LOCALE=en-US` fixes the default locale, for reproducible runs.
+
+```text
+  Directory                                         Before        Now       Pct
+  built-ins/Temporal                                0/4616    4616/4616  100.00%
+  built-ins/Date                                  602/610      610/610   100.00%  (toTemporalInstant)
+  intl402/NumberFormat                              0/251      249/251    99.20%  (en-IN compact "1T", gara digits: ICU 72 data)
+  intl402/DateTimeFormat                            0/246      219/246    89.02%  (non-ISO Temporal calendars, ICU 72 era data)
+  intl402/Locale                                    0/190      187/190    98.42%  (und-150, hy-arevmda: CLDR 42 likely subtags)
+  intl402/DurationFormat                            0/110      110/110   100.00%
+  intl402/ListFormat, Segmenter, PluralRules,
+    DisplayNames, Collator, FallbackSymbol          0/337      337/337   100.00%
+  intl402/String, Date, BigInt, Number, Array, ..  25/74        74/74    100.00%  (toLocaleString, localeCompare, case mapping)
+  intl402/RelativeTimeFormat                        0/80        74/80    92.50%  (pl groups "1 000": ICU 72)
+  intl402/Intl                                      0/66        64/66    96.97%  (LSM currency, gara: ICU 72)
+  intl402/Temporal                                  0/2040     261/2040   12.79%  (the rest need non-ISO calendars)
+  all of intl402                                   25/3394    1575/3394   46.41%
+```
+
+```text
+./target/js/t262-intl.exe --engine interp --threads 2 --skip-feature Temporal intl402   # 1283 tests, 1267 pass before DurationFormat's Temporal path
+./target/js/t262-intl.exe --engine interp-stress --threads 2 intl402                    # 1574/3394: the same but one quadratic test out of budget
+```
+
+(`t262-intl.exe` is a copy of `target/js/release/examples/test262.exe`, so a build can run while the suite does.)
 
 Stage 5 (`J3`, 2026-11-29), against the baseline `interp.baseline-j3.status.txt` (the 41,103 of `J2b`), stage 5 tests only:
 
@@ -236,16 +267,17 @@ One test of the suite contradicts another and the standard: `staging/sm/regress/
   - `Promise` (27.2): constructor, `then`/`catch`/`finally`, `resolve`/`reject`, `all`/`allSettled`/`any`/`race` with the iterator-closing rules, `withResolvers`, `try` (with the 2026 amendment that passes a promise of the receiver's type through), `@@species`, subclassing, thenable jobs, cross-realm job realms; `AggregateError`; `Array.fromAsync` (async iterables, sync iterables through `%AsyncFromSyncIteratorPrototype%`, array-likes, mapping, iterator closing).
   - Binary data (stage 5): `ArrayBuffer` (resizable buffers, `resize`, `slice`, `transfer`/`transferToFixedLength`, `detached`, `isView`, `@@species`), growable `SharedArrayBuffer`, `%TypedArray%` with every prototype method (`set`, `subarray`, `toReversed`/`toSorted`/`with`, `from`/`of`, `@@species`, integer-indexed exotic semantics, length-tracking and out-of-bounds views), the twelve concrete types (`Int8` to `Float64`, `BigInt64`/`BigUint64`, `Float16`), `DataView` with every getter and setter, `Atomics` (single-threaded: `wait` answers `"not-equal"` or `"timed-out"`, `waitAsync` promises are woken by `notify`), `Math.f16round`, `Uint8Array.fromBase64`/`fromHex` and `toBase64`/`toHex`/`setFromBase64`/`setFromHex`. Buffer bytes count against the heap limit (a buffer that would pass it is a `RangeError`, not a termination); a view is 48 bytes and no element is ever boxed.
   - `DisposableStack`, `AsyncDisposableStack` (`use`, `adopt`, `defer`, `move`, `dispose`/`disposeAsync`, `disposed`), `SuppressedError`, `Symbol.dispose`/`Symbol.asyncDispose`, `%IteratorPrototype%[@@dispose]`, `%AsyncIteratorPrototype%[@@asyncDispose]`; `%AsyncGeneratorPrototype%`, `%AsyncIteratorPrototype%`, `%AsyncFromSyncIteratorPrototype%`.
+  - `WeakRef` and `FinalizationRegistry` (26.1, 26.2): targets are cleared by the collector, cleanup callbacks run as jobs of the queue; `Error.prototype.stack` gives V8-style `    at f (file:line:column)` lines (`Script::set_file_name` names a script).
   - The job queue (9.5): one FIFO per agent, drained by the host with `Cx::run_jobs` / `Cx::run_next_job` (`Cx::enqueue_microtask` for a host's `queueMicrotask`); queued jobs are roots, are charged to the heap limit, cost one budget unit each, and a termination empties the queue.
   - `Date` on `feather-date`: constructor, `now`/`parse`/`UTC`, all local and UTC getters/setters, ISO/UTC/local string formatting, `toJSON`, `@@toPrimitive`, Annex B `getYear`/`setYear`/`toGMTString`, using `Host` clock and time-zone hooks (defaulting on Windows to the registry `TimeZoneInformation`, read once per process without `unsafe`).
 
 ### Not done
 
-- **Later-stage language and built-ins** (each stops with `"not supported yet: ..."` or `ReferenceError`, never a wrong answer): `Promise.allKeyed`/`allSettledKeyed` (await-dictionary proposal), `import defer`/`import source`, text and bytes module types, immutable `ArrayBuffer`s (`transferToImmutable`, `sliceToImmutable`), `$262.agent` (other agents: `Atomics.wait` never waits for another thread, `notify` wakes only this agent's `waitAsync` waiters), `WeakRef`, `FinalizationRegistry`, `Temporal` (including `Date.prototype.toTemporalInstant`), `Intl` (ECMA-402), `[[IsHTMLDDA]]` (`$262.IsHTMLDDA`), functions with more than 96 parameters.
+- **Later-stage language and built-ins** (each stops with `"not supported yet: ..."` or `ReferenceError`, never a wrong answer): `Promise.allKeyed`/`allSettledKeyed` (await-dictionary proposal), `import defer`/`import source`, text and bytes module types, immutable `ArrayBuffer`s (`transferToImmutable`, `sliceToImmutable`), `$262.agent` (other agents: `Atomics.wait` never waits for another thread, `notify` wakes only this agent's `waitAsync` waiters), `Temporal` calendars other than ISO 8601 (and `gregory` for the plain year-month and month-day formats), `[[IsHTMLDDA]]` (`$262.IsHTMLDDA`), functions with more than 96 parameters.
 - **Unhandled rejections**: HostPromiseRejectionTracker is not implemented; a rejected promise nobody handles is silent.
 - **Lone surrogates in `eval()`**: `eval()` currently converts its string argument via UTF-8 (`to_rust_string`), replacing lone surrogates with U+FFFD (6 failing `eval("/.../")` regexp literal tests in `language/literals/regexp` and `annexB/built-ins/RegExp`).
 - **Non-ISO space-separated date formats with single-digit fields** (e.g. `new Date("1997-03-08 1:1:1.01")` in `staging/sm/Date/non-iso.js`) are rejected by `feather-date`.
-- **Error line numbers / stack traces**, property inline caches, lazy compilation, and heap compaction (tracked in `DESIGN.md`).
+- **Per-site inline caches** for property get/set/call: there is only a global (shape, key) lookup cache (`DESIGN.md` section 20).
 
 ### The native interface
 
@@ -254,7 +286,7 @@ Built-in functions are plain Rust functions written against `Cx`, the context of
 1. **Signature** `fn(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value>`, described by a `static NativeSpec` (`NativeSpec::function(name, length, f)` or `::constructor(..)`). Arguments are read with `args.get(cx, i)` (undefined when absent), `args.len()`, `args.rest(cx, from)`; in a constructor `args.new_target` is `new.target` and `args.is_construct()` tells a `new` from a call.
 2. **Errors** are returned: `Err(cx.type_error("..."))`, `range_error`, `reference_error`, `syntax_error`, or `Err(cx.throw(value))`; every error of an operation called is passed on with `?`. `JsResult<T>` is `Result<T, Thrown>`; the thrown value is kept by the agent, so `Thrown` is one byte and a termination (budget, memory) travels the same way and cannot be caught by mistake. Never panic.
 3. **Anything that takes `&mut Cx` and returns a `JsResult` may run script**: `cx.call`, `cx.construct`, `cx.get`, `cx.set`, `cx.to_number`, `cx.to_string`, `cx.to_primitive`, `cx.to_property_key`, `cx.define_property_or_throw`, ...
-4. **Garbage is collected only while script runs.** A function that runs no script needs to do nothing. Across a call into script, `this`, the arguments and everything reachable from them stay alive; a value the function made or fetched and still needs afterwards is kept with `cx.root(value)` (released when the function returns) or by storing it into an object that is alive. A missing root cannot corrupt memory: object, string and symbol references carry a generation, a stale one is detected on use and stops the script with an internal error. `--engine interp-stress` and `Agent::set_gc_stress(true)` make a missing root fail on the first run.
+4. **Garbage is collected only while script runs.** A function that runs no script needs to do nothing. Across a call into script, `this`, the arguments and everything reachable from them stay alive; a value the function made or fetched and still needs afterwards is kept with `cx.root(value)` (released when the function returns) or by storing it into an object that is alive. A missing root cannot corrupt memory: object, string and symbol references carry a generation, a stale one is detected on use and stops the script with an internal error. `--engine interp-stress` and `Agent::set_gc_stress(true)` make a missing root fail on the first run. A large heap is marked incrementally, in slices between which script runs, so a native function that stores a value into the heap behind the engine's back (not through `cx.set`, `define_*`, `set_host_slot` and the other calls of this interface, which all have the write barrier) would lose it; `--engine interp-istress` and `Agent::set_gc_stress_incremental(true)` run every collection as tiny slices of marking, which finds such a store on the first run.
 5. **Long loops** that call no script call `cx.tick()?` once per iteration, so that the budget stops them.
 6. **Recursion in Rust** over a structure the script built (nested arrays in `JSON.stringify`, a chain of bound functions) calls `cx.check_stack()?` once per level.
 
@@ -308,7 +340,7 @@ What a library author uses, by file (the library lives in this crate, so the few
 - `src/vm/native.rs`: `native_function`, `native_function_with` (a function with captured values, read with `args.captured(cx, i)`), `define_functions`, `define_function`, `define_value`, `define_accessor`, `make_constructor`, `index_key`, `call`, `construct`, `list_from_array_like`.
 - `src/vm/interp.rs`: `iterate(iterable, |cx, value| ...)`, `get_iterator`, `iterator_step`, `iterator_close`.
 - `src/vm/mod.rs`: the errors, `root`, `tick`, `check_stack`, `intrinsic(Intrinsic::..)`, `current_realm`, `global_object`.
-- `src/vm/host.rs` (for embedders such as `crates/runtime`): host objects (`new_host_object(proto, data, extra)`, `host_data`, `host_slot`, `set_host_slot`: an ordinary object with a 53-bit data word and traced value slots script cannot see), `new_proxy` / `proxy_target`, and the collector's questions to the host: `Host::trace` (roots), `Host::trace_weak` (an ephemeron step: `WeakTracer::is_marked` / `mark`, repeated until nothing new is marked) and `Host::after_collection` (`Liveness::is_live`, to drop dead table entries). `WellKnown::key` is public so a host can define symbol-keyed properties.
+- `src/vm/host.rs` (for embedders such as `crates/runtime`): host objects (`new_host_object(proto, data, extra)`, `host_data`, `host_slot`, `set_host_slot`: an ordinary object with a 53-bit data word and traced value slots script cannot see), `new_proxy` / `proxy_target`, and the collector's questions to the host: `Host::trace` (roots), `Host::trace_weak` (an ephemeron step: `WeakTracer::is_marked` / `mark`, repeated until nothing new is marked) and `Host::after_collection` (`Liveness::is_live`, to drop dead table entries). `Host::ensure_can_compile_strings` is HostEnsureCanCompileStrings: it is asked before `eval` and the `Function` family of constructors compile a string. An `Err` becomes an `EvalError`, which is how CSP without 'unsafe-eval' is enforced. `Cx::new_array_buffer_from(bytes)` and `Cx::new_uint8_array_from(bytes)` move a `Vec<u8>` into a new buffer without copying. `Cx::dispose_realm` and `Cx::run_script_nested` are also available. `WellKnown::key` is public so a host can define symbol-keyed properties.
 - **Adding a built-in object**: add its intrinsics to the `intrinsics!` list in `src/vm/mod.rs`, its global name to `GLOBALS` in `src/builtins/mod.rs`, and a `create` function called from the `match` there. Intrinsics are made when first used (the global object holds a marker until then), and the functions of a `define_functions` table are made when first read, so a realm starts at 4.7 KB and a library that is not used costs nothing. An object with internal state gets a `Kind` in `src/heap/mod.rs` and keeps its state in internal slots (`cx.new_object_of(kind, proto, slots)`), which the collector traces like properties.
 
 ### Limits
@@ -387,7 +419,7 @@ cargo run -p feather-js --release --example test262 --target-dir target/js -- [o
   --out <file>             where the JSON goes
   --suite <dir>            a test262 checkout elsewhere
   --threads <n>
-  --engine <name>          parse-only (default), interp, interp-stress
+  --engine <name>          parse-only (default), interp, interp-stress, interp-istress
 ```
 
 `cargo test` runs the runner's own tests and a slice of the suite (`tests/test262.rs`; skipped with a message when the suite is not on disk). The whole suite as a test: `cargo test -p feather-js --release --target-dir target/js --test test262 -- --ignored`.

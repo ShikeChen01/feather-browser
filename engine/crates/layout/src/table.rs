@@ -869,12 +869,21 @@ impl Layout<'_> {
     }
 
     /// The smallest and the preferred width of the grid box (border box).
-    fn grid_min_max(&self, g: &Grid) -> (f32, f32) {
+    /// `inflate`: columns with percentages make the preferred width as
+    /// wide as they need it to be for their share (up to "infinite" when
+    /// they take all of it beside other columns). That is for the table's
+    /// own width only: what it contributes to its container's intrinsic
+    /// sizes leaves it out, as browsers do (a flex item of such a table
+    /// would otherwise be millions of pixels wide).
+    fn grid_min_max(&self, g: &Grid, inflate: bool) -> (f32, f32) {
         let fixed = g.h_gaps() + g.h_inset();
         let min: f32 = g.cols.iter().map(|column| column.min).sum();
         let mut max: f32 = g.cols.iter().map(|column| column.max).sum();
         // A column that wants a share of the table says how wide the
         // table must be for its contents to fit that share.
+        if !inflate {
+            return (min + fixed, fin(max).min(1.0e7) + fixed);
+        }
         let mut percent_total = 0.0f32;
         let mut others = 0.0f32;
         for column in &g.cols {
@@ -939,7 +948,7 @@ impl Layout<'_> {
         }
         let mut g = self.build_grid(grid, 0.0);
         self.measure_columns(&mut g);
-        let (min, _) = self.grid_min_max(&g);
+        let (min, _) = self.grid_min_max(&g, false);
         fin(min.max(self.caption_min(wrapper))).max(0.0)
     }
 
@@ -950,10 +959,17 @@ impl Layout<'_> {
         }
         let mut g = self.build_grid(grid, 0.0);
         self.measure_columns(&mut g);
-        let (mut min, mut max) = self.grid_min_max(&g);
+        let (mut min, mut max) = self.grid_min_max(&g, false);
         if let Some(width) = self.specified_table_width(&g, None) {
             min = min.max(width);
             max = min;
+        } else if self.t.style(g.grid).layout.table_layout == TableLayout::Fixed
+            && matches!(self.t.style(g.grid).size.width, Size::Percent(_))
+        {
+            // A fixed-layout table with a percentage width wants all the
+            // room there is (browsers give it a preferred width of a
+            // million pixels).
+            max = max.max(1.0e6);
         }
         let captions = self.caption_min(wrapper);
         [min.max(captions), max.max(captions)]
@@ -962,6 +978,9 @@ impl Layout<'_> {
     /// The width of a table's wrapper box when `available` is there for
     /// it: the border-box width of its grid box (17.5.2).
     pub(crate) fn table_width(&mut self, wrapper: BoxId, available: f32, cb_w: f32) -> f32 {
+        if let Some(w) = self.boundary_table_width(wrapper, available, cb_w) {
+            return w;
+        }
         let grid = self.grid_of(wrapper);
         if grid == NIL {
             return 0.0;
@@ -1049,7 +1068,7 @@ impl Layout<'_> {
     }
 
     fn used_table_width(&mut self, g: &Grid, wrapper: BoxId, available: f32, cb_w: f32) -> f32 {
-        let (min, max) = self.grid_min_max(g);
+        let (min, max) = self.grid_min_max(g, true);
         let captions = self.caption_min(wrapper);
         let fixed_layout = self.t.style(g.grid).layout.table_layout == TableLayout::Fixed;
         let width = match self.specified_table_width(g, Some(cb_w)) {
@@ -1216,6 +1235,9 @@ impl Layout<'_> {
         cb_w: f32,
         cb_h: Option<f32>,
     ) -> f32 {
+        if let Some(h) = self.boundary_table_layout(wrapper, width, cb_w, cb_h) {
+            return h;
+        }
         let grid = self.grid_of(wrapper);
         self.t.boxes[wrapper as usize].w = width;
         if let Some((asked_for, fill)) = self.tables.fill.take()
@@ -1800,7 +1822,7 @@ impl Layout<'_> {
     }
 
     /// Moves everything inside a cell by `(dx, dy)`.
-    fn shift_contents(&mut self, cell: BoxId, dx: f32, dy: f32, mark: usize) {
+    pub(crate) fn shift_contents(&mut self, cell: BoxId, dx: f32, dy: f32, mark: usize) {
         // Lines and what is on them.
         if self.t.boxes[cell as usize].has(flag::INLINE_KIDS) {
             let (start, count) = self.t.boxes[cell as usize].lines;

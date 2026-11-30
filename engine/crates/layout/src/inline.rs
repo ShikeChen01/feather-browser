@@ -3230,6 +3230,14 @@ impl Layout<'_> {
         }
     }
 
+    /// Combined text (`text-combine-upright`) copied in visual order for
+    /// the bidi algorithm is still combined, at the copy's offset.
+    fn note_combined(&mut self, original: u32, copy: u32) {
+        if let Some(&width) = self.t.combined.get(&original) {
+            self.t.combined.insert(copy, width);
+        }
+    }
+
     /// Emits one or more `FragKind::Text` fragments for a bidi visual text run,
     /// stripping invisible bidi control characters, reversing and mirroring
     /// odd-level non-RTL runs, and keeping contiguous RTL-script segments in
@@ -3340,6 +3348,7 @@ impl Layout<'_> {
                 justify,
                 joins: 0,
             });
+            self.note_combined(item.start, start);
             return x + width;
         }
 
@@ -3368,12 +3377,22 @@ impl Layout<'_> {
             segments.push((seg_start, i, rtl_seg));
         }
 
+        // Combined text (`text-combine-upright`) is one upright glyph box
+        // drawn as a single horizontal run: its right-to-left letters are
+        // put in visual order here, as nothing reorders them later.
+        let combined = self.t.combined.contains_key(&item.start);
         for &(seg_start, seg_end, rtl_seg) in segments.iter().rev() {
             let start = self.t.text.len() as u32;
             let adv_start = self.t.advances.len() as u32;
             let mut seg_w = 0.0f32;
             let mut spaces = 0usize;
-            if rtl_seg {
+            if rtl_seg && combined {
+                for &(ch, adv) in chars[seg_start..seg_end].iter().rev() {
+                    self.t.text.push(ch);
+                    self.t.advances.push(adv);
+                    seg_w += adv;
+                }
+            } else if rtl_seg {
                 for &(ch, adv) in &chars[seg_start..seg_end] {
                     self.t.text.push(ch);
                     self.t.advances.push(adv);
@@ -3408,6 +3427,7 @@ impl Layout<'_> {
                 justify,
                 joins: 0,
             });
+            self.note_combined(item.start, start);
             x += seg_w;
         }
         x

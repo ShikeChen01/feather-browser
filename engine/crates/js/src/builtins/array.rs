@@ -6,7 +6,7 @@
 
 use super::{define_tag, iter_result};
 use crate::heap::shape::{ATTR_CONFIGURABLE, ATTR_DEFAULT, ATTR_HIDDEN};
-use crate::heap::{Kind, PropKey, WellKnown};
+use crate::heap::{F_K1, F_NONEXT, F_SPARSE, Kind, PropKey, WellKnown};
 use crate::value::{ObjRef, Value};
 use crate::vm::native::{Args, NativeSpec};
 use crate::vm::object::Prop;
@@ -169,7 +169,14 @@ fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
             if f64::from(int_len) != n {
                 return Err(cx.range_error("Invalid array length"));
             }
-            set_length(cx, array, u64::from(int_len))?;
+            // Holes in a dense block while that is not large (`new
+            // Array(n)` is mostly filled next); the general path makes a
+            // long empty array sparse.
+            let heap = &mut cx.agent.heap;
+            let i = heap.idx(array);
+            if int_len > 1 << 18 || !heap.dense_set_len(i, int_len) {
+                set_length(cx, array, u64::from(int_len))?;
+            }
         } else {
             cx.create_data_property_or_throw(array, PropKey::Index(0), length)?;
         }
@@ -459,9 +466,173 @@ fn callback(cx: &mut Cx<'_>, args: Args) -> JsResult<Value> {
     Ok(function)
 }
 
+// ----- dense shortcuts -----
+
+/// The record of `o` when it is an array whose elements are dense and
+/// plain (its `length` is their count, holes included) and nothing on its
+/// prototype chain has elements or is exotic: reading, adding and
+/// removing its elements then cannot be seen by script, and holes read as
+/// `undefined`. With `extend`, it must also take new elements.
+fn plain_dense(cx: &Cx<'_>, o: ObjRef, extend: bool) -> Option<usize> {
+    let heap = &cx.agent.heap;
+    let i = heap.idx(o);
+    let rec = &heap.objects[i];
+    if i == 0 || rec.kind() != Kind::Array || rec.has(F_SPARSE) {
+        return None;
+    }
+    if extend && (rec.has(F_K1) || rec.has(F_NONEXT)) {
+        return None;
+    }
+    let mut proto = heap.prototype(i);
+    for _ in 0..64 {
+        let Some(p) = proto.as_object() else {
+            return Some(i);
+        };
+        let pi = heap.idx(p);
+        let pr = &heap.objects[pi];
+        if pi == 0
+            || pr.elems != 0
+            || pr.has(F_SPARSE)
+            || !matches!(pr.kind(), Kind::Ordinary | Kind::Array)
+        {
+            return None;
+        }
+        proto = heap.prototype(pi);
+    }
+    None
+}
+
+/// `indexOf` / `includes` over a plain dense array with a numeric (or no)
+/// start: nothing the search does can be seen, so it reads the block.
+fn search_dense(
+    cx: &mut Cx<'_>,
+    this: Value,
+    args: Args,
+    includes: bool,
+) -> Option<JsResult<Option<u64>>> {
+    let o = this.as_object()?;
+    let from = if args.len() > 1 {
+        args.get(cx, 1).as_number()?
+    } else {
+        0.0
+    };
+    let i = plain_dense(cx, o, false)?;
+    let target = args.get(cx, 0);
+    let len = cx.agent.heap.dense_len(i);
+    let n = if from.is_nan() { 0.0 } else { from.trunc() };
+    let start = if n >= 0.0 {
+        if n >= f64::from(len) {
+            return Some(Ok(None));
+        }
+        n as u32
+    } else {
+        let from_end = f64::from(len) + n;
+        if from_end < 0.0 { 0 } else { from_end as u32 }
+    };
+    // Objects, booleans, null and undefined are equal only to themselves.
+    let by_bits = target.is_object() || target.is_boolean() || target.is_nullish();
+    for index in start..len {
+        if index & 0xFFF == 0
+            && let Err(stopped) = cx.tick()
+        {
+            return Some(Err(stopped));
+        }
+        let element = cx.agent.heap.dense_get(i, index);
+        let found = if element.is_hole() {
+            includes && target.is_undefined()
+        } else if by_bits {
+            element.bits() == target.bits()
+        } else if includes {
+            cx.same_value_zero(element, target)
+        } else {
+            cx.strict_equals(element, target)
+        };
+        if found {
+            return Some(Ok(Some(u64::from(index))));
+        }
+    }
+    Some(Ok(None))
+}
+
+/// `splice` on a plain dense array once the array of the removed elements
+/// is made: the moves are one copy within the block. None when the
+/// shortcut does not apply (nothing was done).
+fn splice_dense(
+    cx: &mut Cx<'_>,
+    object: ObjRef,
+    removed: ObjRef,
+    (start, delete_count, length): (u64, u64, u64),
+    args: Args,
+) -> Option<JsResult<Value>> {
+    let item_count = args.len().saturating_sub(2) as u64;
+    let new_len = length - delete_count + item_count;
+    if object == removed || new_len >= u64::from(u32::MAX) {
+        return None;
+    }
+    let i = plain_dense(cx, object, item_count > delete_count)?;
+    let heap = &cx.agent.heap;
+    let r = heap.idx(removed);
+    let rrec = &heap.objects[r];
+    if heap.objects[i].has(F_K1)
+        || u64::from(heap.dense_len(i)) != length
+        || r == 0
+        || rrec.kind() != Kind::Array
+        || rrec.has(F_SPARSE)
+        || rrec.has(F_K1)
+        || (delete_count > 0 && rrec.has(F_NONEXT))
+        || heap.array_len(r) != 0
+    {
+        return None;
+    }
+    let (start, del, len, items) = (
+        start as usize,
+        delete_count as usize,
+        length as usize,
+        item_count as usize,
+    );
+    let taken: Vec<Value> = heap.dense(i).get(start..start + del)?.to_vec();
+    let heap = &mut cx.agent.heap;
+    if del > 0 {
+        if !heap.dense_set_len(r, del as u32) || heap.dense_mut(r).len() != del {
+            return Some(Err(out_of_memory(cx)));
+        }
+        heap.dense_mut(r).copy_from_slice(&taken);
+    }
+    if items > del && !heap.dense_set_len(i, new_len as u32) {
+        return Some(Err(out_of_memory(cx)));
+    }
+    let block = heap.dense_mut(i);
+    if block.len() < len.max(new_len as usize) {
+        return Some(Err(out_of_memory(cx)));
+    }
+    block.copy_within(start + del..len, start + items);
+    if items < del {
+        heap.dense_set_len(i, new_len as u32);
+    }
+    for k in 0..items {
+        let value = args.get(cx, k + 2);
+        cx.agent.heap.dense_set(i, (start + k) as u32, value);
+    }
+    Some(Ok(Value::object(removed)))
+}
+
 // ----- Array.prototype -----
 
 fn push(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    if let Some(o) = this.as_object()
+        && let Some(i) = plain_dense(cx, o, true)
+    {
+        let length = cx.agent.heap.dense_len(i);
+        if u64::from(length) + (args.len() as u64) < u64::from(u32::MAX) {
+            for index in 0..args.len() {
+                let value = args.get(cx, index);
+                if !cx.agent.heap.dense_set(i, length + index as u32, value) {
+                    return Err(out_of_memory(cx));
+                }
+            }
+            return Ok(Value::from_u32(length + args.len() as u32));
+        }
+    }
     let object = cx.to_object(this)?;
     cx.root(Value::object(object));
     let length = cx.length_of(object)?;
@@ -479,6 +650,19 @@ fn push(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 }
 
 fn pop(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
+    if let Some(o) = this.as_object()
+        && let Some(i) = plain_dense(cx, o, false)
+        && !cx.agent.heap.objects[i].has(F_K1)
+    {
+        let heap = &mut cx.agent.heap;
+        let length = heap.dense_len(i);
+        if length == 0 {
+            return Ok(Value::UNDEFINED);
+        }
+        let last = heap.dense_get(i, length - 1);
+        heap.dense_set_len(i, length - 1);
+        return Ok(if last.is_hole() { Value::UNDEFINED } else { last });
+    }
     let object = cx.to_object(this)?;
     cx.root(Value::object(object));
     let length = cx.length_of(object)?;
@@ -723,6 +907,9 @@ fn concat(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 
 /// `indexOf` (strict equality) and `includes` (SameValueZero).
 fn search(cx: &mut Cx<'_>, this: Value, args: Args, includes: bool) -> JsResult<Option<u64>> {
+    if let Some(found) = search_dense(cx, this, args, includes) {
+        return found;
+    }
     let object = cx.to_object(this)?;
     cx.root(Value::object(object));
     let length = cx.length_of(object)?;
@@ -1257,6 +1444,9 @@ fn splice(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     }
     let removed = array_species_create(cx, object, delete_count)?;
     cx.root(Value::object(removed));
+    if let Some(done) = splice_dense(cx, object, removed, (start, delete_count, length), args) {
+        return done;
+    }
     for k in 0..delete_count {
         cx.tick()?;
         let mark = cx.roots_mark();
@@ -1401,8 +1591,11 @@ fn with(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     Ok(Value::object(result))
 }
 
-/// 23.1.3.32 Array.prototype.toLocaleString.
-fn to_locale_string(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
+/// 23.1.3.32 Array.prototype.toLocaleString (ECMA-402 19.5.1: the
+/// locales and options go to each element's `toLocaleString`).
+fn to_locale_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let locales = args.get(cx, 0);
+    let options = args.get(cx, 1);
     let object = cx.to_object(this)?;
     cx.root(Value::object(object));
     let length = cx.length_of(object)?;
@@ -1421,7 +1614,7 @@ fn to_locale_string(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value
         if !element.is_nullish() {
             let mark = cx.roots_mark();
             cx.root(element);
-            let text = cx.invoke(element, method, &[])?;
+            let text = cx.invoke(element, method, &[locales, options])?;
             let s = cx.to_string(text)?;
             out.extend(cx.string_units(s));
             cx.reset_roots(mark);
