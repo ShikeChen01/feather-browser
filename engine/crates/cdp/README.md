@@ -3,8 +3,8 @@
 Chrome DevTools Protocol (CDP) HTTP discovery and RFC 6455 WebSocket server
 for the Feather browser engine (`#![forbid(unsafe_code)]`, no third-party
 crates). Its only dependency is `feather-wincrypto`: the SHA-1 for
-`Sec-WebSocket-Accept` and the random browser id come from Windows CNG, never
-from code written here.
+`Sec-WebSocket-Accept` and the random browser, target, and session IDs come
+from Windows CNG, never from code written here.
 
 ## What it does
 
@@ -55,13 +55,36 @@ from code written here.
     upgrade route.
 - **CDP JSON-RPC multiplexer & `CdpBackend` (`src/protocol.rs`, `src/server.rs`):**
   - Thread-safe `CdpBackend: Send + Sync` trait (`browser_version`,
-    `list_targets`, `create_target`, `close_target`, `dispatch_command`,
-    `on_browser_close`).
-  - Supports both browser-level WebSockets (`/devtools/browser/<id>`) with
-    flattened session multiplexing (`Target.getTargets`, `Target.createTarget`,
-    `Target.closeTarget`, `Target.attachToTarget { flatten: true }`,
-    `Target.detachFromTarget`, `Browser.getVersion`, `Browser.close`) and direct
-    page-level WebSockets (`/devtools/page/<targetId>`).
+    `list_targets`, `create_target`, `close_target`, optional default
+    `activate_target`, `dispatch_command`, `on_browser_close`).
+  - Cryptographic target and session ID helpers (`random_target_id()`,
+    `random_session_id()`): 16 bytes from Windows CNG (`BCryptGenRandom`)
+    formatted as 32 uppercase hex characters matching Chromium's format; used
+    by `MockBackend::create_target` and flattened CDP sessions.
+  - Full Playwright `connectOverCDP` browser-level and session-level handshake
+    on `/devtools/browser/<id>` and `/devtools/page/<targetId>`:
+    - `Browser.getVersion`, `Browser.close`
+    - `Target.getBrowserContexts` (`{ browserContextIds: [] }`)
+    - `Target.getTargets`, `Target.getTargetInfo { targetId? }` (defaults to
+      current session/page target when omitted on a session or page socket),
+      `Target.activateTarget { targetId }`
+    - `Target.setDiscoverTargets { discover, filter? }` (per-connection
+      discovery state emitting `Target.targetCreated` for exposed targets on
+      `false -> true`, deduplicated via per-connection known-target tracking)
+    - `Target.setAutoAttach { autoAttach, waitForDebuggerOnStart, flatten?, filter? }`
+      (per-connection auto-attach on browser sockets and clean `{}` no-op on
+      page/flattened sessions; rejects explicit `flatten: false` with `-32602`)
+    - `Target.createTarget`, `Target.closeTarget`, `Target.attachToTarget`,
+      `Target.detachFromTarget` (emitting `Target.attachedToTarget` /
+      `Target.detachedFromTarget` before the RPC response, matching Chromium)
+  - Automatic target lifecycle fan-out (`Target.targetCreated`,
+    `Target.targetDestroyed`, `Target.attachedToTarget`,
+    `Target.detachedFromTarget`, `Target.targetInfoChanged`) across
+    `Target.createTarget`, `Target.closeTarget`, `PUT /json/new`,
+    `/json/close/<id>`, and backend notifications on `EventSink` /
+    `ServerHandle` (`notify_target_created`, `notify_target_info_changed`,
+    `notify_target_destroyed`), strictly skipping internal UI targets
+    (`!target.is_exposed()`).
   - Thread-safe asynchronous event emission (`ServerHandle::emit_event` and
     cloneable `EventSink::emit_event`), delivering `{ method, params, sessionId }`
     to attached flattened sessions and `{ method, params }` to direct page
@@ -79,12 +102,14 @@ use std::sync::Arc;
 use feather_cdp::{
     BrowserVersion, CdpBackend, CdpError, CdpServer, CdpServerConfig,
     EventSink, JsonValue, MockBackend, ServerHandle, TargetInfo,
+    random_target_id,
 };
 
 let backend = Arc::new(MockBackend::new());
 let server: ServerHandle = CdpServer::start(backend, CdpServerConfig::with_port(0))?;
 // To let one web origin in (Chrome's --remote-allow-origins):
 // CdpServerConfig { allowed_origins: vec!["http://localhost:3000".into()], ..CdpServerConfig::with_port(0) }
+let target_id = random_target_id()?;
 let sink: EventSink = server.event_sink();
 sink.emit_event(
     Some("page-1"),
@@ -96,26 +121,28 @@ server.shutdown();
 
 ## Checks & verified results
 
-Run from `engine/`:
+Run from `engine/` (serialized through `target/.cargo_mutex.lock` at `-j 1`):
 
 ```sh
-bash target/cargo-locked.sh clippy -p feather-cdp --all-targets --target-dir target/cdp -j 2 -- -D warnings
-bash target/cargo-locked.sh test -p feather-cdp --target-dir target/cdp -j 2 -- --test-threads=4
+cargo clippy -p feather-cdp --all-targets --target-dir target/cdp -j 1 -- -D warnings
+cargo test -p feather-cdp --target-dir target/cdp -j 1 -- --test-threads=2
 ```
 
-Observed results (2026-11-29):
-- **`cargo clippy --all-targets -- -D warnings`**: **0 warnings, 0 errors**.
-- **Unit tests (`src/`)**: **19 / 19 passed** (JSON codec, surrogate pairs, depth limit, SHA-1 FIPS 180-4 and RFC 6455 §1.3 `Sec-WebSocket-Accept` vectors through CNG, Base64, WS handshake, 7/16/64-bit frames, fragmentation + interleaved Ping/Pong, hostile/oversize frame rejection, Host DNS-rebinding protection, internal target filtering, `Origin` allow-list semantics, foreign `Origin` refused on page/browser upgrades and `/json/list`, `GET /json/new` refused with 405 while `PUT` opens a target).
-- **Live TCP/WebSocket integration tests (`tests/server.rs`)**: **9 / 9 passed** (HTTP discovery endpoints, `GET`/`POST /json/new` 405 without opening a target, DNS-rebinding 403 on HTTP & WS, foreign `Origin` 403 on every `/json*` endpoint and both WebSocket upgrades with nothing opened or closed, allow-listed and `*` origins accepted, random UUID-v4 browser ids, internal UI isolation, browser WS flattened session multiplexing, multi-session/direct-page event broadcast, JSON-RPC error codes `-32700`/`-32600`/`-32601`/`-32602`/`-32000`, oversize frame `1009` close, `max_connections` `503` enforcement, and graceful shutdown with idle WS clients).
+Observed results (2026-12-07):
+- **`cargo clippy -p feather-cdp --all-targets -- -D warnings`**: **0 warnings, 0 errors**.
+- **Static audit (`src/*.rs`)**: `#![forbid(unsafe_code)]`, **0** non-test `.unwrap()` / `.expect()` / `panic!()` / `todo!()`.
+- **Unit tests (`src/`)**: **20 / 20 passed** (JSON codec, surrogate pairs, depth limit, SHA-1 FIPS 180-4 and RFC 6455 §1.3 `Sec-WebSocket-Accept` vectors through CNG, Base64, WS handshake, 7/16/64-bit frames, fragmentation + interleaved Ping/Pong, hostile/oversize frame rejection, Host DNS-rebinding protection, internal target filtering, CNG 32-uppercase-hex `random_target_id()` / `random_session_id()`, `Origin` allow-list semantics, foreign `Origin` refused on page/browser upgrades and `/json/list`, `GET /json/new` refused with 405 while `PUT` opens a target).
+- **Live TCP/WebSocket integration tests (`tests/server.rs`)**: **13 / 13 passed** (all 9 baseline HTTP/WS/security/framing/shutdown tests plus `random_target_ids_are_32_upper_hex_and_unique`, `playwright_connect_over_cdp_handshake_and_target_lifecycle`, `event_sink_target_lifecycle_fanout_and_internal_ui_isolation`, and `target_discovery_and_auto_attach_toggle_and_dedup_semantics`).
 - **Node.js `v24.15.0` live interop (`fetch` + built-in `WebSocket` against `examples/mock_server`)**: passed before the `Origin` check was added (`/json/version`, `/json/list`, `PUT /json/new`, `/json/close/<id>`, browser WS + `Target.attachToTarget { flatten: true }`, direct page WS, server-pushed `Page.loadEventFired` events); not re-run since.
 
 ## Not done
 
 - **`GET /json/close/<id>`** is still accepted without `Origin` (as in Chrome),
   so a page that knows a target id could close it with `<img src>`; target ids
-  should be unguessable. The viewer derives its 32-hex ids from std's
-  `RandomState`, which is not a cryptographic generator; it could use
-  `feather_wincrypto::random_bytes` instead.
+  must be unguessable. `feather_cdp::random_target_id()` now provides
+  128-bit Windows CNG uppercase-hex target IDs (used by `MockBackend`);
+  downstream `crates/viewer` should switch from `RandomState` to
+  `feather_cdp::random_target_id()`.
 - **No command-line flag** for `allowed_origins`; whoever starts the server
   sets it in `CdpServerConfig`.
 - **Real browser/engine `CdpBackend` implementation:** Domain handlers for

@@ -68,12 +68,12 @@ impl HostState {
     }
 
     /// Whether `node` is connected: its root is a document (the page's or
-    /// another).
+    /// another), walking across shadow boundaries.
     pub(crate) fn in_a_document(&self, node: NodeId) -> bool {
         if node == self.doc.root() || self.doc.is_connected(node) {
             return true;
         }
-        !self.docs.is_empty() && self.doc.kind(crate::util::root_of(&self.doc, node)) == NodeKind::Document
+        !self.docs.is_empty() && self.doc.kind(self.doc.composed_root(node)) == NodeKind::Document
     }
 
     /// The address of `doc`.
@@ -130,6 +130,9 @@ pub(crate) fn adopt(h: &mut HostState, node: NodeId, doc: NodeId) {
             if let Some(contents) = h.doc.template_contents(n) {
                 work.push(contents);
             }
+            if let Some(sr) = h.doc.shadow_root(n) {
+                work.push(sr);
+            }
             at = next_in_tree(&h.doc, top, n);
             steps += 1;
             if steps > limit {
@@ -169,8 +172,8 @@ pub(crate) fn new_document(h: &mut HostState, html: bool, iface: Iface, content_
     node
 }
 
-fn about_blank() -> Url {
-    Url::parse("about:blank", None).unwrap_or_else(|_| Url::parse("data:,", None).expect("a valid URL"))
+fn about_blank(fallback: &Url) -> Url {
+    Url::parse("about:blank", None).unwrap_or_else(|_| fallback.clone())
 }
 
 /// Creates in `doc` (owned by `owner`) a copy of `node`'s children from
@@ -210,6 +213,25 @@ pub(crate) fn import_children(h: &mut HostState, src: &Document, from: NodeId, p
                     let mut kids: Vec<(NodeId, NodeId)> = src.children(contents).map(|c| (c, fragment)).collect();
                     kids.reverse();
                     work.extend(kids);
+                }
+                if let Some(src_sr) = src.shadow_root(n)
+                    && let Some(sr_data) = src.shadow_root_data(src_sr)
+                {
+                    let init = feather_dom::ShadowRootInit {
+                        mode: sr_data.mode,
+                        delegates_focus: sr_data.delegates_focus,
+                        slot_assignment: sr_data.slot_assignment,
+                        clonable: sr_data.clonable,
+                        serializable: sr_data.serializable,
+                    };
+                    if let Ok(dst_sr) = h.doc.attach_shadow(e, init) {
+                        if !main {
+                            h.owners.insert(dst_sr.get(), owner);
+                        }
+                        let mut kids: Vec<(NodeId, NodeId)> = src.children(src_sr).map(|c| (c, dst_sr)).collect();
+                        kids.reverse();
+                        work.extend(kids);
+                    }
                 }
                 let mut kids: Vec<(NodeId, NodeId)> = src.children(n).map(|c| (c, e)).collect();
                 kids.reverse();
@@ -257,7 +279,8 @@ fn append_element(h: &mut HostState, parent: NodeId, owner: NodeId, name: feathe
 
 /// DOM "createHTMLDocument(title)".
 pub(crate) fn create_html_document(h: &mut HostState, title: Option<&str>) -> NodeId {
-    let doc = new_document(h, true, Iface::HTMLDocument, "text/html", about_blank());
+    let url = about_blank(&h.url);
+    let doc = new_document(h, true, Iface::HTMLDocument, "text/html", url);
     let doctype = h.doc.create_doctype("html", "", "");
     h.owners.insert(doctype.get(), doc);
     h.doc.append_child(doc, doctype);
@@ -296,7 +319,7 @@ pub(crate) fn clone_document_node(h: &mut HostState, node: NodeId) -> NodeId {
     } else {
         match h.docs.get(&node.get()) {
             Some(d) => (d.html, d.iface, d.content_type, d.url.clone(), d.quirks),
-            None => (true, Iface::HTMLDocument, "text/html", about_blank(), QuirksMode::NoQuirks),
+            None => (true, Iface::HTMLDocument, "text/html", about_blank(&h.url), QuirksMode::NoQuirks),
         }
     };
     let copy = new_document(h, html, iface, content_type, url);
@@ -371,6 +394,7 @@ impl HostState {
         self.checkedness.remove(&node);
         self.touched_selects.remove(&node);
         self.dialog_return.remove(&node);
+        self.custom_element_nodes.remove(&node);
         self.compiled_handlers.retain(|(n, _)| *n != node);
         self.wrappers.remove(&node.get());
         if self.observers.has_registrations() {
@@ -475,7 +499,8 @@ fn impl_create_document(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Va
         _ => "application/xml",
     };
     let h = host!(cx);
-    let doc = new_document(h, false, Iface::XMLDocument, content_type, about_blank());
+    let url = about_blank(&h.url);
+    let doc = new_document(h, false, Iface::XMLDocument, content_type, url);
     if let Some(d) = doctype {
         if let Some(p) = h.doc.parent(d) {
             let _ = p;
@@ -526,12 +551,20 @@ fn parser_ctor(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
 /// The namespace of the error documents `DOMParser` makes (Gecko's).
 const PARSER_ERROR_NS: &str = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
 
-/// Parses `text` as an HTML document into a new document of this runtime.
-pub(crate) fn parse_html_document(h: &mut HostState, text: &str, url: Url, scripting: bool) -> NodeId {
+/// Parses `text` as an HTML document into a new document of this runtime,
+/// with explicit control over declarative shadow roots.
+pub(crate) fn parse_html_document_with_dsd(
+    h: &mut HostState,
+    text: &str,
+    url: Url,
+    scripting: bool,
+    declarative_shadow_roots: bool,
+) -> NodeId {
     let options = feather_html::ParseOptions {
         scripting,
         ..feather_html::ParseOptions::default()
-    };
+    }
+    .with_declarative_shadow_roots(declarative_shadow_roots);
     let parsed = feather_html::parse_document_with(text, &options).document;
     let doc = new_document(h, true, Iface::HTMLDocument, "text/html", url);
     if let Some(d) = h.docs.get_mut(&doc.get()) {
@@ -539,6 +572,11 @@ pub(crate) fn parse_html_document(h: &mut HostState, text: &str, url: Url, scrip
     }
     import_children(h, &parsed, parsed.root(), doc, doc);
     doc
+}
+
+/// Parses `text` as an HTML document into a new document of this runtime.
+pub(crate) fn parse_html_document(h: &mut HostState, text: &str, url: Url, scripting: bool) -> NodeId {
+    parse_html_document_with_dsd(h, text, url, scripting, true)
 }
 
 /// Parses `text` as an XML document; a document that is not well-formed
@@ -582,7 +620,8 @@ fn parse_from_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value
         let h = host!(cx);
         let url = h.url.clone();
         if content_type == "text/html" {
-            let doc = parse_html_document(h, &text, url, false);
+            // HTML spec: DOMParser.parseFromString does NOT parse declarative shadow roots.
+            let doc = parse_html_document_with_dsd(h, &text, url, false, false);
             // Scripts in it never run.
             let mut at = h.doc.first_child(doc);
             while let Some(n) = at {

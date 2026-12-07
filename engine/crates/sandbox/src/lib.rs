@@ -26,7 +26,8 @@
 //!   `JOB_OBJECT_UILIMIT_ALL`, `DIE_ON_UNHANDLED_EXCEPTION`): enforces hard RAM
 //!   caps and guarantees no content process can outlive the browser.
 //! - **Explicit Handle-List Inheritance** (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`):
-//!   exposes strictly two anonymous IPC pipe handles to the child.
+//!   exposes strictly the two anonymous IPC pipe handles plus any explicitly
+//!   brokered [`SharedMemory`] handles (duplicated with least-privilege access).
 //!
 //! All `unsafe` code lives in the private `ffi` module.
 
@@ -35,6 +36,7 @@
 mod ffi;
 pub mod ipc;
 pub mod policy;
+pub mod shm;
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -46,6 +48,11 @@ pub use ipc::{
     ENV_IPC_READ_HANDLE, ENV_IPC_WRITE_HANDLE, IpcChannel, IpcError, MAX_IPC_MESSAGE_BYTES,
 };
 pub use policy::{AppContainer, DEFAULT_CONTENT_MEMORY_LIMIT, SandboxPolicy};
+pub use shm::{
+    ENV_SHM_HANDLE, ENV_SHM_SIZE, FRAME_HEADER_BYTES, FRAME_HEADER_MAGIC, FRAME_HEADER_VERSION,
+    FRAME_READY_NOTICE_BYTES, FrameHeader, FrameReadyNotice, MAX_FRAME_DIMENSION, MAX_SHM_BYTES,
+    SharedFrameSlot, SharedMemory, ShmError,
+};
 
 /// Win32 error code returned when Kernel ACG blocks RWX or RX code creation.
 pub const ERROR_DYNAMIC_CODE_BLOCKED: u32 = 1655;
@@ -103,6 +110,7 @@ const FEATHER_SANDBOX_ASSIGN_JOB: u32 = 7;
 const FEATHER_SANDBOX_RESUME: u32 = 8;
 const FEATHER_SANDBOX_APP_CONTAINER: u32 = 12;
 const FEATHER_SANDBOX_DESKTOP: u32 = 13;
+const FEATHER_SANDBOX_SHM: u32 = 14;
 
 /// Errors returned when spawning or managing a [`SandboxedProcess`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +135,8 @@ pub enum Error {
     AppContainer { code: u32 },
     /// Creating the private window station or desktop failed.
     Desktop { code: u32 },
+    /// Duplicating a brokered [`SharedMemory`] handle for inheritance failed.
+    SharedMemory { code: u32 },
     /// Waiting on or querying the child process's exit code failed.
     Wait { code: u32 },
     /// Terminating the child process / Job Object failed.
@@ -170,6 +180,12 @@ impl fmt::Display for Error {
             }
             Error::Desktop { code } => {
                 write!(f, "private desktop setup failed (Windows error {code})")
+            }
+            Error::SharedMemory { code } => {
+                write!(
+                    f,
+                    "shared-memory handle duplication failed (Windows error {code})"
+                )
             }
             Error::Wait { code } => {
                 write!(
@@ -282,6 +298,106 @@ pub enum UserCall {
     User32Unavailable(u32),
 }
 
+/// Access rights granted to a sandboxed child process on an inherited
+/// [`SharedMemory`] handle (kernel-enforced via `DuplicateHandle`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShmAccess {
+    /// Child may only map read-only views (`FILE_MAP_READ`). Attempting a
+    /// writable mapping fails in the kernel with `ERROR_ACCESS_DENIED` (5).
+    ReadOnly,
+    /// Child may map read-write views (`FILE_MAP_READ | FILE_MAP_WRITE`).
+    /// Execution and security-descriptor modification rights are never granted.
+    ReadWrite,
+}
+
+#[derive(Debug, Clone)]
+struct InheritedShmSpec<'a> {
+    shm: &'a SharedMemory,
+    access: ShmAccess,
+    handle_env: Option<String>,
+    size_env: Option<String>,
+}
+
+/// Optional launch attachments for [`SandboxedProcess::spawn_with_options`]:
+/// brokered [`SharedMemory`] handles placed into
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` and extra child environment variables.
+///
+/// The child still inherits strictly the two IPC pipe handles plus the exact
+/// [`SharedMemory`] handles added here — zero unintended handles.
+#[derive(Debug, Clone, Default)]
+pub struct SpawnOptions<'a> {
+    shared_memories: Vec<InheritedShmSpec<'a>>,
+    env_vars: Vec<(String, String)>,
+}
+
+impl<'a> SpawnOptions<'a> {
+    /// Creates an empty set of spawn options (equivalent to
+    /// [`SandboxedProcess::spawn`]).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Passes `shm` into `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` with `access`
+    /// rights and exposes its child handle value and byte size via
+    /// [`ENV_SHM_HANDLE`] (`FEATHER_SHM_HANDLE`) and [`ENV_SHM_SIZE`]
+    /// (`FEATHER_SHM_SIZE`).
+    pub fn with_shared_memory(mut self, shm: &'a SharedMemory, access: ShmAccess) -> Self {
+        self.shared_memories.push(InheritedShmSpec {
+            shm,
+            access,
+            handle_env: Some(ENV_SHM_HANDLE.to_string()),
+            size_env: Some(ENV_SHM_SIZE.to_string()),
+        });
+        self
+    }
+
+    /// Convenience helper passing a [`SharedFrameSlot`]'s backing
+    /// [`SharedMemory`] via [`ENV_SHM_HANDLE`] and [`ENV_SHM_SIZE`].
+    pub fn with_frame_slot(self, slot: &'a SharedFrameSlot, access: ShmAccess) -> Self {
+        self.with_shared_memory(slot.shared_memory(), access)
+    }
+
+    /// Passes `shm` into `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` with `access`
+    /// rights, exposing its child handle numeric value in `handle_env` and
+    /// (when `Some`) its byte length in `size_env`.
+    pub fn with_named_shared_memory(
+        mut self,
+        shm: &'a SharedMemory,
+        access: ShmAccess,
+        handle_env: impl Into<String>,
+        size_env: Option<String>,
+    ) -> Self {
+        self.shared_memories.push(InheritedShmSpec {
+            shm,
+            access,
+            handle_env: Some(handle_env.into()),
+            size_env,
+        });
+        self
+    }
+
+    /// Passes `shm` into `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` with `access`
+    /// rights without injecting environment variables. Retrieve the child-side
+    /// handle numeric value from [`SandboxedProcess::inherited_shm_handles`]
+    /// to forward it over [`IpcChannel`].
+    pub fn with_shared_memory_handle(mut self, shm: &'a SharedMemory, access: ShmAccess) -> Self {
+        self.shared_memories.push(InheritedShmSpec {
+            shm,
+            access,
+            handle_env: None,
+            size_env: None,
+        });
+        self
+    }
+
+    /// Injects a `key=value` environment variable into the child process's
+    /// environment block.
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env_vars.push((key.into(), value.into()));
+        self
+    }
+}
+
 /// Handle to a running sandboxed Windows child process and its IPC channel.
 ///
 /// Dropping [`SandboxedProcess`] closes the underlying Windows Job Object,
@@ -296,6 +412,7 @@ pub struct SandboxedProcess {
     pid: u32,
     app_container_sid: Option<String>,
     desktop: Option<String>,
+    inherited_shm_handles: Vec<u64>,
 }
 
 impl SandboxedProcess {
@@ -305,6 +422,19 @@ impl SandboxedProcess {
         exe: P,
         args: &[&str],
         policy: &SandboxPolicy,
+    ) -> Result<Self, Error> {
+        Self::spawn_with_options(exe, args, policy, &SpawnOptions::new())
+    }
+
+    /// Launches `exe` with command-line `args` inside a fresh Windows sandbox
+    /// governed by `policy`, additionally passing any brokered
+    /// [`SharedMemory`] handles and extra environment pairs configured in
+    /// `options`.
+    pub fn spawn_with_options<P: AsRef<Path>>(
+        exe: P,
+        args: &[&str],
+        policy: &SandboxPolicy,
+        options: &SpawnOptions<'_>,
     ) -> Result<Self, Error> {
         let exe_os = exe.as_ref().as_os_str();
         if exe_os.is_empty() {
@@ -320,6 +450,60 @@ impl SandboxedProcess {
         {
             return Err(Error::InvalidArgument(
                 "less_privileged_app_container requires AppContainer::Named",
+            ));
+        }
+        if options.shared_memories.len() > ffi::MAX_EXTRA_HANDLES {
+            return Err(Error::InvalidArgument(
+                "too many shared-memory handles (max 32)",
+            ));
+        }
+        if options.env_vars.len() > ffi::MAX_EXTRA_ENV {
+            return Err(Error::InvalidArgument(
+                "too many extra environment variables (max 64)",
+            ));
+        }
+
+        struct EncodedShmEnv {
+            handle_env: Option<Vec<u16>>,
+            size_env: Option<Vec<u16>>,
+        }
+
+        let mut seen_env_keys: Vec<String> = Vec::new();
+        let mut encoded_shm_envs: Vec<EncodedShmEnv> =
+            Vec::with_capacity(options.shared_memories.len());
+        for spec in &options.shared_memories {
+            if matches!(spec.access, ShmAccess::ReadWrite) && spec.shm.is_read_only() {
+                return Err(Error::InvalidArgument(
+                    "cannot share a read-only SharedMemory as ReadWrite",
+                ));
+            }
+            let handle_env = match &spec.handle_env {
+                Some(key) => {
+                    validate_extra_env_key(key, &mut seen_env_keys)?;
+                    Some(encode_wide_os(OsStr::new(key))?)
+                }
+                None => None,
+            };
+            let size_env = match &spec.size_env {
+                Some(key) => {
+                    validate_extra_env_key(key, &mut seen_env_keys)?;
+                    Some(encode_wide_os(OsStr::new(key))?)
+                }
+                None => None,
+            };
+            encoded_shm_envs.push(EncodedShmEnv {
+                handle_env,
+                size_env,
+            });
+        }
+
+        let mut encoded_extra_env: Vec<(Vec<u16>, Vec<u16>)> =
+            Vec::with_capacity(options.env_vars.len());
+        for (key, value) in &options.env_vars {
+            validate_extra_env_key(key, &mut seen_env_keys)?;
+            encoded_extra_env.push((
+                encode_wide_os(OsStr::new(key))?,
+                encode_wide_os(OsStr::new(value))?,
             ));
         }
 
@@ -341,22 +525,45 @@ impl SandboxedProcess {
             raw_policy.app_container_name = name.as_ptr();
         }
 
-        let spawned =
-            ffi::spawn(&exe_wide, &cmd_wide, &raw_policy).map_err(|(stage, code)| match stage {
-                FEATHER_SANDBOX_INVALID_ARG => {
-                    Error::InvalidArgument("native layer rejected parameters")
-                }
-                FEATHER_SANDBOX_PIPE => Error::Pipe { code },
-                FEATHER_SANDBOX_TOKEN => Error::Token { code },
-                FEATHER_SANDBOX_JOB => Error::Job { code },
-                FEATHER_SANDBOX_ATTRIBUTES => Error::Attributes { code },
-                FEATHER_SANDBOX_SPAWN => Error::Spawn { code },
-                FEATHER_SANDBOX_ASSIGN_JOB => Error::AssignJob { code },
-                FEATHER_SANDBOX_RESUME => Error::Resume { code },
-                FEATHER_SANDBOX_APP_CONTAINER => Error::AppContainer { code },
-                FEATHER_SANDBOX_DESKTOP => Error::Desktop { code },
-                _ => Error::Memory { code },
-            })?;
+        let extra_handles: Vec<ffi::SpawnExtraHandle<'_>> = options
+            .shared_memories
+            .iter()
+            .zip(encoded_shm_envs.iter())
+            .map(|(spec, env)| ffi::SpawnExtraHandle {
+                shm: spec.shm.native(),
+                read_only: matches!(spec.access, ShmAccess::ReadOnly),
+                handle_env: env.handle_env.as_deref(),
+                size_env: env.size_env.as_deref(),
+            })
+            .collect();
+        let extra_env_slices: Vec<(&[u16], &[u16])> = encoded_extra_env
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+
+        let spawned = ffi::spawn_ex(
+            &exe_wide,
+            &cmd_wide,
+            &raw_policy,
+            &extra_handles,
+            &extra_env_slices,
+        )
+        .map_err(|(stage, code)| match stage {
+            FEATHER_SANDBOX_INVALID_ARG => {
+                Error::InvalidArgument("native layer rejected parameters")
+            }
+            FEATHER_SANDBOX_PIPE => Error::Pipe { code },
+            FEATHER_SANDBOX_TOKEN => Error::Token { code },
+            FEATHER_SANDBOX_JOB => Error::Job { code },
+            FEATHER_SANDBOX_ATTRIBUTES => Error::Attributes { code },
+            FEATHER_SANDBOX_SPAWN => Error::Spawn { code },
+            FEATHER_SANDBOX_ASSIGN_JOB => Error::AssignJob { code },
+            FEATHER_SANDBOX_RESUME => Error::Resume { code },
+            FEATHER_SANDBOX_APP_CONTAINER => Error::AppContainer { code },
+            FEATHER_SANDBOX_DESKTOP => Error::Desktop { code },
+            FEATHER_SANDBOX_SHM => Error::SharedMemory { code },
+            _ => Error::Memory { code },
+        })?;
         // `name_wide` had to outlive the native call above.
         drop(name_wide);
 
@@ -367,6 +574,7 @@ impl SandboxedProcess {
             pid: spawned.pid,
             app_container_sid: non_empty(spawned.app_container_sid),
             desktop: non_empty(spawned.desktop),
+            inherited_shm_handles: spawned.inherited_handles,
         })
     }
 
@@ -385,6 +593,12 @@ impl SandboxedProcess {
     /// The child's private `winsta\desktop`, if it has one.
     pub fn desktop(&self) -> Option<&str> {
         self.desktop.as_deref()
+    }
+
+    /// Child-side numeric handle values of every [`SharedMemory`] attached via
+    /// [`SpawnOptions`], in the exact order they were added.
+    pub fn inherited_shm_handles(&self) -> &[u64] {
+        &self.inherited_shm_handles
     }
 
     /// Returns mutable access to the bidirectional framed IPC channel.
@@ -632,6 +846,29 @@ pub fn is_process_alive(pid: u32) -> bool {
     ffi::pid_is_alive(pid)
 }
 
+fn validate_extra_env_key(key: &str, seen: &mut Vec<String>) -> Result<(), Error> {
+    if key.is_empty() || key.contains('=') || key.contains('\0') {
+        return Err(Error::InvalidArgument(
+            "environment variable name must be non-empty and contain no '=' or NUL",
+        ));
+    }
+    if key.eq_ignore_ascii_case(ENV_IPC_READ_HANDLE)
+        || key.eq_ignore_ascii_case(ENV_IPC_WRITE_HANDLE)
+    {
+        return Err(Error::InvalidArgument(
+            "cannot override reserved sandbox IPC environment variables",
+        ));
+    }
+    let upper = key.to_ascii_uppercase();
+    if seen.iter().any(|existing| existing == &upper) {
+        return Err(Error::InvalidArgument(
+            "duplicate environment variable name in SpawnOptions",
+        ));
+    }
+    seen.push(upper);
+    Ok(())
+}
+
 fn encode_wide_os(text: &OsStr) -> Result<Vec<u16>, Error> {
     let mut out = Vec::new();
     for unit in text.encode_wide() {
@@ -792,5 +1029,43 @@ mod tests {
         .err()
         .expect("missing binary must fail");
         assert!(matches!(err, Error::Spawn { code } if code != 0), "{err:?}");
+    }
+
+    #[test]
+    fn spawn_options_rejects_reserved_duplicate_and_escalated_shm_inputs() {
+        let policy = SandboxPolicy::content_process(64 * 1024 * 1024);
+        let shm_a = SharedMemory::create(4096).expect("shm_a");
+        let shm_b = SharedMemory::create(4096).expect("shm_b");
+        let shm_ro = shm_a.duplicate(true).expect("shm_ro");
+
+        // Cannot share a read-only SharedMemory as ReadWrite.
+        let escalated = SpawnOptions::new().with_shared_memory(&shm_ro, ShmAccess::ReadWrite);
+        assert!(matches!(
+            SandboxedProcess::spawn_with_options("probe.exe", &[], &policy, &escalated),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        // Duplicate default FEATHER_SHM_HANDLE env var rejected.
+        let dup_shm = SpawnOptions::new()
+            .with_shared_memory(&shm_a, ShmAccess::ReadOnly)
+            .with_shared_memory(&shm_b, ShmAccess::ReadOnly);
+        assert!(matches!(
+            SandboxedProcess::spawn_with_options("probe.exe", &[], &policy, &dup_shm),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        // Overriding reserved IPC env vars rejected (case-insensitive).
+        let bad_ipc_env = SpawnOptions::new().with_env("feather_sandbox_ipc_read", "123");
+        assert!(matches!(
+            SandboxedProcess::spawn_with_options("probe.exe", &[], &policy, &bad_ipc_env),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        // Invalid '=' in env key rejected.
+        let bad_key = SpawnOptions::new().with_env("BAD=KEY", "1");
+        assert!(matches!(
+            SandboxedProcess::spawn_with_options("probe.exe", &[], &policy, &bad_key),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 }

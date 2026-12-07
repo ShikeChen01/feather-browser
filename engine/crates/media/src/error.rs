@@ -31,9 +31,13 @@ pub enum ErrorKind {
     NotSeekable,
     /// A local file could not be opened or read.
     Io,
-    /// A decoder handle was accessed from a thread other than the one that
-    /// created it.
+    /// A decoder or audio output handle was accessed from a thread other than
+    /// the one that created it.
     WrongThread,
+    /// No audio output device is available, the audio endpoint was invalidated,
+    /// the Windows Audio service is stopped, or audio device access was denied
+    /// (for example inside an AppContainer sandbox or headless host).
+    AudioUnavailable,
     /// An unexpected internal error occurred in the native layer.
     Internal,
 }
@@ -86,7 +90,8 @@ impl fmt::Display for Error {
             ErrorKind::DecodeFailed => "media decoding failed",
             ErrorKind::NotSeekable => "media stream is not seekable",
             ErrorKind::Io => "media file I/O failed",
-            ErrorKind::WrongThread => "media decoder accessed from wrong thread",
+            ErrorKind::WrongThread => "media handle accessed from wrong thread",
+            ErrorKind::AudioUnavailable => "audio output device is unavailable",
             ErrorKind::Internal => "internal native media error",
         };
         if self.hresult == 0 {
@@ -116,6 +121,7 @@ pub(crate) fn status_to_error(status: ffi::FmStatus) -> Error {
         ffi::FM_ERR_NOT_SEEKABLE => ErrorKind::NotSeekable,
         ffi::FM_ERR_IO => ErrorKind::Io,
         ffi::FM_ERR_WRONG_THREAD => ErrorKind::WrongThread,
+        ffi::FM_ERR_AUDIO_UNAVAILABLE => ErrorKind::AudioUnavailable,
         _ => ErrorKind::Internal,
     };
     Error {

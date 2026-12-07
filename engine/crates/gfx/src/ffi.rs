@@ -81,6 +81,15 @@ pub const FG_PATH_MOVE: u8 = 0;
 pub const FG_PATH_LINE: u8 = 1;
 pub const FG_PATH_CUBIC: u8 = 2;
 pub const FG_PATH_CLOSE: u8 = 3;
+pub const FG_PATH_QUAD: u8 = 4;
+
+pub const FG_FILL_NON_ZERO: u8 = 0;
+pub const FG_FILL_EVEN_ODD: u8 = 1;
+
+pub const FG_MAX_ENCODE_SIDE: u32 = 8192;
+pub const FG_MAX_CLIP_CMDS: usize = 65_536;
+
+pub type FgAllocFn = unsafe extern "C" fn(user: *mut c_void, len: usize) -> *mut u8;
 
 #[repr(C)]
 pub struct FgTextRunInfo {
@@ -227,6 +236,28 @@ unsafe extern "C" {
     pub fn fg_image_destroy(image: *mut FgImage);
     pub fn fg_image_size(image: *const FgImage, width: *mut u32, height: *mut u32) -> FgStatus;
     pub fn fg_image_read_rgba(image: *const FgImage, out: *mut u8, out_len: usize) -> FgStatus;
+    pub fn fg_encode_rgba_png(
+        ctx: *mut FgContext,
+        width: u32,
+        height: u32,
+        rgba: *const u8,
+        len: usize,
+        alloc: FgAllocFn,
+        user: *mut c_void,
+        out_len: *mut usize,
+    ) -> FgStatus;
+    #[allow(clippy::too_many_arguments)]
+    pub fn fg_encode_rgba_jpeg(
+        ctx: *mut FgContext,
+        width: u32,
+        height: u32,
+        rgba: *const u8,
+        len: usize,
+        quality: f32,
+        alloc: FgAllocFn,
+        user: *mut c_void,
+        out_len: *mut usize,
+    ) -> FgStatus;
 
     pub fn fg_surface_create(
         ctx: *mut FgContext,
@@ -297,6 +328,12 @@ unsafe extern "C" {
         dest: Rect,
         nearest: u8,
     ) -> FgStatus;
+    pub fn fg_surface_blit_image_device(
+        surface: *mut FgSurface,
+        image: *const FgImage,
+        dev_x: i32,
+        dev_y: i32,
+    ) -> FgStatus;
     pub fn fg_surface_push_clip(surface: *mut FgSurface, rect: Rect) -> FgStatus;
     pub fn fg_surface_pop_clip(surface: *mut FgSurface) -> FgStatus;
     pub fn fg_surface_push_rounded_clip(
@@ -305,6 +342,16 @@ unsafe extern "C" {
         radii: *const f32,
     ) -> FgStatus;
     pub fn fg_surface_pop_rounded_clip(surface: *mut FgSurface) -> FgStatus;
+    pub fn fg_surface_push_clip_path(
+        surface: *mut FgSurface,
+        verbs: *const u8,
+        verb_count: usize,
+        coords: *const f32,
+        coord_count: usize,
+        fill_rule: u8,
+        bounds: Rect,
+    ) -> FgStatus;
+    pub fn fg_surface_pop_clip_path(surface: *mut FgSurface) -> FgStatus;
     pub fn fg_surface_fill_linear_gradient(
         surface: *mut FgSurface,
         rect: Rect,
@@ -348,6 +395,19 @@ unsafe extern "C" {
     ) -> FgStatus;
     pub fn fg_surface_read_rgba(surface: *mut FgSurface, out: *mut u8, out_len: usize) -> FgStatus;
     pub fn fg_surface_save_png(surface: *mut FgSurface, path: *const u16) -> FgStatus;
+    pub fn fg_surface_encode_png(
+        surface: *mut FgSurface,
+        alloc: FgAllocFn,
+        user: *mut c_void,
+        out_len: *mut usize,
+    ) -> FgStatus;
+    pub fn fg_surface_encode_jpeg(
+        surface: *mut FgSurface,
+        quality: f32,
+        alloc: FgAllocFn,
+        user: *mut c_void,
+        out_len: *mut usize,
+    ) -> FgStatus;
     pub fn fg_surface_present(
         surface: *mut FgSurface,
         hwnd: *mut c_void,

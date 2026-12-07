@@ -34,9 +34,9 @@ pub(super) fn create(cx: &mut Cx<'_>) -> ObjRef {
     constructor
 }
 
-fn this_md(cx: &mut Cx<'_>, this: Value, method: &str) -> JsResult<IsoDate> {
+fn this_md(cx: &mut Cx<'_>, this: Value, method: &str) -> JsResult<(IsoDate, Calendar)> {
     let o = this_of(cx, this, T_MONTH_DAY, &format!("Temporal.PlainMonthDay.prototype.{method}"))?;
-    Ok(read_date(cx, o))
+    Ok((read_date(cx, o), read_calendar(cx, o)))
 }
 
 fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
@@ -45,7 +45,7 @@ fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     }
     let m = to_integer_with_truncation(cx, args.get(cx, 0))?;
     let d = to_integer_with_truncation(cx, args.get(cx, 1))?;
-    constructor_calendar(cx, args.get(cx, 2))?;
+    let cal = constructor_calendar(cx, args.get(cx, 2))?;
     let year = args.get(cx, 3);
     let y = if year.is_undefined() { 1972.0 } else { to_integer_with_truncation(cx, year)? };
     if !iso::is_valid_date(y, m, d) || y.abs() > 1e9 {
@@ -56,78 +56,78 @@ fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
         month: m as u8,
         day: d as u8,
     };
-    create_month_day(cx, date, Some(args.new_target))
+    create_month_day(cx, date, cal, Some(args.new_target))
 }
 
 fn getter(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let index = args.captured(cx, 0).as_int().unwrap_or(0) as usize;
     let (name, field) = GETTERS.get(index).copied().unwrap_or(("", 0));
-    let d = this_md(cx, this, name)?;
-    Ok(date_field(cx, d, field))
+    let (d, cal) = this_md(cx, this, name)?;
+    Ok(date_field(cx, d, cal, field))
 }
 
 fn from(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
-    let d = to_month_day(cx, args.get(cx, 0), args.get(cx, 1))?;
-    create_month_day(cx, d, None)
+    let (d, cal) = to_month_day(cx, args.get(cx, 0), args.get(cx, 1))?;
+    create_month_day(cx, d, cal, None)
 }
 
 fn equals(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let md = this_md(cx, this, "equals")?;
-    let other = to_month_day(cx, args.get(cx, 0), Value::UNDEFINED)?;
-    Ok(Value::boolean(iso::compare_date(md, other) == 0))
+    let (md, cal) = this_md(cx, this, "equals")?;
+    let (other, other_cal) = to_month_day(cx, args.get(cx, 0), Value::UNDEFINED)?;
+    Ok(Value::boolean(iso::compare_date(md, other) == 0 && cal == other_cal))
 }
 
 fn with(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let md = this_md(cx, this, "with")?;
+    let (md, cal) = this_md(cx, this, "with")?;
     let like = args.get(cx, 0);
     let Some(o) = like.as_object() else {
         return Err(cx.type_error("argument must be an object"));
     };
     reject_temporal_like(cx, o)?;
-    let fields = date_to_fields(md, FieldsType::MonthDay);
-    let partial = prepare_fields(cx, o, F_DATE, Required::Partial)?;
-    let mut merged = merge_fields(&fields, &partial);
+    let fields = date_to_fields(cal, md, FieldsType::MonthDay);
+    let partial = prepare_fields(cx, cal, o, F_DATE, Required::Partial)?;
+    let mut merged = merge_fields(cal, &fields, &partial);
     let constrain = read_overflow(cx, args.get(cx, 1))?;
-    let r = month_day_from_fields(cx, &mut merged, constrain)?;
-    create_month_day(cx, r, None)
+    let r = month_day_from_fields(cx, cal, &mut merged, constrain)?;
+    create_month_day(cx, r, cal, None)
 }
 
 fn to_plain_date(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let md = this_md(cx, this, "toPlainDate")?;
+    let (md, cal) = this_md(cx, this, "toPlainDate")?;
     let item = args.get(cx, 0);
     let Some(o) = item.as_object() else {
         return Err(cx.type_error("argument must be an object"));
     };
-    let fields = date_to_fields(md, FieldsType::MonthDay);
-    let input = prepare_fields(cx, o, F_YEAR, Required::List(0))?;
-    let mut merged = merge_fields(&fields, &input);
-    let r = date_from_fields(cx, &mut merged, true)?;
-    create_date(cx, r, None)
+    let fields = date_to_fields(cal, md, FieldsType::MonthDay);
+    let input = prepare_fields(cx, cal, o, F_YEAR, Required::List(0))?;
+    let mut merged = merge_fields(cal, &fields, &input);
+    let r = date_from_fields(cx, cal, &mut merged, true)?;
+    create_date(cx, r, cal, None)
 }
 
 /// TemporalMonthDayToString.
-fn md_string(d: IsoDate, show: ShowCalendar) -> String {
+fn md_string(d: IsoDate, cal: Calendar, show: ShowCalendar) -> String {
     let mut out = String::new();
-    if matches!(show, ShowCalendar::Always | ShowCalendar::Critical) {
+    if cal != Calendar::Iso8601 || matches!(show, ShowCalendar::Always | ShowCalendar::Critical) {
         out.push_str(&iso::pad_year(d.year));
         out.push('-');
     }
     out.push_str(&format!("{:02}-{:02}", d.month, d.day));
-    out.push_str(calendar_annotation(show));
+    out.push_str(&calendar_annotation(cal, show));
     out
 }
 
 fn to_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let md = this_md(cx, this, "toString")?;
+    let (md, cal) = this_md(cx, this, "toString")?;
     let o = options_object(cx, args.get(cx, 0))?;
     let show = show_calendar_option(cx, o)?;
-    let text = md_string(md, show);
+    let text = md_string(md, cal, show);
     Ok(cx.string(&text))
 }
 
 fn to_json(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
-    let md = this_md(cx, this, "toJSON")?;
-    let text = md_string(md, ShowCalendar::Auto);
+    let (md, cal) = this_md(cx, this, "toJSON")?;
+    let text = md_string(md, cal, ShowCalendar::Auto);
     Ok(cx.string(&text))
 }
 

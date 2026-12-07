@@ -372,7 +372,17 @@ pub(crate) fn execute(
         }
         None => return Ok(()),
     };
-    let realm = host_opt(cx).and_then(|h| h.script_realm(node)).unwrap_or_else(|| cx.current_realm());
+    let (realm, realm_index) = {
+        let realm = host_opt(cx)
+            .and_then(|h| h.script_realm(node))
+            .unwrap_or_else(|| cx.current_realm());
+        let ri = host_opt(cx).map_or(0, |h| h.realm_index_for_id(realm));
+        if let Some(h) = host_opt(cx) {
+            h.incumbent_realm.push(ri);
+        }
+        (realm, ri)
+    };
+    let _ = realm_index;
     // Named by its address (an inline script by the document's), for
     // the stack traces of its errors. A script that does not compile is
     // given to `eval_script_nested`, which throws its SyntaxError.
@@ -409,6 +419,7 @@ pub(crate) fn execute(
         },
     };
     if let Some(h) = host_opt(cx) {
+        h.incumbent_realm.pop();
         h.current_script = old;
     }
     match result {
@@ -436,11 +447,14 @@ pub(crate) fn after_insert(cx: &mut Cx<'_>, nodes: &[NodeId]) -> JsResult<()> {
         let Some(h) = host_opt(cx) else {
             return Ok(());
         };
-        // Media elements: made by a fragment parse, or given a `<source>`.
+        // Media and image elements: made by a fragment parse, or given a `<source>` or `<track>`.
         crate::media::scan_new(h);
+        crate::images::after_insert(h, nodes);
         for &n in nodes {
             if h.doc.is_html_element(n, feather_dom::atom::SOURCE) {
                 crate::media::source_inserted(h, n);
+            } else if h.doc.is_html_element(n, feather_dom::atom::TRACK) {
+                crate::media::track_inserted(h, n);
             }
         }
         // Adopting: what went into another document's tree is that
@@ -531,7 +545,7 @@ pub(crate) fn attribute_changed(cx: &mut Cx<'_>, element: NodeId, name: &str) ->
                 h.compiled_handlers.remove(&(element, a));
             }
             let key = crate::window::handler_target_doc(h, TargetKey::Node(element), kind);
-            h.listeners.set_handler(key, kind, None);
+            h.listeners.set_handler(key, kind, None, 0);
         }
         return Ok(());
     }
@@ -541,10 +555,10 @@ pub(crate) fn attribute_changed(cx: &mut Cx<'_>, element: NodeId, name: &str) ->
         }
         return Ok(());
     }
-    if (lower == "src" || lower == "srcset" || lower == "loop")
+    if (lower == "src" || lower == "srcset" || lower == "loop" || lower == "default")
         && let Some(h) = host_opt(cx)
     {
-        if lower != "loop" {
+        if lower == "src" || lower == "srcset" {
             crate::images::src_changed(h, element);
         }
         crate::media::attribute_changed(h, element, &lower);

@@ -10,10 +10,26 @@ use std::ffi::c_void;
 /// (`FEATHER_SANDBOX_TEXT_CAP`).
 pub(crate) const TEXT_CAP: usize = 192;
 
+/// Maximum extra inheritable handles per spawned child
+/// (`FEATHER_SANDBOX_MAX_EXTRA_HANDLES`).
+pub(crate) const MAX_EXTRA_HANDLES: usize = 32;
+
+/// Maximum extra environment pairs per spawned child
+/// (`FEATHER_SANDBOX_MAX_EXTRA_ENV`).
+pub(crate) const MAX_EXTRA_ENV: usize = 64;
+
 pub(crate) const FEATHER_IPC_OK: i32 = 0;
 pub(crate) const FEATHER_IPC_EOF: i32 = 1;
 pub(crate) const FEATHER_IPC_PARTIAL_EOF: i32 = 2;
 pub(crate) const FEATHER_IPC_INVALID_HANDLE: i32 = 4;
+
+pub(crate) const FEATHER_SHM_OK: i32 = 0;
+pub(crate) const FEATHER_SHM_INVALID_ARG: i32 = 1;
+pub(crate) const FEATHER_SHM_INVALID_HANDLE: i32 = 2;
+pub(crate) const FEATHER_SHM_CREATE_FAILED: i32 = 3;
+pub(crate) const FEATHER_SHM_MAP_FAILED: i32 = 4;
+pub(crate) const FEATHER_SHM_SIZE_MISMATCH: i32 = 5;
+pub(crate) const FEATHER_SHM_DUPLICATE_FAILED: i32 = 6;
 
 /// FFI layout matching `FeatherSandboxPolicy` in `native/feather_sandbox.h`.
 #[repr(C)]
@@ -40,6 +56,39 @@ pub(crate) struct RawSandboxPolicy {
 }
 
 #[repr(C)]
+struct RawExtraHandle {
+    source_handle: *mut c_void,
+    byte_size: usize,
+    handle_env: *const u16,
+    size_env: *const u16,
+    read_only: u8,
+    reserved: [u8; 7],
+}
+
+#[repr(C)]
+struct RawEnvPair {
+    key: *const u16,
+    value: *const u16,
+}
+
+#[repr(C)]
+struct RawSpawnOptions {
+    extra_handles: *const RawExtraHandle,
+    extra_handle_count: usize,
+    extra_env: *const RawEnvPair,
+    extra_env_count: usize,
+}
+
+#[repr(C)]
+struct RawShmMapping {
+    handle: *mut c_void,
+    view: *mut c_void,
+    size: usize,
+    read_only: u8,
+    reserved: [u8; 7],
+}
+
+#[repr(C)]
 struct RawSpawnResult {
     stage: u32,
     error: u32,
@@ -49,6 +98,9 @@ struct RawSpawnResult {
     ipc_write: *mut c_void,
     app_container_sid: [u16; TEXT_CAP],
     desktop: [u16; TEXT_CAP],
+    inherited_handle_count: u32,
+    reserved: u32,
+    inherited_handles: [u64; MAX_EXTRA_HANDLES],
 }
 
 #[repr(C)]
@@ -91,10 +143,11 @@ pub(crate) struct RawSecurityProbe {
 }
 
 unsafe extern "C" {
-    fn feather_sandbox_spawn(
+    fn feather_sandbox_spawn_ex(
         exe_path: *const u16,
         command_line: *const u16,
         policy: *const RawSandboxPolicy,
+        options: *const RawSpawnOptions,
         out: *mut RawSpawnResult,
     ) -> i32;
     fn feather_sandbox_process_destroy(process: *mut c_void);
@@ -155,6 +208,36 @@ unsafe extern "C" {
         out_error: *mut u32,
     ) -> i32;
     fn feather_sandbox_handle_close(handle: *mut c_void);
+
+    fn feather_sandbox_shm_create(
+        size: usize,
+        out: *mut RawShmMapping,
+        out_error: *mut u32,
+    ) -> i32;
+    fn feather_sandbox_shm_open_inherited(
+        raw_handle: *mut c_void,
+        size: usize,
+        read_only: u8,
+        out: *mut RawShmMapping,
+        out_error: *mut u32,
+    ) -> i32;
+    fn feather_sandbox_shm_duplicate(
+        source_handle: *mut c_void,
+        size: usize,
+        read_only: u8,
+        out: *mut RawShmMapping,
+        out_error: *mut u32,
+    ) -> i32;
+    #[cfg(test)]
+    fn feather_sandbox_shm_duplicate_raw(
+        source_handle: *mut c_void,
+        read_only: u8,
+        out_handle: *mut *mut c_void,
+        out_error: *mut u32,
+    ) -> i32;
+    fn feather_sandbox_shm_close(view: *mut c_void, handle: *mut c_void);
+    #[cfg(test)]
+    fn feather_sandbox_current_handle_count(out_count: *mut u32) -> i32;
 }
 
 /// Decodes a NUL-terminated fixed UTF-16 buffer.
@@ -270,6 +353,184 @@ impl Drop for PipeHandle {
     }
 }
 
+/// Owned Windows shared-memory section handle and verified mapped view.
+///
+/// Unmaps the view and closes the section handle on drop.
+pub(crate) struct NativeSharedMemory {
+    handle: *mut c_void,
+    view: *mut u8,
+    len: usize,
+    read_only: bool,
+}
+
+// SAFETY: A mapped pagefile-backed section and its Win32 section handle are
+// process-wide kernel objects with no thread affinity. Rust's `&self` /
+// `&mut self` borrowing prevents concurrent read/write aliasing within this
+// process.
+unsafe impl Send for NativeSharedMemory {}
+unsafe impl Sync for NativeSharedMemory {}
+
+impl NativeSharedMemory {
+    pub(crate) fn create(size: usize) -> Result<Self, (i32, u32)> {
+        let mut raw = RawShmMapping {
+            handle: std::ptr::null_mut(),
+            view: std::ptr::null_mut(),
+            size: 0,
+            read_only: 0,
+            reserved: [0; 7],
+        };
+        let mut err = 0u32;
+        // SAFETY: `raw` and `err` are valid stack out-pointers.
+        let status = unsafe { feather_sandbox_shm_create(size, &mut raw, &mut err) };
+        if status != FEATHER_SHM_OK {
+            return Err((status, err));
+        }
+        Ok(Self {
+            handle: raw.handle,
+            view: raw.view.cast::<u8>(),
+            len: raw.size,
+            read_only: raw.read_only != 0,
+        })
+    }
+
+    pub(crate) fn open_inherited(
+        raw_handle: u64,
+        size: usize,
+        read_only: bool,
+    ) -> Result<Self, (i32, u32)> {
+        let Ok(handle_usize) = usize::try_from(raw_handle) else {
+            return Err((FEATHER_SHM_INVALID_HANDLE, 6));
+        };
+        let mut raw = RawShmMapping {
+            handle: std::ptr::null_mut(),
+            view: std::ptr::null_mut(),
+            size: 0,
+            read_only: 0,
+            reserved: [0; 7],
+        };
+        let mut err = 0u32;
+        // SAFETY: `feather_sandbox_shm_open_inherited` validates the handle via
+        // `MapViewOfFile` + `VirtualQuery` before returning success, and does
+        // not close `raw_handle` on failure.
+        let status = unsafe {
+            feather_sandbox_shm_open_inherited(
+                handle_usize as *mut c_void,
+                size,
+                u8::from(read_only),
+                &mut raw,
+                &mut err,
+            )
+        };
+        if status != FEATHER_SHM_OK {
+            return Err((status, err));
+        }
+        Ok(Self {
+            handle: raw.handle,
+            view: raw.view.cast::<u8>(),
+            len: raw.size,
+            read_only: raw.read_only != 0,
+        })
+    }
+
+    pub(crate) fn duplicate(&self, read_only: bool) -> Result<Self, (i32, u32)> {
+        let mut raw = RawShmMapping {
+            handle: std::ptr::null_mut(),
+            view: std::ptr::null_mut(),
+            size: 0,
+            read_only: 0,
+            reserved: [0; 7],
+        };
+        let mut err = 0u32;
+        // SAFETY: `self.handle` is a live section handle owned by `self`.
+        let status = unsafe {
+            feather_sandbox_shm_duplicate(
+                self.handle,
+                self.len,
+                u8::from(read_only),
+                &mut raw,
+                &mut err,
+            )
+        };
+        if status != FEATHER_SHM_OK {
+            return Err((status, err));
+        }
+        Ok(Self {
+            handle: raw.handle,
+            view: raw.view.cast::<u8>(),
+            len: raw.size,
+            read_only: raw.read_only != 0,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn duplicate_raw(&self, read_only: bool) -> Result<u64, (i32, u32)> {
+        let mut out = std::ptr::null_mut();
+        let mut err = 0u32;
+        // SAFETY: `self.handle` is a live section handle; out-pointers are valid.
+        let status = unsafe {
+            feather_sandbox_shm_duplicate_raw(self.handle, u8::from(read_only), &mut out, &mut err)
+        };
+        if status != FEATHER_SHM_OK {
+            return Err((status, err));
+        }
+        Ok(out as usize as u64)
+    }
+
+    pub(crate) fn raw_handle(&self) -> u64 {
+        self.handle as usize as u64
+    }
+
+    pub(crate) fn raw_handle_ptr(&self) -> *mut c_void {
+        self.handle
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.view` was returned by `MapViewOfFile` and verified via
+        // `VirtualQuery` to have at least `self.len` committed readable bytes
+        // for the lifetime of `self`.
+        unsafe { std::slice::from_raw_parts(self.view, self.len) }
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
+        if self.read_only {
+            return None;
+        }
+        // SAFETY: `self.read_only` is false, so `self.view` was mapped with
+        // `FILE_MAP_READ | FILE_MAP_WRITE` and verified `PAGE_READWRITE` for at
+        // least `self.len` bytes; `&mut self` guarantees exclusive access
+        // within this process.
+        Some(unsafe { std::slice::from_raw_parts_mut(self.view, self.len) })
+    }
+}
+
+impl Drop for NativeSharedMemory {
+    fn drop(&mut self) {
+        if !self.view.is_null() || !self.handle.is_null() {
+            // SAFETY: `self.view` and `self.handle` are uniquely owned by
+            // `self` and unmapped/closed exactly once here.
+            unsafe { feather_sandbox_shm_close(self.view.cast::<c_void>(), self.handle) };
+            self.view = std::ptr::null_mut();
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Safe descriptor for one extra shared-memory handle passed to `spawn_ex`.
+pub(crate) struct SpawnExtraHandle<'a> {
+    pub shm: &'a NativeSharedMemory,
+    pub read_only: bool,
+    pub handle_env: Option<&'a [u16]>,
+    pub size_env: Option<&'a [u16]>,
+}
+
 /// Successful spawn: the process box, the parent's pipe ends, and what the
 /// native layer set up.
 pub(crate) struct Spawned {
@@ -279,20 +540,88 @@ pub(crate) struct Spawned {
     pub ipc_write: PipeHandle,
     pub app_container_sid: String,
     pub desktop: String,
+    pub inherited_handles: Vec<u64>,
 }
 
-/// Calls `feather_sandbox_spawn`. On failure returns `(stage, error)`.
+/// Calls `feather_sandbox_spawn_ex`. On failure returns `(stage, error)`.
 ///
 /// `exe` and `cmd` must be NUL-terminated UTF-16; `policy.app_container_name`
 /// must be null or point at a NUL-terminated buffer that outlives the call.
-pub(crate) fn spawn(
+pub(crate) fn spawn_ex(
     exe: &[u16],
     cmd: &[u16],
     policy: &RawSandboxPolicy,
+    extra_handles: &[SpawnExtraHandle<'_>],
+    extra_env: &[(&[u16], &[u16])],
 ) -> Result<Spawned, (u32, u32)> {
     if !is_nul_terminated(exe) || !is_nul_terminated(cmd) {
         return Err((1, 87));
     }
+    if extra_handles.len() > MAX_EXTRA_HANDLES || extra_env.len() > MAX_EXTRA_ENV {
+        return Err((1, 87));
+    }
+
+    let mut raw_handles = Vec::with_capacity(extra_handles.len());
+    for item in extra_handles {
+        let handle_env = match item.handle_env {
+            Some(buf) => {
+                if !is_nul_terminated(buf) {
+                    return Err((1, 87));
+                }
+                buf.as_ptr()
+            }
+            None => std::ptr::null(),
+        };
+        let size_env = match item.size_env {
+            Some(buf) => {
+                if !is_nul_terminated(buf) {
+                    return Err((1, 87));
+                }
+                buf.as_ptr()
+            }
+            None => std::ptr::null(),
+        };
+        raw_handles.push(RawExtraHandle {
+            source_handle: item.shm.raw_handle_ptr(),
+            byte_size: item.shm.len(),
+            handle_env,
+            size_env,
+            read_only: u8::from(item.read_only),
+            reserved: [0; 7],
+        });
+    }
+
+    let mut raw_env = Vec::with_capacity(extra_env.len());
+    for (k, v) in extra_env {
+        if !is_nul_terminated(k) || !is_nul_terminated(v) {
+            return Err((1, 87));
+        }
+        raw_env.push(RawEnvPair {
+            key: k.as_ptr(),
+            value: v.as_ptr(),
+        });
+    }
+
+    let raw_options = RawSpawnOptions {
+        extra_handles: if raw_handles.is_empty() {
+            std::ptr::null()
+        } else {
+            raw_handles.as_ptr()
+        },
+        extra_handle_count: raw_handles.len(),
+        extra_env: if raw_env.is_empty() {
+            std::ptr::null()
+        } else {
+            raw_env.as_ptr()
+        },
+        extra_env_count: raw_env.len(),
+    };
+    let options_ptr = if raw_handles.is_empty() && raw_env.is_empty() {
+        std::ptr::null()
+    } else {
+        &raw_options as *const RawSpawnOptions
+    };
+
     let mut out = RawSpawnResult {
         stage: 0,
         error: 0,
@@ -302,14 +631,21 @@ pub(crate) fn spawn(
         ipc_write: std::ptr::null_mut(),
         app_container_sid: [0; TEXT_CAP],
         desktop: [0; TEXT_CAP],
+        inherited_handle_count: 0,
+        reserved: 0,
+        inherited_handles: [0; MAX_EXTRA_HANDLES],
     };
-    // SAFETY: `exe` and `cmd` are NUL-terminated (checked above) and live for
-    // the synchronous call; `policy` and `out` are valid references; the
-    // caller guarantees the policy's name pointer contract.
-    let ok = unsafe { feather_sandbox_spawn(exe.as_ptr(), cmd.as_ptr(), policy, &mut out) };
+    // SAFETY: `exe`, `cmd`, and every env string in `raw_handles`/`raw_env`
+    // are NUL-terminated (checked above) and live for the synchronous call;
+    // every `source_handle` borrows a live `NativeSharedMemory`; `policy` and
+    // `out` are valid references.
+    let ok = unsafe {
+        feather_sandbox_spawn_ex(exe.as_ptr(), cmd.as_ptr(), policy, options_ptr, &mut out)
+    };
     if ok == 0 {
         return Err((out.stage, out.error));
     }
+    let count = (out.inherited_handle_count as usize).min(MAX_EXTRA_HANDLES);
     Ok(Spawned {
         process: NativeProcess(out.process),
         pid: out.pid,
@@ -319,6 +655,7 @@ pub(crate) fn spawn(
         ipc_write: PipeHandle(out.ipc_write),
         app_container_sid: text_from_buf(&out.app_container_sid),
         desktop: text_from_buf(&out.desktop),
+        inherited_handles: out.inherited_handles[..count].to_vec(),
     })
 }
 
@@ -518,4 +855,20 @@ pub(crate) fn app_container_profile_delete(name: &[u16]) -> Result<(), u32> {
 pub(crate) fn pid_is_alive(pid: u32) -> bool {
     // SAFETY: pure Win32 PID query with no pointer arguments.
     unsafe { feather_sandbox_pid_is_alive(pid) != 0 }
+}
+
+#[cfg(test)]
+pub(crate) fn current_handle_count() -> Option<u32> {
+    let mut count = 0u32;
+    // SAFETY: `count` is a valid stack out-pointer.
+    let ok = unsafe { feather_sandbox_current_handle_count(&mut count) };
+    if ok == 0 { None } else { Some(count) }
+}
+
+#[cfg(test)]
+pub(crate) fn close_raw_handle(raw: u64) {
+    if let Ok(ptr) = usize::try_from(raw) {
+        // SAFETY: caller owns `raw` from `duplicate_raw` and has not adopted it.
+        unsafe { feather_sandbox_handle_close(ptr as *mut c_void) };
+    }
 }

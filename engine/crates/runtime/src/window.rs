@@ -64,7 +64,7 @@ pub(crate) fn handler_target_doc(h: &crate::host::HostState, key: TargetKey, kin
     key
 }
 
-fn this_window(cx: &mut Cx<'_>, this: Value) -> JsResult<()> {
+pub(crate) fn this_window(cx: &mut Cx<'_>, this: Value) -> JsResult<()> {
     let window = host!(cx).realm.window;
     if this.is_nullish() || this == window {
         Ok(())
@@ -300,19 +300,10 @@ fn w_undefined(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     Ok(Value::UNDEFINED)
 }
 
-/// `postMessage(message)`: a `message` event at the window in a later task.
+/// `postMessage(message, targetOriginOrOptions)`: cross-frame safe message
+/// delivery in a later task (HTML §9.4.3).
 fn w_post_message(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    this_window(cx, this)?;
-    let data = args.get(cx, 0);
-    let h = host!(cx);
-    let slot = h.add_callback(Callback {
-        function: data,
-        args: Vec::new(),
-        repeat: false,
-        id: 0,
-    });
-    h.event_loop.post_task(TaskSource::DomManipulation, Task::Message(slot));
-    Ok(Value::UNDEFINED)
+    crate::frames::post_message_window(cx, this, args)
 }
 
 fn w_get_computed_style(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
@@ -423,6 +414,7 @@ fn w_set_ignored(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 pub(crate) static WINDOW: Interface = Interface {
     attrs: &[
         ro("document", w_document),
+        ro("customElements", crate::custom_elements::w_custom_elements),
         rw("name", w_name, w_set_name),
         ro("localStorage", w_local_storage),
         ro("sessionStorage", w_session_storage),
@@ -1219,8 +1211,10 @@ pub(crate) fn install(cx: &mut Cx<'_>) {
     crate::misc::install_url(cx);
     crate::misc::install_params(cx);
     let notify = crate::misc::make_notify_helper(cx);
+    let slotchange = crate::dom::make_slotchange_helper(cx);
     if let Some(h) = host_opt(cx) {
         h.realm.helpers.push(notify);
+        h.realm.slotchange_helper = slotchange;
     }
     install_named_properties(cx);
     install_css_namespace(cx);

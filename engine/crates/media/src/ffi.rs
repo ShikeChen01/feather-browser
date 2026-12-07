@@ -7,6 +7,11 @@ pub struct FmDecoder {
     _opaque: [u8; 0],
 }
 
+#[repr(C)]
+pub struct FmAudioOutput {
+    _opaque: [u8; 0],
+}
+
 pub type FmStatus = i32;
 
 pub const FM_OK: FmStatus = 0;
@@ -23,6 +28,7 @@ pub const FM_ERR_NOT_SEEKABLE: FmStatus = 10;
 pub const FM_ERR_IO: FmStatus = 11;
 pub const FM_ERR_WRONG_THREAD: FmStatus = 12;
 pub const FM_ERR_INTERNAL: FmStatus = 13;
+pub const FM_ERR_AUDIO_UNAVAILABLE: FmStatus = 14;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -91,4 +97,46 @@ unsafe extern "C" {
     ) -> FmStatus;
 
     pub fn fm_decoder_seek(decoder: *mut FmDecoder, secs: f64) -> FmStatus;
+
+    pub fn fm_audio_output_open(
+        sample_rate: u32,
+        channels: u16,
+        out: *mut *mut FmAudioOutput,
+    ) -> FmStatus;
+
+    pub fn fm_audio_output_destroy(out: *mut FmAudioOutput);
+
+    pub fn fm_audio_output_start(out: *mut FmAudioOutput) -> FmStatus;
+
+    pub fn fm_audio_output_stop(out: *mut FmAudioOutput) -> FmStatus;
+
+    pub fn fm_audio_output_reset(out: *mut FmAudioOutput) -> FmStatus;
+
+    pub fn fm_audio_output_set_volume(
+        out: *mut FmAudioOutput,
+        volume: f32,
+        muted: u8,
+    ) -> FmStatus;
+
+    pub fn fm_audio_output_buffer_size(
+        out: *const FmAudioOutput,
+        out_frames: *mut u32,
+    ) -> FmStatus;
+
+    pub fn fm_audio_output_buffered_frames(
+        out: *const FmAudioOutput,
+        out_frames: *mut u32,
+    ) -> FmStatus;
+
+    pub fn fm_audio_output_available_frames(
+        out: *const FmAudioOutput,
+        out_frames: *mut u32,
+    ) -> FmStatus;
+
+    pub fn fm_audio_output_write_frames(
+        out: *mut FmAudioOutput,
+        interleaved_samples: *const f32,
+        frame_count: usize,
+        out_frames_written: *mut usize,
+    ) -> FmStatus;
 }

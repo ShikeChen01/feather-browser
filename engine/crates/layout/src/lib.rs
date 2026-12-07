@@ -48,7 +48,9 @@ use std::fmt::Write as _;
 
 use feather_dom::{Document, NodeId};
 pub use feather_forms::FormState;
-use feather_gfx::{Color, Font, FontLibrary, Image, Rect, Sides, Surface};
+use feather_gfx::{
+    Color, FilterOp, Font, FontLibrary, Image, ImageInterpolation, PathCmd, Rect, Sides, Surface,
+};
 use feather_style::{Overflow, Styles};
 
 use crate::layout::{Frag, FragKind, Line};
@@ -582,6 +584,10 @@ fn shrink_lists(list: &mut DisplayList, hit: &mut HitList) {
     list.cmds.shrink_to_fit();
     list.rounded_rects.shrink_to_fit();
     list.rounded_clips.shrink_to_fit();
+    list.clip_paths.shrink_to_fit();
+    list.clip_path_cmds.shrink_to_fit();
+    list.filter_layers.shrink_to_fit();
+    list.filter_ops.shrink_to_fit();
     list.borders.shrink_to_fit();
     list.tiles.shrink_to_fit();
     list.linear_gradients.shrink_to_fit();
@@ -1227,6 +1233,10 @@ impl Page {
             + self.list.cmds.capacity() * std::mem::size_of::<Cmd>()
             + self.list.rounded_rects.capacity() * std::mem::size_of::<paint::RoundedRectCmd>()
             + self.list.rounded_clips.capacity() * std::mem::size_of::<paint::RoundedClipCmd>()
+            + self.list.clip_paths.capacity() * std::mem::size_of::<paint::ClipPathCmd>()
+            + self.list.clip_path_cmds.capacity() * std::mem::size_of::<PathCmd>()
+            + self.list.filter_layers.capacity() * std::mem::size_of::<paint::FilterLayerCmd>()
+            + self.list.filter_ops.capacity() * std::mem::size_of::<FilterOp>()
             + self.list.borders.capacity() * std::mem::size_of::<paint::BorderCmd>()
             + self.list.tiles.capacity() * std::mem::size_of::<paint::TileCmd>()
             + self.list.linear_gradients.capacity()
@@ -1330,7 +1340,6 @@ impl Page {
             if scroll.1.is_finite() { scroll.1 } else { 0.0 },
         );
         let mut layers: Vec<ActiveLayer> = Vec::new();
-        let mut transforms = 0usize;
         let drawn = self.play(
             text,
             surface,
@@ -1339,26 +1348,20 @@ impl Page {
             scale,
             (width, height),
             &mut layers,
-            &mut transforms,
         );
-        // Whatever happened, the surface gets all its clips, layers and transforms back.
+        // Whatever happened, the surface gets all its clips, layers and transforms back in LIFO order.
         let mut restored = Ok(());
         while let Some(layer) = layers.pop() {
             restored = match layer {
                 ActiveLayer::Clip => surface.pop_clip(),
                 ActiveLayer::RoundedClip => surface.pop_rounded_clip(),
+                ActiveLayer::ClipPath => surface.pop_clip_path(),
+                ActiveLayer::FilterLayer => surface.pop_filter_layer(),
                 ActiveLayer::Opacity => surface.pop_opacity(),
+                ActiveLayer::Transform => surface.pop_transform(),
             };
             if restored.is_err() {
                 break;
-            }
-        }
-        if restored.is_ok() {
-            for _ in 0..transforms {
-                restored = surface.pop_transform();
-                if restored.is_err() {
-                    break;
-                }
             }
         }
         drawn.and(restored)
@@ -1374,19 +1377,20 @@ impl Page {
         scale: f32,
         view: (f32, f32),
         layers: &mut Vec<ActiveLayer>,
-        transforms: &mut usize,
     ) -> feather_gfx::Result<()> {
         let snap = |value: f32| (value * scale + 0.5).floor() / scale;
         // Text put together from more than one piece of the document.
         let mut scratch = String::new();
+        let mut path_scratch: Vec<PathCmd> = Vec::new();
         let mut scroll_stack: Vec<(f32, f32)> = vec![root_scroll];
         let mut fixed = 0u32;
+        let mut transforms = 0usize;
         // Clips that are out of view: what is inside them is skipped.
         let mut skipping = 0u32;
         for cmd in &self.list.cmds {
             let cur_scroll = scroll_stack.last().copied().unwrap_or(root_scroll);
             let (sx, sy) = if fixed > 0 { (0.0, 0.0) } else { cur_scroll };
-            let has_transform = *transforms > 0;
+            let has_transform = transforms > 0;
             // Snapped left, top, right, bottom of a rectangle.
             let edges = |x: f32, y: f32, w: f32, h: f32| {
                 let x0 = snap(x - sx);
@@ -1447,7 +1451,76 @@ impl Page {
                         layers.pop();
                     }
                 }
+                Cmd::PushClipPath(index) => {
+                    if skipping > 0 {
+                        skipping += 1;
+                    } else if let Some(cp) = self.list.clip_paths.get(index as usize) {
+                        let [x, y, w, h] = cp.bounds;
+                        let (x0, y0, x1, y1) = edges(x, y, w, h);
+                        if !visible(x0, y0, x1, y1) {
+                            skipping += 1;
+                        } else {
+                            let start = cp.cmds_start as usize;
+                            let end = cp.cmds_start.saturating_add(cp.cmds_len) as usize;
+                            let src = self.list.clip_path_cmds.get(start..end).unwrap_or(&[]);
+                            path_scratch.clear();
+                            if path_scratch.try_reserve(src.len()).is_ok() {
+                                for &pc in src {
+                                    path_scratch.push(match pc {
+                                        PathCmd::MoveTo(px, py) => PathCmd::MoveTo(px - sx, py - sy),
+                                        PathCmd::LineTo(px, py) => PathCmd::LineTo(px - sx, py - sy),
+                                        PathCmd::QuadTo(x1, y1, x2, y2) => {
+                                            PathCmd::QuadTo(x1 - sx, y1 - sy, x2 - sx, y2 - sy)
+                                        }
+                                        PathCmd::CubicTo(x1, y1, x2, y2, x3, y3) => PathCmd::CubicTo(
+                                            x1 - sx,
+                                            y1 - sy,
+                                            x2 - sx,
+                                            y2 - sy,
+                                            x3 - sx,
+                                            y3 - sy,
+                                        ),
+                                        PathCmd::Close => PathCmd::Close,
+                                    });
+                                }
+                            }
+                            surface.push_clip_path(
+                                &path_scratch,
+                                cp.fill_rule,
+                                Rect::new(x0, y0, x1 - x0, y1 - y0),
+                            )?;
+                            layers.push(ActiveLayer::ClipPath);
+                        }
+                    } else {
+                        skipping += 1;
+                    }
+                }
+                Cmd::PopClipPath => {
+                    if skipping > 0 {
+                        skipping -= 1;
+                    } else if matches!(layers.last(), Some(ActiveLayer::ClipPath)) {
+                        surface.pop_clip_path()?;
+                        layers.pop();
+                    }
+                }
                 _ if skipping > 0 => {}
+                Cmd::PushFilterLayer(index) => {
+                    if let Some(fl) = self.list.filter_layers.get(index as usize) {
+                        let start = fl.ops_start as usize;
+                        let end = fl.ops_start.saturating_add(fl.ops_len) as usize;
+                        let ops = self.list.filter_ops.get(start..end).unwrap_or(&[]);
+                        let [bx, by, bw, bh] = fl.bounds;
+                        let bounds = Rect::new(bx - sx, by - sy, bw.max(0.0), bh.max(0.0));
+                        surface.push_filter_layer(bounds, ops)?;
+                        layers.push(ActiveLayer::FilterLayer);
+                    }
+                }
+                Cmd::PopFilterLayer => {
+                    if matches!(layers.last(), Some(ActiveLayer::FilterLayer)) {
+                        surface.pop_filter_layer()?;
+                        layers.pop();
+                    }
+                }
                 Cmd::ScrollBegin { node, max_x, max_y } => {
                     let (csx, csy) =
                         lookup_container_scroll(container_scrolls, node, max_x, max_y);
@@ -1494,12 +1567,14 @@ impl Page {
                         [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
                     };
                     surface.push_transform(mat)?;
-                    *transforms += 1;
+                    layers.push(ActiveLayer::Transform);
+                    transforms += 1;
                 }
                 Cmd::PopTransform => {
-                    if *transforms > 0 {
+                    if matches!(layers.last(), Some(ActiveLayer::Transform)) {
                         surface.pop_transform()?;
-                        *transforms -= 1;
+                        layers.pop();
+                        transforms = transforms.saturating_sub(1);
                     }
                 }
                 Cmd::Rect { x, y, w, h, color } => {
@@ -1704,6 +1779,11 @@ impl Page {
                         surface.push_clip(clip_rect)?;
                         layers.push(ActiveLayer::Clip);
                     }
+                    let interp = if tile.nearest {
+                        ImageInterpolation::Nearest
+                    } else {
+                        ImageInterpolation::Linear
+                    };
                     for row in 0..count_y {
                         let y = first_y + row as f32 * th;
                         if y >= y1 || y + th <= y0 {
@@ -1714,7 +1794,11 @@ impl Page {
                             if x >= x1 || x + tw <= x0 {
                                 continue;
                             }
-                            surface.draw_image(image, Rect::new(x, y, tw, th))?;
+                            surface.draw_image_with_interpolation(
+                                image,
+                                Rect::new(x, y, tw, th),
+                                interp,
+                            )?;
                         }
                     }
                     if rounded {
@@ -1724,12 +1808,28 @@ impl Page {
                     }
                     layers.pop();
                 }
-                Cmd::Image { image, x, y, w, h } => {
+                Cmd::Image {
+                    image,
+                    x,
+                    y,
+                    w,
+                    h,
+                    nearest,
+                } => {
                     let (x0, y0, x1, y1) = edges(x, y, w, h);
                     if visible(x0, y0, x1, y1)
                         && let Some(image) = self.images.get(image as usize)
                     {
-                        surface.draw_image(image, Rect::new(x0, y0, x1 - x0, y1 - y0))?;
+                        let interp = if nearest {
+                            ImageInterpolation::Nearest
+                        } else {
+                            ImageInterpolation::Linear
+                        };
+                        surface.draw_image_with_interpolation(
+                            image,
+                            Rect::new(x0, y0, x1 - x0, y1 - y0),
+                            interp,
+                        )?;
                     }
                 }
                 Cmd::Ellipse { x, y, w, h, color } => {
@@ -1854,7 +1954,10 @@ impl TextSource<'_> {
 enum ActiveLayer {
     Clip,
     RoundedClip,
+    ClipPath,
+    FilterLayer,
     Opacity,
+    Transform,
 }
 
 fn lookup_container_scroll(

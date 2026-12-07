@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 typedef struct FmDecoder FmDecoder;
+typedef struct FmAudioOutput FmAudioOutput;
 
 typedef int32_t FmStatus;
 
@@ -29,16 +30,20 @@ enum {
     FM_ERR_IO = 11,
     FM_ERR_WRONG_THREAD = 12,
     FM_ERR_INTERNAL = 13,
+    FM_ERR_AUDIO_UNAVAILABLE = 14,
 };
 
 // Hard upper bounds enforced inside the native layer before allocating or
-// configuring decoders on untrusted media.
+// configuring decoders or audio outputs on untrusted media.
 enum {
     FM_MAX_VIDEO_WIDTH = 4096,
     FM_MAX_VIDEO_HEIGHT = 4096,
     FM_MAX_AUDIO_CHANNELS = 32,
     FM_MAX_AUDIO_SAMPLE_RATE = 384000,
     FM_MAX_AUDIO_CHUNK_SAMPLES = 4 * 1024 * 1024,
+    FM_MIN_AUDIO_OUT_SAMPLE_RATE = 8000,
+    FM_MAX_AUDIO_OUT_SAMPLE_RATE = 384000,
+    FM_MAX_AUDIO_OUT_CHANNELS = 8,
 };
 
 typedef struct FmProbe {
@@ -118,6 +123,61 @@ FmStatus fm_decoder_read_audio(
 
 // Seeks the source reader to `secs` (in seconds), flushing buffered state.
 FmStatus fm_decoder_seek(FmDecoder* decoder, double secs);
+
+// ---------------------------------------------------------------------------
+// Native Windows WASAPI Audio Output (`native/wasapi.cpp`)
+// ---------------------------------------------------------------------------
+
+// Opens the default Windows audio render endpoint in shared mode using
+// 32-bit IEEE float PCM with `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`.
+// Returns `FM_ERR_AUDIO_UNAVAILABLE` when no output endpoint exists or access
+// is denied (e.g. headless host or AppContainer sandbox).
+FmStatus fm_audio_output_open(
+    uint32_t sample_rate,
+    uint16_t channels,
+    FmAudioOutput** out);
+
+// Stops playback (if running) and releases all WASAPI/COM resources. Safe with NULL.
+void fm_audio_output_destroy(FmAudioOutput* out);
+
+// Starts the WASAPI audio stream (idempotent if already started).
+FmStatus fm_audio_output_start(FmAudioOutput* out);
+
+// Stops the WASAPI audio stream (idempotent if already stopped).
+FmStatus fm_audio_output_stop(FmAudioOutput* out);
+
+// Stops if running, flushes all queued audio frames via `IAudioClient::Reset`,
+// and restores running state if previously started.
+FmStatus fm_audio_output_reset(FmAudioOutput* out);
+
+// Sets session volume in `[0.0, 1.0]` and mute state via `ISimpleAudioVolume`.
+FmStatus fm_audio_output_set_volume(
+    FmAudioOutput* out,
+    float volume,
+    uint8_t muted);
+
+// Returns the total allocated WASAPI render buffer capacity in frames.
+FmStatus fm_audio_output_buffer_size(
+    const FmAudioOutput* out,
+    uint32_t* out_frames);
+
+// Returns the number of currently queued frames (`IAudioClient::GetCurrentPadding`).
+FmStatus fm_audio_output_buffered_frames(
+    const FmAudioOutput* out,
+    uint32_t* out_frames);
+
+// Returns the number of writable frames (`buffer_size - current_padding`).
+FmStatus fm_audio_output_available_frames(
+    const FmAudioOutput* out,
+    uint32_t* out_frames);
+
+// Writes up to `frame_count` interleaved 32-bit float frames without blocking.
+// Sanitizes non-finite (NaN/Inf) samples to 0.0 and clamps to `[-1.0, 1.0]`.
+FmStatus fm_audio_output_write_frames(
+    FmAudioOutput* out,
+    const float* interleaved_samples,
+    size_t frame_count,
+    size_t* out_frames_written);
 
 #ifdef __cplusplus
 }

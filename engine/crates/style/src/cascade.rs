@@ -25,7 +25,8 @@ use crate::properties::{
     ContentSpec, PropertyId, PropertyName, Shorthand, Spec, Wide, copy_longhand,
 };
 use crate::selector::{
-    ElementTable, Key, MatchContext, Names, Pseudo, Sym, html_name, matches_complex, next_in_tree,
+    ElementTable, Key, MatchContext, Names, Pseudo, ScopeTarget, Sym, html_name, matches_complex,
+    matches_host, matches_part, matches_slotted, next_in_subtree, next_in_tree,
 };
 use crate::sheet::{
     Block, CustomValue, Decl, DeclarationCounts, Origin, SheetReader, Stats, StyleSet,
@@ -120,31 +121,52 @@ pub(crate) fn ua_quirks_sheet() -> &'static css::Stylesheet {
 
 // ----- cascade order -----
 
-const ORIGIN_SHIFT: u32 = 48;
+const ORIGIN_SHIFT: u32 = 58;
+const CONTEXT_SHIFT: u32 = 48;
+const CONTEXT_MASK: u64 = 0x3FF;
 const ATTACHED_SHIFT: u32 = 47;
 const LAYER_SHIFT: u32 = 31;
 const LAYER_MASK: u64 = 0xFFFF;
 const SPECIFICITY_MASK: u64 = 0x7FFF_FFFF;
 
 /// The position of a rule's normal declarations in the cascade, as one
-/// number: origin, then whether the declarations are attached to the
-/// element (a `style` attribute), then layer, then specificity. A higher
-/// number wins; source order breaks ties.
+/// number: origin, encapsulation context, whether the declarations are
+/// attached to the element (a `style` attribute), then layer, then
+/// specificity. A higher number wins; source order breaks ties.
 fn cascade_key(origin: Origin, attached: bool, layer: u32, specificity: u32) -> u64 {
+    cascade_key_in(origin, 0, attached, layer, specificity)
+}
+
+/// Same as [`cascade_key`], with tree-of-trees encapsulation `depth`
+/// (`0` = document tree, `1` = direct shadow tree, `2` = nested shadow tree, ...).
+/// Per CSS Cascade 4 §6.1: outer context wins for normal declarations, inner
+/// context wins for `!important` declarations.
+fn cascade_key_in(
+    origin: Origin,
+    depth: u32,
+    attached: bool,
+    layer: u32,
+    specificity: u32,
+) -> u64 {
+    let context = CONTEXT_MASK - u64::from(depth).min(CONTEXT_MASK);
     (origin as u64) << ORIGIN_SHIFT
+        | context << CONTEXT_SHIFT
         | u64::from(attached) << ATTACHED_SHIFT
         | (u64::from(layer).min(LAYER_MASK)) << LAYER_SHIFT
         | (u64::from(specificity) & SPECIFICITY_MASK)
 }
 
 /// The same for a rule's `!important` declarations, among themselves:
-/// user-agent declarations beat the author's, and of the author's the
-/// earlier layer wins (CSS Cascade 5, section 6.4.3).
+/// user-agent declarations beat the author's, inner encapsulation contexts
+/// beat outer ones (CSS Cascade 4 §6.1), and earlier layers beat later ones
+/// (CSS Cascade 5 §6.4.3).
 fn importance_key(key: u64) -> u64 {
     let user_agent = key >> ORIGIN_SHIFT == Origin::UserAgent as u64;
+    let context = key >> CONTEXT_SHIFT & CONTEXT_MASK;
     let attached = key >> ATTACHED_SHIFT & 1;
     let layer = key >> LAYER_SHIFT & LAYER_MASK;
     u64::from(user_agent) << ORIGIN_SHIFT
+        | (CONTEXT_MASK - context) << CONTEXT_SHIFT
         | attached << ATTACHED_SHIFT
         | (LAYER_MASK - layer) << LAYER_SHIFT
         | (key & SPECIFICITY_MASK)
@@ -170,21 +192,64 @@ struct RuleIndex {
     by_class: Vec<Vec<u32>>,
     by_tag: HashMap<Atom, Vec<u32>>,
     universal: Vec<u32>,
+    /// Selectors targeting `:host` / `:host(S)` / `:host-context(S)`.
+    host_rules: Vec<u32>,
+    /// Selectors targeting `::slotted(S)`.
+    slotted_rules: Vec<u32>,
+    /// Selectors targeting `::part(name...)`.
+    part_rules: Vec<u32>,
 }
 
 impl RuleIndex {
+    fn empty() -> RuleIndex {
+        RuleIndex {
+            by_id: Vec::new(),
+            by_class: Vec::new(),
+            by_tag: HashMap::new(),
+            universal: Vec::new(),
+            host_rules: Vec::new(),
+            slotted_rules: Vec::new(),
+            part_rules: Vec::new(),
+        }
+    }
+
     fn build(set: &StyleSet, names: &Names) -> RuleIndex {
+        Self::build_range(set, names, 0..set.selectors.len())
+    }
+
+    fn build_range(set: &StyleSet, names: &Names, range: std::ops::Range<usize>) -> RuleIndex {
         let mut index = RuleIndex {
             by_id: vec![Vec::new(); names.len()],
             by_class: vec![Vec::new(); names.len()],
             by_tag: HashMap::new(),
             universal: Vec::new(),
+            host_rules: Vec::new(),
+            slotted_rules: Vec::new(),
+            part_rules: Vec::new(),
         };
         let mut keys: Vec<Key> = Vec::new();
-        for (number, entry) in set.selectors.iter().enumerate() {
-            let Ok(number) = u32::try_from(number) else {
+        let slice = set.selectors.get(range.clone()).unwrap_or(&[]);
+        for (offset, entry) in slice.iter().enumerate() {
+            let Ok(number) = u32::try_from(range.start + offset) else {
                 break;
             };
+            match &entry.selector.target {
+                ScopeTarget::Slotted(_) => {
+                    index.slotted_rules.push(number);
+                    continue;
+                }
+                ScopeTarget::Part { .. } => {
+                    index.part_rules.push(number);
+                    continue;
+                }
+                ScopeTarget::Normal => {}
+            }
+            if entry.selector.matches_shadow_host() {
+                index.host_rules.push(number);
+                if entry.selector.host_only() {
+                    continue;
+                }
+            }
             keys.clear();
             entry.selector.keys(&mut keys);
             for (position, key) in keys.iter().enumerate() {
@@ -209,6 +274,153 @@ impl RuleIndex {
         }
         index
     }
+
+    fn collect_candidates(
+        &self,
+        doc: &Document,
+        table: &ElementTable,
+        node: NodeId,
+        out: &mut Vec<u32>,
+    ) {
+        let id = table.id(node);
+        if id != 0
+            && let Some(list) = self.by_id.get(id as usize)
+        {
+            out.extend_from_slice(list);
+        }
+        for &class in table.classes(node) {
+            if let Some(list) = self.by_class.get(class as usize) {
+                out.extend_from_slice(list);
+            }
+        }
+        if let Some(name) = doc.element_name(node)
+            && let Some(list) = self.by_tag.get(&name.local)
+        {
+            out.extend_from_slice(list);
+        }
+        out.extend_from_slice(&self.universal);
+    }
+}
+
+/// Author rule index and scoping metadata for one tree scope (either the
+/// document's light tree or one `ShadowRoot`).
+struct TreeScope {
+    index: RuleIndex,
+    depth: u32,
+    shadow_root: Option<NodeId>,
+    shadow_host: Option<NodeId>,
+}
+
+/// Per-scope rule indices used only when the document contains at least one
+/// shadow root.
+struct ShadowScopes {
+    ua_index: RuleIndex,
+    /// Scope 0 is the document light tree; scopes `1..` correspond to shadow roots.
+    scopes: Vec<TreeScope>,
+    /// Maps a `ShadowRoot` `NodeId` to its index in `scopes`.
+    by_root: HashMap<NodeId, usize>,
+    /// Interned `"exportparts"` atom if present in the document.
+    exportparts: Option<Atom>,
+}
+
+const MAX_SHADOW_HOPS: usize = 64;
+const MAX_EXPORTED_PARTS: usize = 256;
+
+fn shadow_depth(doc: &Document, sr: NodeId) -> u32 {
+    let mut depth = 1u32;
+    let mut cur = sr;
+    let max_steps = doc.node_count().min(CONTEXT_MASK as usize);
+    for _ in 0..max_steps {
+        let Some(host) = doc.shadow_host(cur) else {
+            break;
+        };
+        let root = doc.root_node(host);
+        if !doc.is_shadow_root(root) {
+            break;
+        }
+        depth = depth.saturating_add(1);
+        cur = root;
+    }
+    depth.min(CONTEXT_MASK as u32)
+}
+
+fn read_shadow_styles(
+    doc: &Document,
+    sr: NodeId,
+    set: &mut StyleSet,
+    names: &mut Names,
+    viewport: Viewport,
+    document_base: Option<&str>,
+) {
+    set.set_base(document_base);
+    let mut css_buf = String::new();
+    let mut at = next_in_subtree(doc, sr, sr);
+    while let Some(node) = at {
+        if doc.is_html_element(node, atom::STYLE) {
+            let media_ok = doc
+                .attribute(node, atom::MEDIA)
+                .is_none_or(|m| media::media_attribute_matches(m, &viewport));
+            let type_ok = doc
+                .attribute(node, atom::TYPE)
+                .is_none_or(|ty| ty.is_empty() || ty.eq_ignore_ascii_case("text/css"));
+            if media_ok && type_ok {
+                css_buf.clear();
+                for child in doc.children(node) {
+                    if doc.kind(child) == NodeKind::Text
+                        && let Some(text) = doc.text(child)
+                    {
+                        css_buf.push_str(text);
+                    }
+                }
+                if !css_buf.is_empty() {
+                    let parsed = css::parse_stylesheet(&css_buf);
+                    let mut reader =
+                        SheetReader::new(set, Some(doc), names, viewport, Origin::Author);
+                    reader.read(&parsed);
+                }
+            }
+        }
+        at = next_in_subtree(doc, sr, node);
+    }
+}
+
+/// Maps `exposed` part names from an inner shadow tree through a host's
+/// `exportparts` attribute (CSS Shadow Parts §3).
+fn forward_exportparts(exposed: &[Box<str>], attr: &str) -> Vec<Box<str>> {
+    let mut out: Vec<Box<str>> = Vec::new();
+    for entry in attr.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (inner, outer) = match entry.split_once(':') {
+            Some((a, b)) => {
+                let a = a.trim();
+                let b = b.trim();
+                if a.is_empty()
+                    || b.is_empty()
+                    || a.bytes().any(|c| c.is_ascii_whitespace())
+                    || b.bytes().any(|c| c.is_ascii_whitespace())
+                {
+                    continue;
+                }
+                (a, b)
+            }
+            None => {
+                if entry.bytes().any(|c| c.is_ascii_whitespace()) {
+                    continue;
+                }
+                (entry, entry)
+            }
+        };
+        if exposed.iter().any(|p| &**p == inner)
+            && !out.iter().any(|p| &**p == outer)
+            && out.len() < MAX_EXPORTED_PARTS
+        {
+            out.push(Box::from(outer));
+        }
+    }
+    out
 }
 
 // ----- declarations per property -----
@@ -385,6 +597,8 @@ fn uses_font_metrics(spec: &Spec) -> bool {
         Spec::Gradient(grad) => grad.uses_font_metrics(),
         Spec::BoxShadows(shadows) => shadows.iter().any(|s| s.uses_font_metrics()),
         Spec::Transforms(ops) => ops.iter().any(|op| op.uses_font_metrics()),
+        Spec::Filters(ops) => ops.iter().any(|op| op.uses_font_metrics()),
+        Spec::ClipPath(shape) => shape.uses_font_metrics(),
         Spec::GridTracks(template) => template.uses_font_metrics(),
         Spec::GridAutoTracks(tracks) => tracks.iter().any(|t| t.uses_font_metrics()),
         _ => false,
@@ -423,6 +637,13 @@ fn with_font_metrics(spec: &Spec, ex: f32, ch: f32) -> Spec {
                 .collect::<Vec<_>>()
                 .into(),
         ),
+        Spec::Filters(ops) => Spec::Filters(
+            ops.iter()
+                .map(|op| op.with_font_metrics(ex, ch))
+                .collect::<Vec<_>>()
+                .into(),
+        ),
+        Spec::ClipPath(shape) => Spec::ClipPath(Box::new(shape.with_font_metrics(ex, ch))),
         Spec::GridTracks(template) => {
             Spec::GridTracks(std::sync::Arc::new(template.with_font_metrics(ex, ch)))
         }
@@ -460,6 +681,9 @@ struct Engine<'a> {
     table: ElementTable,
     set: StyleSet,
     index: RuleIndex,
+    /// Per-scope rule indices when the document has shadow roots; `None` on
+    /// shadow-free documents so the fast path pays zero overhead.
+    shadows: Option<ShadowScopes>,
     interner: Interner,
     initial: ComputedStyle,
     vars: VarMaps,
@@ -551,6 +775,7 @@ pub(crate) fn run<'a>(
             reader.read(ua_quirks_sheet());
         }
     }
+    let ua_end = set.selectors.len();
     let th_center = {
         let mut block = Block::default();
         block.normal.push(Decl {
@@ -577,10 +802,55 @@ pub(crate) fn run<'a>(
         reader.base_layer = base_layer;
         reader.read(sheet.sheet);
     }
+    let doc_end = set.selectors.len();
+    let shadow_ranges: Vec<(NodeId, std::ops::Range<usize>)> = if table.shadow_roots.is_empty() {
+        Vec::new()
+    } else {
+        let mut ranges = Vec::with_capacity(table.shadow_roots.len());
+        for &sr in &table.shadow_roots {
+            let start = set.selectors.len();
+            read_shadow_styles(doc, sr, &mut set, &mut names, viewport, options.document_base);
+            let end = set.selectors.len();
+            ranges.push((sr, start..end));
+        }
+        ranges
+    };
     // From here on come the `style` attributes.
     let document_base = set.set_base(options.document_base);
     set.finish();
-    let index = RuleIndex::build(&set, &names);
+    let (index, shadows) = if shadow_ranges.is_empty() {
+        (RuleIndex::build(&set, &names), None)
+    } else {
+        let ua_index = RuleIndex::build_range(&set, &names, 0..ua_end);
+        let mut scopes = Vec::with_capacity(shadow_ranges.len() + 1);
+        scopes.push(TreeScope {
+            index: RuleIndex::build_range(&set, &names, ua_end..doc_end),
+            depth: 0,
+            shadow_root: None,
+            shadow_host: None,
+        });
+        let mut by_root = HashMap::with_capacity(shadow_ranges.len());
+        for (sr, range) in shadow_ranges {
+            let idx = scopes.len();
+            scopes.push(TreeScope {
+                index: RuleIndex::build_range(&set, &names, range),
+                depth: shadow_depth(doc, sr),
+                shadow_root: Some(sr),
+                shadow_host: doc.shadow_host(sr),
+            });
+            by_root.insert(sr, idx);
+        }
+        let exportparts = doc.lookup_atom("exportparts");
+        (
+            RuleIndex::empty(),
+            Some(ShadowScopes {
+                ua_index,
+                scopes,
+                by_root,
+                exportparts,
+            }),
+        )
+    };
     let interner = Interner::new();
     let initial = interner.styles[0].clone();
     let mut engine = Engine {
@@ -593,6 +863,7 @@ pub(crate) fn run<'a>(
         table,
         set,
         index,
+        shadows,
         interner,
         initial,
         vars: VarMaps::new(),
@@ -689,24 +960,67 @@ impl Engine<'_> {
         }
     }
 
-    /// Document order, so that a node's parent always has its style.
+    /// Document order (or flat-tree order when shadow roots are present), so
+    /// that a node's parent always has its style.
     fn walk(&mut self) {
+        if self.shadows.is_none() {
+            let doc = self.doc;
+            let mut next = Some(doc.root());
+            while let Some(node) = next {
+                match doc.kind(node) {
+                    NodeKind::Element => self.element(node),
+                    NodeKind::Text => self.text(node),
+                    _ => {}
+                }
+                next = next_in_tree(doc, node);
+            }
+            return;
+        }
+        self.walk_flat_tree();
+    }
+
+    fn walk_flat_tree(&mut self) {
         let doc = self.doc;
-        let mut next = Some(doc.root());
-        while let Some(node) = next {
+        let slots = doc.node_count() + 1;
+        let mut visited = vec![false; slots];
+        let mut stack: Vec<NodeId> = Vec::with_capacity(64);
+        stack.push(doc.root());
+        let mut children_buf: Vec<NodeId> = Vec::new();
+        while let Some(node) = stack.pop() {
+            let slot = node.get() as usize;
+            if slot >= slots || visited[slot] {
+                continue;
+            }
+            visited[slot] = true;
             match doc.kind(node) {
                 NodeKind::Element => self.element(node),
                 NodeKind::Text => self.text(node),
                 _ => {}
             }
-            next = next_in_tree(doc, node);
+            children_buf.clear();
+            if let Some(sr) = doc.shadow_root(node) {
+                children_buf.extend(doc.children(sr));
+            } else if doc.is_slot(node) && doc.is_in_shadow_tree(node) {
+                children_buf.extend(doc.flat_tree_children(node));
+            } else {
+                children_buf.extend(doc.children(node));
+            }
+            for &child in children_buf.iter().rev() {
+                let cslot = child.get() as usize;
+                if cslot < slots && !visited[cslot] {
+                    stack.push(child);
+                }
+            }
         }
     }
 
     fn text(&mut self, node: NodeId) {
-        let parent_id = self
-            .doc
-            .parent(node)
+        let parent = if self.shadows.is_some() {
+            self.doc.flat_tree_parent(node)
+        } else {
+            self.doc.parent(node)
+        };
+        let parent_id = parent
             .and_then(|parent| self.style_id(parent))
             .unwrap_or(0);
         let slot = parent_id as usize;
@@ -732,7 +1046,11 @@ impl Engine<'_> {
 
     fn element(&mut self, node: NodeId) {
         let doc = self.doc;
-        let parent = doc.parent(node);
+        let parent = if self.shadows.is_some() {
+            doc.flat_tree_parent(node)
+        } else {
+            doc.parent(node)
+        };
         // The root element is the one whose parent is not an element.
         let root = !parent.is_some_and(|parent| doc.kind(parent) == NodeKind::Element);
         let parent_id = parent.and_then(|parent| self.style_id(parent)).unwrap_or(0);
@@ -808,47 +1126,255 @@ impl Engine<'_> {
         for list in &mut self.matched {
             list.clear();
         }
-        self.candidates.clear();
-        let id = self.table.id(node);
-        if id != 0
-            && let Some(list) = self.index.by_id.get(id as usize)
-        {
-            self.candidates.extend_from_slice(list);
-        }
-        for &class in self.table.classes(node) {
-            if let Some(list) = self.index.by_class.get(class as usize) {
-                self.candidates.extend_from_slice(list);
-            }
-        }
-        if let Some(name) = doc.element_name(node)
-            && let Some(list) = self.index.by_tag.get(&name.local)
-        {
-            self.candidates.extend_from_slice(list);
-        }
-        self.candidates.extend_from_slice(&self.index.universal);
+        let mut node_depth = 0u32;
+        if let Some(shadows) = &self.shadows {
+            let node_root = doc.root_node(node);
+            let node_scope_idx = shadows.by_root.get(&node_root).copied().unwrap_or(0);
+            let node_scope = &shadows.scopes[node_scope_idx];
+            node_depth = node_scope.depth;
 
-        let mut cx = MatchContext::new(doc, &self.names, Some(&self.table));
-        cx.dynamic = self.dynamic.as_ref();
-        let mut hits = 0u64;
-        for &candidate in &self.candidates {
-            let Some(entry) = self.set.selectors.get(candidate as usize) else {
-                continue;
-            };
-            if !matches_complex(&entry.selector, node, &mut cx) {
-                continue;
+            let mut cx = MatchContext::new(doc, &self.names, Some(&self.table));
+            cx.dynamic = self.dynamic.as_ref();
+            let mut tested = 0u64;
+            let mut hits = 0u64;
+
+            // 1. User-agent rules (shared across all tree scopes).
+            self.candidates.clear();
+            shadows
+                .ua_index
+                .collect_candidates(doc, &self.table, node, &mut self.candidates);
+            tested += self.candidates.len() as u64;
+            for &candidate in &self.candidates {
+                let Some(entry) = self.set.selectors.get(candidate as usize) else {
+                    continue;
+                };
+                if !matches_complex(&entry.selector, node, &mut cx) {
+                    continue;
+                }
+                let Some(rule) = self.set.rules.get(entry.rule as usize) else {
+                    continue;
+                };
+                hits += 1;
+                let which = entry.selector.pseudo as usize;
+                self.matched[which].push(Matched {
+                    key: cascade_key_in(
+                        rule.origin,
+                        0,
+                        false,
+                        rule.layer,
+                        entry.selector.specificity,
+                    ),
+                    rule: entry.rule,
+                });
             }
-            let Some(rule) = self.set.rules.get(entry.rule as usize) else {
-                continue;
-            };
-            hits += 1;
-            let which = entry.selector.pseudo as usize;
-            self.matched[which].push(Matched {
-                key: cascade_key(rule.origin, false, rule.layer, entry.selector.specificity),
-                rule: entry.rule,
-            });
+
+            // 2. Author rules from the element's own tree scope.
+            self.candidates.clear();
+            node_scope
+                .index
+                .collect_candidates(doc, &self.table, node, &mut self.candidates);
+            tested += self.candidates.len() as u64;
+            cx.shadow_root = node_scope.shadow_root;
+            cx.shadow_host = node_scope.shadow_host;
+            for &candidate in &self.candidates {
+                let Some(entry) = self.set.selectors.get(candidate as usize) else {
+                    continue;
+                };
+                if !matches_complex(&entry.selector, node, &mut cx) {
+                    continue;
+                }
+                let Some(rule) = self.set.rules.get(entry.rule as usize) else {
+                    continue;
+                };
+                hits += 1;
+                let which = entry.selector.pseudo as usize;
+                self.matched[which].push(Matched {
+                    key: cascade_key_in(
+                        rule.origin,
+                        node_depth,
+                        false,
+                        rule.layer,
+                        entry.selector.specificity,
+                    ),
+                    rule: entry.rule,
+                });
+            }
+            cx.shadow_root = None;
+            cx.shadow_host = None;
+
+            // 3. `:host` / `:host(S)` / `:host-context(S)` rules from this element's shadow root.
+            if let Some(sr) = doc.shadow_root(node)
+                && let Some(&sr_idx) = shadows.by_root.get(&sr)
+            {
+                let sr_scope = &shadows.scopes[sr_idx];
+                tested += sr_scope.index.host_rules.len() as u64;
+                for &candidate in &sr_scope.index.host_rules {
+                    let Some(entry) = self.set.selectors.get(candidate as usize) else {
+                        continue;
+                    };
+                    if !matches_host(&entry.selector, node, sr, &mut cx) {
+                        continue;
+                    }
+                    let Some(rule) = self.set.rules.get(entry.rule as usize) else {
+                        continue;
+                    };
+                    hits += 1;
+                    let which = entry.selector.pseudo as usize;
+                    self.matched[which].push(Matched {
+                        key: cascade_key_in(
+                            rule.origin,
+                            sr_scope.depth,
+                            false,
+                            rule.layer,
+                            entry.selector.specificity,
+                        ),
+                        rule: entry.rule,
+                    });
+                }
+            }
+
+            // 4. `::slotted(S)` rules from shadow roots owning slots this element is assigned to.
+            let mut slottable = node;
+            for _ in 0..MAX_SHADOW_HOPS {
+                let Some(slot) = doc.find_slot(slottable, false) else {
+                    break;
+                };
+                let sr = doc.root_node(slot);
+                if let Some(&sr_idx) = shadows.by_root.get(&sr) {
+                    let sr_scope = &shadows.scopes[sr_idx];
+                    tested += sr_scope.index.slotted_rules.len() as u64;
+                    for &candidate in &sr_scope.index.slotted_rules {
+                        let Some(entry) = self.set.selectors.get(candidate as usize) else {
+                            continue;
+                        };
+                        if !matches_slotted(
+                            &entry.selector,
+                            node,
+                            slot,
+                            sr,
+                            sr_scope.shadow_host,
+                            &mut cx,
+                        ) {
+                            continue;
+                        }
+                        let Some(rule) = self.set.rules.get(entry.rule as usize) else {
+                            continue;
+                        };
+                        hits += 1;
+                        let which = entry.selector.pseudo as usize;
+                        self.matched[which].push(Matched {
+                            key: cascade_key_in(
+                                rule.origin,
+                                sr_scope.depth,
+                                false,
+                                rule.layer,
+                                entry.selector.specificity,
+                            ),
+                            rule: entry.rule,
+                        });
+                    }
+                }
+                slottable = slot;
+            }
+
+            // 5. `::part(name...)` rules from enclosing tree scopes (with `exportparts`).
+            if node_depth > 0
+                && let Some(part_attr) = doc.attribute(node, atom::PART)
+            {
+                let mut exposed: Vec<Box<str>> = part_attr
+                    .split_ascii_whitespace()
+                    .take(MAX_EXPORTED_PARTS)
+                    .map(Box::from)
+                    .collect();
+                let mut cur_sr = node_root;
+                for _ in 0..MAX_SHADOW_HOPS {
+                    if exposed.is_empty() {
+                        break;
+                    }
+                    let Some(host) = doc.shadow_host(cur_sr) else {
+                        break;
+                    };
+                    let outer_root = doc.root_node(host);
+                    let outer_idx = shadows.by_root.get(&outer_root).copied().unwrap_or(0);
+                    let outer_scope = &shadows.scopes[outer_idx];
+                    if !outer_scope.index.part_rules.is_empty() {
+                        tested += outer_scope.index.part_rules.len() as u64;
+                        for &candidate in &outer_scope.index.part_rules {
+                            let Some(entry) = self.set.selectors.get(candidate as usize) else {
+                                continue;
+                            };
+                            if !matches_part(
+                                &entry.selector,
+                                node,
+                                host,
+                                &exposed,
+                                outer_scope.shadow_root,
+                                outer_scope.shadow_host,
+                                &mut cx,
+                            ) {
+                                continue;
+                            }
+                            let Some(rule) = self.set.rules.get(entry.rule as usize) else {
+                                continue;
+                            };
+                            hits += 1;
+                            let which = entry.selector.pseudo as usize;
+                            self.matched[which].push(Matched {
+                                key: cascade_key_in(
+                                    rule.origin,
+                                    outer_scope.depth,
+                                    false,
+                                    rule.layer,
+                                    entry.selector.specificity,
+                                ),
+                                rule: entry.rule,
+                            });
+                        }
+                    }
+                    if !doc.is_shadow_root(outer_root) {
+                        break;
+                    }
+                    let Some(ep_atom) = shadows.exportparts else {
+                        break;
+                    };
+                    let Some(ep_val) = doc.attribute(host, ep_atom) else {
+                        break;
+                    };
+                    exposed = forward_exportparts(&exposed, ep_val);
+                    cur_sr = outer_root;
+                }
+            }
+
+            self.set.stats.selectors_tested += tested;
+            self.set.stats.selectors_matched += hits;
+        } else {
+            self.candidates.clear();
+            self.index
+                .collect_candidates(doc, &self.table, node, &mut self.candidates);
+
+            let mut cx = MatchContext::new(doc, &self.names, Some(&self.table));
+            cx.dynamic = self.dynamic.as_ref();
+            let mut hits = 0u64;
+            for &candidate in &self.candidates {
+                let Some(entry) = self.set.selectors.get(candidate as usize) else {
+                    continue;
+                };
+                if !matches_complex(&entry.selector, node, &mut cx) {
+                    continue;
+                }
+                let Some(rule) = self.set.rules.get(entry.rule as usize) else {
+                    continue;
+                };
+                hits += 1;
+                let which = entry.selector.pseudo as usize;
+                self.matched[which].push(Matched {
+                    key: cascade_key(rule.origin, false, rule.layer, entry.selector.specificity),
+                    rule: entry.rule,
+                });
+            }
+            self.set.stats.selectors_tested += self.candidates.len() as u64;
+            self.set.stats.selectors_matched += hits;
         }
-        self.set.stats.selectors_tested += self.candidates.len() as u64;
-        self.set.stats.selectors_matched += hits;
 
         if let Some(tag) = html_name(doc, node) {
             if tag == atom::TH
@@ -891,7 +1417,7 @@ impl Engine<'_> {
                     }
                 };
                 self.matched[0].push(Matched {
-                    key: cascade_key(Origin::PresentationalHint, false, 0, 0),
+                    key: cascade_key_in(Origin::PresentationalHint, node_depth, false, 0, 0),
                     rule,
                 });
             }
@@ -913,7 +1439,7 @@ impl Engine<'_> {
             });
             if !empty {
                 self.matched[0].push(Matched {
-                    key: cascade_key(Origin::Author, true, 0, 0),
+                    key: cascade_key_in(Origin::Author, node_depth, true, 0, 0),
                     rule,
                 });
             }

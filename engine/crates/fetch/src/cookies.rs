@@ -12,11 +12,18 @@
 //!   defaulting to 3,000) with RFC 6265 eviction order (expired first, then oldest `last_access`)
 
 use std::cmp::Reverse;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
 
 use feather_url::{HostKind, Url, domain_to_ascii};
 
 use crate::cors::{Origin, is_potentially_trustworthy};
 use crate::date::parse_cookie_date;
+use crate::persist::{
+    HashingReader, HashingWriter, atomic_write_with, open_bounded_file,
+};
+
+pub use crate::persist::PersistError;
 
 /// RFC 6265 §6.1 / RFC 6265bis maximum bytes for `name.len() + value.len()`.
 pub const DEFAULT_MAX_COOKIE_BYTES: usize = 4_096;
@@ -24,12 +31,20 @@ pub const DEFAULT_MAX_COOKIE_BYTES: usize = 4_096;
 pub const DEFAULT_MAX_COOKIES_PER_DOMAIN: usize = 50;
 /// RFC 6265 §6.1 default global cookie cap.
 pub const DEFAULT_MAX_TOTAL_COOKIES: usize = 3_000;
+/// Maximum persisted cookie jar file size allowed on load (16 MiB).
+pub const MAX_COOKIE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Upper bound on raw `Set-Cookie` input length scanned to guard against DoS headers.
 const MAX_RAW_SET_COOKIE_LEN: usize = 65_536;
 /// Maximum attributes parsed from a single `Set-Cookie` header.
 const MAX_ATTRIBUTES_PER_COOKIE: usize = 128;
 /// RFC 6265bis maximum length for individual attribute values (e.g., `Path`, `Domain`).
 const MAX_ATTRIBUTE_VALUE_LEN: usize = 1_024;
+/// Binary persistence magic header for Feather cookie jar files.
+const COOKIE_FILE_MAGIC: &[u8; 4] = b"FCKJ";
+/// Current binary persistence format version for [`CookieJar`].
+const COOKIE_FILE_VERSION: u8 = 1;
+/// Hard record count cap when decoding a persisted cookie jar file.
+const MAX_PERSISTED_COOKIES: usize = 65_536;
 
 /// `SameSite` attribute policy on a stored cookie.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -97,6 +112,11 @@ pub struct Cookie {
 }
 
 impl Cookie {
+    /// Returns `true` if this cookie is persistent (has an explicit expiration timestamp).
+    pub fn is_persistent(&self) -> bool {
+        self.expires.is_some()
+    }
+
     /// Returns `true` if this cookie is expired at Unix timestamp `now`.
     pub fn is_expired(&self, now: u64) -> bool {
         is_expired_at(self.expires, now)
@@ -629,6 +649,295 @@ impl CookieJar {
             }
         }
     }
+
+    /// Atomically persists all non-expired persistent cookies (RFC 6265 §5.3) to `path`.
+    ///
+    /// Session-only cookies (`expires.is_none()`) and cookies expired at `now` are skipped.
+    /// Writes to a sibling temporary file, flushes and syncs to disk, then renames into place.
+    pub fn save_to_file(&self, path: impl AsRef<Path>, now: u64) -> Result<(), PersistError> {
+        atomic_write_with(path.as_ref(), |file| {
+            let writer = BufWriter::new(file);
+            self.write_to_writer(writer, now)
+        })
+    }
+
+    /// Serializes all non-expired persistent cookies at `now` into Feather's binary jar format.
+    pub fn save_to_bytes(&self, now: u64) -> Result<Vec<u8>, PersistError> {
+        let mut out = Vec::new();
+        self.write_to_writer(&mut out, now)?;
+        Ok(out)
+    }
+
+    /// Loads a [`CookieJar`] from `path` using default RFC 6265 limits, dropping any
+    /// cookies already expired at `now`.
+    pub fn load_from_file(path: impl AsRef<Path>, now: u64) -> Result<Self, PersistError> {
+        Self::load_from_file_with_limits(path, CookieJarLimits::default(), now)
+    }
+
+    /// Loads a [`CookieJar`] from `path` with explicit [`CookieJarLimits`], validating
+    /// format integrity, file size (`<= 16 MiB`), record counts, and RFC 6265 bounds.
+    pub fn load_from_file_with_limits(
+        path: impl AsRef<Path>,
+        limits: CookieJarLimits,
+        now: u64,
+    ) -> Result<Self, PersistError> {
+        let (file, size) = open_bounded_file(path.as_ref(), MAX_COOKIE_FILE_BYTES)?;
+        let reader = BufReader::new(file);
+        Self::read_from_reader(reader, MAX_COOKIE_FILE_BYTES, Some(size), limits, now)
+    }
+
+    /// Deserializes a [`CookieJar`] from raw bytes produced by [`Self::save_to_bytes`]
+    /// or [`Self::save_to_file`].
+    pub fn load_from_bytes(
+        bytes: &[u8],
+        limits: CookieJarLimits,
+        now: u64,
+    ) -> Result<Self, PersistError> {
+        let size = bytes.len() as u64;
+        if size > MAX_COOKIE_FILE_BYTES {
+            return Err(PersistError::FileTooLarge {
+                size,
+                max: MAX_COOKIE_FILE_BYTES,
+            });
+        }
+        Self::read_from_reader(bytes, MAX_COOKIE_FILE_BYTES, Some(size), limits, now)
+    }
+
+    fn write_to_writer<W: Write>(&self, inner: W, now: u64) -> Result<(), PersistError> {
+        let mut persistent: Vec<&Cookie> = self
+            .cookies
+            .iter()
+            .filter(|c| c.is_persistent() && !c.is_expired(now))
+            .collect();
+        // Preserve creation-time tie-breaking order across reloads.
+        persistent.sort_by_key(|c| (c.creation_time, c.creation_seq));
+
+        let count = u32::try_from(persistent.len())
+            .map_err(|_| PersistError::CorruptData("cookie count exceeds u32"))?;
+
+        let mut writer = HashingWriter::new(inner);
+        writer.write_bytes(COOKIE_FILE_MAGIC)?;
+        writer.write_u8(COOKIE_FILE_VERSION)?;
+        writer.write_bytes(&[0, 0, 0])?;
+        writer.write_u32(count)?;
+
+        for cookie in persistent {
+            let Some(expires) = cookie.expires else {
+                continue;
+            };
+            writer.write_len_str(&cookie.name)?;
+            writer.write_len_str(&cookie.value)?;
+            writer.write_len_str(&cookie.domain)?;
+            writer.write_len_str(&cookie.path)?;
+            writer.write_u8(encode_cookie_flags(cookie))?;
+            writer.write_i64(expires)?;
+            writer.write_u64(cookie.creation_time)?;
+            writer.write_u64(cookie.last_access)?;
+        }
+
+        let _ = writer.finish_with_crc()?;
+        Ok(())
+    }
+
+    fn read_from_reader<R: Read>(
+        inner: R,
+        max_file_bytes: u64,
+        known_len: Option<u64>,
+        limits: CookieJarLimits,
+        now: u64,
+    ) -> Result<Self, PersistError> {
+        let mut reader = HashingReader::new(inner, max_file_bytes, known_len);
+        reader.read_header(COOKIE_FILE_MAGIC, COOKIE_FILE_VERSION)?;
+
+        let count_u32 = reader.read_u32()?;
+        let count = usize::try_from(count_u32)
+            .map_err(|_| PersistError::CorruptData("cookie count overflow"))?;
+        if count > MAX_PERSISTED_COOKIES {
+            return Err(PersistError::CorruptData("cookie count exceeds cap"));
+        }
+
+        let max_field_len = limits
+            .max_cookie_bytes
+            .clamp(DEFAULT_MAX_COOKIE_BYTES, MAX_RAW_SET_COOKIE_LEN);
+
+        let mut jar = Self::with_limits(limits);
+        let initial_cap = count.min(limits.max_total_cookies).min(1024);
+        jar.cookies
+            .try_reserve(initial_cap)
+            .map_err(|_| PersistError::AllocationFailed)?;
+
+        for _ in 0..count {
+            let name = reader.read_str_capped(max_field_len, "cookie name exceeds limit")?;
+            let value = reader.read_str_capped(max_field_len, "cookie value exceeds limit")?;
+            let domain =
+                reader.read_str_capped(MAX_ATTRIBUTE_VALUE_LEN, "cookie domain exceeds limit")?;
+            let path =
+                reader.read_str_capped(MAX_ATTRIBUTE_VALUE_LEN, "cookie path exceeds limit")?;
+            let flags = reader.read_u8()?;
+            let expires = reader.read_i64()?;
+            let creation_time = reader.read_u64()?;
+            let last_access = reader.read_u64()?;
+
+            let (host_only, secure, http_only, same_site) = decode_cookie_flags(flags)?;
+            validate_persisted_cookie_fields(
+                &name,
+                &value,
+                &domain,
+                &path,
+                host_only,
+                secure,
+                same_site,
+                max_field_len,
+            )?;
+
+            // Enforce caller's configured per-cookie byte limit (skip oversized if stricter).
+            if name.len().saturating_add(value.len()) > limits.max_cookie_bytes {
+                continue;
+            }
+            // Drop cookies that have already expired at `now`.
+            if is_expired_at(Some(expires), now) {
+                continue;
+            }
+            if limits.max_total_cookies == 0 || limits.max_cookies_per_domain == 0 {
+                continue;
+            }
+
+            if let Some(existing_idx) = jar
+                .cookies
+                .iter()
+                .position(|c| c.name == name && c.domain == domain && c.path == path)
+            {
+                jar.cookies.swap_remove(existing_idx);
+            }
+
+            jar.evict_for_domain(&domain, now);
+            jar.evict_for_global_cap(now);
+
+            jar.next_creation_seq = jar.next_creation_seq.wrapping_add(1);
+            let creation_seq = jar.next_creation_seq;
+            jar.next_access_seq = jar.next_access_seq.wrapping_add(1);
+            let access_seq = jar.next_access_seq;
+
+            jar.cookies
+                .try_reserve(1)
+                .map_err(|_| PersistError::AllocationFailed)?;
+            jar.cookies.push(Cookie {
+                name,
+                value,
+                domain,
+                path,
+                host_only,
+                expires: Some(expires),
+                secure,
+                http_only,
+                same_site,
+                creation_time,
+                last_access,
+                creation_seq,
+                access_seq,
+            });
+        }
+
+        reader.verify_trailing_crc_and_eof()?;
+        Ok(jar)
+    }
+}
+
+fn encode_cookie_flags(cookie: &Cookie) -> u8 {
+    let mut flags = 0u8;
+    if cookie.host_only {
+        flags |= 0x01;
+    }
+    if cookie.secure {
+        flags |= 0x02;
+    }
+    if cookie.http_only {
+        flags |= 0x04;
+    }
+    let same_site_bits = match cookie.same_site {
+        SameSite::Strict => 0u8,
+        SameSite::Lax => 1u8,
+        SameSite::None => 2u8,
+    };
+    flags |= same_site_bits << 3;
+    flags
+}
+
+fn decode_cookie_flags(flags: u8) -> Result<(bool, bool, bool, SameSite), PersistError> {
+    if (flags & 0xE0) != 0 {
+        return Err(PersistError::CorruptData("reserved cookie flag bits set"));
+    }
+    let host_only = (flags & 0x01) != 0;
+    let secure = (flags & 0x02) != 0;
+    let http_only = (flags & 0x04) != 0;
+    let same_site = match (flags >> 3) & 0x03 {
+        0 => SameSite::Strict,
+        1 => SameSite::Lax,
+        2 => SameSite::None,
+        _ => return Err(PersistError::CorruptData("invalid SameSite encoding")),
+    };
+    Ok((host_only, secure, http_only, same_site))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_persisted_cookie_fields(
+    name: &str,
+    value: &str,
+    domain: &str,
+    path: &str,
+    host_only: bool,
+    secure: bool,
+    same_site: SameSite,
+    max_cookie_bytes: usize,
+) -> Result<(), PersistError> {
+    if name.is_empty()
+        || name.bytes().any(|b| is_cookie_control_byte(b) || b == b'=' || b == b';')
+    {
+        return Err(PersistError::CorruptData("invalid cookie name"));
+    }
+    if value.bytes().any(|b| is_cookie_control_byte(b) || b == b';') {
+        return Err(PersistError::CorruptData("invalid cookie value"));
+    }
+    if name.len().saturating_add(value.len()) > max_cookie_bytes {
+        return Err(PersistError::CorruptData("cookie exceeds byte cap"));
+    }
+    if !is_valid_persisted_domain(domain) {
+        return Err(PersistError::CorruptData("invalid cookie domain"));
+    }
+    if !path.starts_with('/') || path.bytes().any(is_cookie_control_byte) {
+        return Err(PersistError::CorruptData("invalid cookie path"));
+    }
+    if same_site == SameSite::None && !secure {
+        return Err(PersistError::CorruptData("SameSite=None requires Secure"));
+    }
+    let name_lower = name.to_ascii_lowercase();
+    if name_lower.starts_with("__secure-") && !secure {
+        return Err(PersistError::CorruptData("__Secure- cookie requires Secure"));
+    }
+    if name_lower.starts_with("__host-") && (!secure || !host_only || path != "/") {
+        return Err(PersistError::CorruptData("__Host- cookie invariant violated"));
+    }
+    Ok(())
+}
+
+fn is_valid_persisted_domain(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > MAX_ATTRIBUTE_VALUE_LEN {
+        return false;
+    }
+    if domain.starts_with('[') && domain.ends_with(']') {
+        let inner = &domain[1..domain.len() - 1];
+        return !inner.is_empty()
+            && inner
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+            && !inner.bytes().any(|b| b.is_ascii_uppercase());
+    }
+    if domain.starts_with('.') || domain.ends_with('.') || domain.contains("..") {
+        return false;
+    }
+    domain.bytes().all(|b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.' || b == b'_'
+    })
 }
 
 /// Computes the RFC 6265 §5.1.4 default-path for a URL.
@@ -1203,5 +1512,133 @@ mod tests {
         ] {
             let _ = jar.set_cookie(&ip, ugly, now);
         }
+    }
+
+    #[test]
+    fn persistence_roundtrip_skips_session_and_expired_and_rejects_corrupt_files() {
+        let now = 1_700_000_000u64;
+        let mut jar = CookieJar::new();
+        let u_app = url("https://sub.example.com/app/page");
+
+        // 1. Persistent domain cookie with Secure, HttpOnly, SameSite=Strict.
+        assert!(jar.set_cookie(
+            &u_app,
+            "auth=tok123; Domain=example.com; Path=/app; Secure; HttpOnly; SameSite=Strict; Max-Age=3600",
+            now,
+        ));
+        // 2. Persistent host-only cookie with SameSite=None; Secure.
+        assert!(jar.set_cookie(
+            &u_app,
+            "__Host-xs=cross; Path=/; Secure; SameSite=None; Max-Age=7200",
+            now + 1,
+        ));
+        // 3. Persistent cookie that expires soon (at now + 10).
+        assert!(jar.set_cookie(
+            &u_app,
+            "short=ephemeral; Path=/; Max-Age=10",
+            now + 2,
+        ));
+        // 4. Session-only cookie (must NOT be persisted per RFC 6265 §5.3).
+        assert!(jar.set_cookie(&u_app, "sess=temp; Path=/", now + 3));
+        assert_eq!(jar.len(), 4);
+
+        // Save atomically to a unique temp directory.
+        let dir = std::env::temp_dir().join(format!(
+            "feather_fetch_cookie_persist_{}",
+            std::process::id()
+        ));
+        let path = dir.join("cookies.bin");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        jar.save_to_file(&path, now + 5).unwrap();
+
+        // Reload at now + 20: `sess` was never written; `short` expired -> dropped!
+        let mut loaded = CookieJar::load_from_file(&path, now + 20).unwrap();
+        assert_eq!(loaded.len(), 2);
+
+        let auth = loaded.cookies().iter().find(|c| c.name == "auth").unwrap();
+        assert_eq!(auth.value, "tok123");
+        assert_eq!(auth.domain, "example.com");
+        assert_eq!(auth.path, "/app");
+        assert!(!auth.host_only);
+        assert!(auth.secure);
+        assert!(auth.http_only);
+        assert_eq!(auth.same_site, SameSite::Strict);
+        assert_eq!(auth.expires, Some((now + 3600) as i64));
+        assert_eq!(auth.creation_time, now);
+
+        let host_xs = loaded
+            .cookies()
+            .iter()
+            .find(|c| c.name == "__Host-xs")
+            .unwrap();
+        assert_eq!(host_xs.value, "cross");
+        assert_eq!(host_xs.domain, "sub.example.com");
+        assert_eq!(host_xs.path, "/");
+        assert!(host_xs.host_only);
+        assert!(host_xs.secure);
+        assert!(!host_xs.http_only);
+        assert_eq!(host_xs.same_site, SameSite::None);
+
+        // Functional check: Cookie header & HttpOnly isolation work identically after reload.
+        assert_eq!(
+            loaded
+                .cookie_header(&u_app, SameSiteContext::SameSite, now + 25)
+                .as_deref(),
+            Some("auth=tok123; __Host-xs=cross")
+        );
+        assert_eq!(loaded.document_cookie(&u_app, now + 25), "__Host-xs=cross");
+
+        // Atomic overwrite of existing file on Windows succeeds with no leftover `.tmp` files.
+        loaded.save_to_file(&path, now + 30).unwrap();
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file_name(), "cookies.bin");
+
+        // Corrupt / truncated / bad-magic / bad-version / bit-flipped / trailing bytes rejected.
+        let valid_bytes = jar.save_to_bytes(now + 5).unwrap();
+        assert!(matches!(
+            CookieJar::load_from_bytes(b"BAD!", CookieJarLimits::default(), now),
+            Err(PersistError::InvalidMagic)
+        ));
+
+        let mut bad_ver = valid_bytes.clone();
+        bad_ver[4] = 99;
+        assert!(matches!(
+            CookieJar::load_from_bytes(&bad_ver, CookieJarLimits::default(), now),
+            Err(PersistError::UnsupportedVersion(99))
+        ));
+
+        // Truncated at several offsets -> clean Err, never panic.
+        for cut in [0, 3, 7, 11, valid_bytes.len() / 2, valid_bytes.len() - 1] {
+            assert!(
+                CookieJar::load_from_bytes(&valid_bytes[..cut], CookieJarLimits::default(), now)
+                    .is_err(),
+                "expected error for truncation at {cut}"
+            );
+        }
+
+        // Single bit flip in body -> CRC32 catches corruption.
+        let mut flipped = valid_bytes.clone();
+        let mid = flipped.len() / 2;
+        flipped[mid] ^= 0x01;
+        assert!(CookieJar::load_from_bytes(&flipped, CookieJarLimits::default(), now).is_err());
+
+        // Trailing garbage rejected.
+        let mut trailing = valid_bytes.clone();
+        trailing.push(0xAA);
+        assert!(matches!(
+            CookieJar::load_from_bytes(&trailing, CookieJarLimits::default(), now),
+            Err(PersistError::CorruptData(_))
+        ));
+
+        // Corrupt file on disk returns Err cleanly.
+        std::fs::write(&path, &valid_bytes[..valid_bytes.len() / 2]).unwrap();
+        assert!(CookieJar::load_from_file(&path, now).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

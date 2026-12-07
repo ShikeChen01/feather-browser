@@ -15,7 +15,7 @@ use feather_net::Client;
 use crate::interact::{Action, Interaction, Key, Modifiers, Outcome, Pointer, PointerKind, hit_at};
 use crate::{BrowserSession, Page, RenderCache, RenderOptions, Rendered, find_link_at, title};
 
-const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Feather/0.1";
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Feather/0.1";
 
 mod ffi {
     use std::ffi::c_void;

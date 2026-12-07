@@ -26,12 +26,17 @@
 
 pub mod atom;
 mod serialize;
+mod shadow;
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 pub use atom::{Atom, Interner};
+pub use shadow::{
+    ShadowError, ShadowRootData, ShadowRootInit, ShadowRootMode, SlotAssignmentMode,
+    is_valid_shadow_host_name,
+};
 
 /// Handle to a node of a [`Document`]. `Option<NodeId>` is 4 bytes.
 ///
@@ -423,11 +428,15 @@ pub struct Document {
     dirty_count: usize,
     dirty_min_word: usize,
     dirty_max_word: usize,
-    /// Out-of-line connectivity bitset: bit is 1 iff the node is `root()` or
-    /// a descendant of `root()` (template contents are not connected).
+    /// Out-of-line connectivity bitset: bit is 1 iff the node's shadow-including
+    /// root is `root()` (template contents are not connected).
     connected_bits: Vec<u64>,
-    /// Live index of connected elements with a non-empty `id` attribute.
+    /// Live index of connected document light-tree elements with a non-empty
+    /// `id` attribute (never leaks shadow-tree IDs).
     id_map: HashMap<Box<str>, IdEntry>,
+    /// Out-of-line Shadow DOM relationships and manual slot assignments.
+    /// `None` (8 bytes total, 0 B/node) on documents with no shadow roots.
+    shadows: Option<Box<shadow::ShadowStore>>,
 }
 
 impl Default for Document {
@@ -487,6 +496,7 @@ impl Document {
             dirty_max_word: 0,
             connected_bits: Vec::new(),
             id_map: HashMap::new(),
+            shadows: None,
         };
         let root = doc.alloc(NodeData::Document);
         doc.set_connected_bit(root, true);
@@ -681,9 +691,9 @@ impl Document {
 
     // ----- connectivity & lookups -----
 
-    /// True if `id` is [`root`](Self::root) or a connected descendant of
-    /// [`root`](Self::root) (nodes inside `<template>` contents are not
-    /// connected).
+    /// True if `id`'s shadow-including root is [`root`](Self::root) (WHATWG
+    /// DOM §4.2.2: nodes inside a shadow tree whose host is connected are
+    /// connected; nodes inside `<template>` contents are not connected).
     pub fn is_connected(&self, id: NodeId) -> bool {
         let idx = id.index();
         if idx >= self.nodes.len() {
@@ -752,24 +762,102 @@ impl Document {
         remove_id_entry(&mut self.id_map, s, id);
     }
 
-    fn connect_subtree(&mut self, root: NodeId) {
+    fn connect_subtree(&mut self, root: NodeId, in_light_tree: bool) {
         if root.index() >= self.nodes.len() || self.is_connected(root) {
             return;
         }
         self.set_connected_bit(root, true);
-        self.index_element_id(root);
-        let Some(first_child) = self.node(root).first_child else {
+        if in_light_tree {
+            self.index_element_id(root);
+        }
+        let first_child = self.node(root).first_child;
+        let root_shadow = self.shadow_root(root);
+        if first_child.is_none() && root_shadow.is_none() {
             return;
-        };
-        let mut stack = vec![first_child];
-        while let Some(id) = stack.pop() {
+        }
+        let mut stack: Vec<(NodeId, bool)> = Vec::new();
+        if let Some(sr) = root_shadow {
+            stack.push((sr, false));
+        }
+        if let Some(child) = first_child {
+            stack.push((child, in_light_tree));
+        }
+        while let Some((id, light)) = stack.pop() {
             if let Some(sib) = self.node(id).next_sibling {
-                stack.push(sib);
+                stack.push((sib, light));
             }
             if id.index() >= self.nodes.len() || self.is_connected(id) {
                 continue;
             }
             self.set_connected_bit(id, true);
+            if light {
+                self.index_element_id(id);
+            }
+            if let Some(sr) = self.shadow_root(id) {
+                stack.push((sr, false));
+            }
+            if let Some(child) = self.node(id).first_child {
+                stack.push((child, light));
+            }
+        }
+    }
+
+    fn disconnect_subtree(&mut self, root: NodeId, was_in_light_tree: bool) {
+        if root.index() >= self.nodes.len() || !self.is_connected(root) {
+            return;
+        }
+        self.set_connected_bit(root, false);
+        if was_in_light_tree && !self.id_map.is_empty() {
+            self.unindex_element_id(root);
+        }
+        let first_child = self.node(root).first_child;
+        let root_shadow = self.shadow_root(root);
+        if first_child.is_none() && root_shadow.is_none() {
+            return;
+        }
+        let mut stack: Vec<(NodeId, bool)> = Vec::new();
+        if let Some(sr) = root_shadow {
+            stack.push((sr, false));
+        }
+        if let Some(child) = first_child {
+            stack.push((child, was_in_light_tree));
+        }
+        while let Some((id, light)) = stack.pop() {
+            if let Some(sib) = self.node(id).next_sibling {
+                stack.push((sib, light));
+            }
+            if id.index() >= self.nodes.len() || !self.is_connected(id) {
+                continue;
+            }
+            self.set_connected_bit(id, false);
+            if light && !self.id_map.is_empty() {
+                self.unindex_element_id(id);
+            }
+            if let Some(sr) = self.shadow_root(id) {
+                stack.push((sr, false));
+            }
+            if let Some(child) = self.node(id).first_child {
+                stack.push((child, light));
+            }
+        }
+    }
+
+    fn index_light_subtree_ids(&mut self, root: NodeId) {
+        self.index_element_id(root);
+        let Some(first_child) = self.node(root).first_child else {
+            return;
+        };
+        let mut stack = vec![first_child];
+        let limit = self.nodes.len();
+        let mut visited = 0usize;
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > limit {
+                break;
+            }
+            if let Some(sib) = self.node(id).next_sibling {
+                stack.push(sib);
+            }
             self.index_element_id(id);
             if let Some(child) = self.node(id).first_child {
                 stack.push(child);
@@ -777,40 +865,39 @@ impl Document {
         }
     }
 
-    fn disconnect_subtree(&mut self, root: NodeId) {
-        if root.index() >= self.nodes.len() || !self.is_connected(root) {
+    fn unindex_light_subtree_ids(&mut self, root: NodeId) {
+        if self.id_map.is_empty() {
             return;
         }
-        self.set_connected_bit(root, false);
-        if !self.id_map.is_empty() {
-            self.unindex_element_id(root);
-        }
+        self.unindex_element_id(root);
         let Some(first_child) = self.node(root).first_child else {
             return;
         };
         let mut stack = vec![first_child];
+        let limit = self.nodes.len();
+        let mut visited = 0usize;
         while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > limit {
+                break;
+            }
             if let Some(sib) = self.node(id).next_sibling {
                 stack.push(sib);
             }
-            if id.index() >= self.nodes.len() || !self.is_connected(id) {
-                continue;
-            }
-            self.set_connected_bit(id, false);
-            if !self.id_map.is_empty() {
-                self.unindex_element_id(id);
-            }
+            self.unindex_element_id(id);
             if let Some(child) = self.node(id).first_child {
                 stack.push(child);
             }
         }
     }
 
-    /// Returns the first connected element in document tree order whose `id`
-    /// attribute (in no namespace) equals `id`.
+    /// Returns the first connected element in document light-tree order whose
+    /// `id` attribute (in no namespace) equals `id`.
     ///
     /// Per the DOM specification, an empty `id` never matches, and detached
-    /// elements (including `<template>` contents) are never returned.
+    /// elements, `<template>` contents, and elements inside shadow trees are
+    /// never returned. Use [`shadow_root_element_by_id`](Self::shadow_root_element_by_id)
+    /// for lookups scoped to a shadow tree.
     pub fn element_by_id(&self, id: &str) -> Option<NodeId> {
         if id.is_empty() {
             return None;
@@ -1235,6 +1322,13 @@ impl Document {
             self.xml_names.shrink_to_fit();
             self.xml_name_index.shrink_to_fit();
             self.atoms.shrink_to_fit();
+            if let Some(store) = self.shadows.as_deref_mut() {
+                if store.is_empty() {
+                    self.shadows = None;
+                } else {
+                    store.shrink(true);
+                }
+            }
         } else {
             if self.nodes.capacity() > self.nodes.len().saturating_mul(2).max(64) {
                 self.nodes.shrink_to_fit();
@@ -1254,11 +1348,42 @@ impl Document {
             if self.id_map.capacity() > self.id_map.len().saturating_mul(4).max(32) {
                 self.id_map.shrink_to_fit();
             }
+            if let Some(store) = self.shadows.as_deref_mut() {
+                if store.is_empty() {
+                    self.shadows = None;
+                } else {
+                    store.shrink(false);
+                }
+            }
         }
     }
 
     fn compact_inner(&mut self, shrink_all: bool) {
         self.trim_trailing_free_nodes();
+        if let Some(store) = self.shadows.as_deref_mut() {
+            let nodes = &self.nodes;
+            let is_live = |id: NodeId| {
+                nodes
+                    .get(id.index())
+                    .is_some_and(|n| !matches!(n.data, NodeData::Free))
+            };
+            store
+                .host_to_root
+                .retain(|&host, &mut root| is_live(host) && is_live(root));
+            store
+                .root_to_data
+                .retain(|&root, data| is_live(root) && is_live(data.host));
+            store.manual_slots.retain(|&slot, list| {
+                if !is_live(slot) {
+                    return false;
+                }
+                list.retain(|&n| is_live(n));
+                !list.is_empty()
+            });
+            if store.is_empty() {
+                self.shadows = None;
+            }
+        }
 
         if self.dead_bytes() == 0
             && self.owned_text.is_empty()
@@ -1592,6 +1717,7 @@ impl Document {
             + self.dirty_bits.capacity() * size_of::<u64>()
             + self.connected_bits.capacity() * size_of::<u64>()
             + id_map_bytes
+            + self.shadows.as_deref().map_or(0, shadow::ShadowStore::heap_bytes)
             + self.atoms.heap_bytes()
     }
 
@@ -1788,13 +1914,20 @@ impl Document {
                 self.pis.push(data);
                 Some(self.alloc(NodeData::ProcessingInstruction(index)))
             }
-            NodeData::DocumentFragment => Some(self.create_fragment()),
+            NodeData::DocumentFragment => {
+                if self.is_shadow_root(id) {
+                    None
+                } else {
+                    Some(self.create_fragment())
+                }
+            }
             NodeData::Document | NodeData::Free => None,
         }
     }
 
     /// "Clone a node" with its subtree: a detached deep copy of `root`,
-    /// template contents included. `None` for the document node itself.
+    /// template contents and `clonable` shadow roots included. `None` for the
+    /// document node or a shadow root directly.
     pub fn clone_subtree(&mut self, root: NodeId) -> Option<NodeId> {
         let root_copy = self.clone_node_shallow(root)?;
         // (source, copy) pairs whose children are still to be copied.
@@ -1805,6 +1938,21 @@ impl Document {
                 self.set_template_contents(copy, contents_copy);
                 work.push((contents, contents_copy));
             }
+            if let Some(sr) = self.shadow_root(source)
+                && let Some(data) = self.shadow_root_data(sr).cloned()
+                && data.clonable
+            {
+                let init = ShadowRootInit {
+                    mode: data.mode,
+                    delegates_focus: data.delegates_focus,
+                    slot_assignment: data.slot_assignment,
+                    clonable: true,
+                    serializable: data.serializable,
+                };
+                if let Ok(sr_copy) = self.attach_shadow(copy, init) {
+                    work.push((sr, sr_copy));
+                }
+            }
             let mut child = self.node(source).first_child;
             while let Some(c) = child {
                 child = self.node(c).next_sibling;
@@ -1812,7 +1960,10 @@ impl Document {
                     continue;
                 };
                 self.append_child(copy, child_copy);
-                if self.node(c).first_child.is_some() || self.templates.contains_key(&c) {
+                if self.node(c).first_child.is_some()
+                    || self.templates.contains_key(&c)
+                    || self.shadow_root(c).is_some()
+                {
                     work.push((c, child_copy));
                 }
             }
@@ -1874,6 +2025,12 @@ impl Document {
         }
         self.templates.remove(&id);
         self.xml_elements.remove(&id);
+        if let Some(store) = self.shadows.as_deref_mut() {
+            store.cleanup_destroyed_node(id);
+            if store.is_empty() {
+                self.shadows = None;
+            }
+        }
         self.clear_dirty_bit(id);
         let free = self.free;
         *self.node_mut(id) = Node {
@@ -1898,7 +2055,8 @@ impl Document {
         }
         let parent = self.node(id).parent;
         if self.is_connected(id) {
-            self.disconnect_subtree(id);
+            let was_in_light = self.is_in_document_light_tree(id);
+            self.disconnect_subtree(id, was_in_light);
         }
         self.detach_links_only(id);
         let mut child = self.node(id).first_child;
@@ -1918,9 +2076,9 @@ impl Document {
     }
 
     /// Detaches `root` and destroys it together with everything below it
-    /// (template contents included). The same caution as for
-    /// [`destroy_node`](Self::destroy_node) applies to every id in the
-    /// subtree.
+    /// (template contents and attached shadow trees included). The same
+    /// caution as for [`destroy_node`](Self::destroy_node) applies to every
+    /// id in the subtree.
     pub fn destroy_subtree(&mut self, root: NodeId) {
         if root == self.root() || matches!(self.node(root).data, NodeData::Free) {
             return;
@@ -1934,6 +2092,9 @@ impl Document {
             }
             if let Some(contents) = self.template_contents(id) {
                 work.push(contents);
+            }
+            if let Some(sr) = self.shadow_root(id) {
+                work.push(sr);
             }
             let mut child = self.node(id).first_child;
             while let Some(c) = child {
@@ -2309,7 +2470,7 @@ impl Document {
         let track_id = ns == AttrNamespace::None
             && name == atom::ID
             && !value.is_empty()
-            && self.is_connected(id)
+            && self.is_in_document_light_tree(id)
             && !self.has_attribute(id, atom::ID);
         let value_ref = self.alloc_str(value);
         let attr = Attribute {
@@ -2412,7 +2573,7 @@ impl Document {
         };
         let same_value = self.str_ref(old_ref) == value;
         if !same_value {
-            let track_id = name == atom::ID && self.is_connected(id);
+            let track_id = name == atom::ID && self.is_in_document_light_tree(id);
             if track_id {
                 let old_str = str_ref_in(&self.text, old_ref);
                 remove_id_entry(&mut self.id_map, old_str, id);
@@ -2510,7 +2671,7 @@ impl Document {
             }
             attr
         };
-        if name == atom::ID && self.is_connected(element) {
+        if name == atom::ID && self.is_in_document_light_tree(element) {
             let old_str = str_ref_in(&self.text, removed.value);
             remove_id_entry(&mut self.id_map, old_str, element);
             if let Some(new_ref) = self.element_id_str_ref(element)
@@ -2571,7 +2732,8 @@ impl Document {
             return;
         };
         if self.is_connected(id) {
-            self.disconnect_subtree(id);
+            let was_in_light = self.is_in_document_light_tree(id);
+            self.disconnect_subtree(id, was_in_light);
         }
         self.detach_links_only(id);
         self.record_mutation(parent);
@@ -2595,6 +2757,7 @@ impl Document {
         }
         let old_parent = self.node(child).parent;
         let was_connected = self.is_connected(child);
+        let was_in_light = was_connected && self.is_in_document_light_tree(child);
         self.detach_links_only(child);
         let reference = reference.filter(|r| self.node(*r).parent == Some(parent));
         let prev = match reference {
@@ -2616,10 +2779,18 @@ impl Document {
             None => self.node_mut(parent).last_child = Some(child),
         }
         let now_connected = self.is_connected(parent);
-        if !was_connected && now_connected {
-            self.connect_subtree(child);
-        } else if was_connected && !now_connected {
-            self.disconnect_subtree(child);
+        let now_in_light = now_connected && self.is_in_document_light_tree(parent);
+        match (was_connected, now_connected) {
+            (false, true) => self.connect_subtree(child, now_in_light),
+            (true, false) => self.disconnect_subtree(child, was_in_light),
+            (true, true) if was_in_light != now_in_light => {
+                if now_in_light {
+                    self.index_light_subtree_ids(child);
+                } else {
+                    self.unindex_light_subtree_ids(child);
+                }
+            }
+            _ => {}
         }
         if let Some(op) = old_parent {
             self.mark_dirty(op);
@@ -2638,16 +2809,25 @@ impl Document {
             return;
         };
         let from_connected = self.is_connected(from);
+        let from_in_light = from_connected && self.is_in_document_light_tree(from);
         let to_connected = self.is_connected(to);
+        let to_in_light = to_connected && self.is_in_document_light_tree(to);
         let last = self.node(from).last_child;
         let mut child = Some(first);
         while let Some(c) = child {
             let next = self.node(c).next_sibling;
             self.node_mut(c).parent = Some(to);
-            if !from_connected && to_connected {
-                self.connect_subtree(c);
-            } else if from_connected && !to_connected {
-                self.disconnect_subtree(c);
+            match (from_connected, to_connected) {
+                (false, true) => self.connect_subtree(c, to_in_light),
+                (true, false) => self.disconnect_subtree(c, from_in_light),
+                (true, true) if from_in_light != to_in_light => {
+                    if to_in_light {
+                        self.index_light_subtree_ids(c);
+                    } else {
+                        self.unindex_light_subtree_ids(c);
+                    }
+                }
+                _ => {}
             }
             self.mark_dirty(c);
             child = next;

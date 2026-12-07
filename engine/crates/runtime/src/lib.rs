@@ -32,6 +32,7 @@ mod canvas;
 mod collections;
 mod csp;
 mod cssom;
+mod custom_elements;
 mod docs;
 mod dom;
 mod elements;
@@ -165,9 +166,18 @@ pub struct Network {
     pub session_storage: Option<SharedStorage>,
 }
 
-/// Fetches the source of external scripts (blocking).
+/// Fetches the source of external scripts and subresources (blocking).
 pub trait ScriptLoader {
     fn fetch(&mut self, url: &str) -> Result<String, String>;
+
+    /// Fetches the raw bytes of a binary subresource (such as an image).
+    ///
+    /// Returns `Some(Ok(bytes))` / `Some(Err(reason))` when the loader can
+    /// return unmodified binary bytes, or `None` when it only implements UTF-8
+    /// text [`fetch`](Self::fetch).
+    fn fetch_bytes(&mut self, _url: &str) -> Option<Result<Vec<u8>, String>> {
+        None
+    }
 }
 
 /// The embedder's layout of the page, for CSSOM View (`getBoundingClientRect`,
@@ -345,7 +355,7 @@ fn run_task(cx: &mut Cx<'_>, task: Task) {
         Task::Script(node) => script::run_queued(cx, node),
         Task::Fire(FireEvent::Load) => fire_load(cx),
         Task::Fire(FireEvent::Scroll(element)) => fire_scroll(cx, element),
-        Task::Message(slot) => post_message(cx, slot),
+        Task::Message(slot) => frames::deliver_message(cx, slot),
         Task::HashChange => hash_change(cx),
         Task::FrameLoad(frame) => frames::load(cx, frame),
         Task::Net(id) => net::deliver(cx, id),
@@ -380,38 +390,6 @@ fn run_timer(cx: &mut Cx<'_>, slot: u32) -> JsResult<()> {
     let result = window::run_callback(cx, function, window, &args);
     cx.reset_roots(mark);
     result
-}
-
-fn post_message(cx: &mut Cx<'_>, slot: u32) -> JsResult<()> {
-    let Some(h) = binding::host_opt(cx) else {
-        return Ok(());
-    };
-    let data = h.callbacks.get(slot as usize).and_then(Option::as_ref).map_or(Value::UNDEFINED, |c| c.function);
-    h.free_callback(slot);
-    let origin = h.url.origin();
-    let window = h.realm.window;
-    let mark = cx.roots_mark();
-    cx.root(data);
-    let (event_slot, event) = event::new_event(cx, binding::Iface::MessageEvent, "message", false, false)?;
-    cx.root(event);
-    let init = cx.new_object();
-    cx.root(Value::object(init));
-    let key = cx.key("data");
-    cx.create_data_property_or_throw(init, key, data)?;
-    let origin = cx.string(&origin);
-    let key = cx.key("origin");
-    cx.create_data_property_or_throw(init, key, origin)?;
-    let key = cx.key("source");
-    cx.create_data_property_or_throw(init, key, window)?;
-    let empty = cx.string("");
-    let key = cx.key("lastEventId");
-    cx.create_data_property_or_throw(init, key, empty)?;
-    if let Some(o) = event.as_object() {
-        cx.set_host_slot(o, 0, Value::object(init));
-    }
-    let result = event::dispatch(cx, event_slot, TargetKey::Window);
-    cx.reset_roots(mark);
-    result.map(|_| ())
 }
 
 fn hash_change(cx: &mut Cx<'_>) -> JsResult<()> {
@@ -607,7 +585,10 @@ impl Runtime {
         self.with_cx(document, |cx| {
             if let Some(h) = binding::host_opt(cx) {
                 media::scan_new(h);
+                images::scan_new(h);
             }
+            let r = custom_elements::upgrade_connected(cx);
+            finish(cx, r);
         });
         self.with_cx(document, |cx| {
             let r = script::prepare(cx, script, true);
@@ -623,7 +604,9 @@ impl Runtime {
             let result = (|| {
                 if let Some(h) = binding::host_opt(cx) {
                     media::scan_new(h);
+                    images::scan_new(h);
                 }
+                custom_elements::upgrade_connected(cx)?;
                 frames::after_parsing(cx)?;
                 let root = match binding::host_opt(cx) {
                     Some(h) => {
@@ -784,7 +767,13 @@ impl Runtime {
     pub fn evaluate(&mut self, doc: &mut Document, source: &str) -> Evaluation {
         self.with_cx(doc, |cx| {
             let realm = cx.current_realm();
+            if let Some(h) = binding::host_opt(cx) {
+                h.incumbent_realm.push(0);
+            }
             let result = cx.eval_script_nested(source, realm);
+            if let Some(h) = binding::host_opt(cx) {
+                h.incumbent_realm.pop();
+            }
             let evaluation = match result {
                 Ok(value) => {
                     let mark = cx.roots_mark();
@@ -1065,6 +1054,14 @@ impl Runtime {
     /// elements decode nothing while it is hidden.
     pub fn set_page_hidden(&mut self, hidden: bool) {
         self.host.media.set_hidden(hidden);
+    }
+
+    /// Supplies the natural pixel dimensions of an `<img>` element that the
+    /// embedder has already fetched and probed, so `naturalWidth`,
+    /// `naturalHeight`, `width` and `height` report them without fetching
+    /// the image a second time. Passing `(0, 0)` clears any supplied size.
+    pub fn set_image_dimensions(&mut self, node: NodeId, width: u32, height: u32) {
+        images::set_embedder_dimensions(&mut self.host, node, width, height);
     }
 
     /// Bytes of host-side tables per wrapper (the wrapper table's entry),

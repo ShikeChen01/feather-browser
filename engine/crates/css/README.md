@@ -26,9 +26,9 @@ CSS frontend crate for the Feather browser engine, written from the W3C specific
 3. **Selectors Level 4** (<https://www.w3.org/TR/selectors-4/>)
    - `parse_selector_list`, `parse_forgiving_selector_list`, `parse_relative_selector_list`, `parse_forgiving_relative_selector_list`, `parse_selector_list_from_values`.
    - Complex, compound, type/universal, ID, class, attribute (all matchers `=`, `~=`, `|=`, `^=`, `$=`, `*=` and `i`/`s` case flags), namespace prefixes (`ns|`, `*|`, `|`), all combinators (` `, `>`, `+`, `~`, `||`).
-   - Pseudo-classes including `:is()`, `:where()`, `:not()`, `:has()` (with nested `:has()` rejection and forgiving inner lists), `:nth-child(An+B [of S])`, `:nth-last-child(An+B [of S])`, `:nth-of-type()`, `:nth-last-of-type()`, `:nth-col()`, `:nth-last-col()`, `:lang()`, `:dir()`, `:state()`, `:heading()`, `:host()`, `:host-context()`.
-   - Pseudo-elements (`::before`, `::after`, legacy single-colon CSS2 pseudo-elements, `::part()`, `::slotted()`, `::highlight()`, `::cue()`, `::view-transition-*`, etc.) with placement and post-pseudo-element rules.
-   - Selectors Level 4 §17 `Specificity` calculation (including `:where()` = `(0,0,0)`, `:is()`/`:not()`/`:has()` max argument, `:nth-child(... of S)` sum).
+   - Pseudo-classes including `:is()`, `:where()`, `:not()`, `:has()` (with nested `:has()` rejection and forgiving inner lists), `:nth-child(An+B [of S])`, `:nth-last-child(An+B [of S])`, `:nth-of-type()`, `:nth-last-of-type()`, `:nth-col()`, `:nth-last-col()`, `:lang()`, `:dir()`, `:state()`, `:heading()`, and CSS Scoping Level 1 `:host`, `:host()`, `:host-context()`.
+   - Pseudo-elements (`::before`, `::after`, legacy single-colon CSS2 pseudo-elements, CSS Shadow Parts `::part()`, CSS Scoping Level 1 `::slotted()`, `::highlight()`, `::cue()`, `::view-transition-*`, etc.) with placement, chaining, and post-pseudo-element rules.
+   - Selectors Level 4 §17 & CSS Scoping Level 1 `Specificity` calculation (including `:where()` = `(0,0,0)`, `:is()`/`:not()`/`:has()` max argument, `:nth-child(... of S)` sum, `:host`/`::part`/`::slotted`).
 4. **CSS Color values** (Level 3, 4, and Level 5 `device-cmyk`/`light-dark`)
    - `parse_color`, `parse_color_from_values`, `Color::to_css_string`.
    - Named colors (all 148 CSS Color 4 keywords + `transparent` + `currentcolor`), 3/4/6/8-digit hex, `rgb()`/`rgba()`, `hsl()`/`hsla()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color(...)` (predefined color spaces + `--custom` profiles), `device-cmyk()`, and `light-dark()`.
@@ -122,9 +122,9 @@ cargo clippy -p feather-css --target-dir target/css --all-targets
 
 - **8366/8366** (264/264 required + 41/41 optional syntax/bytes + 8061/8061 color within `1e-6` channel tolerance; 8326/8366 strict byte-for-byte string match).
 
-### Selectors Level 4 & WPT `css/selectors/parsing/` tests (`tests/selectors.rs`)
+### Selectors Level 4, CSS Scoping Level 1 & WPT `css/selectors/parsing/` tests (`tests/selectors.rs`)
 
-- **486 selector test assertions** across 4 test functions (278 valid selectors, 179 invalid selectors, 29 specificity assertions, plus AST structure/forgiving/relative assertions), all passing.
+- **577 selector test assertions** across 5 test functions (305 valid selectors, 226 invalid selectors, 46 specificity assertions, plus AST structure/forgiving/relative/scoping assertions), all passing.
 
 ### Robustness & fuzzing (`tests/robustness.rs`)
 

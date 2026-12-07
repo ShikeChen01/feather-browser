@@ -104,7 +104,7 @@ impl HostState {
     }
 
     /// Whether `node` is in a document with a browsing context (the
-    /// page's, connected, or a live frame's).
+    /// page's, connected, or a live frame's), walking across shadow boundaries.
     pub(crate) fn in_browsing_context(&self, node: NodeId) -> bool {
         if node == self.doc.root() || self.doc.is_connected(node) {
             return true;
@@ -112,7 +112,7 @@ impl HostState {
         if self.frame_list.is_empty() {
             return false;
         }
-        let root = crate::util::root_of(&self.doc, node);
+        let root = self.doc.composed_root(node);
         self.doc.kind(root) == NodeKind::Document && self.frame_of_doc(root).is_some()
     }
 
@@ -681,7 +681,13 @@ fn opaque_window(cx: &mut Cx<'_>, f: u32) -> JsResult<Value> {
     cx.root(factory);
     let navigate = cx.native_function_with(&NAVIGATE, "navigate", &[Value::int(f as i32)]);
     cx.root(Value::object(navigate));
-    let result = cx.call(factory, Value::UNDEFINED, &[main, Value::object(navigate)]);
+    let post_msg = cx.native_function_with(&OPAQUE_POST_MESSAGE, "postMessage", &[Value::int(f as i32)]);
+    cx.root(Value::object(post_msg));
+    let result = cx.call(
+        factory,
+        Value::UNDEFINED,
+        &[main, Value::object(navigate), Value::object(post_msg)],
+    );
     cx.reset_roots(mark);
     let w = result?;
     if let Some(fr) = host!(cx).frame_list.get_mut(f as usize) {
@@ -691,6 +697,8 @@ fn opaque_window(cx: &mut Cx<'_>, f: u32) -> JsResult<Value> {
 }
 
 static NAVIGATE: feather_js::NativeSpec = feather_js::NativeSpec::function("navigate", 1, opaque_navigate);
+static OPAQUE_POST_MESSAGE: feather_js::NativeSpec =
+    feather_js::NativeSpec::function("postMessage", 1, opaque_post_message);
 
 fn opaque_navigate(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     let f = args.captured(cx, 0).as_int().unwrap_or(-1);
@@ -703,7 +711,434 @@ fn opaque_navigate(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value>
     Ok(Value::UNDEFINED)
 }
 
-const OPAQUE_WINDOW: &str = r#"((top, navigate) => {
+fn opaque_post_message(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    if args.is_empty() {
+        return Err(cx.type_error(
+            "Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.",
+        ));
+    }
+    let f = args.captured(cx, 0).as_int().unwrap_or(-1);
+    if f < 0 {
+        return Ok(Value::UNDEFINED);
+    }
+    enqueue_post_message(cx, TargetWindow::Frame(f as u32), args.get(cx, 0), args.get(cx, 1))?;
+    Ok(Value::UNDEFINED)
+}
+
+// ----- Cross-frame postMessage (HTML §9.4.3) -----
+
+const MAX_CLONE_DEPTH: usize = 128;
+const MAX_CLONE_NODES: usize = 65_536;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TargetWindow {
+    Main,
+    Frame(u32),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum OriginFilter {
+    Any,
+    Exact(String),
+}
+
+#[derive(Clone, Debug)]
+enum ClonedValue {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    ObjRef(usize),
+}
+
+#[derive(Clone, Debug)]
+enum ClonedContainer {
+    Array(Vec<ClonedValue>),
+    Object(Vec<(String, ClonedValue)>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ClonedMessage {
+    root: ClonedValue,
+    containers: Vec<ClonedContainer>,
+}
+
+pub(crate) struct PendingMessage {
+    pub target: TargetWindow,
+    pub origin_filter: OriginFilter,
+    pub sender_origin: String,
+    pub sender: TargetWindow,
+    pub payload: ClonedMessage,
+}
+
+fn clone_value(
+    cx: &mut Cx<'_>,
+    value: Value,
+    depth: usize,
+    seen: &mut std::collections::HashMap<feather_js::ObjRef, usize>,
+    containers: &mut Vec<ClonedContainer>,
+) -> JsResult<ClonedValue> {
+    cx.tick()?;
+    if depth > MAX_CLONE_DEPTH || containers.len() >= MAX_CLONE_NODES {
+        return Err(crate::util::dom_error(
+            cx,
+            "DataCloneError",
+            "The object could not be cloned (depth or size limit exceeded).",
+        ));
+    }
+    if value.is_undefined() {
+        return Ok(ClonedValue::Undefined);
+    }
+    if value.is_null() {
+        return Ok(ClonedValue::Null);
+    }
+    if let Some(b) = value.as_boolean() {
+        return Ok(ClonedValue::Bool(b));
+    }
+    if let Some(n) = value.as_number() {
+        return Ok(ClonedValue::Number(n));
+    }
+    if let Some(s) = value.as_string() {
+        return Ok(ClonedValue::String(cx.string_lossy(s)));
+    }
+    if value.as_symbol().is_some() || cx.is_callable(value) || cx.host_data(value).is_some() {
+        return Err(crate::util::dom_error(
+            cx,
+            "DataCloneError",
+            "Failed to execute 'postMessage' on 'Window': The object could not be cloned.",
+        ));
+    }
+    let Some(obj) = value.as_object() else {
+        return Err(crate::util::dom_error(
+            cx,
+            "DataCloneError",
+            "Failed to execute 'postMessage' on 'Window': The object could not be cloned.",
+        ));
+    };
+    if let Some(&idx) = seen.get(&obj) {
+        return Ok(ClonedValue::ObjRef(idx));
+    }
+    let idx = containers.len();
+    seen.insert(obj, idx);
+    let mark = cx.roots_mark();
+    cx.root(value);
+    if cx.is_array(value)? {
+        containers.push(ClonedContainer::Array(Vec::new()));
+        let len = cx.length_of(obj)?.min(MAX_CLONE_NODES as u64) as usize;
+        let mut items = Vec::with_capacity(len.min(64));
+        for i in 0..len {
+            let elem = cx.get(obj, feather_js::PropKey::Index(i as u32), value)?;
+            let cloned = clone_value(cx, elem, depth + 1, seen, containers)?;
+            items.push(cloned);
+        }
+        containers[idx] = ClonedContainer::Array(items);
+    } else {
+        containers.push(ClonedContainer::Object(Vec::new()));
+        let keys = cx.own_keys(obj)?;
+        let mut props = Vec::new();
+        for key in keys {
+            let kv = cx.key_value(key);
+            if kv.as_symbol().is_some() {
+                continue;
+            }
+            let Some(prop_desc) = cx.get_own_property(obj, key)? else {
+                continue;
+            };
+            if !prop_desc.enumerable() {
+                continue;
+            }
+            let name = match key {
+                feather_js::PropKey::Index(i) => i.to_string(),
+                feather_js::PropKey::Key(_) => cx.to_rust_string(kv)?,
+            };
+            let v = cx.get(obj, key, value)?;
+            let cloned = clone_value(cx, v, depth + 1, seen, containers)?;
+            props.push((name, cloned));
+        }
+        containers[idx] = ClonedContainer::Object(props);
+    }
+    cx.reset_roots(mark);
+    Ok(ClonedValue::ObjRef(idx))
+}
+
+fn clone_message(cx: &mut Cx<'_>, value: Value) -> JsResult<ClonedMessage> {
+    let mut seen = std::collections::HashMap::new();
+    let mut containers = Vec::new();
+    let root = clone_value(cx, value, 0, &mut seen, &mut containers)?;
+    Ok(ClonedMessage { root, containers })
+}
+
+fn materialize_value(
+    cx: &mut Cx<'_>,
+    val: &ClonedValue,
+    objects: &[feather_js::ObjRef],
+) -> Value {
+    match val {
+        ClonedValue::Undefined => Value::UNDEFINED,
+        ClonedValue::Null => Value::NULL,
+        ClonedValue::Bool(b) => Value::boolean(*b),
+        ClonedValue::Number(n) => Value::number(*n),
+        ClonedValue::String(s) => cx.string(s),
+        ClonedValue::ObjRef(idx) => objects
+            .get(*idx)
+            .map_or(Value::UNDEFINED, |&o| Value::object(o)),
+    }
+}
+
+fn materialize_message(cx: &mut Cx<'_>, msg: &ClonedMessage) -> JsResult<Value> {
+    let mark = cx.roots_mark();
+    let mut objects = Vec::with_capacity(msg.containers.len());
+    for c in &msg.containers {
+        let o = match c {
+            ClonedContainer::Array(items) => cx.new_array(items.len()),
+            ClonedContainer::Object(_) => cx.new_object(),
+        };
+        cx.root(Value::object(o));
+        objects.push(o);
+    }
+    for (idx, c) in msg.containers.iter().enumerate() {
+        let o = objects[idx];
+        match c {
+            ClonedContainer::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    let v = materialize_value(cx, item, &objects);
+                    cx.create_data_property_or_throw(
+                        o,
+                        feather_js::PropKey::Index(i as u32),
+                        v,
+                    )?;
+                }
+            }
+            ClonedContainer::Object(props) => {
+                for (name, val) in props {
+                    let v = materialize_value(cx, val, &objects);
+                    let key = cx.key(name);
+                    cx.create_data_property_or_throw(o, key, v)?;
+                }
+            }
+        }
+    }
+    let root = materialize_value(cx, &msg.root, &objects);
+    cx.reset_roots(mark);
+    Ok(root)
+}
+
+/// Effective origin of a document: same-origin `about:blank` / `about:srcdoc`
+/// frames inherit the top document's origin per HTML §7.5.
+fn effective_origin(h: &HostState, doc: NodeId) -> String {
+    if doc == h.doc.root() {
+        return h.url.origin();
+    }
+    let cross = h
+        .frame_of_doc(doc)
+        .and_then(|f| h.frame_list.get(f as usize))
+        .is_some_and(|fr| fr.cross_origin);
+    let url = h.document_url(doc);
+    if !cross && url.scheme() == "about" {
+        h.url.origin()
+    } else {
+        url.origin()
+    }
+}
+
+fn parse_target_origin(cx: &mut Cx<'_>, arg1: Value, caller_origin: &str) -> JsResult<OriginFilter> {
+    let raw = if arg1.is_undefined() {
+        "/".to_string()
+    } else if let Some(obj) = arg1.as_object() {
+        let v = cx.get_named(obj, "targetOrigin")?;
+        if v.is_undefined() {
+            "/".to_string()
+        } else {
+            cx.to_rust_string(v)?
+        }
+    } else {
+        cx.to_rust_string(arg1)?
+    };
+    if raw == "*" {
+        return Ok(OriginFilter::Any);
+    }
+    if raw == "/" {
+        return Ok(OriginFilter::Exact(caller_origin.to_string()));
+    }
+    let Ok(parsed) = Url::parse(&raw, None) else {
+        return Err(crate::util::dom_error(
+            cx,
+            "SyntaxError",
+            &format!("Failed to execute 'postMessage' on 'Window': Invalid target origin '{raw}' in a call to 'postMessage'."),
+        ));
+    };
+    let origin = parsed.origin();
+    if origin.is_empty() || origin == "null" {
+        return Err(crate::util::dom_error(
+            cx,
+            "SyntaxError",
+            &format!("Failed to execute 'postMessage' on 'Window': Invalid target origin '{raw}' in a call to 'postMessage'."),
+        ));
+    }
+    Ok(OriginFilter::Exact(origin))
+}
+
+fn enqueue_post_message(
+    cx: &mut Cx<'_>,
+    target: TargetWindow,
+    message: Value,
+    target_origin_arg: Value,
+) -> JsResult<()> {
+    let (sender, sender_origin) = {
+        let h = host!(cx);
+        let caller_ri = h.incumbent_realm_index();
+        let caller_data = h.realm_data(caller_ri);
+        let sender = caller_data
+            .and_then(|r| r.frame)
+            .map_or(TargetWindow::Main, TargetWindow::Frame);
+        let sender_doc = caller_data
+            .and_then(|r| r.doc)
+            .unwrap_or_else(|| h.doc.root());
+        (sender, effective_origin(h, sender_doc))
+    };
+    let origin_filter = parse_target_origin(cx, target_origin_arg, &sender_origin)?;
+    let payload = clone_message(cx, message)?;
+    let h = host!(cx);
+    let slot = h.add_message(PendingMessage {
+        target,
+        origin_filter,
+        sender_origin,
+        sender,
+        payload,
+    });
+    h.event_loop
+        .post_task(TaskSource::DomManipulation, Task::Message(slot));
+    Ok(())
+}
+
+/// `Window.prototype.postMessage(message, targetOriginOrOptions)`: works on
+/// the main window or any live same-origin frame's `contentWindow`.
+pub(crate) fn post_message_window(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let target = {
+        let h = host!(cx);
+        if this.is_nullish() {
+            Some(h.realm.frame.map_or(TargetWindow::Main, TargetWindow::Frame))
+        } else if h.realm_data(0).is_some_and(|r| r.window == this) {
+            Some(TargetWindow::Main)
+        } else {
+            let mut found = None;
+            for (idx, fr) in h.frame_list.iter().enumerate() {
+                if !fr.alive {
+                    continue;
+                }
+                if fr.opaque == this
+                    || fr
+                        .realm
+                        .and_then(|ri| h.realm_data(ri))
+                        .is_some_and(|r| r.window == this)
+                {
+                    found = Some(TargetWindow::Frame(idx as u32));
+                    break;
+                }
+            }
+            found
+        }
+    };
+    let Some(target) = target else {
+        return Err(cx.type_error("Illegal invocation"));
+    };
+    enqueue_post_message(cx, target, args.get(cx, 0), args.get(cx, 1))?;
+    Ok(Value::UNDEFINED)
+}
+
+/// Event-loop task delivery for `postMessage` (`Task::Message(slot)`).
+pub(crate) fn deliver_message(cx: &mut Cx<'_>, slot: u32) -> JsResult<()> {
+    let Some(msg) = host_opt(cx).and_then(|h| h.take_message(slot)) else {
+        return Ok(());
+    };
+    let resolved = {
+        let Some(h) = host_opt(cx) else {
+            return Ok(());
+        };
+        let target_info = match msg.target {
+            TargetWindow::Main => h
+                .realm_ids
+                .first()
+                .copied()
+                .map(|realm| (0usize, realm, TargetKey::Window, h.url.origin())),
+            TargetWindow::Frame(f) => h.frame_list.get(f as usize).and_then(|fr| {
+                if !fr.alive {
+                    return None;
+                }
+                let ri = fr.realm?;
+                let realm = *h.realm_ids.get(ri)?;
+                let key = TargetKey::Custom(fr.target?);
+                let origin = effective_origin(h, fr.doc);
+                Some((ri, realm, key, origin))
+            }),
+        };
+        let Some((target_ri, target_realm, target_key, target_origin)) = target_info else {
+            return Ok(());
+        };
+        match &msg.origin_filter {
+            OriginFilter::Any => {}
+            OriginFilter::Exact(expected) if expected == &target_origin => {}
+            OriginFilter::Exact(_) => return Ok(()),
+        }
+        let source = match msg.sender {
+            TargetWindow::Main => h.realm_data(0).map_or(Value::NULL, |r| r.window),
+            TargetWindow::Frame(sf) => h.frame_list.get(sf as usize).map_or(Value::NULL, |fr| {
+                if !fr.alive {
+                    Value::NULL
+                } else if fr.cross_origin {
+                    if fr.opaque.is_object() { fr.opaque } else { Value::NULL }
+                } else {
+                    fr.realm
+                        .and_then(|ri| h.realm_data(ri))
+                        .map_or(Value::NULL, |r| r.window)
+                }
+            }),
+        };
+        (target_ri, target_realm, target_key, source)
+    };
+
+    let (target_ri, target_realm, target_key, source) = resolved;
+    if let Some(h) = host_opt(cx) {
+        h.incumbent_realm.push(target_ri);
+    }
+    let result = cx.in_realm(target_realm, |cx| {
+        let mark = cx.roots_mark();
+        cx.root(source);
+        let data = materialize_message(cx, &msg.payload)?;
+        cx.root(data);
+        let origin_val = cx.string(&msg.sender_origin);
+        cx.root(origin_val);
+        let empty = cx.string("");
+        cx.root(empty);
+        let flags = crate::event::Flags {
+            bubbles: false,
+            cancelable: false,
+            composed: false,
+        };
+        let result = crate::event::fire_trusted(
+            cx,
+            target_key,
+            crate::binding::Iface::MessageEvent,
+            "message",
+            flags,
+            &[
+                ("data", data),
+                ("origin", origin_val),
+                ("source", source),
+                ("lastEventId", empty),
+            ],
+        );
+        cx.reset_roots(mark);
+        result.map(|_| ())
+    });
+    if let Some(h) = host_opt(cx) {
+        h.incumbent_realm.pop();
+    }
+    result
+}
+
+const OPAQUE_WINDOW: &str = r#"((top, navigate, postMessage) => {
   const deny = (name) => { throw new DOMException(`Blocked a frame from accessing a cross-origin frame (property '${String(name)}').`, 'SecurityError'); };
   const location = new Proxy(Object.create(null), {
     get(t, k) { if (k === 'replace') return (u) => navigate(String(u)); if (k === Symbol.toPrimitive || k === 'then') return undefined; return deny(k); },
@@ -716,7 +1151,7 @@ const OPAQUE_WINDOW: &str = r#"((top, navigate) => {
   const allowed = {
     window: () => self, self: () => self, frames: () => self, top: () => top, parent: () => top, opener: () => null,
     length: () => 0, closed: () => false, location: () => location,
-    postMessage: () => function postMessage() {}, close: () => function close() {}, focus: () => function focus() {}, blur: () => function blur() {},
+    postMessage: () => postMessage, close: () => function close() {}, focus: () => function focus() {}, blur: () => function blur() {},
   };
   self = new Proxy(Object.create(null), {
     get(t, k) { if (typeof k === 'string' && Object.prototype.hasOwnProperty.call(allowed, k)) return allowed[k](); if (k === Symbol.toPrimitive || k === 'then' || k === Symbol.toStringTag) return undefined; return deny(k); },

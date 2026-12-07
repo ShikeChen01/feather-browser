@@ -19,6 +19,7 @@ enum FeatherNetStage {
   FEATHER_NET_TOO_LARGE = 6,
   FEATHER_NET_MEMORY = 7,
   FEATHER_NET_REQUEST = 8,
+  FEATHER_NET_CANCELED = 9,
 };
 
 // Callback invoked for each chunk of decompressed response body bytes.
@@ -57,10 +58,36 @@ typedef struct FeatherNetResponse {
 void* feather_net_session_new(const wchar_t* user_agent);
 void feather_net_session_free(void* session);
 
+// Reference-counted thread-safe cancellation token shared across one or more
+// in-flight requests or streams. All functions tolerate NULL safely.
+void* feather_net_cancel_new(void);
+void feather_net_cancel_retain(void* cancel);
+void feather_net_cancel_release(void* cancel);
+void feather_net_cancel_trigger(void* cancel);
+int feather_net_cancel_is_canceled(void* cancel);
+
 // Sends `request` over http or https. Returns 1 when a response was read in full
 // (whatever its status code) and 0 on failure, with `out->stage` set.
 int feather_net_send(void* session, const FeatherNetRequest* request, FeatherNetResponse* out);
+// Same as `feather_net_send`, aborted cleanly if `cancel` (may be NULL) triggers.
+int feather_net_send_cancellable(void* session, const FeatherNetRequest* request, void* cancel,
+                                 FeatherNetResponse* out);
 void feather_net_response_free(FeatherNetResponse* response);
+
+// Opens a streaming HTTP response and returns as soon as status and headers
+// arrive (before reading the response body). `request->body_sink` is ignored.
+// On success returns an opaque stream handle and populates `out` (caller must
+// release `out` with `feather_net_response_free` and the stream with
+// `feather_net_stream_free`). On failure returns NULL with `out->stage` and
+// `out->error` populated.
+void* feather_net_stream_open(void* session, const FeatherNetRequest* request, void* cancel,
+                              FeatherNetResponse* out);
+// Reads the next available chunk of up to `cap` decompressed bytes into `buf`.
+// Returns 1 on success (`*out_read == 0` at EOF or when `cap == 0`) and 0 on
+// error (`*out_stage` and `*out_error` set).
+int feather_net_stream_read(void* stream, uint8_t* buf, size_t cap, size_t* out_read,
+                            uint32_t* out_stage, uint32_t* out_error);
+void feather_net_stream_free(void* stream);
 
 // ----- WebSockets (winhttp_websocket.cpp) -----
 

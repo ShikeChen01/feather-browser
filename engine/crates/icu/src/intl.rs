@@ -131,6 +131,13 @@ unsafe extern "C" {
         decimal_len: usize,
         out: *mut RawU16Buf,
     ) -> i32;
+    fn feather_icu_plural2_select_formatted(
+        handle: *mut c_void,
+        decimal: *const u8,
+        decimal_len: usize,
+        out_keyword: *mut RawU16Buf,
+        out_formatted: *mut RawU16Buf,
+    ) -> i32;
     fn feather_icu_plural2_keywords(handle: *mut c_void, out: *mut RawStringList) -> i32;
     fn feather_icu_case_map(
         locale: *const u8,
@@ -152,6 +159,14 @@ unsafe extern "C" {
         locale: *const u8,
         locale_len: usize,
         out: *mut i32,
+    ) -> i32;
+    fn feather_icu_cal_year_info(
+        kind: i32,
+        year: i32,
+        out_start_day: *mut i64,
+        out_month_count: *mut u8,
+        out_leap_month: *mut u8,
+        out_lengths_mask: *mut u16,
     ) -> i32;
 }
 
@@ -650,6 +665,26 @@ impl PluralSelector {
         Ok(out.to_string_lossy())
     }
 
+    /// The plural category and formatted UTF-16 text of `decimal`.
+    pub fn select_with_formatted(&self, decimal: &str) -> Result<(String, Vec<u16>), IcuError> {
+        if decimal.is_empty() || decimal.len() > 4096 {
+            return Err(IcuError::InvalidArgument);
+        }
+        let mut keyword = U16BufGuard::new();
+        let mut formatted = U16BufGuard::new();
+        // SAFETY: the handle is live; inputs and destinations are valid.
+        check_status(unsafe {
+            feather_icu_plural2_select_formatted(
+                self.handle,
+                bytes_ptr(decimal),
+                decimal.len(),
+                &mut keyword.0,
+                &mut formatted.0,
+            )
+        })?;
+        Ok((keyword.to_string_lossy(), formatted.as_slice().to_vec()))
+    }
+
     /// The categories the rules use.
     pub fn keywords(&self) -> Result<Vec<String>, IcuError> {
         let mut list = StringListGuard::new();
@@ -719,6 +754,60 @@ pub fn character_orientation(locale: &str) -> Result<i32, IcuError> {
         feather_icu_character_orientation(bytes_ptr(locale), locale.len(), &mut out)
     })?;
     Ok(out)
+}
+
+/// Non-ISO observational / astronomical calendars queried from ICU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalendarKind {
+    Chinese,
+    Dangi,
+    IslamicUmalqura,
+}
+
+/// Month layout of a single arithmetic year in an ICU lunar/lunisolar calendar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalendarYearInfo {
+    /// Epoch days since 1970-01-01 of ordinal month 1, day 1.
+    pub start_day: i64,
+    /// Number of months in the year (12 or 13).
+    pub month_count: u8,
+    /// 0 if no leap month, or `1..=12` for `M<n>L` placed right after `M<n>`.
+    pub leap_month: u8,
+    /// Bit `i` (0-based ordinal month) is `1` for 30 days, `0` for 29 days.
+    pub lengths_mask: u16,
+}
+
+/// Queries ICU for the month layout of one arithmetic year in `kind`.
+pub fn calendar_year_info(kind: CalendarKind, year: i32) -> Result<CalendarYearInfo, IcuError> {
+    if !(-300_000..=300_000).contains(&year) {
+        return Err(IcuError::InvalidArgument);
+    }
+    let code = match kind {
+        CalendarKind::Chinese => 0,
+        CalendarKind::Dangi => 1,
+        CalendarKind::IslamicUmalqura => 2,
+    };
+    let mut start_day = 0i64;
+    let mut month_count = 0u8;
+    let mut leap_month = 0u8;
+    let mut lengths_mask = 0u16;
+    // SAFETY: valid output pointers.
+    check_status(unsafe {
+        feather_icu_cal_year_info(
+            code,
+            year,
+            &mut start_day,
+            &mut month_count,
+            &mut leap_month,
+            &mut lengths_mask,
+        )
+    })?;
+    Ok(CalendarYearInfo {
+        start_day,
+        month_count,
+        leap_month,
+        lengths_mask,
+    })
 }
 
 impl crate::NumberFormatter {

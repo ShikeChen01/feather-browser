@@ -10,6 +10,7 @@
 //   parameters before configuring decoders or copying samples.
 
 #include "feather_media.h"
+#include "fm_internal.h"
 
 #include <windows.h>
 #include <objbase.h>
@@ -1023,6 +1024,14 @@ FmStatus copy_audio_sample_to_sink(
 }
 
 }  // namespace
+
+namespace fm_detail {
+
+void set_last_hresult(HRESULT hr) noexcept {
+    t_last_hresult = hr;
+}
+
+}  // namespace fm_detail
 
 extern "C" int32_t fm_last_hresult(void) {
     return static_cast<int32_t>(t_last_hresult);

@@ -1,7 +1,7 @@
 //! Multi-threaded loopback TCP server for Chrome DevTools Protocol (CDP)
 //! HTTP discovery and RFC 6455 WebSocket JSON-RPC multiplexing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -10,11 +10,13 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::http::{
-    HttpAction, HttpReadError, HttpResponse, read_http_request, route_request_with_origins,
+    HttpAction, HttpReadError, HttpResponse, HttpSideEffect, read_http_request,
+    route_request_with_side_effects,
 };
 use crate::json::JsonValue;
 use crate::protocol::{
-    CdpBackend, CdpError, format_event, format_response_err, format_response_ok, parse_request,
+    CdpBackend, CdpError, TargetInfo, encode_upper_hex, format_event, format_response_err,
+    format_response_ok, parse_request, random_session_id,
 };
 use crate::ws::{
     DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_MESSAGE_BYTES, WsError, WsMessage,
@@ -74,29 +76,91 @@ enum ConnectionKind {
     Browser {
         /// Flattened session table: `sessionId -> targetId`.
         sessions: HashMap<String, String>,
+        /// Whether `Target.setDiscoverTargets` is currently enabled on this socket.
+        discover_targets: bool,
+        /// Exposed target IDs already reported via `Target.targetCreated` on
+        /// this connection (and not yet reported via `Target.targetDestroyed`).
+        known_targets: HashSet<String>,
+        /// Whether `Target.setAutoAttach` is currently enabled on this socket.
+        auto_attach: bool,
     },
     Page {
         target_id: String,
     },
 }
 
+type SharedWriter = Arc<Mutex<TcpStream>>;
+
 struct RegisteredConnection {
-    writer: Arc<Mutex<TcpStream>>,
+    writer: SharedWriter,
     kind: ConnectionKind,
 }
 
 struct ConnectionRegistry {
     connections: Mutex<HashMap<u64, RegisteredConnection>>,
     active_streams: Mutex<HashMap<u64, TcpStream>>,
-    next_session_id: AtomicU64,
+    next_session_seq: AtomicU64,
+    session_fallback_prefix: String,
+}
+
+fn is_target_attached_locked(
+    connections: &HashMap<u64, RegisteredConnection>,
+    target_id: &str,
+) -> bool {
+    connections.values().any(|conn| match &conn.kind {
+        ConnectionKind::Page { target_id: ptid } => ptid == target_id,
+        ConnectionKind::Browser { sessions, .. } => sessions.values().any(|tid| tid == target_id),
+    })
+}
+
+fn send_deliveries(deliveries: Vec<(SharedWriter, String)>) -> usize {
+    let mut delivered = 0usize;
+    for (writer, payload) in deliveries {
+        if let Ok(mut stream) = writer.lock()
+            && write_text_frame(&mut *stream, &payload).is_ok()
+        {
+            delivered += 1;
+        }
+    }
+    delivered
+}
+
+fn write_single_event(writer: &SharedWriter, payload: &str) {
+    if let Ok(mut stream) = writer.lock() {
+        let _ = write_text_frame(&mut *stream, payload);
+    }
+}
+
+fn emit_detached_events(writer: &SharedWriter, detached: &[(String, String)]) {
+    for (sid, tid) in detached {
+        let params = JsonValue::obj([
+            ("sessionId", JsonValue::from(sid.as_str())),
+            ("targetId", JsonValue::from(tid.as_str())),
+        ]);
+        let payload = format_event("Target.detachedFromTarget", &params, None);
+        write_single_event(writer, &payload);
+    }
 }
 
 impl ConnectionRegistry {
-    fn new() -> Self {
-        Self {
+    fn new() -> io::Result<Self> {
+        let mut prefix_bytes = [0u8; 8];
+        feather_wincrypto::random_bytes(&mut prefix_bytes)?;
+        Ok(Self {
             connections: Mutex::new(HashMap::new()),
             active_streams: Mutex::new(HashMap::new()),
-            next_session_id: AtomicU64::new(1),
+            next_session_seq: AtomicU64::new(1),
+            session_fallback_prefix: encode_upper_hex(&prefix_bytes),
+        })
+    }
+
+    fn new_session_id_infallible(&self) -> String {
+        match random_session_id() {
+            Ok(id) => id,
+            Err(_) => {
+                let seq = self.next_session_seq.fetch_add(1, Ordering::Relaxed);
+                format!("{}{seq:016X}", self.session_fallback_prefix)
+            }
         }
     }
 
@@ -106,7 +170,7 @@ impl ConnectionRegistry {
         }
     }
 
-    fn register_ws(&self, conn_id: u64, writer: Arc<Mutex<TcpStream>>, kind: ConnectionKind) {
+    fn register_ws(&self, conn_id: u64, writer: SharedWriter, kind: ConnectionKind) {
         if let Ok(mut guard) = self.connections.lock() {
             guard.insert(conn_id, RegisteredConnection { writer, kind });
         }
@@ -121,25 +185,33 @@ impl ConnectionRegistry {
         }
     }
 
-    fn attach_session(&self, conn_id: u64, target_id: &str) -> Option<String> {
-        let sid = format!(
-            "session-{}",
-            self.next_session_id.fetch_add(1, Ordering::Relaxed)
-        );
-        let mut guard = self.connections.lock().ok()?;
-        let conn = guard.get_mut(&conn_id)?;
-        if let ConnectionKind::Browser { sessions } = &mut conn.kind {
-            sessions.insert(sid.clone(), target_id.to_owned());
-            Some(sid)
-        } else {
-            None
+    fn attach_session(
+        &self,
+        conn_id: u64,
+        target_id: &str,
+    ) -> Result<Option<(String, SharedWriter)>, CdpError> {
+        let mut sid = random_session_id()?;
+        let mut guard = self
+            .connections
+            .lock()
+            .map_err(|_| CdpError::internal_error("connection registry lock poisoned"))?;
+        let Some(conn) = guard.get_mut(&conn_id) else {
+            return Ok(None);
+        };
+        let ConnectionKind::Browser { sessions, .. } = &mut conn.kind else {
+            return Ok(None);
+        };
+        while sessions.contains_key(&sid) {
+            sid = random_session_id()?;
         }
+        sessions.insert(sid.clone(), target_id.to_owned());
+        Ok(Some((sid, Arc::clone(&conn.writer))))
     }
 
     fn resolve_session(&self, conn_id: u64, session_id: &str) -> Option<String> {
         let guard = self.connections.lock().ok()?;
         let conn = guard.get(&conn_id)?;
-        if let ConnectionKind::Browser { sessions } = &conn.kind {
+        if let ConnectionKind::Browser { sessions, .. } = &conn.kind {
             sessions.get(session_id).cloned()
         } else {
             None
@@ -151,45 +223,279 @@ impl ConnectionRegistry {
         conn_id: u64,
         session_id: Option<&str>,
         target_id: Option<&str>,
-    ) -> bool {
-        let Ok(mut guard) = self.connections.lock() else {
-            return false;
+    ) -> Option<(SharedWriter, Vec<(String, String)>)> {
+        let mut guard = self.connections.lock().ok()?;
+        let conn = guard.get_mut(&conn_id)?;
+        let ConnectionKind::Browser { sessions, .. } = &mut conn.kind else {
+            return None;
         };
-        let Some(conn) = guard.get_mut(&conn_id) else {
-            return false;
-        };
-        let ConnectionKind::Browser { sessions } = &mut conn.kind else {
-            return false;
-        };
+        let mut detached = Vec::new();
         if let Some(sid) = session_id {
-            return sessions.remove(sid).is_some();
-        }
-        if let Some(tid) = target_id {
-            let before = sessions.len();
-            sessions.retain(|_, v| v != tid);
-            return sessions.len() != before;
-        }
-        false
-    }
-
-    fn detach_target_globally(&self, target_id: &str) {
-        if let Ok(mut guard) = self.connections.lock() {
-            for conn in guard.values_mut() {
-                if let ConnectionKind::Browser { sessions } = &mut conn.kind {
-                    sessions.retain(|_, tid| tid != target_id);
+            if let Some(tid) = sessions.remove(sid) {
+                detached.push((sid.to_owned(), tid));
+            }
+        } else if let Some(tid) = target_id {
+            let matching: Vec<String> = sessions
+                .iter()
+                .filter(|(_, v)| v.as_str() == tid)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for sid in matching {
+                if let Some(removed_tid) = sessions.remove(&sid) {
+                    detached.push((sid, removed_tid));
                 }
             }
         }
+        if detached.is_empty() {
+            None
+        } else {
+            Some((Arc::clone(&conn.writer), detached))
+        }
+    }
+
+    fn set_discover_targets(
+        &self,
+        conn_id: u64,
+        discover: bool,
+        exposed_targets: &[TargetInfo],
+    ) -> Option<(SharedWriter, Vec<String>)> {
+        let mut guard = self.connections.lock().ok()?;
+        let attached_flags: Vec<bool> = if discover {
+            exposed_targets
+                .iter()
+                .map(|t| is_target_attached_locked(&guard, &t.target_id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let conn = guard.get_mut(&conn_id)?;
+        let ConnectionKind::Browser {
+            discover_targets,
+            known_targets,
+            ..
+        } = &mut conn.kind
+        else {
+            return None;
+        };
+
+        let was_discovering = *discover_targets;
+        *discover_targets = discover;
+        if !discover {
+            known_targets.clear();
+            return Some((Arc::clone(&conn.writer), Vec::new()));
+        }
+        if was_discovering {
+            return Some((Arc::clone(&conn.writer), Vec::new()));
+        }
+
+        let mut payloads = Vec::new();
+        for (target, &attached) in exposed_targets.iter().zip(attached_flags.iter()) {
+            if !target.is_exposed() {
+                continue;
+            }
+            if known_targets.insert(target.target_id.clone()) {
+                let params = JsonValue::obj([(
+                    "targetInfo",
+                    target.to_cdp_target_info_json(attached),
+                )]);
+                payloads.push(format_event("Target.targetCreated", &params, None));
+            }
+        }
+        Some((Arc::clone(&conn.writer), payloads))
+    }
+
+    fn set_auto_attach(
+        &self,
+        conn_id: u64,
+        enable: bool,
+        exposed_targets: &[TargetInfo],
+    ) -> Result<Option<(SharedWriter, Vec<String>)>, CdpError> {
+        let mut guard = self
+            .connections
+            .lock()
+            .map_err(|_| CdpError::internal_error("connection registry lock poisoned"))?;
+        let Some(conn) = guard.get_mut(&conn_id) else {
+            return Ok(None);
+        };
+        let ConnectionKind::Browser {
+            sessions,
+            auto_attach,
+            ..
+        } = &mut conn.kind
+        else {
+            return Ok(None);
+        };
+
+        if !enable {
+            *auto_attach = false;
+            return Ok(Some((Arc::clone(&conn.writer), Vec::new())));
+        }
+
+        // Pre-allocate all cryptographic session IDs before mutating state so
+        // an RNG failure leaves the connection untouched.
+        let mut pending: Vec<(String, &TargetInfo)> = Vec::new();
+        for target in exposed_targets {
+            if !target.is_exposed() {
+                continue;
+            }
+            if sessions.values().any(|tid| tid == &target.target_id) {
+                continue;
+            }
+            let mut sid = random_session_id()?;
+            while sessions.contains_key(&sid) || pending.iter().any(|(p, _)| p == &sid) {
+                sid = random_session_id()?;
+            }
+            pending.push((sid, target));
+        }
+
+        *auto_attach = true;
+        let mut payloads = Vec::with_capacity(pending.len());
+        for (sid, target) in pending {
+            sessions.insert(sid.clone(), target.target_id.clone());
+            let params = JsonValue::obj([
+                ("sessionId", JsonValue::from(sid.as_str())),
+                ("targetInfo", target.to_cdp_target_info_json(true)),
+                ("waitingForDebugger", JsonValue::Bool(false)),
+            ]);
+            payloads.push(format_event("Target.attachedToTarget", &params, None));
+        }
+        Ok(Some((Arc::clone(&conn.writer), payloads)))
+    }
+
+    fn notify_target_created(&self, target: &TargetInfo) -> usize {
+        if !target.is_exposed() {
+            return 0;
+        }
+        let deliveries: Vec<(Arc<Mutex<TcpStream>>, String)> = {
+            let Ok(mut guard) = self.connections.lock() else {
+                return 0;
+            };
+            let attached_before = is_target_attached_locked(&guard, &target.target_id);
+            let mut out = Vec::new();
+            for conn in guard.values_mut() {
+                let ConnectionKind::Browser {
+                    sessions,
+                    discover_targets,
+                    known_targets,
+                    auto_attach,
+                } = &mut conn.kind
+                else {
+                    continue;
+                };
+
+                if *discover_targets && known_targets.insert(target.target_id.clone()) {
+                    let params = JsonValue::obj([(
+                        "targetInfo",
+                        target.to_cdp_target_info_json(attached_before),
+                    )]);
+                    out.push((
+                        Arc::clone(&conn.writer),
+                        format_event("Target.targetCreated", &params, None),
+                    ));
+                }
+
+                if *auto_attach && !sessions.values().any(|tid| tid == &target.target_id) {
+                    let mut sid = self.new_session_id_infallible();
+                    while sessions.contains_key(&sid) {
+                        sid = self.new_session_id_infallible();
+                    }
+                    sessions.insert(sid.clone(), target.target_id.clone());
+                    let params = JsonValue::obj([
+                        ("sessionId", JsonValue::from(sid.as_str())),
+                        ("targetInfo", target.to_cdp_target_info_json(true)),
+                        ("waitingForDebugger", JsonValue::Bool(false)),
+                    ]);
+                    out.push((
+                        Arc::clone(&conn.writer),
+                        format_event("Target.attachedToTarget", &params, None),
+                    ));
+                }
+            }
+            out
+        };
+        send_deliveries(deliveries)
+    }
+
+    fn notify_target_destroyed(&self, target_id: &str) -> usize {
+        let deliveries: Vec<(Arc<Mutex<TcpStream>>, String)> = {
+            let Ok(mut guard) = self.connections.lock() else {
+                return 0;
+            };
+            let mut out = Vec::new();
+            for conn in guard.values_mut() {
+                let ConnectionKind::Browser {
+                    sessions,
+                    discover_targets,
+                    known_targets,
+                    ..
+                } = &mut conn.kind
+                else {
+                    continue;
+                };
+
+                let matching_sids: Vec<String> = sessions
+                    .iter()
+                    .filter(|(_, tid)| tid.as_str() == target_id)
+                    .map(|(sid, _)| sid.clone())
+                    .collect();
+                for sid in matching_sids {
+                    sessions.remove(&sid);
+                    let params = JsonValue::obj([
+                        ("sessionId", JsonValue::from(sid.as_str())),
+                        ("targetId", JsonValue::from(target_id)),
+                    ]);
+                    out.push((
+                        Arc::clone(&conn.writer),
+                        format_event("Target.detachedFromTarget", &params, None),
+                    ));
+                }
+
+                let was_known = known_targets.remove(target_id);
+                if *discover_targets && was_known {
+                    let params = JsonValue::obj([("targetId", JsonValue::from(target_id))]);
+                    out.push((
+                        Arc::clone(&conn.writer),
+                        format_event("Target.targetDestroyed", &params, None),
+                    ));
+                }
+            }
+            out
+        };
+        send_deliveries(deliveries)
+    }
+
+    fn notify_target_info_changed(&self, target: &TargetInfo) -> usize {
+        if !target.is_exposed() {
+            return 0;
+        }
+        let deliveries: Vec<(Arc<Mutex<TcpStream>>, String)> = {
+            let Ok(guard) = self.connections.lock() else {
+                return 0;
+            };
+            let attached = is_target_attached_locked(&guard, &target.target_id);
+            let params = JsonValue::obj([("targetInfo", target.to_cdp_target_info_json(attached))]);
+            let payload = format_event("Target.targetInfoChanged", &params, None);
+            let mut out = Vec::new();
+            for conn in guard.values() {
+                if let ConnectionKind::Browser {
+                    discover_targets: true,
+                    ..
+                } = &conn.kind
+                {
+                    out.push((Arc::clone(&conn.writer), payload.clone()));
+                }
+            }
+            out
+        };
+        send_deliveries(deliveries)
     }
 
     fn is_target_attached(&self, target_id: &str) -> bool {
         let Ok(guard) = self.connections.lock() else {
             return false;
         };
-        guard.values().any(|conn| match &conn.kind {
-            ConnectionKind::Page { target_id: ptid } => ptid == target_id,
-            ConnectionKind::Browser { sessions } => sessions.values().any(|tid| tid == target_id),
-        })
+        is_target_attached_locked(&guard, target_id)
     }
 
     fn emit_event(&self, target_id: Option<&str>, method: &str, params: &JsonValue) -> usize {
@@ -206,7 +512,7 @@ impl ConnectionRegistry {
                             ConnectionKind::Page { target_id: ptid } if ptid == tid => {
                                 out.push((Arc::clone(&conn.writer), None));
                             }
-                            ConnectionKind::Browser { sessions } => {
+                            ConnectionKind::Browser { sessions, .. } => {
                                 for (sid, stid) in sessions {
                                     if stid == tid {
                                         out.push((Arc::clone(&conn.writer), Some(sid.clone())));
@@ -276,6 +582,39 @@ impl EventSink {
     pub fn emit_event(&self, target_id: Option<&str>, method: &str, params: JsonValue) -> usize {
         self.registry.emit_event(target_id, method, &params)
     }
+
+    /// Notifies subscribed browser WebSocket clients that `target` was created:
+    ///
+    /// - Skips internal UI targets (`!target.is_exposed()`).
+    /// - Emits `Target.targetCreated` to every browser WS with `discover_targets == true`.
+    /// - Automatically attaches a new flattened session and emits `Target.attachedToTarget`
+    ///   to every browser WS with `auto_attach == true`.
+    ///
+    /// Returns the number of WebSocket frames successfully sent.
+    pub fn notify_target_created(&self, target: &TargetInfo) -> usize {
+        self.registry.notify_target_created(target)
+    }
+
+    /// Notifies subscribed browser WebSocket clients that `target_id` was destroyed:
+    ///
+    /// - Detaches any attached flattened sessions for `target_id` across active
+    ///   browser WebSockets and emits `Target.detachedFromTarget`.
+    /// - Emits `Target.targetDestroyed` to browser WebSockets that had discovered
+    ///   the target (internal UI targets are never discovered, so they are never leaked).
+    ///
+    /// Returns the number of WebSocket frames successfully sent.
+    pub fn notify_target_destroyed(&self, target_id: &str) -> usize {
+        self.registry.notify_target_destroyed(target_id)
+    }
+
+    /// Notifies discovering browser WebSocket clients that `target`'s metadata
+    /// (title, URL, etc.) changed, emitting `Target.targetInfoChanged`.
+    ///
+    /// Skips internal UI targets (`!target.is_exposed()`). Returns the number of
+    /// WebSocket frames successfully sent.
+    pub fn notify_target_info_changed(&self, target: &TargetInfo) -> usize {
+        self.registry.notify_target_info_changed(target)
+    }
 }
 
 struct SharedState {
@@ -325,6 +664,7 @@ impl CdpServer {
             Some(id) => id,
             None => generate_browser_id()?,
         };
+        let registry = Arc::new(ConnectionRegistry::new()?);
 
         let shared = Arc::new(SharedState {
             backend,
@@ -337,7 +677,7 @@ impl CdpServer {
             shutdown: AtomicBool::new(false),
             active_count: AtomicUsize::new(0),
             next_conn_id: AtomicU64::new(1),
-            registry: Arc::new(ConnectionRegistry::new()),
+            registry,
             workers: Mutex::new(Vec::new()),
         });
 
@@ -404,6 +744,24 @@ impl ServerHandle {
     /// Pushes an asynchronous CDP event to matching subscribed WebSocket clients.
     pub fn emit_event(&self, target_id: Option<&str>, method: &str, params: JsonValue) -> usize {
         self.shared.registry.emit_event(target_id, method, &params)
+    }
+
+    /// Broadcasts `Target.targetCreated` / auto-attach `Target.attachedToTarget`
+    /// for a newly created exposed target.
+    pub fn notify_target_created(&self, target: &TargetInfo) -> usize {
+        self.shared.registry.notify_target_created(target)
+    }
+
+    /// Detaches sessions and broadcasts `Target.detachedFromTarget` /
+    /// `Target.targetDestroyed` for a closed target.
+    pub fn notify_target_destroyed(&self, target_id: &str) -> usize {
+        self.shared.registry.notify_target_destroyed(target_id)
+    }
+
+    /// Broadcasts `Target.targetInfoChanged` for an exposed target whose
+    /// metadata changed.
+    pub fn notify_target_info_changed(&self, target: &TargetInfo) -> usize {
+        self.shared.registry.notify_target_info_changed(target)
     }
 
     /// Returns the current number of active client connections.
@@ -588,7 +946,7 @@ fn handle_connection(conn_id: u64, stream: TcpStream, shared: Arc<SharedState>) 
         }
     };
 
-    let action = route_request_with_origins(
+    let (action, side_effect) = route_request_with_side_effects(
         &req,
         shared.port,
         &shared.browser_id,
@@ -597,11 +955,15 @@ fn handle_connection(conn_id: u64, stream: TcpStream, shared: Arc<SharedState>) 
     );
     match action {
         HttpAction::Respond(resp) => {
-            // If HTTP `/json/close/<id>` succeeded, detach any WS sessions pointing to it.
-            if resp.status == 200
-                && let Some(target_id) = req.path.strip_prefix("/json/close/")
-            {
-                shared.registry.detach_target_globally(target_id);
+            if let Some(effect) = side_effect {
+                match effect {
+                    HttpSideEffect::TargetCreated(target) => {
+                        let _ = shared.registry.notify_target_created(&target);
+                    }
+                    HttpSideEffect::TargetClosed(target_id) => {
+                        let _ = shared.registry.notify_target_destroyed(&target_id);
+                    }
+                }
             }
             let _ = resp.write_to(&mut writer_stream);
         }
@@ -618,6 +980,9 @@ fn handle_connection(conn_id: u64, stream: TcpStream, shared: Arc<SharedState>) 
                 Arc::clone(&writer),
                 ConnectionKind::Browser {
                     sessions: HashMap::new(),
+                    discover_targets: false,
+                    known_targets: HashSet::new(),
+                    auto_attach: false,
                 },
             );
             run_ws_loop(conn_id, &mut reader, &writer, WsEndpoint::Browser, &shared);
@@ -729,6 +1094,111 @@ fn run_ws_loop(
     }
 }
 
+fn parse_set_auto_attach_params(params: &JsonValue) -> Result<bool, CdpError> {
+    let auto_attach = params
+        .get("autoAttach")
+        .and_then(JsonValue::as_bool)
+        .ok_or_else(|| {
+            CdpError::invalid_params("missing or invalid 'autoAttach' boolean parameter")
+        })?;
+    if let Some(val) = params.get("waitForDebuggerOnStart")
+        && !val.is_null()
+        && val.as_bool().is_none()
+    {
+        return Err(CdpError::invalid_params(
+            "'waitForDebuggerOnStart' must be a boolean",
+        ));
+    }
+    match params.get("flatten") {
+        None | Some(JsonValue::Null) | Some(JsonValue::Bool(true)) => {}
+        Some(JsonValue::Bool(false)) => {
+            return Err(CdpError::invalid_params(
+                "non-flattened auto-attach (flatten: false) is not supported",
+            ));
+        }
+        Some(_) => {
+            return Err(CdpError::invalid_params("'flatten' must be a boolean"));
+        }
+    }
+    if let Some(val) = params.get("filter")
+        && !val.is_null()
+        && val.as_array().is_none()
+    {
+        return Err(CdpError::invalid_params("'filter' must be an array"));
+    }
+    Ok(auto_attach)
+}
+
+fn handle_get_target_info(
+    params: &JsonValue,
+    default_target_id: Option<&str>,
+    shared: &SharedState,
+) -> Result<JsonValue, CdpError> {
+    let explicit_tid = match params.get("targetId") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err(CdpError::invalid_params("'targetId' must be a string"));
+        }
+    };
+    let Some(target_id) = explicit_tid.or(default_target_id) else {
+        // Parameterless `Target.getTargetInfo` on a browser-level WebSocket
+        // returns Chrome's standard browser target info (used by Playwright's
+        // `CRBrowser.connect`).
+        return Ok(JsonValue::obj([(
+            "targetInfo",
+            JsonValue::obj([
+                ("targetId", JsonValue::from(shared.browser_id.as_str())),
+                ("type", JsonValue::from("browser")),
+                ("title", JsonValue::from("")),
+                ("url", JsonValue::from("")),
+                ("attached", JsonValue::Bool(true)),
+                ("canAccessOpener", JsonValue::Bool(false)),
+            ]),
+        )]));
+    };
+    let target = shared
+        .backend
+        .list_targets()
+        .into_iter()
+        .find(|t| t.is_exposed() && t.target_id == target_id);
+    match target {
+        Some(t) => {
+            let attached = shared.registry.is_target_attached(&t.target_id);
+            Ok(JsonValue::obj([(
+                "targetInfo",
+                t.to_cdp_target_info_json(attached),
+            )]))
+        }
+        None => Err(CdpError::server_error(format!(
+            "No target with given id found: {target_id}"
+        ))),
+    }
+}
+
+fn handle_activate_target(params: &JsonValue, shared: &SharedState) -> Result<JsonValue, CdpError> {
+    let target_id = match params.get("targetId").and_then(JsonValue::as_str) {
+        Some(tid) if !tid.is_empty() => tid,
+        _ => {
+            return Err(CdpError::invalid_params(
+                "missing or invalid 'targetId' string parameter",
+            ));
+        }
+    };
+    let exists_and_exposed = shared
+        .backend
+        .list_targets()
+        .into_iter()
+        .any(|t| t.is_exposed() && t.target_id == target_id);
+    if !exists_and_exposed {
+        return Err(CdpError::server_error(format!(
+            "No target with given id found: {target_id}"
+        )));
+    }
+    shared.backend.activate_target(target_id)?;
+    Ok(JsonValue::empty_object())
+}
+
 fn handle_page_rpc(target_id: &str, raw: &str, shared: &SharedState) -> String {
     let req = match parse_request(raw) {
         Ok(r) => r,
@@ -742,6 +1212,11 @@ fn handle_page_rpc(target_id: &str, raw: &str, shared: &SharedState) -> String {
 
     let result = match req.method.as_str() {
         "Browser.getVersion" => Ok(shared.backend.browser_version().to_browser_get_version_json()),
+        "Target.setAutoAttach" => {
+            parse_set_auto_attach_params(&req.params).map(|_| JsonValue::empty_object())
+        }
+        "Target.getTargetInfo" => handle_get_target_info(&req.params, Some(target_id), shared),
+        "Target.activateTarget" => handle_activate_target(&req.params, shared),
         _ => shared
             .backend
             .dispatch_command(Some(target_id), &req.method, &req.params),
@@ -762,15 +1237,36 @@ fn handle_browser_rpc(conn_id: u64, raw: &str, shared: &SharedState) -> String {
     // Flattened session routing (`{ id, method, params, sessionId }`).
     if let Some(sid) = req.session_id.as_deref() {
         if req.method == "Target.detachFromTarget" {
-            let detached = shared.registry.detach_session(conn_id, Some(sid), None);
-            return if detached {
-                format_response_ok(req.id, JsonValue::empty_object(), Some(sid))
-            } else {
-                format_response_err(
+            if shared.registry.resolve_session(conn_id, sid).is_none() {
+                return format_response_err(
                     Some(req.id),
                     &CdpError::server_error(format!("Session with given id not found: {sid}")),
                     Some(sid),
-                )
+                );
+            }
+            let target_sid = match req.params.get("sessionId") {
+                None | Some(JsonValue::Null) => sid,
+                Some(JsonValue::String(s)) if !s.is_empty() => s.as_str(),
+                Some(_) => {
+                    return format_response_err(
+                        Some(req.id),
+                        &CdpError::invalid_params("'sessionId' must be a non-empty string"),
+                        Some(sid),
+                    );
+                }
+            };
+            return match shared.registry.detach_session(conn_id, Some(target_sid), None) {
+                Some((writer, detached)) => {
+                    emit_detached_events(&writer, &detached);
+                    format_response_ok(req.id, JsonValue::empty_object(), Some(sid))
+                }
+                None => format_response_err(
+                    Some(req.id),
+                    &CdpError::server_error(format!(
+                        "Session with given id not found: {target_sid}"
+                    )),
+                    Some(sid),
+                ),
             };
         }
 
@@ -786,6 +1282,13 @@ fn handle_browser_rpc(conn_id: u64, raw: &str, shared: &SharedState) -> String {
             "Browser.getVersion" => {
                 Ok(shared.backend.browser_version().to_browser_get_version_json())
             }
+            "Target.setAutoAttach" => {
+                parse_set_auto_attach_params(&req.params).map(|_| JsonValue::empty_object())
+            }
+            "Target.getTargetInfo" => {
+                handle_get_target_info(&req.params, Some(&target_id), shared)
+            }
+            "Target.activateTarget" => handle_activate_target(&req.params, shared),
             _ => shared
                 .backend
                 .dispatch_command(Some(&target_id), &req.method, &req.params),
@@ -804,6 +1307,11 @@ fn handle_browser_rpc(conn_id: u64, raw: &str, shared: &SharedState) -> String {
             shared.backend.on_browser_close();
             Ok(JsonValue::empty_object())
         }
+        "Browser.setDownloadBehavior" => Ok(JsonValue::empty_object()),
+        "Target.getBrowserContexts" => Ok(JsonValue::obj([(
+            "browserContextIds",
+            JsonValue::Array(Vec::new()),
+        )])),
         "Target.getTargets" => {
             let infos: Vec<JsonValue> = shared
                 .backend
@@ -817,6 +1325,81 @@ fn handle_browser_rpc(conn_id: u64, raw: &str, shared: &SharedState) -> String {
                 .collect();
             Ok(JsonValue::obj([("targetInfos", JsonValue::Array(infos))]))
         }
+        "Target.getTargetInfo" => handle_get_target_info(&req.params, None, shared),
+        "Target.activateTarget" => handle_activate_target(&req.params, shared),
+        "Target.setDiscoverTargets" => {
+            let discover = match req.params.get("discover").and_then(JsonValue::as_bool) {
+                Some(v) => v,
+                None => {
+                    return format_response_err(
+                        Some(req.id),
+                        &CdpError::invalid_params(
+                            "missing or invalid 'discover' boolean parameter",
+                        ),
+                        None,
+                    );
+                }
+            };
+            if let Some(filter) = req.params.get("filter")
+                && !filter.is_null()
+                && filter.as_array().is_none()
+            {
+                return format_response_err(
+                    Some(req.id),
+                    &CdpError::invalid_params("'filter' must be an array"),
+                    None,
+                );
+            }
+            let exposed: Vec<TargetInfo> = if discover {
+                shared
+                    .backend
+                    .list_targets()
+                    .into_iter()
+                    .filter(|t| t.is_exposed())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if let Some((writer, payloads)) =
+                shared.registry.set_discover_targets(conn_id, discover, &exposed)
+            {
+                for payload in payloads {
+                    write_single_event(&writer, &payload);
+                }
+                Ok(JsonValue::empty_object())
+            } else {
+                Err(CdpError::internal_error(
+                    "failed to update target discovery state",
+                ))
+            }
+        }
+        "Target.setAutoAttach" => match parse_set_auto_attach_params(&req.params) {
+            Ok(enable) => {
+                let exposed: Vec<TargetInfo> = if enable {
+                    shared
+                        .backend
+                        .list_targets()
+                        .into_iter()
+                        .filter(|t| t.is_exposed())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                match shared.registry.set_auto_attach(conn_id, enable, &exposed) {
+                    Ok(Some((writer, payloads))) => {
+                        for payload in payloads {
+                            write_single_event(&writer, &payload);
+                        }
+                        Ok(JsonValue::empty_object())
+                    }
+                    Ok(None) => Err(CdpError::internal_error(
+                        "failed to update auto-attach state",
+                    )),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        },
         "Target.createTarget" => match req.params.get("url").and_then(JsonValue::as_str) {
             Some(url) => shared.backend.create_target(url).and_then(|target| {
                 if !target.is_exposed() {
@@ -824,6 +1407,7 @@ fn handle_browser_rpc(conn_id: u64, raw: &str, shared: &SharedState) -> String {
                         "internal targets cannot be exposed over CDP",
                     ));
                 }
+                let _ = shared.registry.notify_target_created(&target);
                 Ok(JsonValue::obj([(
                     "targetId",
                     JsonValue::from(target.target_id),
@@ -845,7 +1429,7 @@ fn handle_browser_rpc(conn_id: u64, raw: &str, shared: &SharedState) -> String {
                 } else {
                     shared.backend.close_target(target_id).map(|closed| {
                         if closed {
-                            shared.registry.detach_target_globally(target_id);
+                            let _ = shared.registry.notify_target_destroyed(target_id);
                         }
                         JsonValue::obj([("success", JsonValue::Bool(closed))])
                     })
@@ -877,19 +1461,29 @@ fn handle_browser_rpc(conn_id: u64, raw: &str, shared: &SharedState) -> String {
                     None,
                 );
             }
-            let exists_and_exposed = shared
+            let target = shared
                 .backend
                 .list_targets()
                 .into_iter()
-                .any(|t| t.is_exposed() && t.target_id == target_id);
-            if !exists_and_exposed {
-                Err(CdpError::server_error(format!(
+                .find(|t| t.is_exposed() && t.target_id == target_id);
+            match target {
+                None => Err(CdpError::server_error(format!(
                     "No target with given id found: {target_id}"
-                )))
-            } else if let Some(sid) = shared.registry.attach_session(conn_id, target_id) {
-                Ok(JsonValue::obj([("sessionId", JsonValue::from(sid))]))
-            } else {
-                Err(CdpError::internal_error("failed to attach target session"))
+                ))),
+                Some(t) => match shared.registry.attach_session(conn_id, &t.target_id) {
+                    Ok(Some((sid, writer))) => {
+                        let event_params = JsonValue::obj([
+                            ("sessionId", JsonValue::from(sid.as_str())),
+                            ("targetInfo", t.to_cdp_target_info_json(true)),
+                            ("waitingForDebugger", JsonValue::Bool(false)),
+                        ]);
+                        let payload = format_event("Target.attachedToTarget", &event_params, None);
+                        write_single_event(&writer, &payload);
+                        Ok(JsonValue::obj([("sessionId", JsonValue::from(sid))]))
+                    }
+                    Ok(None) => Err(CdpError::internal_error("failed to attach target session")),
+                    Err(err) => Err(err),
+                },
             }
         }
         "Target.detachFromTarget" => {
@@ -919,7 +1513,10 @@ fn handle_browser_rpc(conn_id: u64, raw: &str, shared: &SharedState) -> String {
                 Err(CdpError::invalid_params(
                     "expected 'sessionId' or 'targetId' parameter",
                 ))
-            } else if shared.registry.detach_session(conn_id, sid, tid) {
+            } else if let Some((writer, detached)) =
+                shared.registry.detach_session(conn_id, sid, tid)
+            {
+                emit_detached_events(&writer, &detached);
                 Ok(JsonValue::empty_object())
             } else {
                 Err(CdpError::server_error("No session with given id found"))

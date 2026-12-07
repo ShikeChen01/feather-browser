@@ -81,9 +81,10 @@ pub use sheet::{DeclarationCounts, Import, Stats, imports};
 pub use styles::{Memory, Styles};
 pub use values::{
     AlignContent, AlignItems, AspectRatio, BackgroundAttachment, BackgroundBox, BackgroundImage,
-    BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderCollapse, BorderStyle, BoxShadow,
-    BoxShadowList, BoxSizing, CalcNode, CaptionSide, Clear, Clip, ClipRect, Color, ColorStop,
-    Content, ContentItem, CounterList, CounterValue, Cursor, Direction, Display, Edges, EmptyCells,
+    BackgroundPosition, BackgroundRepeat, BackgroundSize, BasicShape, BorderCollapse, BorderStyle,
+    BoxShadow, BoxShadowList, BoxSizing, CalcNode, CaptionSide, Clear, Clip, ClipFillRule,
+    ClipPath, ClipRadius, ClipRect, Color, ColorStop, Content, ContentItem, CounterList,
+    CounterValue, Cursor, Direction, Display, Edges, EmptyCells, FilterFunction, FilterList,
     TextCombineUpright, TextOrientation, WritingMode,
     FlexBasis, FlexDirection, FlexWrap, Float, FontFamily, FontStyle, FontVariantCaps, Gap,
     GenericFamily, Gradient, GradientDirection, GridArea, GridAreasData, GridAutoFlow,

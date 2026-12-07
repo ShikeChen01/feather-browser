@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use feather_canvas::ImageData;
 use feather_dom::{NodeId, atom};
 use feather_js::{Args, Cx, JsResult, NativeSpec, Value};
-use feather_media::{MediaController, VideoFrame};
+use feather_media::{AudioOutput, AudioSink, MediaController, NullAudioSink, VideoFrame};
 use feather_webcore::TaskSource;
 
 use crate::binding::{host, host_opt, this_element, wrap};
@@ -62,6 +62,11 @@ const HAVE_CURRENT_DATA: u8 = 2;
 const HAVE_FUTURE_DATA: u8 = 3;
 const HAVE_ENOUGH_DATA: u8 = 4;
 
+const TRACK_NONE: u8 = 0;
+const TRACK_LOADING: u8 = 1;
+const TRACK_LOADED: u8 = 2;
+const TRACK_ERROR: u8 = 3;
+
 /// How a play promise settles.
 const SETTLE_RESOLVE: i32 = 0;
 const SETTLE_ABORT: i32 = 1;
@@ -74,6 +79,8 @@ enum Cmd {
     Pause,
     Seek(f64, u32),
     Rate(f64),
+    Volume(f64),
+    Muted(bool),
     Loop(bool),
     Hidden(bool),
     Wake,
@@ -212,6 +219,13 @@ struct Worker {
     width: u32,
     height: u32,
     has_video: bool,
+    has_audio: bool,
+    audio_sample_rate: u32,
+    audio_channels: u16,
+    volume: f64,
+    muted: bool,
+    audio_sink: Option<Box<dyn AudioSink>>,
+    audio_opened: bool,
     seekable: bool,
     playing: bool,
     ended: bool,
@@ -223,6 +237,38 @@ struct Worker {
 }
 
 impl Worker {
+    fn ensure_audio_sink(&mut self) {
+        if !self.has_audio || self.audio_opened {
+            return;
+        }
+        self.audio_opened = true;
+        let rate = self.audio_sample_rate.clamp(8_000, 384_000);
+        let channels = self.audio_channels.clamp(1, 8);
+        match AudioOutput::open(rate, channels) {
+            Ok(out) => {
+                self.audio_sink = Some(Box::new(out));
+            }
+            Err(_) => {
+                if let Ok(null_sink) = NullAudioSink::new(rate, channels) {
+                    self.audio_sink = Some(Box::new(null_sink));
+                }
+            }
+        }
+    }
+
+    fn pump_audio(&mut self) {
+        if !self.has_audio {
+            return;
+        }
+        if self.playing && !self.ended {
+            self.ensure_audio_sink();
+            if let Some(sink) = self.audio_sink.as_mut() {
+                let _ = self.controller.pump_audio(sink.as_mut());
+            }
+        } else if let Some(sink) = self.audio_sink.as_mut() {
+            let _ = sink.stop();
+        }
+    }
     fn report(&self, ev: Ev) {
         if let Ok(mut s) = self.shared.lock() {
             s.push(Update {
@@ -306,13 +352,15 @@ impl Worker {
             return;
         };
         self.has_video = probe.has_video;
+        self.has_audio = probe.has_audio;
+        self.audio_sample_rate = probe.audio_sample_rate;
+        self.audio_channels = u16::try_from(probe.audio_channels).unwrap_or(2);
         self.seekable = probe.seekable;
         self.duration = if probe.duration_secs > 0.0 { probe.duration_secs } else { f64::INFINITY };
         self.width = self.controller.video_width();
         self.height = self.controller.video_height();
-        // The controller's clock follows ours; it only decodes when asked.
-        let _ = self.controller.play();
-        self.controller.drain_events();
+        self.controller.set_volume(self.volume);
+        self.controller.set_muted(self.muted);
         self.report(Ev::Meta);
         self.settled.store(true, Ordering::Release);
         self.frame_pts = f64::NAN;
@@ -329,6 +377,8 @@ impl Worker {
                 let frame = if self.wants_frames() {
                     let fps = if probe.fps > 0.0 { probe.fps } else { 30.0 };
                     Duration::from_secs_f64((1.0 / fps).clamp(0.010, 0.040))
+                } else if self.has_audio {
+                    Duration::from_millis(20)
                 } else {
                     TIME_UPDATE
                 };
@@ -347,11 +397,21 @@ impl Worker {
                 Some(d) => match rx.recv_timeout(d) {
                     Ok(c) => Some(c),
                     Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        if let Some(sink) = self.audio_sink.as_mut() {
+                            let _ = sink.stop();
+                        }
+                        return;
+                    }
                 },
                 None => match rx.recv() {
                     Ok(c) => Some(c),
-                    Err(_) => return,
+                    Err(_) => {
+                        if let Some(sink) = self.audio_sink.as_mut() {
+                            let _ = sink.stop();
+                        }
+                        return;
+                    }
                 },
             };
             let now = Instant::now();
@@ -361,29 +421,53 @@ impl Worker {
             }
             last = now;
             match cmd {
-                Some(Cmd::Stop) => return,
+                Some(Cmd::Stop) => {
+                    if let Some(sink) = self.audio_sink.as_mut() {
+                        let _ = sink.stop();
+                    }
+                    return;
+                }
                 Some(Cmd::Play) => {
                     if self.ended {
                         self.ended = false;
                         self.time = 0.0;
+                        if self.seekable {
+                            let _ = self.controller.seek(0.0);
+                        }
                     }
+                    let _ = self.controller.play();
                     self.playing = true;
+                    self.pump_audio();
                 }
-                Some(Cmd::Pause) => self.playing = false,
+                Some(Cmd::Pause) => {
+                    self.playing = false;
+                    self.controller.pause();
+                    self.pump_audio();
+                }
                 Some(Cmd::Seek(t, seq)) => {
                     let limit = if self.duration.is_finite() { self.duration } else { f64::MAX };
                     self.time = if t.is_finite() { t.clamp(0.0, limit) } else { 0.0 };
                     self.ended = false;
                     self.ack = seq;
-                    if self.has_video && !self.hidden && self.seekable {
+                    if ((self.has_video && !self.hidden) || self.has_audio) && self.seekable {
                         let _ = self.controller.seek(self.time);
                         self.controller.drain_events();
-                        self.publish();
+                        if self.has_video && !self.hidden {
+                            self.publish();
+                        }
                     }
                     self.report(Ev::Seeked);
                 }
                 Some(Cmd::Rate(r)) => {
                     self.rate = if r.is_finite() { r.clamp(0.0, 16.0) } else { 1.0 };
+                }
+                Some(Cmd::Volume(v)) => {
+                    self.volume = v.clamp(0.0, 1.0);
+                    self.controller.set_volume(self.volume);
+                }
+                Some(Cmd::Muted(m)) => {
+                    self.muted = m;
+                    self.controller.set_muted(m);
                 }
                 Some(Cmd::Loop(l)) => self.looping = l,
                 Some(Cmd::Hidden(h)) => {
@@ -397,15 +481,23 @@ impl Worker {
             if self.playing && !self.ended && self.duration.is_finite() && self.time >= self.duration {
                 if self.looping && self.duration > 0.0 {
                     self.time %= self.duration;
+                    if self.seekable {
+                        let _ = self.controller.seek(self.time);
+                    }
                     self.report(Ev::Looped);
                 } else {
                     self.time = self.duration;
                     self.ended = true;
                     self.playing = false;
+                    self.controller.pause();
+                    self.pump_audio();
                     self.sync_frame();
                     self.report(Ev::Ended);
                     continue;
                 }
+            }
+            if self.playing && !self.ended {
+                self.pump_audio();
             }
             self.sync_frame();
             if self.playing && !self.ended && now.duration_since(last_time_report) >= TIME_UPDATE {
@@ -435,6 +527,13 @@ fn spawn(source: Source) -> Option<Player> {
         width: 0,
         height: 0,
         has_video: false,
+        has_audio: false,
+        audio_sample_rate: 0,
+        audio_channels: 0,
+        volume: 1.0,
+        muted: false,
+        audio_sink: None,
+        audio_opened: false,
         seekable: false,
         playing: false,
         ended: false,
@@ -475,6 +574,8 @@ pub(crate) enum MediaJob {
     Select,
     /// The element left its document: unless it is back, it pauses.
     Removed,
+    /// Load and parse a `<track>` child's WebVTT file.
+    LoadTrack(NodeId),
 }
 
 pub(crate) struct MediaEl {
@@ -592,6 +693,10 @@ pub(crate) struct MediaState {
     els: HashMap<NodeId, MediaEl>,
     /// The prelude's `settle(element, how)` for play promises.
     pub hook: Option<Value>,
+    /// The prelude's `trackHook(op, media, trackEl, payload, time)` for text tracks.
+    pub track_hook: Option<Value>,
+    /// `<track>` element state: `(readyState, loadedUrl)`.
+    pub track_states: HashMap<NodeId, (u8, String)>,
     hidden: bool,
     /// Bumps when a video shows a new frame.
     pub epoch: u64,
@@ -612,6 +717,7 @@ impl MediaState {
 
     pub(crate) fn retain(&mut self, keep: &dyn Fn(NodeId) -> bool) {
         self.els.retain(|n, e| keep(*n) || e.held());
+        self.track_states.retain(|n, _| keep(*n));
     }
 
     /// The video elements that have pixels to show.
@@ -632,6 +738,9 @@ impl MediaState {
 
     pub(crate) fn trace(&self, mark: &mut dyn FnMut(Value)) {
         if let Some(h) = self.hook {
+            mark(h);
+        }
+        if let Some(h) = self.track_hook {
             mark(h);
         }
     }
@@ -720,12 +829,17 @@ pub(crate) fn scan_new(h: &mut HostState) {
     let from = h.media.scanned;
     h.media.scanned = count;
     let mut found = Vec::new();
+    let mut tracks = Vec::new();
     for raw in from..count {
         let Some(node) = NodeId::from_raw(raw as u32 + 1) else {
             continue;
         };
-        if h.doc.kind(node) == feather_dom::NodeKind::Element && is_media(h, node) && !h.media.els.contains_key(&node) {
-            found.push(node);
+        if h.doc.kind(node) == feather_dom::NodeKind::Element {
+            if is_media(h, node) && !h.media.els.contains_key(&node) {
+                found.push(node);
+            } else if h.doc.is_html_element(node, atom::TRACK) {
+                tracks.push(node);
+            }
         }
     }
     for node in found {
@@ -734,6 +848,40 @@ pub(crate) fn scan_new(h: &mut HostState) {
             load(h, node);
         }
     }
+    for track in tracks {
+        track_inserted(h, track);
+    }
+}
+
+/// A `<track>` was inserted (or parsed): if it has `default` and a `src`
+/// inside a media element, queue loading its WebVTT file.
+pub(crate) fn track_inserted(h: &mut HostState, track: NodeId) {
+    let Some(parent) = h.doc.parent(track) else {
+        return;
+    };
+    if !is_media(h, parent) {
+        return;
+    }
+    if h.doc.has_attribute(track, atom::DEFAULT) {
+        schedule_track_load(h, parent, track);
+    }
+}
+
+fn schedule_track_load(h: &mut HostState, media_node: NodeId, track: NodeId) {
+    let Some(src) = h.doc.attribute(track, atom::SRC).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string) else {
+        return;
+    };
+    let url = crate::util::resolve_url(h, &src).unwrap_or(src);
+    if h.media
+        .track_states
+        .get(&track)
+        .is_some_and(|(st, u)| (*st == TRACK_LOADING || *st == TRACK_LOADED) && u == &url)
+    {
+        return;
+    }
+    h.media.track_states.insert(track, (TRACK_LOADING, url));
+    let _ = el(h, media_node);
+    post(h, media_node, 0, MediaJob::LoadTrack(track));
 }
 
 fn source_children(h: &HostState, node: NodeId) -> impl Iterator<Item = NodeId> + '_ {
@@ -763,8 +911,24 @@ pub(crate) fn source_inserted(h: &mut HostState, source: NodeId) {
     }
 }
 
-/// `src` set or removed, or `loop` changed.
+/// `src` set or removed, `loop` changed, or `<track>` `src`/`default` changed.
 pub(crate) fn attribute_changed(h: &mut HostState, node: NodeId, name: &str) {
+    if h.doc.is_html_element(node, atom::TRACK) {
+        if (name == "src" || name == "default")
+            && let Some(parent) = h.doc.parent(node)
+            && is_media(h, parent)
+        {
+            let active = h.doc.has_attribute(node, atom::DEFAULT)
+                || h.media
+                    .track_states
+                    .get(&node)
+                    .is_some_and(|(st, _)| *st != TRACK_NONE);
+            if active {
+                schedule_track_load(h, parent, node);
+            }
+        }
+        return;
+    }
     if !is_media(h, node) {
         return;
     }
@@ -932,6 +1096,12 @@ fn start(h: &mut HostState, node: NodeId, url: String) {
             if e.rate != 1.0 {
                 p.send(Cmd::Rate(e.rate));
             }
+            if e.volume != 1.0 {
+                p.send(Cmd::Volume(e.volume));
+            }
+            if e.muted {
+                p.send(Cmd::Muted(true));
+            }
             e.player = Some(p);
         }
         None => {
@@ -981,6 +1151,7 @@ pub(crate) fn run(cx: &mut Cx<'_>, node: NodeId, load_id: u32, job: MediaJob) ->
                 }
                 return Ok(());
             }
+            MediaJob::LoadTrack(track) => return run_load_track(cx, node, track),
         }
     };
     for (target, name) in events {
@@ -999,6 +1170,152 @@ fn settle(cx: &mut Cx<'_>, node: NodeId, how: i32, upto: u32) -> JsResult<()> {
     let r = cx.call(hook, Value::UNDEFINED, &[w, Value::int(how), Value::number(f64::from(upto))]);
     cx.reset_roots(mark);
     r.map(|_| ())
+}
+
+fn current_playback_time(h: &HostState, media_node: NodeId) -> f64 {
+    h.media.els.get(&media_node).map_or(0.0, |e| {
+        if e.ready == HAVE_NOTHING {
+            e.start_at
+        } else {
+            e.time
+        }
+    })
+}
+
+fn fetch_track_text(h: &mut HostState, url: &str) -> Option<String> {
+    if url.starts_with("data:") {
+        let resp = crate::net::data_url(url)?;
+        return Some(String::from_utf8_lossy(&resp.body).into_owned());
+    }
+    if let Some(loader) = h.loader.as_mut()
+        && let Ok(text) = loader.fetch(url)
+    {
+        return Some(text);
+    }
+    if let Some(fetcher) = h.net.fetcher.clone() {
+        let mut req = feather_fetch::FetchRequest::get(url);
+        req.mode = feather_fetch::RequestMode::NoCors;
+        if let Ok(resp) = fetcher.fetch(&req)
+            && ((200..300).contains(&resp.status) || resp.status == 0)
+        {
+            return Some(String::from_utf8_lossy(&resp.body).into_owned());
+        }
+    }
+    None
+}
+
+fn cues_to_js_array(cx: &mut Cx<'_>, cues: &[feather_media::WebVttCue]) -> JsResult<Value> {
+    let mark = cx.roots_mark();
+    let mut vals = Vec::with_capacity(cues.len());
+    for c in cues {
+        let o = cx.new_object();
+        cx.root(Value::object(o));
+        let id = cx.string(c.id.as_deref().unwrap_or(""));
+        cx.define_value(o, "id", id, feather_js::ATTR_DEFAULT);
+        cx.define_value(o, "startTime", Value::number(c.start_secs), feather_js::ATTR_DEFAULT);
+        cx.define_value(o, "endTime", Value::number(c.end_secs), feather_js::ATTR_DEFAULT);
+        let text = cx.string(&c.text);
+        cx.define_value(o, "text", text, feather_js::ATTR_DEFAULT);
+        vals.push(Value::object(o));
+    }
+    let arr = cx.array_from(&vals);
+    cx.reset_roots(mark);
+    Ok(Value::object(arr))
+}
+
+fn notify_track_time(cx: &mut Cx<'_>, media_node: NodeId) -> JsResult<()> {
+    let (hook, time) = match host_opt(cx) {
+        Some(h) => match h.media.track_hook {
+            Some(hook) => (hook, current_playback_time(h, media_node)),
+            None => return Ok(()),
+        },
+        None => return Ok(()),
+    };
+    let mark = cx.roots_mark();
+    let op = cx.string("time");
+    cx.root(op);
+    let media_val = wrap(cx, media_node);
+    cx.root(media_val);
+    let res = cx.call(
+        hook,
+        Value::UNDEFINED,
+        &[op, media_val, Value::NULL, Value::NULL, Value::number(time)],
+    );
+    cx.reset_roots(mark);
+    res.map(|_| ())
+}
+
+fn run_load_track(cx: &mut Cx<'_>, media_node: NodeId, track: NodeId) -> JsResult<()> {
+    let (url, fetched, time, hook) = {
+        let Some(h) = host_opt(cx) else {
+            return Ok(());
+        };
+        let Some(src) = h
+            .doc
+            .attribute(track, atom::SRC)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            h.media.track_states.insert(track, (TRACK_ERROR, String::new()));
+            return Ok(());
+        };
+        let url = crate::util::resolve_url(h, &src).unwrap_or(src);
+        let text = fetch_track_text(h, &url);
+        let time = current_playback_time(h, media_node);
+        let hook = h.media.track_hook;
+        (url, text, time, hook)
+    };
+    let parsed = fetched.and_then(|t| feather_media::parse_webvtt(&t).ok());
+    match parsed {
+        Some(vtt) => {
+            if let Some(h) = host_opt(cx) {
+                h.media.track_states.insert(track, (TRACK_LOADED, url));
+            }
+            if let Some(hook) = hook {
+                let mark = cx.roots_mark();
+                let op = cx.string("loaded");
+                cx.root(op);
+                let media_val = wrap(cx, media_node);
+                cx.root(media_val);
+                let track_val = wrap(cx, track);
+                cx.root(track_val);
+                let cues_val = cues_to_js_array(cx, &vtt.cues)?;
+                cx.root(cues_val);
+                let r = cx.call(
+                    hook,
+                    Value::UNDEFINED,
+                    &[op, media_val, track_val, cues_val, Value::number(time)],
+                );
+                cx.reset_roots(mark);
+                r?;
+            }
+            crate::event::fire(cx, TargetKey::Node(track), "load", false, false)?;
+        }
+        None => {
+            if let Some(h) = host_opt(cx) {
+                h.media.track_states.insert(track, (TRACK_ERROR, url));
+            }
+            if let Some(hook) = hook {
+                let mark = cx.roots_mark();
+                let op = cx.string("error");
+                cx.root(op);
+                let media_val = wrap(cx, media_node);
+                cx.root(media_val);
+                let track_val = wrap(cx, track);
+                cx.root(track_val);
+                let r = cx.call(
+                    hook,
+                    Value::UNDEFINED,
+                    &[op, media_val, track_val, Value::NULL, Value::number(time)],
+                );
+                cx.reset_roots(mark);
+                r?;
+            }
+            crate::event::fire(cx, TargetKey::Node(track), "error", false, false)?;
+        }
+    }
+    Ok(())
 }
 
 enum Step {
@@ -1137,6 +1454,9 @@ fn apply(cx: &mut Cx<'_>, node: NodeId, load_id: u32) -> JsResult<()> {
                 }
             }
             Step::Fire(name) => {
+                if matches!(name, "timeupdate" | "seeked" | "loadedmetadata" | "ended") {
+                    notify_track_time(cx, node)?;
+                }
                 crate::event::fire(cx, TargetKey::Node(node), name, false, false)?;
             }
             Step::Ready(r) => {
@@ -1291,6 +1611,7 @@ pub(crate) fn m_set_current_time(cx: &mut Cx<'_>, this: Value, args: Args) -> Js
     let node = media_el(cx, this)?;
     let t = finite_arg(cx, &args, "currentTime")?;
     seek(host!(cx), node, t);
+    notify_track_time(cx, node)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -1320,6 +1641,7 @@ pub(crate) fn m_fast_seek(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<
         return Err(cx.type_error("Failed to execute 'fastSeek' on 'HTMLMediaElement': The provided double value is non-finite."));
     }
     seek(host!(cx), node, t);
+    notify_track_time(cx, node)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -1340,6 +1662,9 @@ pub(crate) fn m_set_volume(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult
     let e = el(h, node);
     if e.volume != v {
         e.volume = v;
+        if let Some(p) = &e.player {
+            p.send(Cmd::Volume(v));
+        }
         post_now(h, node, MediaJob::Fire("volumechange"));
     }
     Ok(Value::UNDEFINED)
@@ -1361,6 +1686,9 @@ pub(crate) fn m_set_muted(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<
     let e = el(h, node);
     if e.muted != m {
         e.muted = m;
+        if let Some(p) = &e.player {
+            p.send(Cmd::Muted(m));
+        }
         post_now(h, node, MediaJob::Fire("volumechange"));
     }
     Ok(Value::UNDEFINED)
@@ -1537,15 +1865,63 @@ pub(crate) fn m_can_play_type(cx: &mut Cx<'_>, this: Value, args: Args) -> JsRes
     Ok(cx.string(answer))
 }
 
+pub(crate) fn t_ready_state(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
+    let node = this_element(cx, this)?;
+    let state = host!(cx)
+        .media
+        .track_states
+        .get(&node)
+        .map_or(TRACK_NONE, |(s, _)| *s);
+    Ok(Value::int(i32::from(state)))
+}
+
 fn n_hook(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     let f = args.get(cx, 0);
-    if let Some(h) = host_opt(cx) {
+    if let Some(h) = host_opt(cx)
+        && (h.realm_index == 0 || h.media.hook.is_none())
+    {
         h.media.hook = Some(f);
     }
     Ok(Value::UNDEFINED)
 }
 
-static NATIVES: &[NativeSpec] = &[NativeSpec::function("hook", 1, n_hook), NativeSpec::function("ranges", 2, n_ranges)];
+fn n_track_hook(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    let f = args.get(cx, 0);
+    if let Some(h) = host_opt(cx)
+        && (h.realm_index == 0 || h.media.track_hook.is_none())
+    {
+        h.media.track_hook = Some(f);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn n_request_track_load(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    let Some(track) = crate::binding::node_of(cx, args.get(cx, 0)) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let h = host!(cx);
+    if h.doc.is_html_element(track, atom::TRACK)
+        && let Some(parent) = h.doc.parent(track)
+        && is_media(h, parent)
+    {
+        schedule_track_load(h, parent, track);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn n_strip_cue_markup(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    let text = crate::util::arg_string(cx, &args, 0)?;
+    let plain = feather_media::strip_cue_markup(&text);
+    Ok(cx.string(&plain))
+}
+
+static NATIVES: &[NativeSpec] = &[
+    NativeSpec::function("hook", 1, n_hook),
+    NativeSpec::function("ranges", 2, n_ranges),
+    NativeSpec::function("trackHook", 1, n_track_hook),
+    NativeSpec::function("requestTrackLoad", 1, n_request_track_load),
+    NativeSpec::function("stripCueMarkup", 1, n_strip_cue_markup),
+];
 
 /// `ranges(element, which)`: `buffered` (0), `seekable` (1) or `played`
 /// (2) as `[start, end, ...]`.

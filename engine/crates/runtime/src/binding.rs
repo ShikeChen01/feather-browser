@@ -168,6 +168,7 @@ interfaces! {
     HTMLDocument => dom::HTML_DOCUMENT,
     XMLDocument => dom::XML_DOCUMENT,
     DocumentFragment => dom::DOCUMENT_FRAGMENT,
+    ShadowRoot => dom::SHADOW_ROOT,
     DocumentType => dom::DOCUMENT_TYPE,
     CharacterData => dom::CHARACTER_DATA,
     Text => dom::TEXT,
@@ -308,6 +309,7 @@ interfaces! {
     History => window::HISTORY,
     Screen => window::SCREEN,
     Performance => window::PERFORMANCE,
+    CustomElementRegistry => crate::custom_elements::CUSTOM_ELEMENT_REGISTRY,
 }
 
 /// What a realm's bindings keep: prototypes and interface objects, and a
@@ -341,6 +343,12 @@ pub(crate) struct RealmData {
     pub doc: Option<NodeId>,
     /// A frame's realm: the frame.
     pub frame: Option<u32>,
+    /// `window.customElements` object for this realm.
+    pub custom_elements_obj: Value,
+    /// `CustomElementRegistry` state for this realm.
+    pub custom_elements: crate::custom_elements::CustomElementsState,
+    /// Microtask helper that dispatches queued `slotchange` events.
+    pub slotchange_helper: Value,
 }
 
 impl RealmData {
@@ -365,9 +373,12 @@ impl RealmData {
             self.on_error,
             self.make_rect,
             self.make_rect_list,
+            self.custom_elements_obj,
+            self.slotchange_helper,
         ] {
             mark(v);
         }
+        self.custom_elements.trace(mark);
     }
 
     pub(crate) fn proto(&self, id: Iface) -> Value {
@@ -621,17 +632,27 @@ fn reflect_set(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
         }
         _ => Some(cx.to_rust_string(value)?),
     };
-    let h = host!(cx);
-    let name = h.doc.intern(r.attr);
-    match text {
-        Some(text) => h.observers.set_attribute(&mut h.doc, element, name, &text),
-        None => {
-            h.observers.remove_attribute(&mut h.doc, element, name);
+    let (old_val, new_val, slot_snap) = {
+        let h = host!(cx);
+        let slot_snap = crate::dom::snapshot_slots_for_attr_change(&h.doc, element, r.attr);
+        let name = h.doc.intern(r.attr);
+        let old_val = h.doc.attribute(element, name).map(str::to_string);
+        match &text {
+            Some(t) => h.observers.set_attribute(&mut h.doc, element, name, t),
+            None => {
+                h.observers.remove_attribute(&mut h.doc, element, name);
+            }
         }
-    }
-    if matches!(r.attr, "src" | "srcset" | "loop") {
-        crate::script::attribute_changed(cx, element, r.attr)?;
-    }
+        (old_val, text, slot_snap)
+    };
+    crate::dom::after_attribute_change(
+        cx,
+        element,
+        r.attr,
+        old_val.as_deref(),
+        new_val.as_deref(),
+        slot_snap,
+    )?;
     Ok(Value::UNDEFINED)
 }
 
@@ -651,7 +672,13 @@ pub(crate) fn iface_for_node(h: &HostState, node: NodeId) -> Iface {
                 Iface::HTMLDocument
             }
         }
-        NodeKind::DocumentFragment => Iface::DocumentFragment,
+        NodeKind::DocumentFragment => {
+            if h.doc.is_shadow_root(node) {
+                Iface::ShadowRoot
+            } else {
+                Iface::DocumentFragment
+            }
+        }
         NodeKind::Doctype => Iface::DocumentType,
         NodeKind::Text => Iface::Text,
         NodeKind::Comment => Iface::Comment,
@@ -668,8 +695,10 @@ pub(crate) fn wrap(cx: &mut Cx<'_>, node: NodeId) -> Value {
     if let Some(&object) = h.wrappers.get(&node.get()) {
         return Value::object(object);
     }
-    let iface = iface_for_node(h, node);
-    let proto = h.realm_data(h.realm_index_of(node)).map_or(Value::NULL, |r| r.proto(iface));
+    let proto = crate::custom_elements::custom_proto_for(h, node).unwrap_or_else(|| {
+        let iface = iface_for_node(h, node);
+        h.realm_data(h.realm_index_of(node)).map_or(Value::NULL, |r| r.proto(iface))
+    });
     let object = cx.new_host_object(proto, word(TAG_NODE, node.get()), &[]);
     if let Some(h) = host_opt(cx) {
         h.wrappers.insert(node.get(), object);

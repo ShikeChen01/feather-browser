@@ -9,12 +9,13 @@
 use std::cell::RefCell;
 
 use feather_dom::NodeId;
-use feather_gfx::{Color, GradientStop};
+use feather_gfx::{Color, FillRule, FilterOp, GradientStop, MAX_CLIP_CMDS, MAX_FILTER_OPS, PathCmd};
 use feather_style::{
-    BackgroundAttachment, BackgroundBox, BackgroundImage, BackgroundSize, BorderStyle, ColorStop,
-    ComputedStyle, EmptyCells, Gradient, GradientDirection, ListStyleType, OutlineStyle, Overflow,
-    PointerEvents, Position, RadialExtent, RadialShape, RadialSize, Rgba, TextDecorationLine,
-    TransformOp, Visibility, ZIndex,
+    BackgroundAttachment, BackgroundBox, BackgroundImage, BackgroundSize, BasicShape, BorderStyle,
+    ClipFillRule, ClipRadius, ColorStop, ComputedStyle, EmptyCells, FilterFunction, Gradient,
+    GradientDirection, ImageRendering, ListStyleType, OutlineStyle, Overflow, PointerEvents,
+    Position, RadialExtent, RadialShape, RadialSize, Rgba, TextDecorationLine, TransformOp,
+    Visibility, ZIndex,
 };
 
 use crate::ScrollContainer;
@@ -128,6 +129,7 @@ pub(crate) enum Cmd {
         y: f32,
         w: f32,
         h: f32,
+        nearest: bool,
     },
     /// A filled ellipse inside the rectangle.
     Ellipse {
@@ -147,6 +149,12 @@ pub(crate) enum Cmd {
     /// Index into `DisplayList::rounded_clips`.
     PushRoundedClip(u32),
     PopRoundedClip,
+    /// Index into `DisplayList::clip_paths`.
+    PushClipPath(u32),
+    PopClipPath,
+    /// Index into `DisplayList::filter_layers`.
+    PushFilterLayer(u32),
+    PopFilterLayer,
     PushOpacity(f32),
     PopOpacity,
     /// Index into `DisplayList::transforms`.
@@ -212,6 +220,8 @@ pub(crate) struct TileCmd {
     /// `background-attachment: fixed`: the origin stays where it is in
     /// the window when the page scrolls.
     pub fixed: bool,
+    /// Nearest-neighbour sampling (`image-rendering: pixelated | crisp-edges`).
+    pub nearest: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -296,11 +306,30 @@ pub(crate) struct StickyCmd {
     pub right: Option<f32>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClipPathCmd {
+    pub cmds_start: u32,
+    pub cmds_len: u32,
+    pub fill_rule: FillRule,
+    pub bounds: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FilterLayerCmd {
+    pub ops_start: u32,
+    pub ops_len: u32,
+    pub bounds: [f32; 4],
+}
+
 #[derive(Default)]
 pub(crate) struct DisplayList {
     pub cmds: Vec<Cmd>,
     pub rounded_rects: Vec<RoundedRectCmd>,
     pub rounded_clips: Vec<RoundedClipCmd>,
+    pub clip_paths: Vec<ClipPathCmd>,
+    pub clip_path_cmds: Vec<PathCmd>,
+    pub filter_layers: Vec<FilterLayerCmd>,
+    pub filter_ops: Vec<FilterOp>,
     pub borders: Vec<BorderCmd>,
     pub tiles: Vec<TileCmd>,
     pub linear_gradients: Vec<LinearGradientCmd>,
@@ -313,6 +342,302 @@ pub(crate) struct DisplayList {
     pub stickies: Vec<StickyCmd>,
     /// Where the words of text commands drawn word by word go.
     pub words: crate::words::Words,
+}
+
+fn is_nearest_image(style: &ComputedStyle) -> bool {
+    matches!(
+        style.text.extra.image_rendering,
+        ImageRendering::Pixelated | ImageRendering::CrispEdges
+    )
+}
+
+/// Cubic Bézier control point ratio for a quarter-ellipse arc: `4 * (sqrt(2) - 1) / 3`.
+const BEZIER_CIRCLE_KAPPA: f32 = 0.552_284_8;
+
+fn push_ellipse_path(out: &mut Vec<PathCmd>, cx: f32, cy: f32, rx: f32, ry: f32) {
+    let kx = rx * BEZIER_CIRCLE_KAPPA;
+    let ky = ry * BEZIER_CIRCLE_KAPPA;
+    out.push(PathCmd::MoveTo(cx + rx, cy));
+    out.push(PathCmd::CubicTo(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry));
+    out.push(PathCmd::CubicTo(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy));
+    out.push(PathCmd::CubicTo(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry));
+    out.push(PathCmd::CubicTo(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy));
+    out.push(PathCmd::Close);
+}
+
+fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// Resolves a CSS `<basic-shape>` against the element's border box `[x, y, w, h]`
+/// into `(cmds, fill_rule, bounds)` suitable for `Surface::push_clip_path`.
+fn resolve_clip_path(
+    shape: &BasicShape,
+    border_box: [f32; 4],
+) -> Option<(Vec<PathCmd>, FillRule, [f32; 4])> {
+    let [x, y, w, h] = border_box;
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w < 0.0 || h < 0.0 {
+        return None;
+    }
+    let mut cmds = Vec::new();
+    match shape {
+        BasicShape::Inset {
+            top,
+            right,
+            bottom,
+            left,
+            round,
+        } => {
+            let mut t = finite_or_zero(top.resolve(h));
+            let mut r = finite_or_zero(right.resolve(w));
+            let mut b = finite_or_zero(bottom.resolve(h));
+            let mut l = finite_or_zero(left.resolve(w));
+            // CSS Shapes 1 §6.1: clamp overlapping horizontal/vertical insets proportionally.
+            if l + r > w && l + r > 0.0 {
+                let f = w / (l + r);
+                l *= f;
+                r *= f;
+            }
+            if t + b > h && t + b > 0.0 {
+                let f = h / (t + b);
+                t *= f;
+                b *= f;
+            }
+            let ix0 = x + l;
+            let iy0 = y + t;
+            let ix1 = (x + w - r).max(ix0);
+            let iy1 = (y + h - b).max(iy0);
+            let iw = ix1 - ix0;
+            let ih = iy1 - iy0;
+            if let Some(corners) = round {
+                let mut rx = corners.each_ref().map(|c| finite_or_zero(c.horizontal.resolve(iw)).max(0.0));
+                let mut ry = corners.each_ref().map(|c| finite_or_zero(c.vertical.resolve(ih)).max(0.0));
+                if iw > 0.0 && ih > 0.0 {
+                    let mut f = 1.0f32;
+                    for &(sum, side) in &[
+                        (rx[0] + rx[1], iw),
+                        (rx[2] + rx[3], iw),
+                        (ry[1] + ry[2], ih),
+                        (ry[3] + ry[0], ih),
+                    ] {
+                        if sum > 0.0 {
+                            f = f.min(side / sum);
+                        }
+                    }
+                    if f < 1.0 {
+                        for v in &mut rx {
+                            *v *= f;
+                        }
+                        for v in &mut ry {
+                            *v *= f;
+                        }
+                    }
+                } else {
+                    rx = [0.0; 4];
+                    ry = [0.0; 4];
+                }
+                let any_round = rx.iter().chain(ry.iter()).any(|&v| v > 0.0);
+                if any_round {
+                    let k = 1.0 - BEZIER_CIRCLE_KAPPA;
+                    cmds.push(PathCmd::MoveTo(ix0 + rx[0], iy0));
+                    cmds.push(PathCmd::LineTo(ix1 - rx[1], iy0));
+                    if rx[1] > 0.0 || ry[1] > 0.0 {
+                        cmds.push(PathCmd::CubicTo(
+                            ix1 - rx[1] * k,
+                            iy0,
+                            ix1,
+                            iy0 + ry[1] * k,
+                            ix1,
+                            iy0 + ry[1],
+                        ));
+                    }
+                    cmds.push(PathCmd::LineTo(ix1, iy1 - ry[2]));
+                    if rx[2] > 0.0 || ry[2] > 0.0 {
+                        cmds.push(PathCmd::CubicTo(
+                            ix1,
+                            iy1 - ry[2] * k,
+                            ix1 - rx[2] * k,
+                            iy1,
+                            ix1 - rx[2],
+                            iy1,
+                        ));
+                    }
+                    cmds.push(PathCmd::LineTo(ix0 + rx[3], iy1));
+                    if rx[3] > 0.0 || ry[3] > 0.0 {
+                        cmds.push(PathCmd::CubicTo(
+                            ix0 + rx[3] * k,
+                            iy1,
+                            ix0,
+                            iy1 - ry[3] * k,
+                            ix0,
+                            iy1 - ry[3],
+                        ));
+                    }
+                    cmds.push(PathCmd::LineTo(ix0, iy0 + ry[0]));
+                    if rx[0] > 0.0 || ry[0] > 0.0 {
+                        cmds.push(PathCmd::CubicTo(
+                            ix0,
+                            iy0 + ry[0] * k,
+                            ix0 + rx[0] * k,
+                            iy0,
+                            ix0 + rx[0],
+                            iy0,
+                        ));
+                    }
+                    cmds.push(PathCmd::Close);
+                } else {
+                    cmds.push(PathCmd::MoveTo(ix0, iy0));
+                    cmds.push(PathCmd::LineTo(ix1, iy0));
+                    cmds.push(PathCmd::LineTo(ix1, iy1));
+                    cmds.push(PathCmd::LineTo(ix0, iy1));
+                    cmds.push(PathCmd::Close);
+                }
+            } else {
+                cmds.push(PathCmd::MoveTo(ix0, iy0));
+                cmds.push(PathCmd::LineTo(ix1, iy0));
+                cmds.push(PathCmd::LineTo(ix1, iy1));
+                cmds.push(PathCmd::LineTo(ix0, iy1));
+                cmds.push(PathCmd::Close);
+            }
+            Some((cmds, FillRule::NonZero, [ix0, iy0, iw, ih]))
+        }
+        BasicShape::Circle { radius, cx, cy } => {
+            let ox = x + finite_or_zero(cx.resolve(w));
+            let oy = y + finite_or_zero(cy.resolve(h));
+            let dx_l = (ox - x).abs();
+            let dx_r = (x + w - ox).abs();
+            let dy_t = (oy - y).abs();
+            let dy_b = (y + h - oy).abs();
+            let r = match radius {
+                ClipRadius::ClosestSide => dx_l.min(dx_r).min(dy_t).min(dy_b),
+                ClipRadius::FarthestSide => dx_l.max(dx_r).max(dy_t).max(dy_b),
+                ClipRadius::Length(lp) => {
+                    let diag = (w * w + h * h).sqrt() / std::f32::consts::SQRT_2;
+                    finite_or_zero(lp.resolve(diag)).max(0.0)
+                }
+            };
+            if r > 0.0 && r.is_finite() {
+                push_ellipse_path(&mut cmds, ox, oy, r, r);
+            }
+            Some((cmds, FillRule::NonZero, [ox - r, oy - r, 2.0 * r, 2.0 * r]))
+        }
+        BasicShape::Ellipse { rx, ry, cx, cy } => {
+            let ox = x + finite_or_zero(cx.resolve(w));
+            let oy = y + finite_or_zero(cy.resolve(h));
+            let rx_val = match rx {
+                ClipRadius::ClosestSide => (ox - x).abs().min((x + w - ox).abs()),
+                ClipRadius::FarthestSide => (ox - x).abs().max((x + w - ox).abs()),
+                ClipRadius::Length(lp) => finite_or_zero(lp.resolve(w)).max(0.0),
+            };
+            let ry_val = match ry {
+                ClipRadius::ClosestSide => (oy - y).abs().min((y + h - oy).abs()),
+                ClipRadius::FarthestSide => (oy - y).abs().max((y + h - oy).abs()),
+                ClipRadius::Length(lp) => finite_or_zero(lp.resolve(h)).max(0.0),
+            };
+            if rx_val > 0.0 && ry_val > 0.0 && rx_val.is_finite() && ry_val.is_finite() {
+                push_ellipse_path(&mut cmds, ox, oy, rx_val, ry_val);
+            }
+            Some((
+                cmds,
+                FillRule::NonZero,
+                [ox - rx_val, oy - ry_val, 2.0 * rx_val, 2.0 * ry_val],
+            ))
+        }
+        BasicShape::Polygon { fill_rule, points } => {
+            let max_pts = MAX_CLIP_CMDS.saturating_sub(2);
+            let count = points.len().min(max_pts);
+            if count == 0 {
+                return Some((cmds, FillRule::NonZero, [x, y, 0.0, 0.0]));
+            }
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for (i, (px, py)) in points.iter().take(count).enumerate() {
+                let vx = x + finite_or_zero(px.resolve(w));
+                let vy = y + finite_or_zero(py.resolve(h));
+                min_x = min_x.min(vx);
+                min_y = min_y.min(vy);
+                max_x = max_x.max(vx);
+                max_y = max_y.max(vy);
+                if i == 0 {
+                    cmds.push(PathCmd::MoveTo(vx, vy));
+                } else {
+                    cmds.push(PathCmd::LineTo(vx, vy));
+                }
+            }
+            cmds.push(PathCmd::Close);
+            let rule = match fill_rule {
+                ClipFillRule::NonZero => FillRule::NonZero,
+                ClipFillRule::EvenOdd => FillRule::EvenOdd,
+            };
+            let bounds = if min_x.is_finite() && min_y.is_finite() && max_x >= min_x && max_y >= min_y
+            {
+                [min_x, min_y, max_x - min_x, max_y - min_y]
+            } else {
+                [x, y, 0.0, 0.0]
+            };
+            Some((cmds, rule, bounds))
+        }
+    }
+}
+
+fn resolve_filter_ops(style: &ComputedStyle) -> Vec<FilterOp> {
+    let current = style.color();
+    style
+        .filter()
+        .iter()
+        .take(MAX_FILTER_OPS)
+        .map(|f| match *f {
+            FilterFunction::Blur(r) => FilterOp::Blur(r.max(0.0)),
+            FilterFunction::Brightness(v) => FilterOp::Brightness(v.max(0.0)),
+            FilterFunction::Contrast(v) => FilterOp::Contrast(v.max(0.0)),
+            FilterFunction::Grayscale(v) => FilterOp::Grayscale(v.clamp(0.0, 1.0)),
+            FilterFunction::HueRotate(d) => FilterOp::HueRotate(d),
+            FilterFunction::Invert(v) => FilterOp::Invert(v.clamp(0.0, 1.0)),
+            FilterFunction::Opacity(v) => FilterOp::Opacity(v.clamp(0.0, 1.0)),
+            FilterFunction::Saturate(v) => FilterOp::Saturate(v.max(0.0)),
+            FilterFunction::Sepia(v) => FilterOp::Sepia(v.clamp(0.0, 1.0)),
+            FilterFunction::DropShadow {
+                dx,
+                dy,
+                blur,
+                color,
+            } => FilterOp::DropShadow {
+                dx,
+                dy,
+                blur: blur.max(0.0),
+                color: to_color(color.resolve(current)),
+            },
+        })
+        .collect()
+}
+
+/// Conservative CSS-pixel expansion `(left, top, right, bottom)` for blur and
+/// drop-shadow primitives in a filter chain (used for bounding enclosing groups).
+fn filter_halo_margins(ops: &[FilterOp]) -> (f32, f32, f32, f32) {
+    let (mut l, mut t, mut r, mut b) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for op in ops {
+        match *op {
+            FilterOp::Blur(sigma) => {
+                let pad = (sigma.clamp(0.0, feather_gfx::MAX_FILTER_SIGMA) * 3.0).ceil();
+                l += pad;
+                t += pad;
+                r += pad;
+                b += pad;
+            }
+            FilterOp::DropShadow { dx, dy, blur, .. } => {
+                let pad = (blur.max(0.0) * 0.5).min(feather_gfx::MAX_FILTER_SIGMA) * 3.0;
+                let pad = pad.ceil();
+                l += (pad - dx).max(0.0);
+                r += (pad + dx).max(0.0);
+                t += (pad - dy).max(0.0);
+                b += (pad + dy).max(0.0);
+            }
+            _ => {}
+        }
+    }
+    (l, t, r, b)
 }
 
 pub(crate) fn to_color(rgba: Rgba) -> Color {
@@ -1095,6 +1420,16 @@ impl<'a> Painter<'a> {
         b.kind != Kind::Table && !b.has(flag::ANON) && self.t.style(id).paint.opacity < 1.0
     }
 
+    fn has_clip_path(&self, id: BoxId) -> bool {
+        let b = &self.t.boxes[id as usize];
+        b.kind != Kind::Table && !b.has(flag::ANON) && !self.t.style(id).clip_path().is_none()
+    }
+
+    fn has_filter(&self, id: BoxId) -> bool {
+        let b = &self.t.boxes[id as usize];
+        b.kind != Kind::Table && !b.has(flag::ANON) && !self.t.style(id).filter().is_none()
+    }
+
     fn is_sticky(&self, id: BoxId) -> bool {
         let b = &self.t.boxes[id as usize];
         b.kind != Kind::Table
@@ -1106,6 +1441,8 @@ impl<'a> Painter<'a> {
         self.z_index(id).is_some()
             || self.has_opacity(id)
             || self.has_transform(id)
+            || self.has_clip_path(id)
+            || self.has_filter(id)
             || self.is_sticky(id)
     }
 
@@ -1133,7 +1470,9 @@ impl<'a> Painter<'a> {
         let mut at = self.t.boxes[id as usize].parent;
         let mut guard = self.t.boxes.len();
         while at != NIL && guard > 0 {
-            if self.has_transform(at) {
+            if self.has_transform(at)
+                || (self.has_filter(at) && !self.t.boxes[at as usize].has(flag::ROOT))
+            {
                 return at;
             }
             at = self.t.boxes[at as usize].parent;
@@ -1146,7 +1485,10 @@ impl<'a> Painter<'a> {
         let mut at = self.t.boxes[id as usize].parent;
         let mut guard = self.t.boxes.len();
         while at != NIL && guard > 0 {
-            if self.positioned(at) || self.has_transform(at) {
+            if self.positioned(at)
+                || self.has_transform(at)
+                || (self.has_filter(at) && !self.t.boxes[at as usize].has(flag::ROOT))
+            {
                 return at;
             }
             at = self.t.boxes[at as usize].parent;
@@ -1378,12 +1720,37 @@ impl<'a> Painter<'a> {
         } else {
             None
         };
+        let clip_path = if self.has_clip_path(id) {
+            let b = &self.t.boxes[id as usize];
+            self.t
+                .style(id)
+                .clip_path()
+                .shape()
+                .and_then(|shape| resolve_clip_path(shape, [b.x, b.y, b.w, b.h]))
+        } else {
+            None
+        };
+        let filter = if self.has_filter(id) {
+            let ops = resolve_filter_ops(self.t.style(id));
+            if ops.is_empty() {
+                None
+            } else {
+                let b = &self.t.boxes[id as usize];
+                Some((ops, [b.x, b.y, b.w, b.h]))
+            }
+        } else {
+            None
+        };
         let opacity = if self.has_opacity(id) {
             Some(self.t.style(id).paint.opacity.clamp(0.0, 1.0))
         } else {
             None
         };
-        let wrapped = sticky.is_some() || transform.is_some() || opacity.is_some();
+        let wrapped = sticky.is_some()
+            || transform.is_some()
+            || clip_path.is_some()
+            || filter.is_some()
+            || opacity.is_some();
 
         let lists = self.collect(id);
         let (chain, fixed) = self.chain_until(id, stop_at);
@@ -1409,6 +1776,33 @@ impl<'a> Painter<'a> {
                 self.hit.transforms.push(tx);
                 self.hit.cmds.push(HitCmd::PushTransform(hit_idx));
             }
+            let has_clip_path = clip_path.is_some();
+            if let Some((cmds, fill_rule, bounds)) = clip_path {
+                let cmds_start = self.list.clip_path_cmds.len() as u32;
+                let cmds_len = cmds.len() as u32;
+                self.list.clip_path_cmds.extend(cmds);
+                let idx = self.list.clip_paths.len() as u32;
+                self.list.clip_paths.push(ClipPathCmd {
+                    cmds_start,
+                    cmds_len,
+                    fill_rule,
+                    bounds,
+                });
+                self.list.cmds.push(Cmd::PushClipPath(idx));
+            }
+            let has_filter = filter.is_some();
+            if let Some((ops, bounds)) = filter {
+                let ops_start = self.list.filter_ops.len() as u32;
+                let ops_len = ops.len() as u32;
+                self.list.filter_ops.extend(ops);
+                let idx = self.list.filter_layers.len() as u32;
+                self.list.filter_layers.push(FilterLayerCmd {
+                    ops_start,
+                    ops_len,
+                    bounds,
+                });
+                self.list.cmds.push(Cmd::PushFilterLayer(idx));
+            }
             if let Some(op) = opacity {
                 self.list.cmds.push(Cmd::PushOpacity(op));
             }
@@ -1429,6 +1823,12 @@ impl<'a> Painter<'a> {
             }
             if opacity.is_some() {
                 self.list.cmds.push(Cmd::PopOpacity);
+            }
+            if has_filter {
+                self.list.cmds.push(Cmd::PopFilterLayer);
+            }
+            if has_clip_path {
+                self.list.cmds.push(Cmd::PopClipPath);
             }
             if transform.is_some() {
                 self.list.cmds.push(Cmd::PopTransform);
@@ -2519,6 +2919,7 @@ impl<'a> Painter<'a> {
             repeat_y: repeat.repeats_y(),
             canvas,
             fixed,
+            nearest: is_nearest_image(style),
         });
         self.list.cmds.push(Cmd::Tile(index));
     }
@@ -3746,6 +4147,7 @@ impl<'a> Painter<'a> {
                 y: frag.y,
                 w: frag.w,
                 h: frag.h,
+                nearest: is_nearest_image(style),
             });
             return;
         }
@@ -3835,10 +4237,18 @@ impl<'a> Painter<'a> {
         let style = self.t.style(id);
         let natural = (natural.0 * style.font.zoom, natural.1 * style.font.zoom);
         let fit = style.paint.object_fit;
+        let nearest = is_nearest_image(style);
         let position = &style.paint.extra.object_position;
         let (px, py) = (position.x.clone(), position.y.clone());
         match fitted(fit, natural, (w, h)) {
-            None => self.list.cmds.push(Cmd::Image { image, x, y, w, h }),
+            None => self.list.cmds.push(Cmd::Image {
+                image,
+                x,
+                y,
+                w,
+                h,
+                nearest,
+            }),
             Some((fw, fh)) => {
                 // `object-position`: like `background-position`, against
                 // the room left over.
@@ -3859,6 +4269,7 @@ impl<'a> Painter<'a> {
                     y: fy,
                     w: fw,
                     h: fh,
+                    nearest,
                 });
                 if clip {
                     self.list.cmds.push(Cmd::PopClip);
@@ -3987,6 +4398,8 @@ impl Reach {
 enum Level {
     Group(usize),
     Clip([f32; 4]),
+    ClipPath([f32; 4]),
+    FilterLayer(u32),
     Transform(u32),
     /// Content moved by up to this much: a scroll container's offsets.
     Scroll(f32, f32),
@@ -4109,6 +4522,7 @@ pub(crate) fn bound_opacity_groups(list: &mut DisplayList, font_sizes: &[f32]) {
     // Room for anti-aliasing and for the snapping of the clip's edges.
     const MARGIN: f32 = 4.0;
     let mut bounds: Vec<Reach> = Vec::new();
+    let mut filter_bounds: Vec<(u32, Reach)> = Vec::new();
     let mut levels: Vec<(Level, Reach)> = Vec::new();
     let mut reach = Reach::Nothing;
     for cmd in &list.cmds {
@@ -4127,6 +4541,12 @@ pub(crate) fn bound_opacity_groups(list: &mut DisplayList, font_sizes: &[f32]) {
                     .get(i as usize)
                     .map_or([0.0; 4], |c| c.rect),
             )),
+            Cmd::PushClipPath(i) => Some(Level::ClipPath(
+                list.clip_paths
+                    .get(i as usize)
+                    .map_or([0.0; 4], |c| c.bounds),
+            )),
+            Cmd::PushFilterLayer(i) => Some(Level::FilterLayer(i)),
             Cmd::PushTransform(i) => Some(Level::Transform(i)),
             Cmd::ScrollBegin { max_x, max_y, .. } => Some(Level::Scroll(max_x, max_y)),
             Cmd::FixedBegin | Cmd::StickyBegin(_) => Some(Level::Moving),
@@ -4144,6 +4564,8 @@ pub(crate) fn bound_opacity_groups(list: &mut DisplayList, font_sizes: &[f32]) {
             (cmd, &level),
             (Cmd::PopOpacity, Level::Group(_))
                 | (Cmd::PopClip | Cmd::PopRoundedClip, Level::Clip(_))
+                | (Cmd::PopClipPath, Level::ClipPath(_))
+                | (Cmd::PopFilterLayer, Level::FilterLayer(_))
                 | (Cmd::PopTransform, Level::Transform(_))
                 | (Cmd::ScrollEnd, Level::Scroll(..))
                 | (Cmd::FixedEnd | Cmd::StickyEnd, Level::Moving)
@@ -4156,7 +4578,20 @@ pub(crate) fn bound_opacity_groups(list: &mut DisplayList, font_sizes: &[f32]) {
                 bounds[index] = reach;
                 reach
             }
-            Level::Clip(clip) => reach.clipped(clip),
+            Level::Clip(clip) | Level::ClipPath(clip) => reach.clipped(clip),
+            Level::FilterLayer(i) => {
+                filter_bounds.push((i, reach));
+                match (reach, list.filter_layers.get(i as usize)) {
+                    (Reach::Area(a), Some(fl)) => {
+                        let start = fl.ops_start as usize;
+                        let end = fl.ops_start.saturating_add(fl.ops_len) as usize;
+                        let ops = list.filter_ops.get(start..end).unwrap_or(&[]);
+                        let (ml, mt, mr, mb) = filter_halo_margins(ops);
+                        Reach::of(a[0] - ml, a[1] - mt, a[2] + mr, a[3] + mb)
+                    }
+                    (r, _) => r,
+                }
+            }
             Level::Transform(i) => match list.transforms.get(i as usize) {
                 Some(tx) => reach.transformed(tx),
                 None => reach,
@@ -4180,6 +4615,15 @@ pub(crate) fn bound_opacity_groups(list: &mut DisplayList, font_sizes: &[f32]) {
     }
     if !levels.is_empty() {
         return;
+    }
+    // Expand each filter layer's bounds to cover any overflowing painted children.
+    for (i, r) in filter_bounds {
+        if let (Some(fl), Reach::Area(a)) = (list.filter_layers.get_mut(i as usize), r) {
+            let combined = Reach::rect(fl.bounds).union(Reach::Area(a));
+            if let Reach::Area([x0, y0, x1, y1]) = combined {
+                fl.bounds = [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)];
+            }
+        }
     }
     let bounded = bounds
         .iter()

@@ -1267,6 +1267,8 @@ fn addresses(document: &Document, styles: &Styles) -> Vec<(String, Option<Referr
             (atom::SRC, true)
         } else if document.is_html_element(node, atom::EMBED) {
             (atom::SRC, false)
+        } else if document.is_html_element(node, atom::VIDEO) {
+            (atom::POSTER, false)
         } else if document.is_html_element(node, atom::INPUT) {
             let is_image = document
                 .attribute(node, atom::TYPE)

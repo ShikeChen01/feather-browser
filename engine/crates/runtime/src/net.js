@@ -1150,14 +1150,14 @@ function networkResponse(result) {
   bodies.set(r, { bytes: (nullBodyStatus(result.status) || result.type === 'opaque' || result.type === 'opaqueredirect') && result.body.length === 0 ? null : result.body, stream: null, used: false });
   return r;
 }
-function describe(d, body) {
+function describe(d, body, stream = false) {
   const headers = hd(d.headers).list.map((p) => [p[0], p[1]]);
   if (!headers.some(([k]) => lower(k) === 'accept')) headers.push(['Accept', '*/*']);
   if (!headers.some(([k]) => lower(k) === 'accept-language')) headers.push(['Accept-Language', 'en-US,en;q=0.9']);
   let referrer = d.referrer;
   if (referrer === 'about:client') referrer = 'client';
   return { method: d.method, url: d.url, headers, body, mode: d.mode, credentials: d.credentials, cache: d.cache,
-    redirect: d.redirect, referrer, referrerPolicy: d.referrerPolicy, integrity: d.integrity };
+    redirect: d.redirect, referrer, referrerPolicy: d.referrerPolicy, integrity: d.integrity, stream };
 }
 const abortError = (signal) => signal.reason !== undefined ? signal.reason : DOMEx('The user aborted a request.', 'AbortError');
 function fetchBlob(d) {
@@ -1189,9 +1189,10 @@ function fetch(input, init = undefined) {
     let done = false;
     let id = 0;
     let response = null;
+    let streamCtrl = null;
     const onAbort = () => {
       if (done && response === null) return;
-      N.abort(id);
+      if (id) { N.abort(id); id = 0; }
       const e = abortError(signal);
       if (response !== null) {
         const rb = bodies.get(response);
@@ -1199,6 +1200,7 @@ function fetch(input, init = undefined) {
           rb.aborted = e;
           if (rb.stream !== null) errorStream(st(rb.stream), e);
         }
+        streamCtrl = null;
         return;
       }
       done = true;
@@ -1208,8 +1210,60 @@ function fetch(input, init = undefined) {
     const go = (bytes) => {
       if (done) return;
       if (b.bytes !== null || b.stream !== null) b.used = true;
-      id = N.fetch(describe(d, bytes), (result) => {
+      id = N.fetch(describe(d, bytes, true), (result) => {
+        if (result.kind === 'headers') {
+          if (done) return;
+          done = true;
+          const r = Object.create(Response.prototype);
+          const list = result.headers.map((p) => [p[0], p[1]]);
+          responses.set(r, { type: result.type, url: result.url, urlList: result.urlList, status: result.status, statusText: result.statusText, headers: newHeaders('immutable', list) });
+          const noBody = nullBodyStatus(result.status) || result.type === 'opaque' || result.type === 'opaqueredirect' || d.method === 'HEAD';
+          if (noBody) {
+            bodies.set(r, { bytes: null, stream: null, used: false });
+          } else {
+            const stream = new ReadableStream({
+              start(c) { streamCtrl = c; },
+              cancel() {
+                streamCtrl = null;
+                if (id) { N.abort(id); id = 0; }
+              },
+            });
+            bodies.set(r, { bytes: null, stream, used: false });
+          }
+          response = r;
+          resolve(response);
+          return;
+        }
+        if (result.kind === 'chunk') {
+          if (streamCtrl !== null) {
+            try { streamCtrl.enqueue(result.data); } catch (_) { streamCtrl = null; }
+          }
+          return;
+        }
+        if (result.kind === 'end') {
+          id = 0;
+          if (streamCtrl !== null) {
+            const c = streamCtrl;
+            streamCtrl = null;
+            try { c.close(); } catch (_) {}
+          }
+          return;
+        }
+        if (result.kind === 'error') {
+          id = 0;
+          const err = new TypeError('Failed to fetch');
+          if (!done) {
+            done = true;
+            reject(err);
+          } else if (streamCtrl !== null) {
+            const c = streamCtrl;
+            streamCtrl = null;
+            try { c.error(err); } catch (_) {}
+          }
+          return;
+        }
         if (done) return;
+        id = 0;
         done = true;
         if (result.error !== undefined) { reject(new TypeError('Failed to fetch')); return; }
         response = networkResponse(result);

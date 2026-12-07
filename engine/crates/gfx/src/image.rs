@@ -1,6 +1,7 @@
 //! Decoded images.
 
 use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
 use std::fmt;
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
@@ -8,6 +9,35 @@ use std::rc::Rc;
 use crate::context::{self, ContextInner};
 use crate::error::{Error, ErrorKind, Result, check};
 use crate::ffi;
+
+/// Largest width or height accepted by [`encode_rgba_png`] and
+/// [`encode_rgba_jpeg`], in pixels.
+pub const MAX_ENCODE_SIDE: u32 = ffi::FG_MAX_ENCODE_SIDE;
+
+/// Maximum encoded PNG/JPEG byte length allocated by the callback sink.
+const MAX_ENCODED_BYTES: usize = 256 << 20;
+
+pub(crate) struct VecSink {
+    pub(crate) buf: Vec<u8>,
+}
+
+/// Callback for `fg_*_encode_*`: reserves `len` bytes directly inside a Rust
+/// `Vec<u8>` using `try_reserve_exact`, avoiding intermediate copies and
+/// panics on OOM.
+pub(crate) unsafe extern "C" fn alloc_vec_sink(user: *mut c_void, len: usize) -> *mut u8 {
+    if user.is_null() || len > MAX_ENCODED_BYTES {
+        return ptr::null_mut();
+    }
+    // SAFETY: `user` points to a live `VecSink` on the caller's stack for the
+    // duration of the FFI call.
+    let sink = unsafe { &mut *(user as *mut VecSink) };
+    sink.buf.clear();
+    if sink.buf.try_reserve_exact(len).is_err() {
+        return ptr::null_mut();
+    }
+    sink.buf.resize(len, 0);
+    sink.buf.as_mut_ptr()
+}
 
 /// A decoded image, ready to draw.
 ///
@@ -284,7 +314,14 @@ impl Image {
             return Err(Error::new(ErrorKind::Internal));
         }
         let raw = image.raw().ok_or(Error::new(ErrorKind::Internal))?;
-        let mut out = vec![0u8; self.inner.width as usize * self.inner.height as usize * 4];
+        let byte_len = (self.inner.width as usize)
+            .checked_mul(self.inner.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or(Error::new(ErrorKind::TooLarge))?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(byte_len)
+            .map_err(|_| Error::new(ErrorKind::OutOfMemory))?;
+        out.resize(byte_len, 0);
         // SAFETY: `raw` is a live image; `out` is writable for the `out.len()` bytes passed as its length.
         check(unsafe { ffi::fg_image_read_rgba(raw, out.as_mut_ptr(), out.len()) })?;
         Ok(out)
@@ -308,4 +345,83 @@ impl fmt::Debug for Image {
             .field("deferred", &self.is_deferred())
             .finish()
     }
+}
+
+fn validate_encode_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+    if width == 0 || height == 0 {
+        return Err(Error::new(ErrorKind::InvalidArgument));
+    }
+    if width > MAX_ENCODE_SIDE || height > MAX_ENCODE_SIDE {
+        return Err(Error::new(ErrorKind::TooLarge));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(Error::new(ErrorKind::TooLarge))?;
+    if rgba.len() != expected {
+        return Err(Error::new(ErrorKind::InvalidArgument));
+    }
+    Ok(())
+}
+
+/// Encodes straight-alpha RGBA pixels to a PNG byte vector completely in
+/// memory (zero temporary files on disk, safe in AppContainer sandboxes).
+///
+/// Validates `width > 0`, `height > 0`, `width <= MAX_ENCODE_SIDE`,
+/// `height <= MAX_ENCODE_SIDE`, and `rgba.len() == width * height * 4`.
+pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    validate_encode_rgba(width, height, rgba)?;
+    let ctx = context::current()?;
+    let mut sink = VecSink { buf: Vec::new() };
+    let mut out_len = 0usize;
+    // SAFETY: `rgba` is readable for `rgba.len()` bytes; `sink` and `out_len`
+    // live on the stack for the duration of the call.
+    check(unsafe {
+        ffi::fg_encode_rgba_png(
+            ctx.raw(),
+            width,
+            height,
+            rgba.as_ptr(),
+            rgba.len(),
+            alloc_vec_sink,
+            (&mut sink as *mut VecSink).cast::<c_void>(),
+            &mut out_len,
+        )
+    })?;
+    sink.buf.truncate(out_len);
+    Ok(sink.buf)
+}
+
+/// Encodes straight-alpha RGBA pixels to a JPEG byte vector completely in
+/// memory (zero temporary files on disk, safe in AppContainer sandboxes).
+///
+/// `quality` must be finite and is clamped to `0.0..=1.0`. Translucent pixels
+/// are composited over black (matching HTML Canvas JPEG export). Validates
+/// `width > 0`, `height > 0`, `width <= MAX_ENCODE_SIDE`,
+/// `height <= MAX_ENCODE_SIDE`, and `rgba.len() == width * height * 4`.
+pub fn encode_rgba_jpeg(width: u32, height: u32, rgba: &[u8], quality: f32) -> Result<Vec<u8>> {
+    validate_encode_rgba(width, height, rgba)?;
+    if !quality.is_finite() {
+        return Err(Error::new(ErrorKind::InvalidArgument));
+    }
+    let ctx = context::current()?;
+    let mut sink = VecSink { buf: Vec::new() };
+    let mut out_len = 0usize;
+    // SAFETY: `rgba` is readable for `rgba.len()` bytes; `sink` and `out_len`
+    // live on the stack for the duration of the call.
+    check(unsafe {
+        ffi::fg_encode_rgba_jpeg(
+            ctx.raw(),
+            width,
+            height,
+            rgba.as_ptr(),
+            rgba.len(),
+            quality.clamp(0.0, 1.0),
+            alloc_vec_sink,
+            (&mut sink as *mut VecSink).cast::<c_void>(),
+            &mut out_len,
+        )
+    })?;
+    sink.buf.truncate(out_len);
+    Ok(sink.buf)
 }

@@ -250,6 +250,8 @@ longhands! {
         BoxShadow "box-shadow" reset paint.extra.box_shadow;
         Transform "transform" reset paint.extra.transform;
         TransformOrigin "transform-origin" reset paint.extra.transform_origin;
+        Filter "filter" reset paint.extra.filter;
+        ClipPath "clip-path" reset paint.extra.clip_path;
         ObjectPosition "object-position" reset paint.extra.object_position;
         CounterReset "counter-reset" reset paint.extra.counter_reset;
         CounterIncrement "counter-increment" reset paint.extra.counter_increment;
@@ -915,6 +917,264 @@ impl SpecTransformOp {
     }
 }
 
+/// Specified CSS `filter` function.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum SpecFilterFunction {
+    Blur(SpecLen),
+    Brightness(f32),
+    Contrast(f32),
+    Grayscale(f32),
+    HueRotate(f32),
+    Invert(f32),
+    Opacity(f32),
+    Saturate(f32),
+    Sepia(f32),
+    DropShadow {
+        dx: SpecLen,
+        dy: SpecLen,
+        blur: SpecLen,
+        color: SpecColor,
+    },
+}
+
+impl SpecFilterFunction {
+    pub(crate) fn compute(&self, cx: &LengthContext) -> FilterFunction {
+        match self {
+            SpecFilterFunction::Blur(len) => {
+                FilterFunction::Blur(clean(len.compute_px(cx, 0.0).max(0.0)))
+            }
+            SpecFilterFunction::Brightness(v) => FilterFunction::Brightness(clean(v.max(0.0))),
+            SpecFilterFunction::Contrast(v) => FilterFunction::Contrast(clean(v.max(0.0))),
+            SpecFilterFunction::Grayscale(v) => FilterFunction::Grayscale(clean(v.clamp(0.0, 1.0))),
+            SpecFilterFunction::HueRotate(deg) => FilterFunction::HueRotate(clean(*deg)),
+            SpecFilterFunction::Invert(v) => FilterFunction::Invert(clean(v.clamp(0.0, 1.0))),
+            SpecFilterFunction::Opacity(v) => FilterFunction::Opacity(clean(v.clamp(0.0, 1.0))),
+            SpecFilterFunction::Saturate(v) => FilterFunction::Saturate(clean(v.max(0.0))),
+            SpecFilterFunction::Sepia(v) => FilterFunction::Sepia(clean(v.clamp(0.0, 1.0))),
+            SpecFilterFunction::DropShadow {
+                dx,
+                dy,
+                blur,
+                color,
+            } => FilterFunction::DropShadow {
+                dx: clean(dx.compute_px(cx, 0.0)),
+                dy: clean(dy.compute_px(cx, 0.0)),
+                blur: clean(blur.compute_px(cx, 0.0).max(0.0)),
+                color: match color {
+                    SpecColor::Rgba(rgba) => Color::Rgba(*rgba),
+                    SpecColor::CurrentColor => Color::CurrentColor,
+                },
+            },
+        }
+    }
+
+    pub(crate) fn uses_font_metrics(&self) -> bool {
+        match self {
+            SpecFilterFunction::Blur(len) => len.uses_font_metrics(),
+            SpecFilterFunction::DropShadow { dx, dy, blur, .. } => {
+                dx.uses_font_metrics() || dy.uses_font_metrics() || blur.uses_font_metrics()
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn with_font_metrics(&self, ex: f32, ch: f32) -> SpecFilterFunction {
+        match self {
+            SpecFilterFunction::Blur(len) => SpecFilterFunction::Blur(len.with_font_metrics(ex, ch)),
+            SpecFilterFunction::DropShadow {
+                dx,
+                dy,
+                blur,
+                color,
+            } => SpecFilterFunction::DropShadow {
+                dx: dx.with_font_metrics(ex, ch),
+                dy: dy.with_font_metrics(ex, ch),
+                blur: blur.with_font_metrics(ex, ch),
+                color: *color,
+            },
+            other => other.clone(),
+        }
+    }
+}
+
+/// Specified radius for `circle()` / `ellipse()` in `clip-path`.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum SpecClipRadius {
+    ClosestSide,
+    FarthestSide,
+    Length(SpecLen),
+}
+
+impl SpecClipRadius {
+    pub(crate) fn compute(&self, cx: &LengthContext) -> ClipRadius {
+        match self {
+            SpecClipRadius::ClosestSide => ClipRadius::ClosestSide,
+            SpecClipRadius::FarthestSide => ClipRadius::FarthestSide,
+            SpecClipRadius::Length(len) => ClipRadius::Length(non_negative(len.compute(cx))),
+        }
+    }
+
+    pub(crate) fn uses_font_metrics(&self) -> bool {
+        matches!(self, SpecClipRadius::Length(len) if len.uses_font_metrics())
+    }
+
+    pub(crate) fn with_font_metrics(&self, ex: f32, ch: f32) -> SpecClipRadius {
+        match self {
+            SpecClipRadius::Length(len) => SpecClipRadius::Length(len.with_font_metrics(ex, ch)),
+            other => other.clone(),
+        }
+    }
+}
+
+/// Specified `<basic-shape>` for `clip-path`.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum SpecBasicShape {
+    Inset {
+        top: SpecLen,
+        right: SpecLen,
+        bottom: SpecLen,
+        left: SpecLen,
+        round: Option<[(SpecLen, SpecLen); 4]>,
+    },
+    Circle {
+        radius: SpecClipRadius,
+        cx: SpecLen,
+        cy: SpecLen,
+    },
+    Ellipse {
+        rx: SpecClipRadius,
+        ry: SpecClipRadius,
+        cx: SpecLen,
+        cy: SpecLen,
+    },
+    Polygon {
+        fill_rule: ClipFillRule,
+        points: Box<[(SpecLen, SpecLen)]>,
+    },
+}
+
+impl SpecBasicShape {
+    pub(crate) fn compute(&self, cx: &LengthContext) -> BasicShape {
+        match self {
+            SpecBasicShape::Inset {
+                top,
+                right,
+                bottom,
+                left,
+                round,
+            } => BasicShape::Inset {
+                top: top.compute(cx),
+                right: right.compute(cx),
+                bottom: bottom.compute(cx),
+                left: left.compute(cx),
+                round: round.as_ref().map(|corners| {
+                    corners.each_ref().map(|(h, v)| crate::computed::CornerRadius {
+                        horizontal: non_negative(h.compute(cx)),
+                        vertical: non_negative(v.compute(cx)),
+                    })
+                }),
+            },
+            SpecBasicShape::Circle { radius, cx: x, cy: y } => BasicShape::Circle {
+                radius: radius.compute(cx),
+                cx: x.compute(cx),
+                cy: y.compute(cx),
+            },
+            SpecBasicShape::Ellipse {
+                rx,
+                ry,
+                cx: x,
+                cy: y,
+            } => BasicShape::Ellipse {
+                rx: rx.compute(cx),
+                ry: ry.compute(cx),
+                cx: x.compute(cx),
+                cy: y.compute(cx),
+            },
+            SpecBasicShape::Polygon { fill_rule, points } => BasicShape::Polygon {
+                fill_rule: *fill_rule,
+                points: points
+                    .iter()
+                    .map(|(x, y)| (x.compute(cx), y.compute(cx)))
+                    .collect(),
+            },
+        }
+    }
+
+    pub(crate) fn uses_font_metrics(&self) -> bool {
+        match self {
+            SpecBasicShape::Inset {
+                top,
+                right,
+                bottom,
+                left,
+                round,
+            } => {
+                top.uses_font_metrics()
+                    || right.uses_font_metrics()
+                    || bottom.uses_font_metrics()
+                    || left.uses_font_metrics()
+                    || round.as_ref().is_some_and(|corners| {
+                        corners
+                            .iter()
+                            .any(|(h, v)| h.uses_font_metrics() || v.uses_font_metrics())
+                    })
+            }
+            SpecBasicShape::Circle { radius, cx, cy } => {
+                radius.uses_font_metrics() || cx.uses_font_metrics() || cy.uses_font_metrics()
+            }
+            SpecBasicShape::Ellipse { rx, ry, cx, cy } => {
+                rx.uses_font_metrics()
+                    || ry.uses_font_metrics()
+                    || cx.uses_font_metrics()
+                    || cy.uses_font_metrics()
+            }
+            SpecBasicShape::Polygon { points, .. } => points
+                .iter()
+                .any(|(x, y)| x.uses_font_metrics() || y.uses_font_metrics()),
+        }
+    }
+
+    pub(crate) fn with_font_metrics(&self, ex: f32, ch: f32) -> SpecBasicShape {
+        match self {
+            SpecBasicShape::Inset {
+                top,
+                right,
+                bottom,
+                left,
+                round,
+            } => SpecBasicShape::Inset {
+                top: top.with_font_metrics(ex, ch),
+                right: right.with_font_metrics(ex, ch),
+                bottom: bottom.with_font_metrics(ex, ch),
+                left: left.with_font_metrics(ex, ch),
+                round: round.as_ref().map(|corners| {
+                    corners
+                        .each_ref()
+                        .map(|(h, v)| (h.with_font_metrics(ex, ch), v.with_font_metrics(ex, ch)))
+                }),
+            },
+            SpecBasicShape::Circle { radius, cx, cy } => SpecBasicShape::Circle {
+                radius: radius.with_font_metrics(ex, ch),
+                cx: cx.with_font_metrics(ex, ch),
+                cy: cy.with_font_metrics(ex, ch),
+            },
+            SpecBasicShape::Ellipse { rx, ry, cx, cy } => SpecBasicShape::Ellipse {
+                rx: rx.with_font_metrics(ex, ch),
+                ry: ry.with_font_metrics(ex, ch),
+                cx: cx.with_font_metrics(ex, ch),
+                cy: cy.with_font_metrics(ex, ch),
+            },
+            SpecBasicShape::Polygon { fill_rule, points } => SpecBasicShape::Polygon {
+                fill_rule: *fill_rule,
+                points: points
+                    .iter()
+                    .map(|(x, y)| (x.with_font_metrics(ex, ch), y.with_font_metrics(ex, ch)))
+                    .collect(),
+            },
+        }
+    }
+}
+
 /// A declared value of a longhand, parsed. What each variant means depends
 /// on the property; `parse.rs` produces them and `apply.rs` consumes them.
 #[derive(Clone, PartialEq, Debug)]
@@ -959,6 +1219,10 @@ pub(crate) enum Spec {
     BoxShadows(Arc<[SpecBoxShadow]>),
     /// `transform`.
     Transforms(Arc<[SpecTransformOp]>),
+    /// `filter`.
+    Filters(Arc<[SpecFilterFunction]>),
+    /// `clip-path`.
+    ClipPath(Box<SpecBasicShape>),
     /// `grid-template-columns` and `grid-template-rows`.
     GridTracks(Arc<SpecTrackTemplate>),
     /// `grid-template-columns` and `grid-template-rows`: `subgrid`.
@@ -1425,6 +1689,8 @@ fn build_table() -> HashMap<&'static str, PropertyName> {
         ("-moz-box-shadow", P::BoxShadow),
         ("-webkit-transform", P::Transform),
         ("-webkit-transform-origin", P::TransformOrigin),
+        ("-webkit-filter", P::Filter),
+        ("-webkit-clip-path", P::ClipPath),
         ("-webkit-transition-property", P::TransitionProperty),
         ("-webkit-transition-duration", P::TransitionDuration),
         ("-webkit-transition-timing-function", P::TransitionTimingFunction),

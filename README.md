@@ -8,11 +8,51 @@ Feather is **not** a copy of Chrome. Chrome's engine is tens of millions of line
 
 ```
 cargo build --release
-target\release\feather.exe                 # reopen last session
+target\release\feather.exe                 # reopen last session (WebView2, default)
 target\release\feather.exe example.com     # open one or more addresses
 ```
 
-Needs Rust 1.88+, the MSVC C++ build tools, and the WebView2 runtime (preinstalled on Windows 11). The binary is about 0.7 MB and has no other files to ship.
+Needs Rust 1.88+, the MSVC C++ build tools, and the WebView2 runtime (preinstalled on Windows 11).
+
+### Experimental sandboxed Rust engine (`--engine feather`)
+
+Feather can also render content tabs with its own clean-room Rust browser engine (`engine/`), running each live tab inside a Windows **AppContainer + Low-IL + Kernel ACG + private desktop + strict handles + Job Object** content worker (`feather-viewer.exe --content-worker`) with zero-copy shared-memory RGBA8888 frame presentation (`StretchDIBits`), shared brokered HTTP/cookie/cache profile (`feather-profile`), built-in tracker blocking (`assets/blocklist.txt`), background `CompactMemory` trimming, full tab unloading (0 MB), and a native `feather-cdp` DevTools server that never exposes the toolbar.
+
+Build the content worker binary first:
+
+```powershell
+# Inside engine/
+cargo build --release -p feather-viewer --bin feather-viewer --target-dir target/viewer
+```
+
+Then run Feather with `--engine feather` (or set `"engine": "feather"` in `%LOCALAPPDATA%\Feather\config.json`):
+
+```powershell
+# Windowed GUI with Feather's sandboxed Rust engine
+target\release\feather.exe --engine feather https://example.com
+
+# Windowed GUI + live feather-cdp server (toolbar WebView2 stays isolated, never gets CDP)
+target\release\feather.exe --engine feather --remote-debugging-port 9222 https://example.com
+
+# Headless broker + CDP server for automated / Playwright testing (port 0 = ephemeral OS port)
+target\release\feather.exe --engine feather --headless --remote-debugging-port 0
+target\release\feather.exe --engine feather --headless --remote-debugging-port 0 --close-after-ms 300
+
+# Override worker binary path explicitly (otherwise auto-discovered next to feather.exe,
+# via FEATHER_WORKER_EXE, or under engine/target/{viewer/,}{release,debug}/feather-viewer.exe)
+target\release\feather.exe --engine feather --worker-exe path\to\feather-viewer.exe
+```
+
+Supported CLI flags:
+
+| Flag | Meaning |
+| --- | --- |
+| `--engine <webview2\|feather>` | Select content rendering engine (overrides `config.json`). |
+| `--remote-debugging-port <port>` | Enable CDP on `127.0.0.1:<port>` (in `--engine feather`, `0` selects an ephemeral OS port). |
+| `--remote-allow-origins <csv>` | Allowed `Origin` headers for `feather-cdp` (e.g. `*` or `http://localhost:3000`). |
+| `--worker-exe <path>` | Explicit path to `feather-viewer.exe` content worker binary. |
+| `--headless` | Run `--engine feather` broker + CDP without creating a Win32/WebView2 GUI window. |
+| `--close-after-ms <ms>` | Exit cleanly after `<ms>` milliseconds (for automated smoke/CDP tests). |
 
 ## How it saves memory
 
@@ -55,6 +95,7 @@ How to read this:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
+| `engine` | `"webview2"` | Rendering engine for content tabs: `"webview2"` (default) or `"feather"` (sandboxed Rust engine). |
 | `search_url` | Google | Search engine; `{}` is replaced by the query. |
 | `suspend_after_secs` | `30` | Background time before a tab is frozen. `0` turns it off. |
 | `discard_after_secs` | `600` | Background time before a tab is unloaded. `0` turns it off. |
@@ -131,17 +172,21 @@ Middle-click a tab to close it.
 
 | Path | Language | Role |
 | --- | --- | --- |
-| `src/main.rs` | Rust | Window, tab list, memory policy, session, event loop. |
+| `src/main.rs` | Rust | Window, CLI flags, tab list, memory policy, session, headless & GUI event loops. |
 | `src/view.rs` | Rust | One tab's WebView2 and its hooks: blocker, shortcuts, freeze, popups. |
+| `src/feather_tab.rs` | Rust | Sandboxed Feather engine tab actor (`SandboxedTab`), shared profile & tracker blocklist, worker discovery. |
+| `src/feather_cdp_bridge.rs` | Rust | Live `feather-cdp` server bridge for windowed & headless `--engine feather` modes. |
+| `src/surface_host.rs` | Rust | Safe wrapper over the Win32 child HWND framebuffer host. |
 | `src/input.rs` | Rust | Turns address-bar text into a URL or a search. |
-| `src/config.rs` | Rust | Settings and the saved session. |
+| `src/config.rs` | Rust | Settings (`EngineKind`, memory policy) and the saved session. |
 | `src/extensions.rs` | Rust | Installs the unpacked extensions found in the `extensions` folder. |
 | `src/native.rs` | Rust | Bindings to the C++ module. |
 | `native/memstat.cpp` | C++ | Adds up memory across the browser's whole process tree. |
 | `native/blocker.cpp` | C++ | Allocation-free host matcher run on every request. |
+| `native/surface_host.cpp` | C++ | Win32 child HWND RGBA8888->BGRA32 `StretchDIBits` presenter & input router. |
 | `ui/index.html` | HTML/JS | Tab strip, toolbar and start page (compiled into the binary). |
 | `tools/` | JS | Probe extension and DevTools Protocol checks. |
 | `tests/playwright/` | TS/JS | Harness that runs Playwright's page tests against Feather. |
 | `assets/blocklist.txt` | text | Built-in blocklist (compiled into the binary). |
 
-`cargo test` runs the unit tests for URL handling, shortcut mapping, tab memory state transitions, environment isolation planning, the blocker, the memory counter, extension change detection and window placement.
+`cargo test` runs the unit and end-to-end integration tests for URL handling, CLI & `EngineKind` config parsing, worker auto-discovery, shortcut mapping, tab memory state transitions, WebView2 & Feather toolbar isolation, the blocker, the memory counter, extension change detection, window placement, live sandboxed `FeatherTab` rendering/scripting/Shadow DOM/tracker-blocking/compaction/crash-isolation, and headless `feather-cdp` Playwright-handshake/DOM/input/screenshot flows.

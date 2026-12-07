@@ -17,6 +17,7 @@ feather-html = { path = "../html" }
 feather-layout = { path = "../layout" }
 feather-net = { path = "../net" }
 feather-runtime = { path = "../runtime" }
+feather-sandbox = { path = "../sandbox" }
 feather-security = { path = "../security" }
 feather-style = { path = "../style" }
 feather-svg = { path = "../svg" }

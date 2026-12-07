@@ -60,6 +60,9 @@ int32_t feather_icu_plural2_open(const char* locale, size_t locale_len, int32_t 
 void feather_icu_plural2_close(void* handle);
 int32_t feather_icu_plural2_select(void* handle, const char* decimal, size_t decimal_len,
                                    FeatherIcuU16Buf* out);
+int32_t feather_icu_plural2_select_formatted(void* handle, const char* decimal, size_t decimal_len,
+                                             FeatherIcuU16Buf* out_keyword,
+                                             FeatherIcuU16Buf* out_formatted);
 int32_t feather_icu_plural2_keywords(void* handle, FeatherIcuStringList* out);
 int32_t feather_icu_case_map(const char* locale, size_t locale_len, const uint16_t* text,
                              size_t text_len, int32_t upper, FeatherIcuU16Buf* out);
@@ -67,6 +70,22 @@ int32_t feather_icu_currency_digits(const uint16_t* code, size_t code_len, int32
 int32_t feather_icu_week_info(const char* locale, size_t locale_len, int32_t* out_first_day,
                               int32_t* out_minimal_days, int32_t* out_weekend_mask);
 int32_t feather_icu_character_orientation(const char* locale, size_t locale_len, int32_t* out);
+
+enum FeatherIcuCalendarKind {
+  FEATHER_ICU_CAL_CHINESE = 0,
+  FEATHER_ICU_CAL_DANGI = 1,
+  FEATHER_ICU_CAL_ISLAMIC_UMALQURA = 2,
+};
+
+// Queries ICU's UCalendar for all months of one arithmetic year:
+// `start_day` is epoch days since 1970-01-01 of month 1 day 1,
+// `month_count` is 12 or 13, `leap_month` is 0 or 1..=12 (the month number
+// repeated as MxxL, placed immediately after regular month `leap_month`),
+// and bit `i` of `lengths_mask` is 1 iff ordinal month `i` (0-based) has 30 days
+// (0 iff 29 days).
+int32_t feather_icu_cal_year_info(int32_t kind, int32_t year, int64_t* out_start_day,
+                                  uint8_t* out_month_count, uint8_t* out_leap_month,
+                                  uint16_t* out_lengths_mask);
 
 #ifdef __cplusplus
 }

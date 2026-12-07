@@ -37,6 +37,8 @@ pub(crate) struct Listener {
     pub passive: bool,
     /// An event handler (`onclick`): replaced in place when set again.
     pub handler: bool,
+    /// Incumbent realm index when this listener was registered.
+    pub realm_index: usize,
 }
 
 #[derive(Default)]
@@ -112,11 +114,20 @@ impl Listeners {
     }
 
     /// Sets (or with null, clears) the handler for `kind` on `key`.
-    pub(crate) fn set_handler(&mut self, key: TargetKey, kind: &str, callback: Option<Value>) {
+    pub(crate) fn set_handler(
+        &mut self,
+        key: TargetKey,
+        kind: &str,
+        callback: Option<Value>,
+        realm_index: usize,
+    ) {
         let list = self.map.entry(key).or_default();
         if let Some(existing) = list.iter_mut().find(|l| l.handler && l.kind == kind) {
             match callback {
-                Some(cb) => existing.callback = cb,
+                Some(cb) => {
+                    existing.callback = cb;
+                    existing.realm_index = realm_index;
+                }
                 None => {
                     list.retain(|l| !(l.handler && l.kind == kind));
                 }
@@ -134,6 +145,7 @@ impl Listeners {
                 once: false,
                 passive: false,
                 handler: true,
+                realm_index,
             });
         }
     }
@@ -143,6 +155,23 @@ impl Listeners {
             .get(&key)
             .is_some_and(|list| list.iter().any(|l| l.kind == kind))
     }
+
+    pub(crate) fn has_capturing(&self, key: TargetKey, kind: &str) -> bool {
+        self.map
+            .get(&key)
+            .is_some_and(|list| list.iter().any(|l| l.capture && l.kind == kind))
+    }
+}
+
+/// One entry in an event's propagation path (DOM §2.9), preserving shadow
+/// retargeting and closed-tree metadata for `composedPath()`.
+#[derive(Clone, Copy)]
+pub(crate) struct DispatchEntry {
+    pub invocation_target: TargetKey,
+    pub shadow_adjusted_target: TargetKey,
+    pub related_target: Option<TargetKey>,
+    pub slot_in_closed_tree: bool,
+    pub root_of_closed_tree: bool,
 }
 
 /// The state of one `Event` object.
@@ -156,6 +185,8 @@ pub(crate) struct EventState {
     pub time_stamp: f64,
     pub target: Option<TargetKey>,
     pub current_target: Option<TargetKey>,
+    /// Retargeted `relatedTarget` override during/after dispatch (`None` = read from init object).
+    pub related_target: Option<Option<TargetKey>>,
     pub phase: u8,
     pub canceled: bool,
     pub stop: bool,
@@ -163,7 +194,7 @@ pub(crate) struct EventState {
     pub in_passive: bool,
     pub dispatching: bool,
     pub initialized: bool,
-    pub path: Vec<TargetKey>,
+    pub path: Vec<DispatchEntry>,
 }
 
 impl EventState {
@@ -178,6 +209,7 @@ impl EventState {
             time_stamp,
             target: None,
             current_target: None,
+            related_target: None,
             phase: 0,
             canceled: false,
             stop: false,
@@ -299,6 +331,7 @@ fn add_event_listener(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Valu
     };
     let added = {
         let h = host!(cx);
+        let realm_index = h.incumbent_realm_index();
         h.listeners.add(
             key,
             Listener {
@@ -309,6 +342,7 @@ fn add_event_listener(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Valu
                 once,
                 passive,
                 handler: false,
+                realm_index,
             },
         )
     };
@@ -391,29 +425,81 @@ pub(crate) fn event_slot(cx: &Cx<'_>, value: Value) -> Option<u32> {
     (tag == TAG_EVENT).then_some(id)
 }
 
-/// The propagation path of an event of `kind` at `target`.
-fn event_path(cx: &mut Cx<'_>, target: TargetKey, kind: &str) -> Vec<TargetKey> {
-    let mut path = vec![target];
+/// Reads the event's original `relatedTarget` from its init object (slot 0),
+/// returning `(has_related_target_member, Option<TargetKey>)`.
+fn extract_related_target(cx: &mut Cx<'_>, event_value: Value) -> (bool, Option<TargetKey>) {
+    let Some(obj) = event_value.as_object() else {
+        return (false, None);
+    };
+    let init = cx.host_slot(obj, 0);
+    let Some(init_obj) = init.as_object() else {
+        return (false, None);
+    };
+    let key = cx.key("relatedTarget");
+    if !cx.has_property(init_obj, key).unwrap_or(false) {
+        return (false, None);
+    }
+    let Ok(val) = cx.get(init_obj, key, init) else {
+        return (true, None);
+    };
+    (true, target_key(cx, val))
+}
+
+/// The shadow-aware propagation path of an event (DOM §2.9).
+fn event_path(
+    cx: &mut Cx<'_>,
+    target: TargetKey,
+    kind: &str,
+    composed: bool,
+    related_target: Option<TargetKey>,
+) -> Vec<DispatchEntry> {
     let TargetKey::Node(node) = target else {
-        return path;
+        return vec![DispatchEntry {
+            invocation_target: target,
+            shadow_adjusted_target: target,
+            related_target,
+            slot_in_closed_tree: false,
+            root_of_closed_tree: false,
+        }];
     };
     let Some(h) = host_opt(cx) else {
-        return path;
+        return Vec::new();
     };
-    let doc = &h.doc;
-    let limit = doc.node_count().min(1 << 20);
-    let mut at = node;
-    while let Some(parent) = doc.parent(at) {
-        if path.len() > limit {
-            break;
-        }
-        path.push(TargetKey::Node(parent));
-        at = parent;
+    let orig_rt_node = match related_target {
+        Some(TargetKey::Node(n)) => Some(n),
+        _ => None,
+    };
+    let raw_path = feather_webcore::build_event_path(&h.doc, node, composed, orig_rt_node);
+    if raw_path.is_empty() {
+        return Vec::new();
     }
+    let mut path: Vec<DispatchEntry> = raw_path
+        .iter()
+        .map(|e| DispatchEntry {
+            invocation_target: TargetKey::Node(e.invocation_target),
+            shadow_adjusted_target: TargetKey::Node(e.shadow_adjusted_target),
+            related_target: match e.related_target {
+                Some(rt) => Some(TargetKey::Node(rt)),
+                None if orig_rt_node.is_none() => related_target,
+                None => None,
+            },
+            slot_in_closed_tree: e.slot_in_closed_tree,
+            root_of_closed_tree: e.root_of_closed_tree,
+        })
+        .collect();
+
     if kind != "load"
-        && let Some(window) = h.window_key_of_doc(at)
+        && let Some(last) = path.last().copied()
+        && let TargetKey::Node(doc_node) = last.invocation_target
+        && let Some(window) = h.window_key_of_doc(doc_node)
     {
-        path.push(window);
+        path.push(DispatchEntry {
+            invocation_target: window,
+            shadow_adjusted_target: last.shadow_adjusted_target,
+            related_target: last.related_target,
+            slot_in_closed_tree: false,
+            root_of_closed_tree: false,
+        });
     }
     path
 }
@@ -424,51 +510,102 @@ fn with_event<R>(cx: &mut Cx<'_>, slot: u32, f: impl FnOnce(&mut EventState) -> 
     Some(f(state))
 }
 
-/// Dispatches the event in `slot` at `target` (DOM 2.9). Exceptions of
-/// listeners are reported, not thrown; only a termination stops it.
+/// Dispatches the event in `slot` at `target` (DOM §2.9, shadow-aware).
+/// Exceptions of listeners are reported, not thrown; only a termination stops it.
 pub(crate) fn dispatch(cx: &mut Cx<'_>, slot: u32, target: TargetKey) -> JsResult<bool> {
-    let kind = with_event(cx, slot, |s| s.kind.clone()).unwrap_or_default();
-    let path = event_path(cx, target, &kind);
+    let (kind, composed, bubbles) = with_event(cx, slot, |s| (s.kind.clone(), s.composed, s.bubbles))
+        .unwrap_or_else(|| (String::new(), false, false));
     let event_value = event_wrapper(cx, slot);
     let mark = cx.roots_mark();
     cx.root(event_value);
+    let (has_rt, orig_rt) = extract_related_target(cx, event_value);
+    let path = event_path(cx, target, &kind, composed, orig_rt);
+    if path.is_empty() {
+        cx.reset_roots(mark);
+        return Ok(true);
+    }
     with_event(cx, slot, |s| {
         s.dispatching = true;
-        s.target = Some(target);
+        s.target = Some(path[0].shadow_adjusted_target);
+        s.related_target = if has_rt { Some(path[0].related_target) } else { None };
         s.path = path.clone();
     });
     // Capturing: from the outermost ancestor to the target.
     let mut result = Ok(());
-    for (index, &key) in path.iter().enumerate().rev() {
+    for &step in path.iter().rev() {
         if with_event(cx, slot, |s| s.stop).unwrap_or(true) {
             break;
         }
-        let phase = if index == 0 { 2 } else { 1 };
-        if let Err(t) = invoke(cx, slot, event_value, key, &kind, phase, true) {
+        let at_target = step.invocation_target == step.shadow_adjusted_target;
+        let phase = if at_target { 2 } else { 1 };
+        with_event(cx, slot, |s| {
+            s.target = Some(step.shadow_adjusted_target);
+            if has_rt {
+                s.related_target = Some(step.related_target);
+            }
+        });
+        if let Err(t) = invoke(cx, slot, event_value, step.invocation_target, &kind, phase, true) {
             result = Err(t);
             break;
         }
     }
     // Bubbling: from the target out.
-    let bubbles = with_event(cx, slot, |s| s.bubbles).unwrap_or(false);
     if result.is_ok() {
-        for (index, &key) in path.iter().enumerate() {
+        for &step in &path {
             if with_event(cx, slot, |s| s.stop).unwrap_or(true) {
                 break;
             }
-            if index > 0 && !bubbles {
-                break;
+            let at_target = step.invocation_target == step.shadow_adjusted_target;
+            if !at_target && !bubbles {
+                continue;
             }
-            let phase = if index == 0 { 2 } else { 3 };
-            if let Err(t) = invoke(cx, slot, event_value, key, &kind, phase, false) {
+            let phase = if at_target { 2 } else { 3 };
+            with_event(cx, slot, |s| {
+                s.target = Some(step.shadow_adjusted_target);
+                if has_rt {
+                    s.related_target = Some(step.related_target);
+                }
+            });
+            if let Err(t) = invoke(cx, slot, event_value, step.invocation_target, &kind, phase, false) {
                 result = Err(t);
                 break;
             }
         }
     }
+    // DOM §2.9 post-dispatch cleanup & shadow-target clearing.
+    let (final_target, final_rt) = {
+        let last = path.last().copied();
+        let clear = last.is_some_and(|e| {
+            host_opt(cx).is_some_and(|h| {
+                let target_shadow = match e.shadow_adjusted_target {
+                    TargetKey::Node(n) => h.doc.is_in_shadow_tree(n),
+                    _ => false,
+                };
+                let rt_shadow = match e.related_target {
+                    Some(TargetKey::Node(n)) => h.doc.is_in_shadow_tree(n),
+                    _ => false,
+                };
+                target_shadow || rt_shadow
+            })
+        });
+        if clear {
+            (None, if has_rt { Some(None) } else { None })
+        } else {
+            (
+                last.map(|e| e.shadow_adjusted_target),
+                if has_rt {
+                    Some(last.and_then(|e| e.related_target))
+                } else {
+                    None
+                },
+            )
+        }
+    };
     let canceled = with_event(cx, slot, |s| {
         s.phase = 0;
         s.current_target = None;
+        s.target = final_target;
+        s.related_target = final_rt;
         s.dispatching = false;
         s.stop = false;
         s.stop_immediate = false;
@@ -492,7 +629,7 @@ fn invoke(
     capture_pass: bool,
 ) -> JsResult<()> {
     compile_handler_attribute(cx, key, kind)?;
-    let snapshot: Vec<(u64, Value, bool, bool)> = {
+    let snapshot: Vec<(u64, Value, bool, bool, usize)> = {
         let Some(h) = host_opt(cx) else {
             return Ok(());
         };
@@ -500,7 +637,7 @@ fn invoke(
             Some(list) => list
                 .iter()
                 .filter(|l| l.kind == kind && l.capture == capture_pass)
-                .map(|l| (l.id, l.callback, l.once, l.passive))
+                .map(|l| (l.id, l.callback, l.once, l.passive, l.realm_index))
                 .collect(),
             None => return Ok(()),
         }
@@ -511,7 +648,7 @@ fn invoke(
     let current = target_value(cx, key);
     let mark = cx.roots_mark();
     cx.root(current);
-    for &(_, callback, _, _) in &snapshot {
+    for &(_, callback, _, _, _) in &snapshot {
         cx.root(callback);
     }
     with_event(cx, slot, |s| {
@@ -519,7 +656,7 @@ fn invoke(
         s.current_target = Some(key);
     });
     let mut result = Ok(());
-    for (id, callback, once, passive) in snapshot {
+    for (id, callback, once, passive, listener_realm) in snapshot {
         if with_event(cx, slot, |s| s.stop_immediate).unwrap_or(true) {
             break;
         }
@@ -531,7 +668,13 @@ fn invoke(
             h.listeners.remove_id(key, id);
         }
         with_event(cx, slot, |s| s.in_passive = passive);
+        if let Some(h) = host_opt(cx) {
+            h.incumbent_realm.push(listener_realm);
+        }
         let outcome = call_listener(cx, callback, current, event, key, kind);
+        if let Some(h) = host_opt(cx) {
+            h.incumbent_realm.pop();
+        }
         with_event(cx, slot, |s| s.in_passive = false);
         if let Err(Thrown::Terminate) = outcome {
             result = Err(Thrown::Terminate);
@@ -686,11 +829,11 @@ fn fire_error_event(cx: &mut Cx<'_>, message: &str, error: Value) -> JsResult<bo
             }
             // The handler ran; listeners run through dispatch without it.
             if let Some(h) = host_opt(cx) {
-                h.listeners.set_handler(TargetKey::Window, "error", None);
+                h.listeners.set_handler(TargetKey::Window, "error", None, 0);
             }
             let r = dispatch(cx, slot, TargetKey::Window);
             if let Some(h) = host_opt(cx) {
-                h.listeners.set_handler(TargetKey::Window, "error", Some(handler));
+                h.listeners.set_handler(TargetKey::Window, "error", Some(handler), 0);
             }
             r?;
         } else {
@@ -751,7 +894,8 @@ fn compile_handler_attribute(cx: &mut Cx<'_>, key: TargetKey, kind: &str) -> JsR
     if let Some(f) = function
         && let Some(h) = host_opt(cx)
     {
-        h.listeners.set_handler(key, kind, Some(f));
+        let ri = h.realm_index_of(node);
+        h.listeners.set_handler(key, kind, Some(f), ri);
     }
     Ok(())
 }
@@ -1123,13 +1267,25 @@ fn event_ctor(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     Ok(event)
 }
 
-/// Getter of a dictionary member: reads the init object.
+/// Getter of a dictionary member: reads the init object (or retargeted
+/// `relatedTarget` when dispatching across shadow trees).
 fn member_get(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    this_event(cx, this)?;
+    let slot = this_event(cx, this)?;
     let Some(object) = this.as_object() else {
         return Ok(Value::UNDEFINED);
     };
     let name = args.captured(cx, 0);
+    if name.as_string().is_some_and(|s| cx.string_lossy(s) == "relatedTarget")
+        && let Some(rt_override) = host_opt(cx)
+            .and_then(|h| h.events.get(slot as usize))
+            .and_then(Option::as_ref)
+            .and_then(|s| s.related_target)
+    {
+        return Ok(match rt_override {
+            Some(key) => target_value(cx, key),
+            None => Value::NULL,
+        });
+    }
     let init = cx.host_slot(object, 0);
     let Some(init) = init.as_object() else {
         return Ok(Value::UNDEFINED);
@@ -1270,12 +1426,83 @@ fn ev_prevent_default(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> 
 }
 
 fn ev_composed_path(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    let path = read_event(cx, this, |s| {
-        if s.dispatching { s.path.clone() } else { Vec::new() }
+    let (dispatching, current_target, path) = read_event(cx, this, |s| {
+        if s.dispatching {
+            (true, s.current_target, s.path.clone())
+        } else {
+            (false, None, Vec::new())
+        }
     })?;
-    let mut values = Vec::with_capacity(path.len());
+    if !dispatching || path.is_empty() {
+        return Ok(Value::object(cx.new_array(0)));
+    }
+    let Some(current) = current_target else {
+        return Ok(Value::object(cx.new_array(0)));
+    };
+    // DOM §2.2 composedPath(): hides closed shadow roots that are not
+    // shadow-including ancestors of `currentTarget`.
+    let visible: Vec<TargetKey> = {
+        let mut ct_idx: Option<usize> = None;
+        let mut ct_hidden_level: i64 = 0;
+        for idx in (0..path.len()).rev() {
+            let e = &path[idx];
+            if e.root_of_closed_tree {
+                ct_hidden_level += 1;
+            }
+            if e.invocation_target == current {
+                ct_idx = Some(idx);
+                break;
+            }
+            if e.slot_in_closed_tree {
+                ct_hidden_level -= 1;
+            }
+        }
+        if let Some(ct_idx) = ct_idx {
+            let mut before_rev = Vec::new();
+            let mut cur_hidden = ct_hidden_level;
+            let mut max_hidden = ct_hidden_level;
+            for idx in (0..ct_idx).rev() {
+                let e = &path[idx];
+                if e.root_of_closed_tree {
+                    cur_hidden += 1;
+                }
+                if cur_hidden <= max_hidden {
+                    before_rev.push(e.invocation_target);
+                }
+                if e.slot_in_closed_tree {
+                    cur_hidden -= 1;
+                    if cur_hidden < max_hidden {
+                        max_hidden = cur_hidden;
+                    }
+                }
+            }
+            before_rev.reverse();
+            let mut out = before_rev;
+            out.push(current);
+            cur_hidden = ct_hidden_level;
+            max_hidden = ct_hidden_level;
+            for e in &path[ct_idx + 1..] {
+                if e.slot_in_closed_tree {
+                    cur_hidden += 1;
+                }
+                if cur_hidden <= max_hidden {
+                    out.push(e.invocation_target);
+                }
+                if e.root_of_closed_tree {
+                    cur_hidden -= 1;
+                    if cur_hidden < max_hidden {
+                        max_hidden = cur_hidden;
+                    }
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        }
+    };
+    let mut values = Vec::with_capacity(visible.len());
     let mark = cx.roots_mark();
-    for key in path {
+    for key in visible {
         let v = target_value(cx, key);
         cx.root(v);
         values.push(v);
@@ -1299,6 +1526,7 @@ fn ev_init_event(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
         s.canceled = false;
         s.trusted = false;
         s.target = None;
+        s.related_target = None;
         s.kind = kind;
         s.bubbles = bubbles;
         s.cancelable = cancelable;
@@ -1494,7 +1722,8 @@ fn handler_set(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let value = args.get(cx, 0);
     let callback = if value.is_object() { Some(value) } else { None };
     let h = host!(cx);
-    h.listeners.set_handler(key, &kind, callback);
+    let ri = h.incumbent_realm_index();
+    h.listeners.set_handler(key, &kind, callback, ri);
     Ok(Value::UNDEFINED)
 }
 

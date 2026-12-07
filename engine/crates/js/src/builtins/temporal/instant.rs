@@ -239,7 +239,7 @@ fn to_locale_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value>
 fn to_zoned_date_time_iso(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let ns = this_ns(cx, this, "toZonedDateTimeISO")?;
     let tz = to_tz_identifier(cx, args.get(cx, 0))?;
-    create_zoned(cx, ns, &tz, None)
+    create_zoned(cx, ns, &tz, Calendar::Iso8601, None)
 }
 
 fn value_of(cx: &mut Cx<'_>, _this: Value, _args: Args) -> JsResult<Value> {

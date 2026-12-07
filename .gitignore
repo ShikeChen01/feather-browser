@@ -1,6 +1,9 @@
 # Build output, wherever cargo was run from.
 target/
 
+# Packaged release artifacts produced by tools/pack-release.ps1.
+/dist/
+
 # Other projects' code, fetched for tests, not ours to keep here.
 /third_party
 node_modules/

@@ -236,6 +236,7 @@ dependencies = [
  "feather-layout",
  "feather-net",
  "feather-runtime",
+ "feather-sandbox",
  "feather-security",
  "feather-style",
  "feather-svg",

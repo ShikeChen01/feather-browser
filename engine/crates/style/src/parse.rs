@@ -13,10 +13,10 @@ use feather_css::{BlockKind, ComponentValue, CssArena, Token};
 use crate::calc::{self, CalcType, SpecCalc, SpecLen, Unit};
 use crate::color::{parse_color_value_in, parse_quirky_color};
 use crate::properties::{
-    ContentSpec, PropertyId, PropertyName, Shorthand, Spec, SpecBackgroundSize, SpecBoxShadow,
-    SpecColor, SpecColorStop, SpecGradient, SpecRadialSize, SpecTrackBreadth, SpecTrackListItem,
-    SpecTrackRepeat, SpecTrackSize, SpecTrackTemplate, SpecTransformOp, Wide,
-    parse_keyword_property,
+    ContentSpec, PropertyId, PropertyName, Shorthand, Spec, SpecBackgroundSize, SpecBasicShape,
+    SpecBoxShadow, SpecClipRadius, SpecColor, SpecColorStop, SpecFilterFunction, SpecGradient,
+    SpecRadialSize, SpecTrackBreadth, SpecTrackListItem, SpecTrackRepeat, SpecTrackSize,
+    SpecTrackTemplate, SpecTransformOp, Wide, parse_keyword_property,
 };
 use crate::values::*;
 
@@ -854,6 +854,8 @@ fn angle(c: &mut Cur, allow_zero: bool) -> Option<f32> {
 const MAX_GRADIENT_STOPS: usize = 1024;
 const MAX_BOX_SHADOWS: usize = 64;
 const MAX_TRANSFORM_OPS: usize = 128;
+const MAX_FILTER_OPS: usize = 64;
+const MAX_POLYGON_POINTS: usize = 1024;
 
 fn parse_color_stops(c: &mut Cur) -> Option<Box<[SpecColorStop]>> {
     let mut stops: Vec<SpecColorStop> = Vec::new();
@@ -1465,6 +1467,301 @@ fn transform_origin(c: &mut Cur) -> Option<Spec> {
         let _ = length(c, false, Range::Any)?;
     }
     Some(Spec::Pair(Box::new((x, y))))
+}
+
+/// Non-negative `<number>` or `<percentage>` for CSS filter functions.
+fn filter_amount(c: &mut Cur) -> Option<f32> {
+    let value = if let Some(n) = number(c) {
+        n
+    } else if let Some(p) = percentage(c) {
+        p / 100.0
+    } else {
+        return None;
+    };
+    (value.is_finite() && value >= 0.0).then_some(value)
+}
+
+/// `filter`: `none | <filter-function>+` (CSS Filter Effects 1).
+fn filter(c: &mut Cur) -> Option<Spec> {
+    if c.keyword("none") {
+        return Some(Spec::None);
+    }
+    let mut ops: Vec<SpecFilterFunction> = Vec::new();
+    while !c.at_end() {
+        let (name, mut args) = c.function()?;
+        let mut buffer = [0u8; 20];
+        let op = match calc::lowercase(name, &mut buffer)? {
+            "blur" => {
+                let radius = if args.at_end() {
+                    SpecLen::ZERO
+                } else {
+                    length(&mut args, false, Range::NonNegative)?
+                };
+                SpecFilterFunction::Blur(radius)
+            }
+            "brightness" => {
+                let v = if args.at_end() {
+                    1.0
+                } else {
+                    filter_amount(&mut args)?
+                };
+                SpecFilterFunction::Brightness(v)
+            }
+            "contrast" => {
+                let v = if args.at_end() {
+                    1.0
+                } else {
+                    filter_amount(&mut args)?
+                };
+                SpecFilterFunction::Contrast(v)
+            }
+            "grayscale" => {
+                let v = if args.at_end() {
+                    1.0
+                } else {
+                    filter_amount(&mut args)?.clamp(0.0, 1.0)
+                };
+                SpecFilterFunction::Grayscale(v)
+            }
+            "hue-rotate" => {
+                let deg = if args.at_end() {
+                    0.0
+                } else {
+                    angle(&mut args, true)?
+                };
+                SpecFilterFunction::HueRotate(deg)
+            }
+            "invert" => {
+                let v = if args.at_end() {
+                    1.0
+                } else {
+                    filter_amount(&mut args)?.clamp(0.0, 1.0)
+                };
+                SpecFilterFunction::Invert(v)
+            }
+            "opacity" => {
+                let v = if args.at_end() {
+                    1.0
+                } else {
+                    filter_amount(&mut args)?.clamp(0.0, 1.0)
+                };
+                SpecFilterFunction::Opacity(v)
+            }
+            "saturate" => {
+                let v = if args.at_end() {
+                    1.0
+                } else {
+                    filter_amount(&mut args)?
+                };
+                SpecFilterFunction::Saturate(v)
+            }
+            "sepia" => {
+                let v = if args.at_end() {
+                    1.0
+                } else {
+                    filter_amount(&mut args)?.clamp(0.0, 1.0)
+                };
+                SpecFilterFunction::Sepia(v)
+            }
+            "drop-shadow" => {
+                let mut color_val: Option<SpecColor> = None;
+                let mut lengths: Option<[SpecLen; 3]> = None;
+                while !args.at_end() {
+                    if color_val.is_none()
+                        && let Some(col) = color(&mut args)
+                    {
+                        color_val = Some(col);
+                    } else if lengths.is_none()
+                        && let Some(dx) = length(&mut args, false, Range::Any)
+                    {
+                        let dy = length(&mut args, false, Range::Any)?;
+                        let blur = if let Some(b) = length(&mut args, false, Range::Any) {
+                            if b.is_negative() {
+                                return None;
+                            }
+                            b
+                        } else {
+                            SpecLen::ZERO
+                        };
+                        lengths = Some([dx, dy, blur]);
+                    } else {
+                        return None;
+                    }
+                }
+                let [dx, dy, blur] = lengths?;
+                SpecFilterFunction::DropShadow {
+                    dx,
+                    dy,
+                    blur,
+                    color: color_val.unwrap_or(SpecColor::CurrentColor),
+                }
+            }
+            _ => return None,
+        };
+        if !args.at_end() || ops.len() >= MAX_FILTER_OPS {
+            return None;
+        }
+        ops.push(op);
+    }
+    (!ops.is_empty()).then(|| Spec::Filters(Arc::from(ops)))
+}
+
+fn clip_radius(c: &mut Cur) -> Option<SpecClipRadius> {
+    if c.keyword("closest-side") {
+        Some(SpecClipRadius::ClosestSide)
+    } else if c.keyword("farthest-side") {
+        Some(SpecClipRadius::FarthestSide)
+    } else {
+        length(c, true, Range::NonNegative).map(SpecClipRadius::Length)
+    }
+}
+
+fn clip_geometry_box(c: &mut Cur) -> bool {
+    c.ident_map(|name| {
+        let mut buffer = [0u8; 16];
+        matches!(
+            calc::lowercase(name, &mut buffer)?,
+            "border-box"
+                | "padding-box"
+                | "content-box"
+                | "margin-box"
+                | "fill-box"
+                | "stroke-box"
+                | "view-box"
+        )
+        .then_some(())
+    })
+    .is_some()
+}
+
+fn parse_four_radii(c: &mut Cur) -> Option<[SpecLen; 4]> {
+    let mut values: Vec<SpecLen> = Vec::with_capacity(4);
+    while values.len() < 4 {
+        match length(c, true, Range::NonNegative) {
+            Some(value) => values.push(value),
+            None => break,
+        }
+    }
+    Some(match values.as_slice() {
+        [a] => [a.clone(), a.clone(), a.clone(), a.clone()],
+        [a, b] => [a.clone(), b.clone(), a.clone(), b.clone()],
+        [a, b, d] => [a.clone(), b.clone(), d.clone(), b.clone()],
+        [a, b, d, e] => [a.clone(), b.clone(), d.clone(), e.clone()],
+        _ => return None,
+    })
+}
+
+/// `clip-path`: `none | <basic-shape> || <geometry-box>` (CSS Masking 1 / CSS Shapes 1).
+fn clip_path(c: &mut Cur) -> Option<Spec> {
+    if c.keyword("none") {
+        return Some(Spec::None);
+    }
+    let has_leading_box = clip_geometry_box(c);
+    let (name, mut args) = c.function()?;
+    let mut buffer = [0u8; 16];
+    let shape = match calc::lowercase(name, &mut buffer)? {
+        "inset" => {
+            let mut edges: Vec<SpecLen> = Vec::with_capacity(4);
+            while edges.len() < 4 {
+                match length(&mut args, true, Range::Any) {
+                    Some(v) => edges.push(v),
+                    None => break,
+                }
+            }
+            let [top, right, bottom, left] = match edges.as_slice() {
+                [a] => [a.clone(), a.clone(), a.clone(), a.clone()],
+                [a, b] => [a.clone(), b.clone(), a.clone(), b.clone()],
+                [a, b, d] => [a.clone(), b.clone(), d.clone(), b.clone()],
+                [a, b, d, e] => [a.clone(), b.clone(), d.clone(), e.clone()],
+                _ => return None,
+            };
+            let round = if args.keyword("round") {
+                let h = parse_four_radii(&mut args)?;
+                let v = if args.delim('/') {
+                    parse_four_radii(&mut args)?
+                } else {
+                    h.clone()
+                };
+                let [h0, h1, h2, h3] = h;
+                let [v0, v1, v2, v3] = v;
+                Some([(h0, v0), (h1, v1), (h2, v2), (h3, v3)])
+            } else {
+                None
+            };
+            SpecBasicShape::Inset {
+                top,
+                right,
+                bottom,
+                left,
+                round,
+            }
+        }
+        "circle" => {
+            let radius = clip_radius(&mut args).unwrap_or(SpecClipRadius::ClosestSide);
+            let (cx, cy) = if args.keyword("at") {
+                position(&mut args)?
+            } else {
+                (SpecLen::Percent(50.0), SpecLen::Percent(50.0))
+            };
+            SpecBasicShape::Circle { radius, cx, cy }
+        }
+        "ellipse" => {
+            let (rx, ry) = if let Some(rx) = clip_radius(&mut args) {
+                let ry = clip_radius(&mut args)?;
+                (rx, ry)
+            } else {
+                (SpecClipRadius::ClosestSide, SpecClipRadius::ClosestSide)
+            };
+            let (cx, cy) = if args.keyword("at") {
+                position(&mut args)?
+            } else {
+                (SpecLen::Percent(50.0), SpecLen::Percent(50.0))
+            };
+            SpecBasicShape::Ellipse { rx, ry, cx, cy }
+        }
+        "polygon" => {
+            let fill_rule = if args.keyword("nonzero") {
+                if !args.comma() {
+                    return None;
+                }
+                ClipFillRule::NonZero
+            } else if args.keyword("evenodd") {
+                if !args.comma() {
+                    return None;
+                }
+                ClipFillRule::EvenOdd
+            } else {
+                ClipFillRule::NonZero
+            };
+            let mut points: Vec<(SpecLen, SpecLen)> = Vec::new();
+            loop {
+                let x = length(&mut args, true, Range::Any)?;
+                let y = length(&mut args, true, Range::Any)?;
+                if points.len() >= MAX_POLYGON_POINTS {
+                    return None;
+                }
+                points.push((x, y));
+                if !args.comma() {
+                    break;
+                }
+            }
+            if points.is_empty() {
+                return None;
+            }
+            SpecBasicShape::Polygon {
+                fill_rule,
+                points: points.into_boxed_slice(),
+            }
+        }
+        _ => return None,
+    };
+    if !args.at_end() {
+        return None;
+    }
+    if !has_leading_box {
+        let _ = clip_geometry_box(c);
+    }
+    Some(Spec::ClipPath(Box::new(shape)))
 }
 
 /// `clip`: `auto`, or `rect()` with four edges that are lengths or
@@ -2486,6 +2783,8 @@ fn longhand(id: PropertyId, c: &mut Cur) -> Option<Spec> {
         P::BoxShadow => box_shadow(c),
         P::Transform => transform(c),
         P::TransformOrigin => transform_origin(c),
+        P::Filter => filter(c),
+        P::ClipPath => clip_path(c),
         P::ObjectPosition => position(c).map(|pair| Spec::Pair(Box::new(pair))),
         P::Clip => clip(c),
         P::Contain => contain(c),

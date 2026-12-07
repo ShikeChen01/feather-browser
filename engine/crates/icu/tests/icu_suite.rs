@@ -1217,6 +1217,35 @@ fn intl_module_primitives() {
     assert!(plural.keywords().expect("keywords").iter().any(|k| k == "few"));
     let plural = PluralSelector::new("en", false, "precision-integer").expect("cardinal");
     assert_eq!(plural.select("1").expect("1"), "one");
+    let (kw, fmt) = plural.select_with_formatted("1.0").expect("select_with_formatted");
+    assert_eq!(kw, "one");
+    assert_eq!(String::from_utf16_lossy(&fmt), "1");
+
+    // CLDR pluralRanges resource bundle (used by Intl.PluralRules.prototype.selectRange).
+    let pr_locales = feather_icu::intl::resource_pairs("pluralRanges", "locales")
+        .expect("pluralRanges/locales");
+    assert!(pr_locales.chunks_exact(2).any(|p| p[0] == "en"));
+    let pr_set = feather_icu::intl::resource_pairs("pluralRanges", "rules/set04")
+        .expect("pluralRanges/rules/set04");
+    assert!(!pr_set.is_empty());
+
+    // Proleptic Gregorian formatting for extreme negative dates (-271821-04-19T12:00:00Z).
+    let ext = PatternFormatter::new("en-US", "UTC", "yyyy-MM-dd G").expect("proleptic");
+    let ext_out = ext.format(utc_ms(-271_821, 4, 19, 12, 0, 0)).expect("ext format");
+    assert_eq!(text(&ext_out), "271822-04-19 BC");
+
+    // ICU astronomical / observational calendar year tables.
+    use feather_icu::intl::{CalendarKind, calendar_year_info};
+    let cn_2023 = calendar_year_info(CalendarKind::Chinese, 2023).expect("chinese 2023");
+    assert_eq!(cn_2023.month_count, 13);
+    assert_eq!(cn_2023.leap_month, 2); // 2023 has leap month M02L
+    let dangi_2023 = calendar_year_info(CalendarKind::Dangi, 2023).expect("dangi 2023");
+    assert_eq!(dangi_2023.month_count, 13);
+    assert_eq!(dangi_2023.leap_month, 2);
+    let umal_1445 =
+        calendar_year_info(CalendarKind::IslamicUmalqura, 1445).expect("umalqura 1445");
+    assert_eq!(umal_1445.month_count, 12);
+    assert_eq!(umal_1445.leap_month, 0);
 
     assert_eq!(case_map("tr", &units("i"), true).expect("tr"), units("\u{130}"));
     assert_eq!(case_map("en", &units("I"), false).expect("en"), units("i"));

@@ -143,12 +143,17 @@ fn subtract(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 
 /// The fields of the relative start of a plain relativeTo: the duration
 /// added to midnight of `date` (part of round and total).
-fn plain_target(cx: &mut Cx<'_>, f: &Fields, date: iso::IsoDate) -> JsResult<(IsoDateTime, IsoDateTime)> {
+fn plain_target(
+    cx: &mut Cx<'_>,
+    cal: Calendar,
+    f: &Fields,
+    date: iso::IsoDate,
+) -> JsResult<(IsoDateTime, IsoDateTime)> {
     let internal = round::to_internal_24h(f);
     let (days, time) = iso::add_time(iso::MIDNIGHT, internal.time);
     let date_d = round::date_dur(internal.date.y, internal.date.m, internal.date.w, days)
         .or_range(cx, "duration out of range")?;
-    let target = round::date_add(date, date_d, true).or_range(cx, "date out of range")?;
+    let target = round::date_add(cal, date, date_d, true).or_range(cx, "date out of range")?;
     Ok((
         IsoDateTime {
             date,
@@ -205,18 +210,18 @@ fn round_method(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
         return Err(cx.range_error("roundingIncrement of a date unit requires largestUnit to be the same"));
     }
     match relative {
-        RelativeTo::Zoned(ns, tz) => {
+        RelativeTo::Zoned(ns, tz, cal) => {
             let internal = round::to_internal(&f);
-            let target = round::add_zoned(ns, &tz, &internal, true).or_range(cx, "out of range")?;
-            let r = round::difference_zoned_with_rounding(ns, target, &tz, largest, increment, smallest, mode)
+            let target = round::add_zoned(cal, ns, &tz, &internal, true).or_range(cx, "out of range")?;
+            let r = round::difference_zoned_with_rounding(cal, ns, target, &tz, largest, increment, smallest, mode)
                 .or_range(cx, "out of range")?;
             let result_largest = if largest.is_date() { Unit::Hour } else { largest };
             let out = round::from_internal(&r, result_largest).or_range(cx, "duration out of range")?;
             create_duration(cx, &out, None)
         }
-        RelativeTo::Plain(date) => {
-            let (start, target) = plain_target(cx, &f, date)?;
-            let r = round::difference_plain_with_rounding(start, target, largest, increment, smallest, mode)
+        RelativeTo::Plain(date, cal) => {
+            let (start, target) = plain_target(cx, cal, &f, date)?;
+            let r = round::difference_plain_with_rounding(cal, start, target, largest, increment, smallest, mode)
                 .or_range(cx, "out of range")?;
             let out = round::from_internal(&r, largest).or_range(cx, "duration out of range")?;
             create_duration(cx, &out, None)
@@ -267,14 +272,14 @@ fn total(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
         UnitOpt::Auto => return Err(cx.range_error("unit must not be auto")),
     };
     let result = match relative {
-        RelativeTo::Zoned(ns, tz) => {
+        RelativeTo::Zoned(ns, tz, cal) => {
             let internal = round::to_internal(&f);
-            let target = round::add_zoned(ns, &tz, &internal, true).or_range(cx, "out of range")?;
-            round::difference_zoned_with_total(ns, target, &tz, unit).or_range(cx, "out of range")?
+            let target = round::add_zoned(cal, ns, &tz, &internal, true).or_range(cx, "out of range")?;
+            round::difference_zoned_with_total(cal, ns, target, &tz, unit).or_range(cx, "out of range")?
         }
-        RelativeTo::Plain(date) => {
-            let (start, target) = plain_target(cx, &f, date)?;
-            round::difference_plain_with_total(start, target, unit).or_range(cx, "out of range")?
+        RelativeTo::Plain(date, cal) => {
+            let (start, target) = plain_target(cx, cal, &f, date)?;
+            round::difference_plain_with_total(cal, start, target, unit).or_range(cx, "out of range")?
         }
         RelativeTo::None => {
             let largest = round::default_largest_unit(&f);
@@ -300,20 +305,20 @@ fn compare(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     let l2 = round::default_largest_unit(&two);
     let d1 = round::to_internal(&one);
     let d2 = round::to_internal(&two);
-    if let RelativeTo::Zoned(ns, tz) = &relative
+    if let RelativeTo::Zoned(ns, tz, cal) = &relative
         && (l1.is_date() || l2.is_date())
     {
-        let a = round::add_zoned(*ns, tz, &d1, true).or_range(cx, "out of range")?;
-        let b = round::add_zoned(*ns, tz, &d2, true).or_range(cx, "out of range")?;
+        let a = round::add_zoned(*cal, *ns, tz, &d1, true).or_range(cx, "out of range")?;
+        let b = round::add_zoned(*cal, *ns, tz, &d2, true).or_range(cx, "out of range")?;
         return Ok(Value::int(iso::sign(a - b)));
     }
     let (days1, days2) = if l1.is_calendar() || l2.is_calendar() {
-        let RelativeTo::Plain(date) = relative else {
+        let RelativeTo::Plain(date, cal) = relative else {
             return Err(cx.range_error("relativeTo is required to compare years, months or weeks"));
         };
         (
-            round::date_duration_days(d1.date, date).or_range(cx, "out of range")?,
-            round::date_duration_days(d2.date, date).or_range(cx, "out of range")?,
+            round::date_duration_days(cal, d1.date, date).or_range(cx, "out of range")?,
+            round::date_duration_days(cal, d2.date, date).or_range(cx, "out of range")?,
         )
     } else {
         (one[3] as i64, two[3] as i64)

@@ -5,31 +5,40 @@
 //!
 //! - [`cookies`]: RFC 6265 / 6265bis [`CookieJar`] (`Set-Cookie`, `SameSite`,
 //!   `HttpOnly`, `Secure`, `__Secure-` / `__Host-` prefixes, `document.cookie`,
-//!   strict memory caps & eviction).
+//!   strict memory caps & eviction, atomic on-disk profile persistence).
 //! - [`cache`]: Memory-bounded RFC 9111 [`HttpCache`] (`Cache-Control`, `Expires`,
 //!   `Age`, `Vary`, `ETag`/`Last-Modified` conditional `304 Not Modified`
-//!   revalidation, arena-backed O(1) LRU eviction, unsafe-method invalidation).
+//!   revalidation, arena-backed O(1) LRU eviction, unsafe-method invalidation,
+//!   cache-backed `206`/`416` range synthesis, atomic on-disk persistence).
+//! - [`range`]: RFC 9110 §14 `Range` and `Content-Range` parser and resolver.
+//! - [`blocker`]: Pure-Rust ad/tracker [`DomainBlocklist`] with exact
+//!   `O(label_count)` subdomain suffix matching.
+//! - [`persist`]: Dependency-free atomic file persistence & [`PersistError`].
 //! - [`cors`]: Fetch Standard Same-Origin Policy & CORS engine (`Origin`,
 //!   `is_potentially_trustworthy`, safelisted/forbidden methods & headers,
 //!   `OPTIONS` preflight + [`PreflightCache`], response validation & header exposure).
 //! - [`date`]: RFC 9110 HTTP-date and RFC 6265 cookie-date parser/formatter.
 //! - [`psl`]: the Public Suffix List (public suffixes, registrable domains).
 //! - [`Fetcher`]: High-level orchestrator combining [`feather_net::Client`],
-//!   [`CookieJar`], [`HttpCache`], and CORS policy. It follows redirects
-//!   itself, one hop at a time, per the Fetch standard's HTTP-redirect fetch
-//!   (§4.4): cookies, CORS, `SameSite`, mixed content and the `Referer` are
-//!   decided again for every URL in the chain.
+//!   [`CookieJar`], [`HttpCache`], optional [`DomainBlocklist`], and CORS policy.
+//!   It follows redirects itself, one hop at a time, per the Fetch standard's
+//!   HTTP-redirect fetch (§4.4): cookies, CORS, `SameSite`, mixed content,
+//!   blocklist checks, and the `Referer` are decided again for every URL in the chain.
 
 #![forbid(unsafe_code)]
 
+pub mod blocker;
 pub mod cache;
 pub mod cookies;
 pub mod cors;
 pub mod date;
+pub mod persist;
 pub mod psl;
 mod psl_data;
+pub mod range;
 
 use std::fmt;
+use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use feather_net::Redirects;
@@ -38,20 +47,26 @@ use feather_security::{
 };
 use feather_url::Url;
 
+pub use blocker::{DomainBlocklist, MAX_BLOCKLIST_DOMAINS, MAX_BLOCKLIST_FILE_BYTES};
 pub use cache::{
     CacheControl, CacheEntryId, CacheLookup, CachedMethod, CachedResponse, DEFAULT_MAX_CACHE_BYTES,
-    DEFAULT_MAX_ENTRY_BYTES, HttpCache, RevalidateOutcome,
+    DEFAULT_MAX_ENTRY_BYTES, HttpCache, RangeLookup, RevalidateOutcome,
 };
 pub use cookies::{
     Cookie, CookieJar, CookieJarLimits, DEFAULT_MAX_COOKIE_BYTES, DEFAULT_MAX_COOKIES_PER_DOMAIN,
-    DEFAULT_MAX_TOTAL_COOKIES, SameSite, SameSiteContext,
+    DEFAULT_MAX_TOTAL_COOKIES, MAX_COOKIE_FILE_BYTES, SameSite, SameSiteContext,
 };
 pub use cors::{
     CorsError, CredentialsMode, DEFAULT_MAX_PREFLIGHT_ENTRIES, DEFAULT_PREFLIGHT_MAX_AGE,
     MAX_PREFLIGHT_AGE_CAP, Origin, PreflightCache, PreflightRequest, ValidatedPreflight,
 };
+pub use feather_net::CancelToken;
 pub use feather_security::{MixedContentKind, ReferrerPolicy};
+pub use persist::PersistError;
 pub use psl::{PSL_COMMIT, PSL_VERSION};
+pub use range::{
+    ByteRangeSpec, ContentRange, MAX_RANGE_SPECS, parse_content_range, parse_range_header,
+};
 
 /// Most redirects one fetch follows (Fetch §4.4 step 6): the 21st is an error.
 pub const MAX_REDIRECTS: usize = 20;
@@ -312,7 +327,50 @@ pub struct FetchResponse {
     pub internal_headers: Vec<(String, String)>,
 }
 
+/// Fetch Standard response filtering type (WHATWG Fetch §2.2.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResponseType {
+    /// Same-origin or navigation response; all headers are visible.
+    Basic,
+    /// Cross-origin CORS-filtered response; only safelisted and
+    /// `Access-Control-Expose-Headers` headers are visible.
+    Cors,
+    /// Cross-origin `no-cors` opaque response; headers are hidden from script
+    /// (retained in internal headers for caller CORP/ORB/nosniff checks).
+    Opaque,
+    /// Opaque-redirect response from [`RedirectMode::Manual`] outside
+    /// top-level navigations (status 0, no headers, empty body).
+    OpaqueRedirect,
+}
+
+impl ResponseType {
+    /// Fetch Standard response type string (`"basic"`, `"cors"`, `"opaque"`,
+    /// or `"opaqueredirect"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Basic => "basic",
+            Self::Cors => "cors",
+            Self::Opaque => "opaque",
+            Self::OpaqueRedirect => "opaqueredirect",
+        }
+    }
+}
+
 impl FetchResponse {
+    /// Fetch Standard response filtering type corresponding to `opaque_redirect`,
+    /// `opaque`, and `cors`.
+    pub fn cors_type(&self) -> ResponseType {
+        if self.opaque_redirect {
+            ResponseType::OpaqueRedirect
+        } else if self.opaque {
+            ResponseType::Opaque
+        } else if self.cors {
+            ResponseType::Cors
+        } else {
+            ResponseType::Basic
+        }
+    }
+
     /// A header of the response, or of the internal response behind an
     /// opaque one.
     pub fn internal_header(&self, name: &str) -> Option<&str> {
@@ -330,10 +388,7 @@ impl FetchResponse {
 
     /// Returns the first header matching `name` (ASCII case-insensitive).
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        find_header(&self.headers, name)
     }
 
     /// Decodes the body as UTF-8, replacing invalid sequences.
@@ -343,23 +398,369 @@ impl FetchResponse {
 
     /// Lowercased media type essence from `Content-Type` (e.g. `"text/html"`).
     pub fn media_type(&self) -> Option<String> {
-        let value = self.header("content-type")?;
-        let essence = value.split(';').next()?.trim();
-        (!essence.is_empty()).then(|| essence.to_ascii_lowercase())
+        parse_media_type(self.header("content-type")?)
     }
 
     /// Lowercased `charset` parameter of `Content-Type` (e.g. `"utf-8"`).
     pub fn charset(&self) -> Option<String> {
-        let value = self.header("content-type")?;
-        value.split(';').skip(1).find_map(|parameter| {
-            let (name, charset) = parameter.split_once('=')?;
-            if !name.trim().eq_ignore_ascii_case("charset") {
-                return None;
+        parse_charset(self.header("content-type")?)
+    }
+}
+
+enum StreamBody {
+    Live(feather_net::StreamingResponse),
+    Buffered(io::Cursor<Vec<u8>>),
+}
+
+struct StreamCacheTee {
+    shared: Arc<Shared>,
+    method: String,
+    url: Url,
+    request_headers: Vec<(String, String)>,
+    status: u16,
+    raw_headers: Vec<(String, String)>,
+    now: u64,
+    max_body_bytes: usize,
+    buf: Vec<u8>,
+}
+
+/// Incremental HTTP response returned by [`Fetcher::fetch_stream`] /
+/// [`Fetcher::fetch_stream_at`].
+///
+/// Headers, cookies, redirects, blocklist, mixed content, cache lookup, and
+/// CORS checks have already completed; body bytes arrive incrementally via
+/// [`read_chunk`](Self::read_chunk) or [`std::io::Read`], or can be collected
+/// into a complete [`FetchResponse`] via [`read_all`](Self::read_all).
+///
+/// Fresh [`HttpCache`] hits (and cache-synthesized `206`/`416` responses) are
+/// served from an in-memory [`std::io::Cursor`] with zero network activity.
+/// Dropping a live `StreamingFetchResponse` mid-stream cleanly closes its
+/// underlying network handles.
+pub struct StreamingFetchResponse {
+    url: String,
+    status: u16,
+    status_text: String,
+    headers: Vec<(String, String)>,
+    internal_headers: Vec<(String, String)>,
+    from_cache: bool,
+    revalidated: bool,
+    response_type: ResponseType,
+    url_list: Vec<String>,
+    body: StreamBody,
+    cancel: Option<CancelToken>,
+    cache_tee: Option<StreamCacheTee>,
+    bytes_read: u64,
+    eof: bool,
+}
+
+impl StreamingFetchResponse {
+    /// HTTP status code (`200`, `206`, `404`, …; `0` for opaque redirects).
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// The reason phrase (`OK`); for cached responses, [`reason_phrase`].
+    pub fn status_text(&self) -> &str {
+        &self.status_text
+    }
+
+    /// Final URL of the response (after any redirects, without fragment).
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Every URL fetched, in order, without fragments. The last entry is [`url`](Self::url).
+    pub fn url_list(&self) -> &[String] {
+        &self.url_list
+    }
+
+    /// Whether at least one redirect was followed.
+    pub fn redirected(&self) -> bool {
+        self.url_list.len() > 1
+    }
+
+    /// Response headers visible to the caller (filtered for cross-origin CORS/NoCors responses).
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
+    /// Returns the first visible header matching `name` (ASCII case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        find_header(&self.headers, name)
+    }
+
+    /// Headers of the internal response behind an opaque response (empty otherwise).
+    pub fn internal_headers(&self) -> &[(String, String)] {
+        &self.internal_headers
+    }
+
+    /// A visible header of the response, or of the internal response behind an opaque one.
+    pub fn internal_header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .chain(self.internal_headers.iter())
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// `true` when served from [`HttpCache`] (fresh hit, synthesized `206`/`416`, or `304`).
+    pub fn from_cache(&self) -> bool {
+        self.from_cache
+    }
+
+    /// `true` when a cached entry was refreshed via `304 Not Modified`.
+    pub fn revalidated(&self) -> bool {
+        self.revalidated
+    }
+
+    /// Fetch Standard response filtering type (`Basic`, `Cors`, `Opaque`, or `OpaqueRedirect`).
+    pub fn cors_type(&self) -> ResponseType {
+        self.response_type
+    }
+
+    /// `true` for cross-origin [`RequestMode::NoCors`] opaque filtered responses.
+    pub fn opaque(&self) -> bool {
+        self.response_type == ResponseType::Opaque
+    }
+
+    /// `true` for a CORS-filtered response.
+    pub fn cors(&self) -> bool {
+        self.response_type == ResponseType::Cors
+    }
+
+    /// `true` for an opaque-redirect response from [`RedirectMode::Manual`].
+    pub fn opaque_redirect(&self) -> bool {
+        self.response_type == ResponseType::OpaqueRedirect
+    }
+
+    /// Lowercased media type essence from visible `Content-Type` (e.g. `"text/html"`).
+    pub fn media_type(&self) -> Option<String> {
+        parse_media_type(self.header("content-type")?)
+    }
+
+    /// Lowercased `charset` parameter from visible `Content-Type` (e.g. `"utf-8"`).
+    pub fn charset(&self) -> Option<String> {
+        parse_charset(self.header("content-type")?)
+    }
+
+    /// Parsed visible `Content-Length` header value, if present and valid.
+    pub fn content_length(&self) -> Option<u64> {
+        self.header("content-length")
+            .and_then(parse_content_length)
+    }
+
+    /// Cumulative response body bytes read so far.
+    pub fn bytes_read(&self) -> u64 {
+        self.bytes_read
+    }
+
+    /// Reads the next available chunk of body bytes into `buf`.
+    ///
+    /// Returns `Ok(0)` at EOF (or when `buf.is_empty()`), `Err(FetchError::Canceled)`
+    /// if aborted via [`CancelToken`], or `Err(FetchError::Network(_))` on transport/size error.
+    pub fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, FetchError> {
+        if self.eof {
+            return Ok(0);
+        }
+        if self.cancel.as_ref().is_some_and(CancelToken::is_canceled) {
+            self.cache_tee = None;
+            return Err(FetchError::Canceled);
+        }
+        match &mut self.body {
+            StreamBody::Buffered(cursor) => {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                let n = io::Read::read(cursor, buf).unwrap_or(0);
+                if n == 0 {
+                    self.eof = true;
+                } else {
+                    self.bytes_read = self.bytes_read.saturating_add(n as u64);
+                }
+                Ok(n)
             }
-            let charset = charset.trim().trim_matches(['"', '\'']);
-            (!charset.is_empty()).then(|| charset.to_ascii_lowercase())
+            StreamBody::Live(stream) => match stream.read_chunk(buf) {
+                Err(err) => {
+                    self.cache_tee = None;
+                    Err(FetchError::from(err))
+                }
+                Ok(0) => {
+                    if !buf.is_empty() {
+                        self.eof = true;
+                        if let Some(tee) = self.cache_tee.take() {
+                            lock(&tee.shared.cache).store(
+                                &tee.method,
+                                &tee.url,
+                                &tee.url,
+                                &tee.request_headers,
+                                tee.status,
+                                &tee.raw_headers,
+                                &tee.buf,
+                                tee.now,
+                                tee.now,
+                            );
+                        }
+                    }
+                    Ok(0)
+                }
+                Ok(n) => {
+                    self.bytes_read = self.bytes_read.saturating_add(n as u64);
+                    if let Some(tee) = &mut self.cache_tee {
+                        let fits = tee
+                            .buf
+                            .len()
+                            .checked_add(n)
+                            .is_some_and(|total| total <= tee.max_body_bytes);
+                        if fits && tee.buf.try_reserve(n).is_ok() {
+                            tee.buf.extend_from_slice(&buf[..n]);
+                        } else {
+                            self.cache_tee = None;
+                        }
+                    }
+                    Ok(n)
+                }
+            },
+        }
+    }
+
+    /// Consumes this stream and collects all remaining body bytes into a [`FetchResponse`].
+    pub fn read_all(self) -> Result<FetchResponse, FetchError> {
+        let Self {
+            url,
+            status,
+            status_text,
+            headers,
+            internal_headers,
+            from_cache,
+            revalidated,
+            response_type,
+            url_list,
+            body,
+            cancel,
+            cache_tee,
+            bytes_read,
+            eof,
+        } = self;
+
+        let body_bytes = if eof {
+            Vec::new()
+        } else {
+            if cancel.as_ref().is_some_and(CancelToken::is_canceled) {
+                return Err(FetchError::Canceled);
+            }
+            match body {
+                StreamBody::Buffered(cursor) => {
+                    let pos = usize::try_from(cursor.position()).unwrap_or(usize::MAX);
+                    let mut inner = cursor.into_inner();
+                    if pos > 0 {
+                        if pos >= inner.len() {
+                            inner.clear();
+                        } else {
+                            inner.drain(..pos);
+                        }
+                    }
+                    inner
+                }
+                StreamBody::Live(stream) => {
+                    let net_resp = stream.read_all()?;
+                    if let Some(mut tee) = cache_tee {
+                        if bytes_read == 0 {
+                            if net_resp.body.len() <= tee.max_body_bytes {
+                                lock(&tee.shared.cache).store(
+                                    &tee.method,
+                                    &tee.url,
+                                    &tee.url,
+                                    &tee.request_headers,
+                                    tee.status,
+                                    &tee.raw_headers,
+                                    &net_resp.body,
+                                    tee.now,
+                                    tee.now,
+                                );
+                            }
+                        } else if tee
+                            .buf
+                            .len()
+                            .checked_add(net_resp.body.len())
+                            .is_some_and(|total| total <= tee.max_body_bytes)
+                            && tee.buf.try_reserve(net_resp.body.len()).is_ok()
+                        {
+                            tee.buf.extend_from_slice(&net_resp.body);
+                            lock(&tee.shared.cache).store(
+                                &tee.method,
+                                &tee.url,
+                                &tee.url,
+                                &tee.request_headers,
+                                tee.status,
+                                &tee.raw_headers,
+                                &tee.buf,
+                                tee.now,
+                                tee.now,
+                            );
+                        }
+                    }
+                    net_resp.body
+                }
+            }
+        };
+
+        Ok(FetchResponse {
+            url,
+            status,
+            status_text,
+            headers,
+            body: body_bytes,
+            from_cache,
+            revalidated,
+            opaque: response_type == ResponseType::Opaque,
+            cors: response_type == ResponseType::Cors,
+            url_list,
+            opaque_redirect: response_type == ResponseType::OpaqueRedirect,
+            internal_headers,
         })
     }
+}
+
+impl io::Read for StreamingFetchResponse {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_chunk(buf).map_err(io_error_from_fetch_error)
+    }
+}
+
+impl fmt::Debug for StreamingFetchResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamingFetchResponse")
+            .field("url", &self.url)
+            .field("status", &self.status)
+            .field("status_text", &self.status_text)
+            .field("from_cache", &self.from_cache)
+            .field("revalidated", &self.revalidated)
+            .field("cors_type", &self.response_type)
+            .field("bytes_read", &self.bytes_read)
+            .field("eof", &self.eof)
+            .finish()
+    }
+}
+
+fn io_error_from_fetch_error(err: FetchError) -> io::Error {
+    // Never map cancellation to `ErrorKind::Interrupted`, because `Read::read_to_end`
+    // and `io::copy` retry `Interrupted` in a loop.
+    let kind = match &err {
+        FetchError::Canceled => io::ErrorKind::ConnectionAborted,
+        FetchError::Network(net_err) => match net_err {
+            feather_net::Error::Canceled => io::ErrorKind::ConnectionAborted,
+            feather_net::Error::InvalidUrl | feather_net::Error::InvalidRequest => {
+                io::ErrorKind::InvalidInput
+            }
+            feather_net::Error::TooLarge => io::ErrorKind::FileTooLarge,
+            feather_net::Error::Connect { .. } => io::ErrorKind::ConnectionRefused,
+            feather_net::Error::Insecure { .. } => io::ErrorKind::PermissionDenied,
+            feather_net::Error::Transfer { .. } => io::ErrorKind::BrokenPipe,
+            feather_net::Error::System { .. } => io::ErrorKind::Other,
+        },
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, err)
 }
 
 /// Errors returned by [`Fetcher`].
@@ -386,6 +787,10 @@ pub enum FetchError {
     /// Mixed Content blocked a hop: an `https:` initiator asked for this
     /// URL, which is not potentially trustworthy.
     MixedContent(String),
+    /// Ad/tracker [`DomainBlocklist`] blocked this URL before hitting the network.
+    BlockedByTracker(String),
+    /// The request or response stream was canceled via a [`CancelToken`].
+    Canceled,
 }
 
 impl fmt::Display for FetchError {
@@ -401,6 +806,8 @@ impl fmt::Display for FetchError {
             Self::Network(err) => write!(f, "network error: {err}"),
             Self::Redirect(err) => write!(f, "redirect error: {err}"),
             Self::MixedContent(url) => write!(f, "blocked mixed content: {url}"),
+            Self::BlockedByTracker(url) => write!(f, "blocked by tracker blocklist: {url}"),
+            Self::Canceled => write!(f, "fetch was canceled"),
         }
     }
 }
@@ -421,7 +828,10 @@ impl From<CorsError> for FetchError {
 
 impl From<feather_net::Error> for FetchError {
     fn from(err: feather_net::Error) -> Self {
-        Self::Network(err)
+        match err {
+            feather_net::Error::Canceled => Self::Canceled,
+            other => Self::Network(other),
+        }
     }
 }
 
@@ -433,11 +843,32 @@ impl From<feather_net::Error> for FetchError {
 /// same redirect, CORS, cookie and cache code is what it measures.
 pub trait Transport: Send + Sync {
     fn send(&self, request: &feather_net::Request<'_>) -> Result<feather_net::Response, feather_net::Error>;
+
+    /// Sends one HTTP request without following redirects, honoring `cancel`
+    /// when the underlying transport supports in-flight cancellation.
+    fn send_cancellable(
+        &self,
+        request: &feather_net::Request<'_>,
+        cancel: &CancelToken,
+    ) -> Result<feather_net::Response, feather_net::Error> {
+        if cancel.is_canceled() {
+            return Err(feather_net::Error::Canceled);
+        }
+        self.send(request)
+    }
 }
 
 impl Transport for feather_net::Client {
     fn send(&self, request: &feather_net::Request<'_>) -> Result<feather_net::Response, feather_net::Error> {
         self.send_with_redirects(request, Redirects::Manual)
+    }
+
+    fn send_cancellable(
+        &self,
+        request: &feather_net::Request<'_>,
+        cancel: &CancelToken,
+    ) -> Result<feather_net::Response, feather_net::Error> {
+        self.send_cancellable(request, Redirects::Manual, cancel)
     }
 }
 
@@ -449,11 +880,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 struct Shared {
-    client: Arc<feather_net::Client>,
+    client: Option<Arc<feather_net::Client>>,
     transport: Option<Arc<dyn Transport>>,
     cookies: Mutex<CookieJar>,
     cache: Mutex<HttpCache>,
     preflight_cache: Mutex<PreflightCache>,
+    blocklist: Mutex<Option<Arc<DomainBlocklist>>>,
 }
 
 /// High-level browser fetch orchestrator combining [`feather_net::Client`],
@@ -486,11 +918,31 @@ impl Fetcher {
     pub fn from_client(client: feather_net::Client) -> Self {
         Self {
             shared: Arc::new(Shared {
-                client: Arc::new(client),
+                client: Some(Arc::new(client)),
                 transport: None,
                 cookies: Mutex::new(CookieJar::new()),
                 cache: Mutex::new(HttpCache::new()),
                 preflight_cache: Mutex::new(PreflightCache::new()),
+                blocklist: Mutex::new(None),
+            }),
+        }
+    }
+
+    /// Creates a [`Fetcher`] backed exclusively by a custom [`Transport`]
+    /// without initializing a native WinHTTP client session.
+    ///
+    /// Suitable for zero-capability sandboxed workers (such as Windows
+    /// AppContainer content processes) that proxy HTTP requests over IPC to a
+    /// broker process and cannot invoke `WinHttpOpen`.
+    pub fn from_transport(transport: Arc<dyn Transport>) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                client: None,
+                transport: Some(transport),
+                cookies: Mutex::new(CookieJar::new()),
+                cache: Mutex::new(HttpCache::new()),
+                preflight_cache: Mutex::new(PreflightCache::new()),
+                blocklist: Mutex::new(None),
             }),
         }
     }
@@ -501,11 +953,12 @@ impl Fetcher {
         if Arc::get_mut(&mut self.shared).is_none() {
             let s = &self.shared;
             let copy = Shared {
-                client: Arc::clone(&s.client),
+                client: s.client.as_ref().map(Arc::clone),
                 transport: s.transport.clone(),
                 cookies: Mutex::new(lock(&s.cookies).clone()),
                 cache: Mutex::new(lock(&s.cache).clone()),
                 preflight_cache: Mutex::new(lock(&s.preflight_cache).clone()),
+                blocklist: Mutex::new(lock(&s.blocklist).clone()),
             };
             self.shared = Arc::new(copy);
         }
@@ -515,7 +968,7 @@ impl Fetcher {
     /// Configures a maximum response body byte limit on the underlying [`feather_net::Client`].
     pub fn with_max_body(mut self, bytes: usize) -> Self {
         if let Some(shared) = self.shared_mut()
-            && let Some(client) = Arc::get_mut(&mut shared.client)
+            && let Some(client) = shared.client.as_mut().and_then(Arc::get_mut)
         {
             client.set_max_body(bytes);
         }
@@ -555,15 +1008,41 @@ impl Fetcher {
         self
     }
 
-    pub fn client(&self) -> &feather_net::Client {
-        &self.shared.client
+    /// Attaches a shared ad/tracker [`DomainBlocklist`] to this [`Fetcher`].
+    ///
+    /// By default no blocklist is attached (`None`). When attached and enabled,
+    /// matching subresource requests (and top-level navigations when
+    /// [`DomainBlocklist::blocks_top_level`] is `true`) fail immediately with
+    /// [`FetchError::BlockedByTracker`] without touching the network.
+    pub fn with_blocklist(mut self, blocklist: Arc<DomainBlocklist>) -> Self {
+        if let Some(shared) = self.shared_mut() {
+            shared.blocklist = Mutex::new(Some(blocklist));
+        }
+        self
     }
 
-    /// Where requests go: the transport given, or the client.
-    fn transport(&self) -> &dyn Transport {
+    /// Installs, replaces, or clears the shared [`DomainBlocklist`] on a live
+    /// [`Fetcher`] (affecting all clones sharing the same underlying state).
+    pub fn set_blocklist(&self, blocklist: Option<Arc<DomainBlocklist>>) {
+        *lock(&self.shared.blocklist) = blocklist;
+    }
+
+    /// Returns the currently attached [`DomainBlocklist`], if any.
+    pub fn blocklist(&self) -> Option<Arc<DomainBlocklist>> {
+        lock(&self.shared.blocklist).clone()
+    }
+
+    /// Returns the underlying [`feather_net::Client`], or `None` when this
+    /// fetcher was constructed via [`Fetcher::from_transport`].
+    pub fn client(&self) -> Option<&feather_net::Client> {
+        self.shared.client.as_deref()
+    }
+
+    /// Where requests go: the custom transport if set, otherwise the WinHTTP client.
+    fn transport(&self) -> Option<&dyn Transport> {
         match &self.shared.transport {
-            Some(t) => t.as_ref(),
-            None => self.shared.client.as_ref(),
+            Some(t) => Some(t.as_ref()),
+            None => self.shared.client.as_deref().map(|c| c as &dyn Transport),
         }
     }
 
@@ -642,72 +1121,126 @@ impl Fetcher {
     /// current referrer policy, and the cache. `Set-Cookie` on every hop,
     /// redirects included, is stored against that hop's URL.
     pub fn fetch_at(&self, req: &FetchRequest, now: u64) -> Result<FetchResponse, FetchError> {
-        // 1. Parse and validate target URL.
-        let mut url = Url::parse(&req.url, None)?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(FetchError::UnsupportedScheme(url.scheme().to_owned()));
-        }
+        self.fetch_inner(req, now, None)
+    }
 
-        // 2. Validate and normalize HTTP method.
-        if !is_valid_http_token(&req.method) {
-            return Err(FetchError::InvalidMethod(req.method.clone()));
-        }
-        if cors::is_forbidden_method(&req.method) {
-            return Err(FetchError::ForbiddenMethod(req.method.clone()));
-        }
-        let method = cors::normalize_method(&req.method);
+    /// Executes `req` with cancellation support via `cancel`, using the current
+    /// system Unix timestamp.
+    ///
+    /// Checks `cancel.is_canceled()` before every hop, CORS preflight, and
+    /// network call, and passes `cancel` into [`feather_net::Client::send_cancellable`]
+    /// so stalled requests abort promptly with [`FetchError::Canceled`].
+    pub fn fetch_cancellable(
+        &self,
+        req: &FetchRequest,
+        cancel: &CancelToken,
+    ) -> Result<FetchResponse, FetchError> {
+        let now = date::current_unix_seconds();
+        self.fetch_cancellable_at(req, now, cancel)
+    }
 
-        // 3. Validate caller headers and enforce Fetch header guards.
-        let mut caller_headers: Vec<(String, String)> = Vec::with_capacity(req.headers.len());
-        let mut caller_referer = None;
-        for (name, value) in &req.headers {
-            if !is_valid_http_token(name) || !is_valid_header_value(value) {
-                return Err(FetchError::InvalidHeader(name.clone()));
-            }
-            if req.mode != RequestMode::Navigate && cors::is_forbidden_request_header(name, value) {
-                return Err(FetchError::ForbiddenHeader(name.clone()));
-            }
-            if req.mode == RequestMode::NoCors
-                && !cors::is_cors_safelisted_request_header(name, value)
-            {
-                // Fetch §2.2.2 `request-no-cors` guard drops non-safelisted headers.
-                continue;
-            }
-            if name.eq_ignore_ascii_case("referer") {
-                // Recomputed per hop (only navigations may set it).
-                caller_referer = Some(value.clone());
-                continue;
-            }
-            caller_headers.push((name.clone(), value.clone()));
-        }
+    /// Executes `req` with cancellation support via `cancel` and an explicit
+    /// Unix timestamp `now` (seconds since epoch).
+    pub fn fetch_cancellable_at(
+        &self,
+        req: &FetchRequest,
+        now: u64,
+        cancel: &CancelToken,
+    ) -> Result<FetchResponse, FetchError> {
+        self.fetch_inner(req, now, Some(cancel))
+    }
 
-        if req.mode == RequestMode::NoCors && !cors::is_cors_safelisted_method(&method) {
-            return Err(FetchError::Cors(CorsError::DisallowedMethod(method)));
-        }
+    /// Executes `req` incrementally, returning a [`StreamingFetchResponse`] as
+    /// soon as final response headers arrive (or immediately from [`HttpCache`]
+    /// on a fresh hit or cache-synthesized `206`/`416`).
+    ///
+    /// Runs the exact same security, [`DomainBlocklist`], mixed content, cookie
+    /// attachment/`Set-Cookie`, CORS preflight/response validation, and manual
+    /// hop-by-hop redirect loop as [`Fetcher::fetch`].
+    pub fn fetch_stream(
+        &self,
+        req: &FetchRequest,
+        cancel: Option<&CancelToken>,
+    ) -> Result<StreamingFetchResponse, FetchError> {
+        let now = date::current_unix_seconds();
+        self.fetch_stream_at(req, now, cancel)
+    }
 
-        let mut flow = Flow {
-            method,
-            body: req.body.as_deref(),
-            headers: caller_headers,
-            caller_referer,
-            tainting: Tainting::Basic,
-            cross_origin_seen: false,
-            cross_site_seen: false,
-            tainted_origin: false,
-            referrer_policy: req.referrer_policy,
-            url_list: Vec::new(),
-        };
+    /// Executes `req` incrementally using an explicit Unix timestamp `now`
+    /// (seconds since epoch).
+    pub fn fetch_stream_at(
+        &self,
+        req: &FetchRequest,
+        now: u64,
+        cancel: Option<&CancelToken>,
+    ) -> Result<StreamingFetchResponse, FetchError> {
+        check_canceled(cancel)?;
+        let (mut url, mut flow) = init_request(req)?;
         let mut redirect_count = 0usize;
 
         loop {
+            check_canceled(cancel)?;
+            self.check_blocklist(req, &url)?;
+
             // Main fetch: mixed content may block or upgrade this URL.
             url = apply_mixed_content(req, url)?;
             flow.url_list.push(url.href_without_fragment().to_owned());
 
-            let hop = self.fetch_hop(req, &mut flow, &url, now)?;
+            let hop = self.fetch_hop_stream(req, &mut flow, &url, now, cancel)?;
+            if !is_redirect_status(hop.status) {
+                return Ok(finish_stream(req, flow, &url, hop, cancel));
+            }
+
+            // HTTP fetch: the request's redirect mode decides before `Location` is inspected.
+            match req.redirect {
+                RedirectMode::Error => return Err(FetchError::Redirect(RedirectError::Disallowed)),
+                RedirectMode::Manual => {
+                    return Ok(manual_redirect_stream(req, flow, &url, hop, cancel));
+                }
+                RedirectMode::Follow => {}
+            }
+
+            let Some(location_url) = advance_redirect(
+                req,
+                &mut flow,
+                &url,
+                hop.status,
+                &hop.headers,
+                &mut redirect_count,
+            )?
+            else {
+                return Ok(finish_stream(req, flow, &url, hop, cancel));
+            };
+
+            // Drop the redirect response stream cleanly before opening the next hop.
+            drop(hop);
+            url = location_url;
+        }
+    }
+
+    fn fetch_inner(
+        &self,
+        req: &FetchRequest,
+        now: u64,
+        cancel: Option<&CancelToken>,
+    ) -> Result<FetchResponse, FetchError> {
+        check_canceled(cancel)?;
+        let (mut url, mut flow) = init_request(req)?;
+        let mut redirect_count = 0usize;
+
+        loop {
+            check_canceled(cancel)?;
+            self.check_blocklist(req, &url)?;
+
+            // Main fetch: mixed content may block or upgrade this URL.
+            url = apply_mixed_content(req, url)?;
+            flow.url_list.push(url.href_without_fragment().to_owned());
+
+            let hop = self.fetch_hop(req, &mut flow, &url, now, cancel)?;
             if !is_redirect_status(hop.status) {
                 return Ok(finish(req, flow, &url, hop));
             }
+
             // HTTP fetch: the request's redirect mode decides before the
             // `Location` is even looked at.
             match req.redirect {
@@ -716,97 +1249,63 @@ impl Fetcher {
                 RedirectMode::Follow => {}
             }
 
-            // §4.4 steps 2-4: a redirect status without `Location` is just a response.
-            let Some(location) = location_value(&hop.headers)? else {
+            let Some(location_url) = advance_redirect(
+                req,
+                &mut flow,
+                &url,
+                hop.status,
+                &hop.headers,
+                &mut redirect_count,
+            )?
+            else {
                 return Ok(finish(req, flow, &url, hop));
             };
-            let mut location_url = url.join(location).map_err(|_| {
-                FetchError::Redirect(RedirectError::InvalidLocation(location.to_owned()))
-            })?;
-            if location_url.fragment().is_none()
-                && let Some(fragment) = url.fragment()
-            {
-                location_url.set_hash(fragment);
-            }
-
-            // HTTP-redirect fetch, §4.4 steps 5-9.
-            if !matches!(location_url.scheme(), "http" | "https") {
-                return Err(FetchError::Redirect(RedirectError::UnsupportedScheme(
-                    location_url.scheme().to_owned(),
-                )));
-            }
-            if redirect_count >= MAX_REDIRECTS {
-                return Err(FetchError::Redirect(RedirectError::TooMany));
-            }
-            redirect_count += 1;
-            let location_origin = Origin::from_url(&location_url);
-            let has_credentials =
-                !location_url.username().is_empty() || !location_url.password().is_empty();
-            if has_credentials
-                && ((req.mode == RequestMode::Cors
-                    && !req
-                        .origin
-                        .as_ref()
-                        .is_some_and(|origin| cors::is_same_origin(origin, &location_origin)))
-                    || flow.tainting == Tainting::Cors)
-            {
-                return Err(FetchError::Redirect(RedirectError::CredentialsInUrl));
-            }
-
-            // Step 11: 301/302 turn POST into GET, 303 turns everything but
-            // GET/HEAD into GET; the body and its headers go.
-            if (matches!(hop.status, 301 | 302) && flow.method == "POST")
-                || (hop.status == 303 && !matches!(flow.method.as_str(), "GET" | "HEAD"))
-            {
-                flow.method = "GET".to_owned();
-                flow.body = None;
-                flow.headers.retain(|(name, _)| !is_request_body_header(name));
-            }
-
-            // Step 12: credentials the caller attached for this origin stay
-            // with it. (The jar's cookies are chosen per hop anyway.)
-            let current_origin = Origin::from_url(&url);
-            let cross_origin_redirect = !cors::is_same_origin(&current_origin, &location_origin);
-            if cross_origin_redirect {
-                flow.headers.retain(|(name, _)| {
-                    !name.eq_ignore_ascii_case("authorization") && !name.eq_ignore_ascii_case("cookie")
-                });
-            }
-
-            // Tainted origin: a cross-origin hop away from a URL that was
-            // already cross-origin with the initiator makes `Origin` "null".
-            if cross_origin_redirect
-                && let Some(origin) = &req.origin
-                && !cors::is_same_origin(origin, &current_origin)
-            {
-                flow.tainted_origin = true;
-            }
-
-            // Step 16: set request's referrer policy on redirect.
-            let policies: Vec<&str> = hop
-                .headers
-                .iter()
-                .filter(|(name, _)| name.eq_ignore_ascii_case("referrer-policy"))
-                .map(|(_, value)| value.as_str())
-                .collect();
-            if let Some(policy) = ReferrerPolicy::parse_header(&policies.join(",")) {
-                flow.referrer_policy = policy;
-            }
 
             url = location_url;
         }
     }
 
-    /// One URL of a fetch: the checks of main fetch, the cache, the CORS
-    /// preflight, one network request with redirects off, the CORS check,
-    /// cookies, and cache upkeep. Returns the response for this URL alone.
-    fn fetch_hop(
+    fn check_blocklist(&self, req: &FetchRequest, url: &Url) -> Result<(), FetchError> {
+        if let Some(blocklist) = lock(&self.shared.blocklist).clone() {
+            let should_check = req.mode != RequestMode::Navigate || blocklist.blocks_top_level();
+            if should_check && blocklist.check_and_count_host(url.hostname()) {
+                return Err(FetchError::BlockedByTracker(
+                    url.href_without_fragment().to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn send_one(
+        &self,
+        request: &feather_net::Request<'_>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<feather_net::Response, FetchError> {
+        check_canceled(cancel)?;
+        let transport = self
+            .transport()
+            .ok_or(feather_net::Error::System { code: 0 })?;
+        let resp = match cancel {
+            Some(token) => transport.send_cancellable(request, token)?,
+            None => transport.send(request)?,
+        };
+        check_canceled(cancel)?;
+        Ok(resp)
+    }
+
+    /// Runs the per-hop policy checks, cache lookup, CORS preflight, and wire
+    /// header construction shared by buffered and streaming fetches.
+    fn prepare_hop(
         &self,
         req: &FetchRequest,
         flow: &mut Flow<'_>,
         url: &Url,
         now: u64,
-    ) -> Result<Hop, FetchError> {
+        cancel: Option<&CancelToken>,
+    ) -> Result<PreparedHop, FetchError> {
+        check_canceled(cancel)?;
+
         // Same-origin and site status of this URL with the initiator.
         let target_origin = Origin::from_url(url);
         let same_origin = req
@@ -928,47 +1427,99 @@ impl Fetcher {
                 })
         };
 
-        // HTTP cache lookup (GET / HEAD only).
+        // HTTP cache lookup (GET / HEAD only; GET with `Range` synthesizes 206/416 from cached 200).
         let mut revalidation: Option<(CacheEntryId, Option<String>, Option<String>)> = None;
+        let req_range = if method == "GET" {
+            classify_request_range(&request_headers)
+        } else {
+            RequestRange::None
+        };
         if matches!(method.as_str(), "GET" | "HEAD")
             && !matches!(req.cache_mode, CacheMode::NoStore | CacheMode::Reload)
         {
-            if req.cache_mode == CacheMode::ForceCache {
-                if let Some((_, entry)) =
-                    lock(&self.shared.cache)
-                        .lookup_force_cache(&method, url, &request_headers)
-                    && cors_ok(&entry.headers)
-                {
-                    return Ok(Hop::cached(entry, &method, false));
+            match req_range {
+                RequestRange::Single(range_header) => {
+                    let synthesized = match req.cache_mode {
+                        CacheMode::ForceCache => lock(&self.shared.cache)
+                            .lookup_range_force_cache(url, &request_headers, range_header),
+                        CacheMode::Default => lock(&self.shared.cache)
+                            .lookup_range(url, &request_headers, range_header, now),
+                        CacheMode::NoCache | CacheMode::NoStore | CacheMode::Reload => {
+                            RangeLookup::Miss
+                        }
+                    };
+                    match synthesized {
+                        RangeLookup::Partial { headers, body, .. } if cors_ok(&headers) => {
+                            return Ok(PreparedHop::Cached(Hop {
+                                status: 206,
+                                status_text: reason_phrase(206).to_owned(),
+                                headers,
+                                body,
+                                from_cache: true,
+                                revalidated: false,
+                            }));
+                        }
+                        RangeLookup::Unsatisfiable { headers, .. } if cors_ok(&headers) => {
+                            return Ok(PreparedHop::Cached(Hop {
+                                status: 416,
+                                status_text: reason_phrase(416).to_owned(),
+                                headers,
+                                body: Vec::new(),
+                                from_cache: true,
+                                revalidated: false,
+                            }));
+                        }
+                        RangeLookup::Partial { .. }
+                        | RangeLookup::Unsatisfiable { .. }
+                        | RangeLookup::Miss => {}
+                    }
                 }
-            } else {
-                match lock(&self.shared.cache).lookup(&method, url, &request_headers, now) {
-                    CacheLookup::Fresh { id, entry } => {
-                        if req.cache_mode == CacheMode::NoCache {
-                            if entry.has_validator() {
-                                revalidation =
-                                    Some((id, entry.etag.clone(), entry.last_modified.clone()));
+                RequestRange::ForwardToOrigin => {}
+                RequestRange::None => {
+                    if req.cache_mode == CacheMode::ForceCache {
+                        if let Some((_, entry)) = lock(&self.shared.cache)
+                            .lookup_force_cache(&method, url, &request_headers)
+                            && cors_ok(&entry.headers)
+                        {
+                            return Ok(PreparedHop::Cached(Hop::cached(entry, &method, false)));
+                        }
+                    } else {
+                        match lock(&self.shared.cache).lookup(&method, url, &request_headers, now) {
+                            CacheLookup::Fresh { id, entry } => {
+                                if req.cache_mode == CacheMode::NoCache {
+                                    if entry.has_validator() {
+                                        revalidation = Some((
+                                            id,
+                                            entry.etag.clone(),
+                                            entry.last_modified.clone(),
+                                        ));
+                                    }
+                                } else if cors_ok(&entry.headers) {
+                                    return Ok(PreparedHop::Cached(Hop::cached(
+                                        entry, &method, false,
+                                    )));
+                                }
                             }
-                        } else if cors_ok(&entry.headers) {
-                            return Ok(Hop::cached(entry, &method, false));
+                            CacheLookup::Revalidate {
+                                id,
+                                if_none_match,
+                                if_modified_since,
+                                ..
+                            } => {
+                                revalidation = Some((
+                                    id,
+                                    if_none_match.map(str::to_owned),
+                                    if_modified_since.map(str::to_owned),
+                                ));
+                            }
+                            CacheLookup::Miss => {}
                         }
                     }
-                    CacheLookup::Revalidate {
-                        id,
-                        if_none_match,
-                        if_modified_since,
-                        ..
-                    } => {
-                        revalidation = Some((
-                            id,
-                            if_none_match.map(str::to_owned),
-                            if_modified_since.map(str::to_owned),
-                        ));
-                    }
-                    CacheLookup::Miss => {}
                 }
             }
         }
+
+        check_canceled(cancel)?;
 
         // CORS preflight for this URL (non-simple cross-origin requests).
         if cors_tainted
@@ -984,13 +1535,14 @@ impl Fetcher {
                 &unsafe_headers,
                 now,
             ) {
+                check_canceled(cancel)?;
                 let pre = cors::build_preflight_request(req_origin, url, &method, &flow.headers);
                 let mut net_pre = feather_net::Request::new(&pre.method, &pre.url);
                 for (k, v) in &pre.headers {
                     net_pre = net_pre.header(k.as_str(), v.as_str());
                 }
                 // A redirected preflight is not an ok status: it fails.
-                let pre_resp = self.transport().send(&net_pre)?;
+                let pre_resp = self.send_one(&net_pre, cancel)?;
                 let validated = cors::validate_preflight_response(
                     req_origin,
                     req.credentials,
@@ -1003,6 +1555,8 @@ impl Fetcher {
                     .store(req_origin, url, req.credentials, &validated, now);
             }
         }
+
+        check_canceled(cancel)?;
 
         // Wire headers: cache validators and the jar's cookies for this URL.
         let mut wire_headers = request_headers.clone();
@@ -1018,81 +1572,142 @@ impl Fetcher {
         }
         if send_credentials
             && !caller_had_cookie
-            && let Some(cookie_val) = lock(&self.shared.cookies).cookie_header(url, same_site_context, now)
+            && let Some(cookie_val) =
+                lock(&self.shared.cookies).cookie_header(url, same_site_context, now)
         {
             wire_headers.push(("Cookie".to_owned(), cookie_val));
         }
 
+        Ok(PreparedHop::Network(Box::new(NetworkHopPlan {
+            method,
+            request_headers,
+            wire_headers,
+            caller_had_conditional,
+            revalidation,
+            send_credentials,
+            cors_tainted,
+            effective_origin,
+        })))
+    }
+
+    fn handle_304_revalidation(
+        &self,
+        req: &FetchRequest,
+        plan: &NetworkHopPlan,
+        url: &Url,
+        resp_headers: &[(String, String)],
+        now: u64,
+    ) -> Result<Option<Hop>, FetchError> {
+        if plan.caller_had_conditional {
+            return Ok(None);
+        }
+        let Some((entry_id, _, _)) = plan.revalidation else {
+            return Ok(None);
+        };
+        let refreshed = match lock(&self.shared.cache)
+            .revalidate_304(entry_id, resp_headers, now, now)
+        {
+            RevalidateOutcome::Refreshed(entry) => Some(Hop::cached(entry, &plan.method, true)),
+            RevalidateOutcome::Evicted(entry) => Some(Hop {
+                status: entry.status,
+                status_text: reason_phrase(entry.status).to_owned(),
+                body: if plan.method == "HEAD" {
+                    Vec::new()
+                } else {
+                    entry.body
+                },
+                headers: entry.headers,
+                from_cache: true,
+                revalidated: true,
+            }),
+            RevalidateOutcome::Missing => None,
+        };
+        if let Some(refreshed) = refreshed {
+            if plan.cors_tainted
+                && let Some(req_origin) = &plan.effective_origin
+            {
+                cors::validate_cors_response(req_origin, req.credentials, &refreshed.headers)?;
+            }
+            if plan.send_credentials {
+                ingest_set_cookies(&mut lock(&self.shared.cookies), url, resp_headers, now);
+            }
+            return Ok(Some(refreshed));
+        }
+        Ok(None)
+    }
+
+    fn invalidate_cache_on_unsafe(&self, url: &Url, status: u16, headers: &[(String, String)]) {
+        if (200..400).contains(&status) {
+            lock(&self.shared.cache).invalidate(url);
+            // RFC 9111 §4.4: also invalidate same-origin Location / Content-Location.
+            for header_name in ["location", "content-location"] {
+                if let Some(raw_loc) = find_header(headers, header_name)
+                    && let Ok(loc_url) = url.join(raw_loc)
+                    && cors::is_same_origin_url(url, &loc_url)
+                {
+                    lock(&self.shared.cache).invalidate(&loc_url);
+                }
+            }
+        }
+    }
+
+    /// One URL of a buffered fetch: the checks of main fetch, the cache, the CORS
+    /// preflight, one network request with redirects off, the CORS check,
+    /// cookies, and cache upkeep. Returns the response for this URL alone.
+    fn fetch_hop(
+        &self,
+        req: &FetchRequest,
+        flow: &mut Flow<'_>,
+        url: &Url,
+        now: u64,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Hop, FetchError> {
+        let plan = match self.prepare_hop(req, flow, url, now, cancel)? {
+            PreparedHop::Cached(hop) => return Ok(hop),
+            PreparedHop::Network(plan) => plan,
+        };
+
         // One request through `feather-net`, which must not follow redirects.
-        let mut net_req = feather_net::Request::new(&method, url.href_without_fragment());
-        for (k, v) in &wire_headers {
+        let mut net_req = feather_net::Request::new(&plan.method, url.href_without_fragment());
+        for (k, v) in &plan.wire_headers {
             net_req = net_req.header(k.as_str(), v.as_str());
         }
         if let Some(body) = flow.body {
             net_req = net_req.body(body);
         }
-        let net_resp = self.transport().send(&net_req)?;
+        let net_resp = self.send_one(&net_req, cancel)?;
 
         // `304 Not Modified` conditional cache revalidation.
         if net_resp.status == 304
-            && !caller_had_conditional
-            && let Some((entry_id, _, _)) = revalidation
+            && let Some(refreshed) =
+                self.handle_304_revalidation(req, &plan, url, &net_resp.headers, now)?
         {
-            let refreshed = match lock(&self.shared.cache)
-                .revalidate_304(entry_id, &net_resp.headers, now, now)
-            {
-                RevalidateOutcome::Refreshed(entry) => Some(Hop::cached(entry, &method, true)),
-                RevalidateOutcome::Evicted(entry) => Some(Hop {
-                    status: entry.status,
-                    status_text: reason_phrase(entry.status).to_owned(),
-                    body: if method == "HEAD" { Vec::new() } else { entry.body },
-                    headers: entry.headers,
-                    from_cache: true,
-                    revalidated: true,
-                }),
-                RevalidateOutcome::Missing => None,
-            };
-            if let Some(refreshed) = refreshed {
-                if cors_tainted && let Some(req_origin) = &effective_origin {
-                    cors::validate_cors_response(req_origin, req.credentials, &refreshed.headers)?;
-                }
-                if send_credentials {
-                    ingest_set_cookies(&mut lock(&self.shared.cookies), url, &net_resp.headers, now);
-                }
-                return Ok(refreshed);
-            }
+            return Ok(refreshed);
         }
 
         // The CORS check applies to every response, redirects included.
-        if cors_tainted && let Some(req_origin) = &effective_origin {
+        if plan.cors_tainted
+            && let Some(req_origin) = &plan.effective_origin
+        {
             cors::validate_cors_response(req_origin, req.credentials, &net_resp.headers)?;
         }
 
         // `Set-Cookie` on this hop belongs to this hop's URL.
-        if send_credentials {
+        if plan.send_credentials {
             ingest_set_cookies(&mut lock(&self.shared.cookies), url, &net_resp.headers, now);
         }
 
         // Cache invalidation (unsafe methods) or cache store (GET/HEAD).
-        if !cache::is_safe_method(&method) {
-            if (200..400).contains(&net_resp.status) {
-                lock(&self.shared.cache).invalidate(url);
-                // RFC 9111 §4.4: also invalidate same-origin Location / Content-Location.
-                for header_name in ["location", "content-location"] {
-                    if let Some(raw_loc) = net_resp.header(header_name)
-                        && let Ok(loc_url) = url.join(raw_loc)
-                        && cors::is_same_origin_url(url, &loc_url)
-                    {
-                        lock(&self.shared.cache).invalidate(&loc_url);
-                    }
-                }
-            }
-        } else if req.cache_mode != CacheMode::NoStore && matches!(method.as_str(), "GET" | "HEAD") {
+        if !cache::is_safe_method(&plan.method) {
+            self.invalidate_cache_on_unsafe(url, net_resp.status, &net_resp.headers);
+        } else if req.cache_mode != CacheMode::NoStore
+            && matches!(plan.method.as_str(), "GET" | "HEAD")
+        {
             lock(&self.shared.cache).store(
-                &method,
+                &plan.method,
                 url,
                 url,
-                &request_headers,
+                &plan.request_headers,
                 net_resp.status,
                 &net_resp.headers,
                 &net_resp.body,
@@ -1110,6 +1725,338 @@ impl Fetcher {
             revalidated: false,
         })
     }
+
+    /// One URL of a streaming fetch: identical security, cache, preflight, CORS,
+    /// and cookie checks as [`fetch_hop`](Self::fetch_hop), returning an
+    /// incremental [`StreamHop`] backed either by an in-memory buffer (cache hit
+    /// or custom [`Transport`]) or a live [`feather_net::StreamingResponse`].
+    fn fetch_hop_stream(
+        &self,
+        req: &FetchRequest,
+        flow: &mut Flow<'_>,
+        url: &Url,
+        now: u64,
+        cancel: Option<&CancelToken>,
+    ) -> Result<StreamHop, FetchError> {
+        let plan = match self.prepare_hop(req, flow, url, now, cancel)? {
+            PreparedHop::Cached(hop) => return Ok(StreamHop::from_buffered_hop(hop)),
+            PreparedHop::Network(plan) => plan,
+        };
+
+        let mut net_req = feather_net::Request::new(&plan.method, url.href_without_fragment());
+        for (k, v) in &plan.wire_headers {
+            net_req = net_req.header(k.as_str(), v.as_str());
+        }
+        if let Some(body) = flow.body {
+            net_req = net_req.body(body);
+        }
+
+        // When a custom Transport is installed (or no WinHTTP client exists),
+        // adapt its buffered response into a cursor-backed stream.
+        if self.shared.transport.is_some() || self.shared.client.is_none() {
+            let net_resp = self.send_one(&net_req, cancel)?;
+            if net_resp.status == 304
+                && let Some(refreshed) =
+                    self.handle_304_revalidation(req, &plan, url, &net_resp.headers, now)?
+            {
+                return Ok(StreamHop::from_buffered_hop(refreshed));
+            }
+            if plan.cors_tainted
+                && let Some(req_origin) = &plan.effective_origin
+            {
+                cors::validate_cors_response(req_origin, req.credentials, &net_resp.headers)?;
+            }
+            if plan.send_credentials {
+                ingest_set_cookies(&mut lock(&self.shared.cookies), url, &net_resp.headers, now);
+            }
+            if !cache::is_safe_method(&plan.method) {
+                self.invalidate_cache_on_unsafe(url, net_resp.status, &net_resp.headers);
+            } else if req.cache_mode != CacheMode::NoStore
+                && matches!(plan.method.as_str(), "GET" | "HEAD")
+            {
+                lock(&self.shared.cache).store(
+                    &plan.method,
+                    url,
+                    url,
+                    &plan.request_headers,
+                    net_resp.status,
+                    &net_resp.headers,
+                    &net_resp.body,
+                    now,
+                    now,
+                );
+            }
+            return Ok(StreamHop {
+                status: net_resp.status,
+                status_text: net_resp.status_text,
+                headers: net_resp.headers,
+                body: StreamBody::Buffered(io::Cursor::new(net_resp.body)),
+                from_cache: false,
+                revalidated: false,
+                cache_tee: None,
+            });
+        }
+
+        // Default network path: open a live streaming response without auto-redirects.
+        check_canceled(cancel)?;
+        let Some(client) = self.shared.client.as_deref() else {
+            return Err(FetchError::Network(feather_net::Error::System { code: 0 }));
+        };
+        let stream = client.send_stream(&net_req, Redirects::Manual, cancel)?;
+        check_canceled(cancel)?;
+
+        let status = stream.status();
+        let status_text = stream.status_text().to_owned();
+        let headers = stream.headers().to_vec();
+        let raw_content_length = stream.content_length();
+
+        // `304 Not Modified` conditional cache revalidation.
+        if status == 304
+            && let Some(refreshed) = self.handle_304_revalidation(req, &plan, url, &headers, now)?
+        {
+            drop(stream);
+            return Ok(StreamHop::from_buffered_hop(refreshed));
+        }
+
+        // The CORS check applies to every response, redirects included.
+        if plan.cors_tainted
+            && let Some(req_origin) = &plan.effective_origin
+        {
+            cors::validate_cors_response(req_origin, req.credentials, &headers)?;
+        }
+
+        // `Set-Cookie` on this hop belongs to this hop's URL.
+        if plan.send_credentials {
+            ingest_set_cookies(&mut lock(&self.shared.cookies), url, &headers, now);
+        }
+
+        // Cache invalidation on unsafe methods, or bounded stream cache teeing on GET/HEAD.
+        let mut cache_tee = None;
+        if !cache::is_safe_method(&plan.method) {
+            self.invalidate_cache_on_unsafe(url, status, &headers);
+        } else if req.cache_mode != CacheMode::NoStore && !is_redirect_status(status) {
+            if plan.method == "HEAD" {
+                lock(&self.shared.cache).store(
+                    &plan.method,
+                    url,
+                    url,
+                    &plan.request_headers,
+                    status,
+                    &headers,
+                    &[],
+                    now,
+                    now,
+                );
+            } else if plan.method == "GET" {
+                let budget = lock(&self.shared.cache).stream_cache_budget(
+                    &plan.method,
+                    url,
+                    &plan.request_headers,
+                    status,
+                    &headers,
+                    raw_content_length,
+                    now,
+                    now,
+                );
+                if let Some(max_body_bytes) = budget {
+                    cache_tee = Some(StreamCacheTee {
+                        shared: Arc::clone(&self.shared),
+                        method: plan.method,
+                        url: url.clone(),
+                        request_headers: plan.request_headers,
+                        status,
+                        raw_headers: headers.clone(),
+                        now,
+                        max_body_bytes,
+                        buf: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        Ok(StreamHop {
+            status,
+            status_text,
+            headers,
+            body: StreamBody::Live(stream),
+            from_cache: false,
+            revalidated: false,
+            cache_tee,
+        })
+    }
+}
+
+fn check_canceled(cancel: Option<&CancelToken>) -> Result<(), FetchError> {
+    if cancel.is_some_and(CancelToken::is_canceled) {
+        Err(FetchError::Canceled)
+    } else {
+        Ok(())
+    }
+}
+
+/// Validates request URL, HTTP method, and caller headers per Fetch guards,
+/// returning the parsed target URL and initial mutable redirect [`Flow`].
+fn init_request<'r>(req: &'r FetchRequest) -> Result<(Url, Flow<'r>), FetchError> {
+    // 1. Parse and validate target URL.
+    let url = Url::parse(&req.url, None)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(FetchError::UnsupportedScheme(url.scheme().to_owned()));
+    }
+
+    // 2. Validate and normalize HTTP method.
+    if !is_valid_http_token(&req.method) {
+        return Err(FetchError::InvalidMethod(req.method.clone()));
+    }
+    if cors::is_forbidden_method(&req.method) {
+        return Err(FetchError::ForbiddenMethod(req.method.clone()));
+    }
+    let method = cors::normalize_method(&req.method);
+
+    // 3. Validate caller headers and enforce Fetch header guards.
+    let mut caller_headers: Vec<(String, String)> = Vec::with_capacity(req.headers.len());
+    let mut caller_referer = None;
+    for (name, value) in &req.headers {
+        if !is_valid_http_token(name) || !is_valid_header_value(value) {
+            return Err(FetchError::InvalidHeader(name.clone()));
+        }
+        if req.mode != RequestMode::Navigate && cors::is_forbidden_request_header(name, value) {
+            return Err(FetchError::ForbiddenHeader(name.clone()));
+        }
+        if req.mode == RequestMode::NoCors && !cors::is_cors_safelisted_request_header(name, value)
+        {
+            // Fetch §2.2.2 `request-no-cors` guard drops non-safelisted headers.
+            continue;
+        }
+        if name.eq_ignore_ascii_case("referer") {
+            // Recomputed per hop (only navigations may set it).
+            caller_referer = Some(value.clone());
+            continue;
+        }
+        caller_headers.push((name.clone(), value.clone()));
+    }
+
+    if req.mode == RequestMode::NoCors && !cors::is_cors_safelisted_method(&method) {
+        return Err(FetchError::Cors(CorsError::DisallowedMethod(method)));
+    }
+
+    let flow = Flow {
+        method,
+        body: req.body.as_deref(),
+        headers: caller_headers,
+        caller_referer,
+        tainting: Tainting::Basic,
+        cross_origin_seen: false,
+        cross_site_seen: false,
+        tainted_origin: false,
+        referrer_policy: req.referrer_policy,
+        url_list: Vec::new(),
+    };
+    Ok((url, flow))
+}
+
+/// Applies Fetch §4.4 HTTP-redirect fetch rules for `RedirectMode::Follow`.
+/// Returns `Ok(None)` when `Location` is absent (meaning the 3xx is returned as
+/// a normal response), or `Ok(Some(next_url))` after mutating `flow`.
+fn advance_redirect(
+    req: &FetchRequest,
+    flow: &mut Flow<'_>,
+    url: &Url,
+    status: u16,
+    headers: &[(String, String)],
+    redirect_count: &mut usize,
+) -> Result<Option<Url>, FetchError> {
+    // §4.4 steps 2-4: a redirect status without `Location` is just a response.
+    let Some(location) = location_value(headers)? else {
+        return Ok(None);
+    };
+    let mut location_url = url
+        .join(location)
+        .map_err(|_| FetchError::Redirect(RedirectError::InvalidLocation(location.to_owned())))?;
+    if location_url.fragment().is_none()
+        && let Some(fragment) = url.fragment()
+    {
+        location_url.set_hash(fragment);
+    }
+
+    // HTTP-redirect fetch, §4.4 steps 5-9.
+    if !matches!(location_url.scheme(), "http" | "https") {
+        return Err(FetchError::Redirect(RedirectError::UnsupportedScheme(
+            location_url.scheme().to_owned(),
+        )));
+    }
+    if *redirect_count >= MAX_REDIRECTS {
+        return Err(FetchError::Redirect(RedirectError::TooMany));
+    }
+    *redirect_count += 1;
+    let location_origin = Origin::from_url(&location_url);
+    let has_credentials = !location_url.username().is_empty() || !location_url.password().is_empty();
+    if has_credentials
+        && ((req.mode == RequestMode::Cors
+            && !req
+                .origin
+                .as_ref()
+                .is_some_and(|origin| cors::is_same_origin(origin, &location_origin)))
+            || flow.tainting == Tainting::Cors)
+    {
+        return Err(FetchError::Redirect(RedirectError::CredentialsInUrl));
+    }
+
+    // Step 11: 301/302 turn POST into GET, 303 turns everything but
+    // GET/HEAD into GET; the body and its headers go.
+    if (matches!(status, 301 | 302) && flow.method == "POST")
+        || (status == 303 && !matches!(flow.method.as_str(), "GET" | "HEAD"))
+    {
+        flow.method = "GET".to_owned();
+        flow.body = None;
+        flow.headers.retain(|(name, _)| !is_request_body_header(name));
+    }
+
+    // Step 12: credentials the caller attached for this origin stay
+    // with it. (The jar's cookies are chosen per hop anyway.)
+    let current_origin = Origin::from_url(url);
+    let cross_origin_redirect = !cors::is_same_origin(&current_origin, &location_origin);
+    if cross_origin_redirect {
+        flow.headers.retain(|(name, _)| {
+            !name.eq_ignore_ascii_case("authorization") && !name.eq_ignore_ascii_case("cookie")
+        });
+    }
+
+    // Tainted origin: a cross-origin hop away from a URL that was
+    // already cross-origin with the initiator makes `Origin` "null".
+    if cross_origin_redirect
+        && let Some(origin) = &req.origin
+        && !cors::is_same_origin(origin, &current_origin)
+    {
+        flow.tainted_origin = true;
+    }
+
+    // Step 16: set request's referrer policy on redirect.
+    let policies: Vec<&str> = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("referrer-policy"))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    if let Some(policy) = ReferrerPolicy::parse_header(&policies.join(",")) {
+        flow.referrer_policy = policy;
+    }
+
+    Ok(Some(location_url))
+}
+
+enum PreparedHop {
+    Cached(Hop),
+    Network(Box<NetworkHopPlan>),
+}
+
+struct NetworkHopPlan {
+    method: String,
+    request_headers: Vec<(String, String)>,
+    wire_headers: Vec<(String, String)>,
+    caller_had_conditional: bool,
+    revalidation: Option<(CacheEntryId, Option<String>, Option<String>)>,
+    send_credentials: bool,
+    cors_tainted: bool,
+    effective_origin: Option<Origin>,
 }
 
 /// Fetch "response tainting": how the response is filtered for the caller.
@@ -1137,7 +2084,7 @@ struct Flow<'r> {
     url_list: Vec<String>,
 }
 
-/// The response for one URL of the chain.
+/// The buffered response for one URL of the chain.
 struct Hop {
     status: u16,
     status_text: String,
@@ -1164,9 +2111,63 @@ impl Hop {
     }
 }
 
+/// The streaming response for one URL of the chain.
+struct StreamHop {
+    status: u16,
+    status_text: String,
+    headers: Vec<(String, String)>,
+    body: StreamBody,
+    from_cache: bool,
+    revalidated: bool,
+    cache_tee: Option<StreamCacheTee>,
+}
+
+impl StreamHop {
+    fn from_buffered_hop(hop: Hop) -> Self {
+        Self {
+            status: hop.status,
+            status_text: hop.status_text,
+            headers: hop.headers,
+            body: StreamBody::Buffered(io::Cursor::new(hop.body)),
+            from_cache: hop.from_cache,
+            revalidated: hop.revalidated,
+            cache_tee: None,
+        }
+    }
+}
+
 /// Fetch "redirect status": 301, 302, 303, 307, 308.
 fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Classification of `Range` / `If-Range` headers on a `GET` request.
+enum RequestRange<'a> {
+    None,
+    Single(&'a str),
+    ForwardToOrigin,
+}
+
+fn classify_request_range(headers: &[(String, String)]) -> RequestRange<'_> {
+    let mut range_val: Option<&str> = None;
+    let mut has_if_range = false;
+    let mut multiple_ranges = false;
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("range") {
+            if range_val.is_some() {
+                multiple_ranges = true;
+            } else {
+                range_val = Some(value.as_str());
+            }
+        } else if name.eq_ignore_ascii_case("if-range") {
+            has_if_range = true;
+        }
+    }
+    match range_val {
+        None => RequestRange::None,
+        Some(_) if multiple_ranges || has_if_range => RequestRange::ForwardToOrigin,
+        Some(v) => RequestRange::Single(v),
+    }
 }
 
 /// Fetch "request-body-header name"s, dropped when a redirect turns the
@@ -1223,7 +2224,7 @@ fn apply_mixed_content(req: &FetchRequest, url: Url) -> Result<Url, FetchError> 
     }
 }
 
-/// The caller's view of the last hop.
+/// The caller's view of the last buffered hop.
 fn finish(req: &FetchRequest, flow: Flow<'_>, url: &Url, hop: Hop) -> FetchResponse {
     build_fetch_response(
         url.href_without_fragment().to_owned(),
@@ -1239,8 +2240,8 @@ fn finish(req: &FetchRequest, flow: Flow<'_>, url: &Url, hop: Hop) -> FetchRespo
     )
 }
 
-/// [`RedirectMode::Manual`]: a navigation gets the 3xx itself; anything
-/// else an opaque-redirect filtered response.
+/// [`RedirectMode::Manual`] (buffered): a navigation gets the 3xx itself;
+/// anything else an opaque-redirect filtered response.
 fn manual_redirect(req: &FetchRequest, flow: Flow<'_>, url: &Url, hop: Hop) -> FetchResponse {
     if req.mode == RequestMode::Navigate {
         return finish(req, flow, url, hop);
@@ -1261,6 +2262,66 @@ fn manual_redirect(req: &FetchRequest, flow: Flow<'_>, url: &Url, hop: Hop) -> F
     }
 }
 
+/// The caller's view of the last streaming hop.
+fn finish_stream(
+    req: &FetchRequest,
+    flow: Flow<'_>,
+    url: &Url,
+    hop: StreamHop,
+    cancel: Option<&CancelToken>,
+) -> StreamingFetchResponse {
+    let filtered = filter_response_headers(&hop.headers, flow.tainting, req.credentials);
+    StreamingFetchResponse {
+        url: url.href_without_fragment().to_owned(),
+        status: hop.status,
+        status_text: hop.status_text,
+        headers: filtered.headers,
+        internal_headers: filtered.internal_headers,
+        from_cache: hop.from_cache,
+        revalidated: hop.revalidated,
+        response_type: filtered.response_type,
+        url_list: flow.url_list,
+        body: hop.body,
+        cancel: cancel.cloned(),
+        cache_tee: hop.cache_tee,
+        bytes_read: 0,
+        eof: false,
+    }
+}
+
+/// [`RedirectMode::Manual`] (streaming): a navigation gets the 3xx stream;
+/// anything else drops the live stream and returns an opaque-redirect response.
+fn manual_redirect_stream(
+    req: &FetchRequest,
+    flow: Flow<'_>,
+    url: &Url,
+    hop: StreamHop,
+    cancel: Option<&CancelToken>,
+) -> StreamingFetchResponse {
+    if req.mode == RequestMode::Navigate {
+        return finish_stream(req, flow, url, hop, cancel);
+    }
+    let from_cache = hop.from_cache;
+    let revalidated = hop.revalidated;
+    drop(hop);
+    StreamingFetchResponse {
+        url: url.href_without_fragment().to_owned(),
+        status: 0,
+        status_text: String::new(),
+        headers: Vec::new(),
+        internal_headers: Vec::new(),
+        from_cache,
+        revalidated,
+        response_type: ResponseType::OpaqueRedirect,
+        url_list: flow.url_list,
+        body: StreamBody::Buffered(io::Cursor::new(Vec::new())),
+        cancel: cancel.cloned(),
+        cache_tee: None,
+        bytes_read: 0,
+        eof: true,
+    }
+}
+
 fn ingest_set_cookies(
     jar: &mut CookieJar,
     url: &Url,
@@ -1271,6 +2332,36 @@ fn ingest_set_cookies(
         if name.eq_ignore_ascii_case("set-cookie") {
             jar.set_cookie(url, value, now);
         }
+    }
+}
+
+struct FilteredHeaders {
+    headers: Vec<(String, String)>,
+    internal_headers: Vec<(String, String)>,
+    response_type: ResponseType,
+}
+
+fn filter_response_headers(
+    raw_headers: &[(String, String)],
+    tainting: Tainting,
+    credentials: CredentialsMode,
+) -> FilteredHeaders {
+    match tainting {
+        Tainting::Cors => FilteredHeaders {
+            headers: cors::filter_exposed_response_headers(raw_headers, credentials),
+            internal_headers: Vec::new(),
+            response_type: ResponseType::Cors,
+        },
+        Tainting::Opaque => FilteredHeaders {
+            headers: Vec::new(),
+            internal_headers: raw_headers.to_vec(),
+            response_type: ResponseType::Opaque,
+        },
+        Tainting::Basic => FilteredHeaders {
+            headers: raw_headers.to_vec(),
+            internal_headers: Vec::new(),
+            response_type: ResponseType::Basic,
+        },
     }
 }
 
@@ -1287,29 +2378,52 @@ fn build_fetch_response(
     revalidated: bool,
     url_list: Vec<String>,
 ) -> FetchResponse {
-    let internal_headers = if tainting == Tainting::Opaque { raw_headers.to_vec() } else { Vec::new() };
-    let (headers, opaque) = match tainting {
-        Tainting::Cors => (
-            cors::filter_exposed_response_headers(raw_headers, credentials),
-            false,
-        ),
-        Tainting::Opaque => (Vec::new(), true),
-        Tainting::Basic => (raw_headers.to_vec(), false),
-    };
+    let filtered = filter_response_headers(raw_headers, tainting, credentials);
     FetchResponse {
         url,
         status,
         status_text,
-        headers,
+        headers: filtered.headers,
         body,
         from_cache,
         revalidated,
-        opaque,
-        cors: tainting == Tainting::Cors,
+        opaque: filtered.response_type == ResponseType::Opaque,
+        cors: filtered.response_type == ResponseType::Cors,
         url_list,
         opaque_redirect: false,
-        internal_headers,
+        internal_headers: filtered.internal_headers,
     }
+}
+
+fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn parse_media_type(value: &str) -> Option<String> {
+    let essence = value.split(';').next()?.trim();
+    (!essence.is_empty()).then(|| essence.to_ascii_lowercase())
+}
+
+fn parse_charset(value: &str) -> Option<String> {
+    value.split(';').skip(1).find_map(|parameter| {
+        let (name, charset) = parameter.split_once('=')?;
+        if !name.trim().eq_ignore_ascii_case("charset") {
+            return None;
+        }
+        let charset = charset.trim().trim_matches(['"', '\'']);
+        (!charset.is_empty()).then(|| charset.to_ascii_lowercase())
+    })
+}
+
+fn parse_content_length(value: &str) -> Option<u64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
 }
 
 /// The reason phrase RFC 9110 gives a status, for responses that come
@@ -1459,5 +2573,166 @@ mod tests {
             fetcher.fetch(&no_cors_put),
             Err(FetchError::Cors(CorsError::DisallowedMethod(_)))
         ));
+    }
+
+    #[test]
+    fn streaming_traits_cancel_mapping_and_pre_canceled_fast_fail() {
+        fn assert_send<T: Send>() {}
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Fetcher>();
+        assert_send_sync::<CancelToken>();
+        assert_send::<StreamingFetchResponse>();
+
+        assert_eq!(ResponseType::Basic.as_str(), "basic");
+        assert_eq!(ResponseType::Cors.as_str(), "cors");
+        assert_eq!(ResponseType::Opaque.as_str(), "opaque");
+        assert_eq!(ResponseType::OpaqueRedirect.as_str(), "opaqueredirect");
+
+        // `feather_net::Error::Canceled` maps directly to `FetchError::Canceled`.
+        assert_eq!(
+            FetchError::from(feather_net::Error::Canceled),
+            FetchError::Canceled
+        );
+        assert_eq!(
+            FetchError::from(feather_net::Error::TooLarge),
+            FetchError::Network(feather_net::Error::TooLarge)
+        );
+
+        // `io::Read` error mapping must NEVER use `ErrorKind::Interrupted` for cancellation.
+        let io_cancel = io_error_from_fetch_error(FetchError::Canceled);
+        assert_ne!(io_cancel.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(io_cancel.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(
+            io_cancel.get_ref().and_then(|e| e.downcast_ref::<FetchError>()),
+            Some(&FetchError::Canceled)
+        );
+
+        let io_large = io_error_from_fetch_error(FetchError::Network(feather_net::Error::TooLarge));
+        assert_eq!(io_large.kind(), io::ErrorKind::FileTooLarge);
+
+        // Pre-canceled token aborts immediately without touching network or blocklist.
+        let blocklist = Arc::new(DomainBlocklist::parse("blocked.example\n").with_block_top_level(true));
+        let fetcher = Fetcher::new("FeatherFetchUnitTest/1.0")
+            .unwrap()
+            .with_blocklist(Arc::clone(&blocklist));
+        let cancel = CancelToken::new();
+        cancel.cancel();
+
+        let req = FetchRequest::get("http://blocked.example/resource");
+        assert_eq!(fetcher.fetch_cancellable(&req, &cancel), Err(FetchError::Canceled));
+        assert!(matches!(
+            fetcher.fetch_stream(&req, Some(&cancel)),
+            Err(FetchError::Canceled)
+        ));
+        assert_eq!(blocklist.blocked_count(), 0);
+    }
+
+    #[test]
+    fn from_transport_operates_without_winhttp_client() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct InMemoryTransport {
+            hits: AtomicUsize,
+        }
+
+        impl Transport for InMemoryTransport {
+            fn send(
+                &self,
+                request: &feather_net::Request<'_>,
+            ) -> Result<feather_net::Response, feather_net::Error> {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                if request.url.ends_with("/redirect") {
+                    return Ok(feather_net::Response {
+                        url: request.url.to_owned(),
+                        status: 302,
+                        status_text: "Found".to_owned(),
+                        headers: vec![
+                            ("Location".to_owned(), "/data".to_owned()),
+                            ("Set-Cookie".to_owned(), "tok=sandboxed; Path=/".to_owned()),
+                        ],
+                        body: Vec::new(),
+                    });
+                }
+                let cookie = request
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                    .map(|(_, v)| *v)
+                    .unwrap_or("");
+                let body = format!("ok:{}:{cookie}", request.method).into_bytes();
+                Ok(feather_net::Response {
+                    url: request.url.to_owned(),
+                    status: 200,
+                    status_text: "OK".to_owned(),
+                    headers: vec![
+                        ("Content-Type".to_owned(), "text/plain; charset=utf-8".to_owned()),
+                        ("Cache-Control".to_owned(), "max-age=60".to_owned()),
+                    ],
+                    body,
+                })
+            }
+        }
+
+        let transport = Arc::new(InMemoryTransport {
+            hits: AtomicUsize::new(0),
+        });
+        let fetcher = Fetcher::from_transport(Arc::clone(&transport) as Arc<dyn Transport>)
+            .with_max_body(1024 * 1024);
+        assert!(
+            fetcher.client().is_none(),
+            "from_transport must not initialize a WinHTTP Client"
+        );
+
+        // Clone + builder (`shared_mut`) must preserve `client: None` and custom transport.
+        let cloned = fetcher.clone().with_max_body(512 * 1024);
+        assert!(cloned.client().is_none());
+
+        // 1. Buffered fetch with redirect + Set-Cookie + Cookie replay + caching.
+        let resp = fetcher
+            .fetch_at(&FetchRequest::get("http://sandbox.local/redirect"), 1_000)
+            .expect("from_transport fetch should succeed");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.url, "http://sandbox.local/data");
+        assert!(resp.redirected());
+        assert_eq!(resp.body, b"ok:GET:tok=sandboxed");
+        assert_eq!(transport.hits.load(Ordering::Relaxed), 2);
+
+        // Cached hit serves without calling transport again.
+        let cached = fetcher
+            .fetch_at(&FetchRequest::get("http://sandbox.local/data"), 1_010)
+            .expect("cached fetch should succeed");
+        assert!(cached.from_cache);
+        assert_eq!(cached.body, b"ok:GET:tok=sandboxed");
+        assert_eq!(transport.hits.load(Ordering::Relaxed), 2);
+
+        // 2. Streaming fetch falls back cleanly to custom transport cursor without WinHTTP client.
+        let mut stream = fetcher
+            .fetch_stream_at(
+                &FetchRequest::get("http://sandbox.local/stream").cache_mode(CacheMode::NoStore),
+                1_020,
+                None,
+            )
+            .expect("from_transport fetch_stream should succeed");
+        assert_eq!(stream.status(), 200);
+        let mut first = [0u8; 6];
+        let n = stream.read_chunk(&mut first).expect("read_chunk");
+        assert_eq!(n, 6);
+        assert_eq!(&first[..n], b"ok:GET");
+        let rest = stream.read_all().expect("read_all");
+        assert_eq!(rest.body, b":tok=sandboxed");
+        assert_eq!(transport.hits.load(Ordering::Relaxed), 3);
+
+        // 3. Pre-canceled token aborts before hitting transport.
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert_eq!(
+            fetcher.fetch_cancellable(&FetchRequest::get("http://sandbox.local/cancel"), &cancel),
+            Err(FetchError::Canceled)
+        );
+        assert!(matches!(
+            fetcher.fetch_stream(&FetchRequest::get("http://sandbox.local/cancel"), Some(&cancel)),
+            Err(FetchError::Canceled)
+        ));
+        assert_eq!(transport.hits.load(Ordering::Relaxed), 3);
     }
 }

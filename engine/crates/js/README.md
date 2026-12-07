@@ -2,7 +2,7 @@
 
 The JavaScript engine of the Feather engine, written from ECMA-262 (current edition): a lexer, parser and early errors (clauses 12 to 16 and Annex B) that turn source text into a compact syntax tree, and an interpreter that compiles the tree to register bytecode and runs it on a garbage-collected heap. `std` plus our own `feather-regexp`, `feather-bigint` and `feather-date` crates and the data-only `unicode-id-start` crate; `#![forbid(unsafe_code)]`.
 
-The interpreter implements stage 1 (1a language core + 1b core library), stage 2 (classes, generators, `Map`/`Set`/`WeakMap`/`WeakSet`, `Proxy`/`Reflect`, ES2025/ES2026 `Iterator` helpers & `Iterator.concat`), `RegExp`, `BigInt` and `Date`, and stage 3 (`Promise`, the job queue, async functions and `await`, `AggregateError`, `Array.fromAsync`, async generators, `for await`, ES modules with top-level `await` and `import()`, `using`/`await using`, `DisposableStack`, `AsyncDisposableStack`, `SuppressedError`), and stage 5 (`ArrayBuffer` with resizing and `transfer`, growable `SharedArrayBuffer`, the twelve typed arrays including `Float16Array`, `DataView`, single-threaded `Atomics`, `Math.f16round`, the `Uint8Array` base64/hex methods) of the plan in [`DESIGN.md`](DESIGN.md), `WeakRef`/`FinalizationRegistry`, stage 7 (`Temporal`, ISO 8601 calendar) and stage 8 (ECMA-402 `Intl` over `feather-icu`). It passes **51,066 of the 53,801** tests of test262 (**94.92%**): **16,067 of 16,067** stage 1 tests (**100%**), **11,622 of 11,622** stage 2 tests (**100%**), **8,192 of 8,192** stage 3 tests (**100%**), **3,254 of 3,260** stage 4 tests (**99.82%**), **3,856 of 3,968** stage 5 tests (**97.18%**; the 112 left need `$262.agent`, that is threads), **4,629 of 4,629** stage 7 tests (**100%**) and **1,341 of 1,663** stage 8 tests (**80.64%**), with **0 crashes**; `intl402` as a whole is **1,575 of 3,394** (its `intl402/Temporal` tests need calendars other than ISO 8601).
+The interpreter implements stage 1 (1a language core + 1b core library), stage 2 (classes, generators, `Map`/`Set`/`WeakMap`/`WeakSet`, `Proxy`/`Reflect`, ES2025/ES2026 `Iterator` helpers & `Iterator.concat`), `RegExp`, `BigInt` and `Date`, and stage 3 (`Promise`, the job queue, async functions and `await`, `AggregateError`, `Array.fromAsync`, async generators, `for await`, ES modules with top-level `await` and `import()`, `using`/`await using`, `DisposableStack`, `AsyncDisposableStack`, `SuppressedError`), and stage 5 (`ArrayBuffer` with resizing and `transfer`, growable `SharedArrayBuffer`, the twelve typed arrays including `Float16Array`, `DataView`, single-threaded `Atomics`, `Math.f16round`, the `Uint8Array` base64/hex methods) of the plan in [`DESIGN.md`](DESIGN.md), `WeakRef`/`FinalizationRegistry`, stage 7 (`Temporal`, ISO 8601 and all 15 non-ISO ECMA-402 calendars) and stage 8 (ECMA-402 `Intl` over `feather-icu`). It passes **52,860 of the 53,801** tests of test262 (**98.25%**): **16,067 of 16,067** stage 1 tests (**100%**), **11,622 of 11,622** stage 2 tests (**100%**), **8,192 of 8,192** stage 3 tests (**100%**), **3,254 of 3,260** stage 4 tests (**99.82%**), **3,856 of 3,968** stage 5 tests (**97.18%**; the 112 left need `$262.agent`, that is threads), **1,549 of 1,591** stage 6 tests (**97.36%**), **4,629 of 4,629** stage 7 tests (**100%**) and **1,641 of 1,663** stage 8 tests (**98.68%**), with **0 crashes**; `intl402` as a whole is **3,369 of 3,394** (**99.26%**, including **2,035 of 2,040** in `intl402/Temporal`; all 25 remaining `intl402` failures are Windows `icu.dll` ICU 72 / CLDR 42 / tzdata 2022g data-age differences).
 
 ```rust
 let program = feather_js::parse_script("let answer = 6 * 7;")?;
@@ -66,11 +66,11 @@ python -I crates/js/tools/failures.py target/js/test262/interp.json [--stage1a] 
 `--engine interp` runs every test to completion in a fresh agent and realm: the harness files, then the test (a `[module]` test with `load_module` and `evaluate_module`, its imports read from the files beside it; an error while loading or linking is a resolution-phase error), then the job queue until it is empty (`cx.run_jobs()`; an `async` test reports `Test262:AsyncTestComplete` or its failure through `print` from a job), with `print` and `$262` (`createRealm`, `evalScript`, `gc`, `global`, `detachArrayBuffer`; no `agent`; `Atomics.wait` may block only where the test does not say `CanBlockIsFalse`, set with `Agent::set_can_block`). Results go to `target/js/test262/interp.json` and `interp.status.txt`; `--compare <status file>` lists what changed. `interp-stress` is the same with a collection at every allocation; `interp-istress` makes each of those a slice of 16 slots of incremental marking, which tests the write barrier. Each run has a deadline (looked at with the budget, at loops and calls) and a heap cap; running out is a failure, never a hang, and a panic would be counted as a crash. `score.py` adds the per-stage view (the stage of each test comes from `tools/stages.py`), `failures.py` groups failures by reason.
 
 ```text
-test262 at 4db99ac4dc89, engine interp (through the runtime phase), 256.5 s (--threads 2)
+test262 at 4db99ac4dc89, engine interp (through the runtime phase), 579.7 s (--threads 2, loaded machine)
 harness files that parse  43/43
 
-tests       51066/53801   94.92%   (a test passes when all of its runs pass; up from 44889, +6177, 0 regressions)
-runs        98077/103360  94.89%   (sloppy and strict counted separately)
+tests       52860/53801   98.25%   (a test passes when all of its runs pass; up from 51066, +1794, 0 regressions)
+runs       101665/103360  98.36%   (sloppy and strict counted separately)
 skipped         0
 crashes         0
 
@@ -78,12 +78,12 @@ by top-level folder
   annexB                                         1059/1086    97.51%
   built-ins                                     23343/23885   97.73%
   harness                                         117/117    100.00%
-  intl402                                        1575/3394    46.41%   (was 25; without intl402/Temporal 1314/1354)
+  intl402                                        3369/3394    99.26%   (was 1575; intl402/Temporal 2035/2040)
   language                                      23507/23832   98.64%
   staging                                        1465/1487    98.52%
 ```
 
-By stage (`python -I crates/js/tools/score.py conformance/test262 target/js/test262/interp.status.txt`):
+By stage (`python -IB crates/js/tools/score.py conformance/test262 target/js/test262/interp.status.txt`):
 
 ```text
   stage 1 (1a + 1b)                            16067/16067  100.00%   (1a: 7341/7341)
@@ -91,12 +91,24 @@ By stage (`python -I crates/js/tools/score.py conformance/test262 target/js/test
   stage 3 (Promise, async, modules, using)       8192/8192   100.00%   (was 2614 before J2b, 1295 before J2a)
   stage 4 (RegExp, Date)                         3254/3260    99.82%
   stage 5 (TypedArray, ArrayBuffer, BigInt)      3856/3968    97.18%   (was 332 before J3)
-  stage 6 (WeakRef, FinalizationRegistry, sm)    1467/1591    92.21%
-  stage 6 now                                    1549/1591    97.36%   (J4: WeakRef, FinalizationRegistry)
+  stage 6 (WeakRef, FinalizationRegistry, sm)    1549/1591    97.36%   (J4: WeakRef, FinalizationRegistry)
   stage 7 (Temporal)                             4629/4629   100.00%   (was 12 before J5b)
-  stage 8 (Intl)                                 1341/1663    80.64%   (was 26 before J5b; intl402/Temporal is stage 9)
-  stage 9 (not planned)                           556/2809    19.79%
+  stage 8 (Intl)                                 1641/1663    98.68%   (was 1341 before J7, 26 before J5b)
+  stage 9 (not planned)                          2050/2809    72.98%   (was 556 before J7; includes intl402/Temporal)
 ```
+
+Non-ISO Temporal calendars and Intl gaps (`J7`, 2026-12-07), against `interp.j7base.txt` (the 51,066 of `J6`): **0 newly failing, 1,794 newly passing**, 0 crashes. Adds all 15 non-ISO ECMA-402 calendars (`buddhist`, `chinese`, `coptic`, `dangi`, `ethioaa`, `ethiopic`, `gregory`, `hebrew`, `indian`, `islamic-civil`, `islamic-tbla`, `islamic-umalqura`, `japanese`, `persian`, `roc` plus canonical aliases `islamicc` and `ethiopic-amete-alem`) in `builtins/temporal/calendar.rs`, full `Intl.DateTimeFormat` non-ISO Temporal / proleptic-range / `ZonedDateTime.prototype.toLocaleString` support, and CLDR `pluralRanges`-backed `Intl.PluralRules.prototype.selectRange`.
+
+```text
+  Directory                                         Before        Now       Pct
+  intl402/Temporal                                261/2040   2035/2040   99.75%  (5 left: Windows ICU 72 missing Asia/Urumqi, Asia/Kashgar, Asia/Choibalsan)
+  intl402/DateTimeFormat                          219/246     239/246    97.15%  (7 left: ICU 72 data age & U+202F/space patterns)
+  intl402/PluralRules                              53/53       53/53    100.00%  (CLDR pluralRanges selectRange)
+  intl402/Locale                                  187/190     187/190    98.42%  (3 left: CLDR 42 likely subtags)
+  all of intl402                                 1575/3394   3369/3394   99.26%  (all 25 remaining failures are ICU 72 data age)
+```
+
+Under `--engine interp-stress --threads 2 intl402/Temporal intl402/PluralRules intl402/Locale`: **2,274 / 2,283 (99.61%)**, **0 crashes**, **0 rooting errors** (identical to normal mode except the pre-existing quadratic `ZonedDateTime/prototype/equals/canonical-not-equal.js` hitting budget under GC stress).
 
 Intl and Temporal (`J5b`, 2026-11-30), against `interp.baseline-j5b.status.txt` (the 44,889 of `J4`): 0 newly failing, 6,177 newly passing. `Intl` is `builtins/intl/` over `feather-icu` (all FFI stays there; feather-js keeps `#![forbid(unsafe_code)]`), `Temporal` is `builtins/temporal/` (ISO 8601 calendar), local time and time zones are `builtins/timezone.rs`. `FEATHER_TZ=UTC` makes local time UTC and `FEATHER_LOCALE=en-US` fixes the default locale, for reproducible runs.
 
@@ -273,7 +285,7 @@ One test of the suite contradicts another and the standard: `staging/sm/regress/
 
 ### Not done
 
-- **Later-stage language and built-ins** (each stops with `"not supported yet: ..."` or `ReferenceError`, never a wrong answer): `Promise.allKeyed`/`allSettledKeyed` (await-dictionary proposal), `import defer`/`import source`, text and bytes module types, immutable `ArrayBuffer`s (`transferToImmutable`, `sliceToImmutable`), `$262.agent` (other agents: `Atomics.wait` never waits for another thread, `notify` wakes only this agent's `waitAsync` waiters), `Temporal` calendars other than ISO 8601 (and `gregory` for the plain year-month and month-day formats), `[[IsHTMLDDA]]` (`$262.IsHTMLDDA`), functions with more than 96 parameters.
+- **Later-stage language and built-ins** (each stops with `"not supported yet: ..."` or `ReferenceError`, never a wrong answer): `Promise.allKeyed`/`allSettledKeyed` (await-dictionary proposal), `import defer`/`import source`, text and bytes module types, immutable `ArrayBuffer`s (`transferToImmutable`, `sliceToImmutable`), `$262.agent` (other agents: `Atomics.wait` never waits for another thread, `notify` wakes only this agent's `waitAsync` waiters), `[[IsHTMLDDA]]` (`$262.IsHTMLDDA`), functions with more than 96 parameters.
 - **Unhandled rejections**: HostPromiseRejectionTracker is not implemented; a rejected promise nobody handles is silent.
 - **Lone surrogates in `eval()`**: `eval()` currently converts its string argument via UTF-8 (`to_rust_string`), replacing lone surrogates with U+FFFD (6 failing `eval("/.../")` regexp literal tests in `language/literals/regexp` and `annexB/built-ins/RegExp`).
 - **Non-ISO space-separated date formats with single-digit fields** (e.g. `new Date("1997-03-08 1:1:1.01")` in `staging/sm/Date/non-iso.js`) are rejected by `feather-date`.

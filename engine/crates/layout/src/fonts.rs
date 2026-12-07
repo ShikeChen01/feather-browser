@@ -268,15 +268,25 @@ impl<'a> Resources<'a> {
         id
     }
 
-    /// A `<video>` element: its frame, drawn like a canvas's bitmap, at its
-    /// natural size (300 by 150 before it has a frame).
-    pub(crate) fn video(&mut self, node: NodeId) -> u32 {
-        let (width, height) = self
+    /// A `<video>` element: its live frame when available, else its loaded
+    /// `poster` image if present, else a 300 by 150 placeholder canvas.
+    pub(crate) fn video(&mut self, node: NodeId, poster: Option<&str>) -> u32 {
+        if let Some((width, height)) = self
             .images_source
             .video_size(node)
             .filter(|&(w, h)| w > 0 && h > 0)
-            .unwrap_or((300, 150));
-        self.canvas(node, width, height)
+        {
+            return self.canvas(node, width, height);
+        }
+        if let Some(poster_url) = poster
+            && !poster_url.is_empty()
+        {
+            let poster_id = self.image(poster_url);
+            if poster_id != NO_IMAGE {
+                return poster_id;
+            }
+        }
+        self.canvas(node, 300, 150)
     }
 
     /// The background picture at an address, ready to be tiled the way
@@ -390,6 +400,23 @@ impl<'a> Resources<'a> {
                     }
                 }
                 Cmd::PopRoundedClip => {
+                    zero_clip = zero_clip.saturating_sub(1);
+                }
+                Cmd::PushClipPath(index) => {
+                    let empty = list
+                        .clip_paths
+                        .get(index as usize)
+                        .is_none_or(|c| {
+                            !c.bounds[2].is_finite()
+                                || !c.bounds[3].is_finite()
+                                || c.bounds[2] <= 0.0
+                                || c.bounds[3] <= 0.0
+                        });
+                    if zero_clip > 0 || empty {
+                        zero_clip += 1;
+                    }
+                }
+                Cmd::PopClipPath => {
                     zero_clip = zero_clip.saturating_sub(1);
                 }
                 _ if zero_clip > 0 => {}

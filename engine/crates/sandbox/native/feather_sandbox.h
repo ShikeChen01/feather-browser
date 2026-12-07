@@ -24,6 +24,7 @@ enum FeatherSandboxStage {
   FEATHER_SANDBOX_KILL = 11,
   FEATHER_SANDBOX_APP_CONTAINER = 12,
   FEATHER_SANDBOX_DESKTOP = 13,
+  FEATHER_SANDBOX_SHM = 14,
 };
 
 // Status codes for blocking pipe read/write helpers.
@@ -35,8 +36,28 @@ enum FeatherIpcStatus {
   FEATHER_IPC_INVALID_HANDLE = 4,
 };
 
+// Status codes for shared-memory section creation, mapping, and validation.
+enum FeatherShmStatus {
+  FEATHER_SHM_OK = 0,
+  FEATHER_SHM_INVALID_ARG = 1,
+  FEATHER_SHM_INVALID_HANDLE = 2,
+  FEATHER_SHM_CREATE_FAILED = 3,
+  FEATHER_SHM_MAP_FAILED = 4,
+  FEATHER_SHM_SIZE_MISMATCH = 5,
+  FEATHER_SHM_DUPLICATE_FAILED = 6,
+};
+
 // Length (in UTF-16 units, including the NUL) of the fixed text buffers.
 #define FEATHER_SANDBOX_TEXT_CAP 192
+
+// Maximum allowed shared-memory section size (64 MiB).
+#define FEATHER_SANDBOX_MAX_SHM_BYTES (64u * 1024u * 1024u)
+
+// Maximum number of extra inheritable handles passed per spawned child.
+#define FEATHER_SANDBOX_MAX_EXTRA_HANDLES 32
+
+// Maximum number of extra environment pairs passed per spawned child.
+#define FEATHER_SANDBOX_MAX_EXTRA_ENV 64
 
 // Sandbox configuration passed when spawning a content process.
 typedef struct FeatherSandboxPolicy {
@@ -67,9 +88,47 @@ typedef struct FeatherSandboxPolicy {
   const wchar_t* app_container_name;
 } FeatherSandboxPolicy;
 
-// Output of feather_sandbox_spawn. On success (return 1), the caller owns
-// `process`, `ipc_read`, and `ipc_write`. On failure (return 0), all handles
-// are null and `stage` + `error` describe the Win32 failure.
+// One extra shared-memory section handle to pass into the child via
+// PROC_THREAD_ATTRIBUTE_HANDLE_LIST (duplicated with least-privilege access).
+typedef struct FeatherExtraHandle {
+  void* source_handle;
+  size_t byte_size;
+  // Optional NUL-terminated env var name receiving the child's handle value.
+  const wchar_t* handle_env;
+  // Optional NUL-terminated env var name receiving `byte_size`.
+  const wchar_t* size_env;
+  // 1 = FILE_MAP_READ only; 0 = FILE_MAP_READ | FILE_MAP_WRITE.
+  uint8_t read_only;
+  uint8_t reserved[7];
+} FeatherExtraHandle;
+
+// One extra key=value environment entry injected into the child.
+typedef struct FeatherEnvPair {
+  const wchar_t* key;
+  const wchar_t* value;
+} FeatherEnvPair;
+
+// Optional extra inheritable handles and environment variables for spawning.
+typedef struct FeatherSandboxSpawnOptions {
+  const FeatherExtraHandle* extra_handles;
+  size_t extra_handle_count;
+  const FeatherEnvPair* extra_env;
+  size_t extra_env_count;
+} FeatherSandboxSpawnOptions;
+
+// Mapped shared-memory section returned by feather_sandbox_shm_*.
+typedef struct FeatherShmMapping {
+  void* handle;
+  void* view;
+  size_t size;
+  uint8_t read_only;
+  uint8_t reserved[7];
+} FeatherShmMapping;
+
+// Output of feather_sandbox_spawn / feather_sandbox_spawn_ex. On success
+// (return 1), the caller owns `process`, `ipc_read`, and `ipc_write`. On
+// failure (return 0), all handles are null and `stage` + `error` describe the
+// Win32 failure.
 typedef struct FeatherSandboxSpawnResult {
   uint32_t stage;
   uint32_t error;
@@ -81,6 +140,11 @@ typedef struct FeatherSandboxSpawnResult {
   wchar_t app_container_sid[FEATHER_SANDBOX_TEXT_CAP];
   // NUL-terminated "winsta\desktop" the child was given, empty if inherited.
   wchar_t desktop[FEATHER_SANDBOX_TEXT_CAP];
+  // Number of valid entries in `inherited_handles`.
+  uint32_t inherited_handle_count;
+  uint32_t reserved;
+  // Child-side numeric handle values of each extra handle, in input order.
+  uint64_t inherited_handles[FEATHER_SANDBOX_MAX_EXTRA_HANDLES];
 } FeatherSandboxSpawnResult;
 
 // Memory counters queried from the process and its Job Object.
@@ -130,6 +194,16 @@ int feather_sandbox_spawn(const wchar_t* exe_path,
                           const wchar_t* command_line,
                           const FeatherSandboxPolicy* policy,
                           FeatherSandboxSpawnResult* out);
+
+// Spawns `exe_path` with `command_line` under `policy` plus optional extra
+// inheritable shared-memory handles and environment pairs. Only the 2 IPC
+// pipes plus the explicitly listed extra handles are placed in
+// PROC_THREAD_ATTRIBUTE_HANDLE_LIST. Returns 1 on success, 0 on failure.
+int feather_sandbox_spawn_ex(const wchar_t* exe_path,
+                             const wchar_t* command_line,
+                             const FeatherSandboxPolicy* policy,
+                             const FeatherSandboxSpawnOptions* options,
+                             FeatherSandboxSpawnResult* out);
 
 // Closes the Job Object (triggering JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE), waits
 // briefly for process exit, closes the process handle, the private desktop and
@@ -244,6 +318,47 @@ int feather_sandbox_pipe_write_exact(void* handle,
 
 // Closes a Windows handle safely (no-op for NULL / INVALID_HANDLE_VALUE).
 void feather_sandbox_handle_close(void* handle);
+
+// Creates a non-inheritable anonymous pagefile-backed shared-memory section of
+// `size` bytes (1 ..= FEATHER_SANDBOX_MAX_SHM_BYTES), maps a read-write view,
+// and verifies the mapped region with VirtualQuery. Returns FeatherShmStatus.
+int feather_sandbox_shm_create(size_t size,
+                               FeatherShmMapping* out,
+                               uint32_t* out_error);
+
+// Maps an inherited section handle of `size` bytes (read-only if `read_only`
+// is non-zero), verifying the mapped region via VirtualQuery and clearing
+// HANDLE_FLAG_INHERIT on success. Does NOT close `raw_handle` on failure.
+// Returns FeatherShmStatus.
+int feather_sandbox_shm_open_inherited(void* raw_handle,
+                                       size_t size,
+                                       uint8_t read_only,
+                                       FeatherShmMapping* out,
+                                       uint32_t* out_error);
+
+// Duplicates `source_handle` within the current process (non-inheritable, with
+// FILE_MAP_READ or FILE_MAP_READ | FILE_MAP_WRITE) and maps a verified view.
+// Returns FeatherShmStatus.
+int feather_sandbox_shm_duplicate(void* source_handle,
+                                  size_t size,
+                                  uint8_t read_only,
+                                  FeatherShmMapping* out,
+                                  uint32_t* out_error);
+
+// Duplicates `source_handle` within the current process (non-inheritable) with
+// FILE_MAP_READ or FILE_MAP_READ | FILE_MAP_WRITE without mapping a view.
+// Returns FeatherShmStatus.
+int feather_sandbox_shm_duplicate_raw(void* source_handle,
+                                      uint8_t read_only,
+                                      void** out_handle,
+                                      uint32_t* out_error);
+
+// Unmaps `view` (if non-null) and closes `handle` (if valid).
+void feather_sandbox_shm_close(void* view, void* handle);
+
+// Queries the current process's open OS handle count via GetProcessHandleCount.
+// Returns 1 on success, 0 on failure.
+int feather_sandbox_current_handle_count(uint32_t* out_count);
 
 #ifdef __cplusplus
 }

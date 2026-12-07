@@ -1,8 +1,11 @@
 //! WHATWG HTML §11.2 Origin-partitioned WebStorage (`localStorage` /
 //! `sessionStorage`) with UTF-16 quota accounting and a global memory budget.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 
 /// Default per-origin storage quota: 5 MiB of UTF-16 key + value bytes.
 pub const DEFAULT_QUOTA_BYTES: usize = 5 * 1024 * 1024;
@@ -34,6 +37,52 @@ impl fmt::Display for StorageError {
 }
 
 impl std::error::Error for StorageError {}
+
+/// Errors returned by [`StorageManager::save_to_file`] and
+/// [`StorageManager::load_from_file`].
+#[derive(Debug)]
+pub enum StorageIoError {
+    /// Underlying filesystem I/O failure.
+    Io(io::Error),
+    /// The serialized profile file has an invalid header, version, framing,
+    /// UTF-8 sequence, duplicate entry, or checksum mismatch.
+    CorruptFormat(&'static str),
+    /// Stored data violates origin validation or per-origin / global quota
+    /// limits.
+    Storage(StorageError),
+}
+
+impl fmt::Display for StorageIoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StorageIoError::Io(err) => write!(f, "storage I/O error: {err}"),
+            StorageIoError::CorruptFormat(msg) => write!(f, "corrupt storage file: {msg}"),
+            StorageIoError::Storage(err) => write!(f, "storage policy error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for StorageIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            StorageIoError::Io(err) => Some(err),
+            StorageIoError::Storage(err) => Some(err),
+            StorageIoError::CorruptFormat(_) => None,
+        }
+    }
+}
+
+impl From<io::Error> for StorageIoError {
+    fn from(err: io::Error) -> Self {
+        StorageIoError::Io(err)
+    }
+}
+
+impl From<StorageError> for StorageIoError {
+    fn from(err: StorageError) -> Self {
+        StorageIoError::Storage(err)
+    }
+}
 
 /// Describes a mutation to a [`StorageArea`], suitable for constructing a DOM
 /// `StorageEvent`.
@@ -496,5 +545,354 @@ impl StorageManager {
             area.shrink_to_fit();
         }
         self.origins.shrink_to_fit();
+    }
+
+    /// Atomically persists all non-empty origin partitions to `path` using a
+    /// versioned, checksummed, length-prefixed binary format.
+    ///
+    /// Writes to a sibling temporary file (`path.with_extension("tmp")`),
+    /// flushes and syncs it to disk, and atomically renames it over `path` so
+    /// crashes mid-write never corrupt an existing profile.
+    pub fn save_to_file(&self, path: &Path) -> Result<(), StorageIoError> {
+        let tmp_path = temp_path_for(path);
+        let write_result = self.write_to_temp_file(&tmp_path);
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(StorageIoError::Io(err));
+        }
+        Ok(())
+    }
+
+    fn write_to_temp_file(&self, tmp_path: &Path) -> Result<(), StorageIoError> {
+        let file = File::create(tmp_path)?;
+        let mut writer = HashingWriter::new(BufWriter::new(file));
+
+        // Deterministic origin ordering; omit empty partitions.
+        let mut non_empty: Vec<(&str, &StorageArea)> = self
+            .origins
+            .iter()
+            .filter(|(_, area)| !area.is_empty())
+            .map(|(origin, area)| (origin.as_str(), area))
+            .collect();
+        non_empty.sort_unstable_by_key(|(origin, _)| *origin);
+
+        let origin_count = u32::try_from(non_empty.len())
+            .map_err(|_| StorageIoError::CorruptFormat("origin count overflows u32"))?;
+
+        writer.write_all(&STORAGE_FILE_MAGIC)?;
+        writer.write_u32(STORAGE_FILE_VERSION)?;
+        writer.write_u32(origin_count)?;
+
+        for (origin, area) in non_empty {
+            writer.write_len_str(origin)?;
+            let entry_count = u32::try_from(area.len())
+                .map_err(|_| StorageIoError::CorruptFormat("entry count overflows u32"))?;
+            writer.write_u32(entry_count)?;
+            for (k, v) in area.iter() {
+                writer.write_len_str(k)?;
+                writer.write_len_str(v)?;
+            }
+        }
+
+        let checksum = writer.finish_checksum();
+        let mut inner = writer.into_inner();
+        inner.write_all(&checksum.to_le_bytes())?;
+        inner.flush()?;
+        let file = inner
+            .into_inner()
+            .map_err(|e| StorageIoError::Io(e.into_error()))?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    /// Loads a persisted [`StorageManager`] from `path` using the default
+    /// 5 MiB per-origin quota and 50 MiB global budget.
+    ///
+    /// Enforces header magic, format version, checksum, UTF-8 validity, origin
+    /// validation, structural bounds, and exact UTF-16 quotas before allocating
+    /// so corrupt or hostile files on disk cannot OOM or panic.
+    pub fn load_from_file(path: &Path) -> Result<Self, StorageIoError> {
+        Self::load_from_file_with_limits(path, DEFAULT_QUOTA_BYTES, DEFAULT_GLOBAL_BUDGET_BYTES)
+    }
+
+    /// Loads a persisted [`StorageManager`] from `path`, enforcing custom
+    /// per-origin and global UTF-16 byte limits on load.
+    pub fn load_from_file_with_limits(
+        path: &Path,
+        per_origin_quota_bytes: usize,
+        global_budget_bytes: usize,
+    ) -> Result<Self, StorageIoError> {
+        let file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < STORAGE_MIN_FILE_BYTES {
+            return Err(StorageIoError::CorruptFormat("file shorter than header + checksum"));
+        }
+        let max_file_bytes = (global_budget_bytes as u64)
+            .saturating_mul(2)
+            .saturating_add(STORAGE_FILE_OVERHEAD_CAP_BYTES);
+        if file_len > max_file_bytes {
+            return Err(StorageIoError::Storage(StorageError::QuotaExceeded));
+        }
+
+        let body_len = file_len - STORAGE_CHECKSUM_BYTES;
+        let mut reader = HashingReader::new(BufReader::new(file), body_len);
+
+        let mut magic = [0u8; 8];
+        reader.read_body_exact(&mut magic, "truncated magic header")?;
+        if magic != STORAGE_FILE_MAGIC {
+            return Err(StorageIoError::CorruptFormat("invalid magic header"));
+        }
+
+        let version = reader.read_u32("truncated version")?;
+        if version != STORAGE_FILE_VERSION {
+            return Err(StorageIoError::CorruptFormat("unsupported format version"));
+        }
+
+        let origin_count = reader.read_u32("truncated origin count")? as usize;
+        if origin_count > MAX_FILE_ORIGINS {
+            return Err(StorageIoError::CorruptFormat("origin count exceeds safety limit"));
+        }
+
+        let mut mgr = Self::with_limits(per_origin_quota_bytes, global_budget_bytes);
+        let mut seen_origins: HashSet<String> = HashSet::new();
+        let max_str_utf8_bytes =
+            max_utf8_len_for_quota(per_origin_quota_bytes.min(global_budget_bytes));
+        let mut total_entries = 0usize;
+
+        for _ in 0..origin_count {
+            let origin = reader.read_len_string(
+                MAX_ORIGIN_LEN_BYTES,
+                "truncated origin",
+                "origin length exceeds limit",
+                "invalid UTF-8 in origin",
+                false,
+            )?;
+            validate_origin(&origin)?;
+            if seen_origins.contains(&origin) {
+                return Err(StorageIoError::CorruptFormat("duplicate origin"));
+            }
+            if seen_origins.try_reserve(1).is_err() {
+                return Err(StorageIoError::Storage(StorageError::QuotaExceeded));
+            }
+            let mut origin_copy = String::new();
+            if origin_copy.try_reserve_exact(origin.len()).is_err() {
+                return Err(StorageIoError::Storage(StorageError::QuotaExceeded));
+            }
+            origin_copy.push_str(&origin);
+            seen_origins.insert(origin_copy);
+
+            let entry_count = reader.read_u32("truncated entry count")? as usize;
+            if entry_count > MAX_ENTRIES_PER_ORIGIN {
+                return Err(StorageIoError::CorruptFormat("entry count exceeds safety limit"));
+            }
+            total_entries = total_entries
+                .checked_add(entry_count)
+                .filter(|&n| n <= MAX_TOTAL_ENTRIES)
+                .ok_or(StorageIoError::CorruptFormat(
+                    "total entry count exceeds safety limit",
+                ))?;
+
+            for _ in 0..entry_count {
+                let key = reader.read_len_string(
+                    max_str_utf8_bytes,
+                    "truncated key",
+                    "key exceeds quota",
+                    "invalid UTF-8 in key",
+                    true,
+                )?;
+                let val = reader.read_len_string(
+                    max_str_utf8_bytes,
+                    "truncated value",
+                    "value exceeds quota",
+                    "invalid UTF-8 in value",
+                    true,
+                )?;
+                if mgr.get_item(&origin, &key)?.is_some() {
+                    return Err(StorageIoError::CorruptFormat("duplicate key in origin"));
+                }
+                mgr.set_item(&origin, &key, &val)?;
+            }
+        }
+
+        if reader.remaining_body() != 0 {
+            return Err(StorageIoError::CorruptFormat("unexpected trailing body bytes"));
+        }
+
+        let computed = reader.checksum();
+        let mut expected_bytes = [0u8; 8];
+        let mut inner = reader.into_inner();
+        inner
+            .read_exact(&mut expected_bytes)
+            .map_err(|_| StorageIoError::CorruptFormat("truncated checksum"))?;
+        let expected = u64::from_le_bytes(expected_bytes);
+        if computed != expected {
+            return Err(StorageIoError::CorruptFormat("checksum mismatch"));
+        }
+
+        let mut extra = [0u8; 1];
+        if inner.read(&mut extra)? != 0 {
+            return Err(StorageIoError::CorruptFormat("trailing data after checksum"));
+        }
+
+        Ok(mgr)
+    }
+}
+
+const STORAGE_FILE_MAGIC: [u8; 8] = *b"FTHRSTG\0";
+const STORAGE_FILE_VERSION: u32 = 1;
+const STORAGE_CHECKSUM_BYTES: u64 = 8;
+const STORAGE_MIN_FILE_BYTES: u64 = 8 + 4 + 4 + STORAGE_CHECKSUM_BYTES;
+const STORAGE_FILE_OVERHEAD_CAP_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_FILE_ORIGINS: usize = 65_536;
+const MAX_ORIGIN_LEN_BYTES: usize = 4_096;
+const MAX_ENTRIES_PER_ORIGIN: usize = 131_072;
+const MAX_TOTAL_ENTRIES: usize = 262_144;
+
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+}
+
+/// Exact upper bound on UTF-8 byte length for any string whose UTF-16 byte
+/// length is at most `quota_bytes`: each UTF-16 code unit (2 quota bytes)
+/// occupies at most 3 UTF-8 bytes (BMP U+0800..U+FFFF); supplementary scalars
+/// take 4 UTF-8 bytes for 2 UTF-16 code units (4 quota bytes).
+#[inline]
+fn max_utf8_len_for_quota(quota_bytes: usize) -> usize {
+    (quota_bytes / 2).saturating_mul(3)
+}
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".part");
+        PathBuf::from(os)
+    } else {
+        path.with_extension("tmp")
+    }
+}
+
+struct HashingWriter<W> {
+    inner: W,
+    hash: u64,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hash: FNV1A_OFFSET_BASIS,
+        }
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), StorageIoError> {
+        self.hash = fnv1a_update(self.hash, bytes);
+        self.inner.write_all(bytes)?;
+        Ok(())
+    }
+
+    fn write_u32(&mut self, val: u32) -> Result<(), StorageIoError> {
+        self.write_all(&val.to_le_bytes())
+    }
+
+    fn write_len_str(&mut self, s: &str) -> Result<(), StorageIoError> {
+        let len = u32::try_from(s.len())
+            .map_err(|_| StorageIoError::CorruptFormat("string length overflows u32"))?;
+        self.write_u32(len)?;
+        self.write_all(s.as_bytes())
+    }
+
+    fn finish_checksum(&self) -> u64 {
+        self.hash
+    }
+
+    fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hash: u64,
+    remaining_body: u64,
+}
+
+impl<R: Read> HashingReader<R> {
+    fn new(inner: R, body_len: u64) -> Self {
+        Self {
+            inner,
+            hash: FNV1A_OFFSET_BASIS,
+            remaining_body: body_len,
+        }
+    }
+
+    fn remaining_body(&self) -> u64 {
+        self.remaining_body
+    }
+
+    fn checksum(&self) -> u64 {
+        self.hash
+    }
+
+    fn into_inner(self) -> R {
+        self.inner
+    }
+
+    fn read_body_exact(&mut self, buf: &mut [u8], trunc_msg: &'static str) -> Result<(), StorageIoError> {
+        let len = buf.len() as u64;
+        if len > self.remaining_body {
+            return Err(StorageIoError::CorruptFormat(trunc_msg));
+        }
+        self.inner
+            .read_exact(buf)
+            .map_err(|_| StorageIoError::CorruptFormat(trunc_msg))?;
+        self.remaining_body -= len;
+        self.hash = fnv1a_update(self.hash, buf);
+        Ok(())
+    }
+
+    fn read_u32(&mut self, trunc_msg: &'static str) -> Result<u32, StorageIoError> {
+        let mut buf = [0u8; 4];
+        self.read_body_exact(&mut buf, trunc_msg)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn read_len_string(
+        &mut self,
+        max_len: usize,
+        trunc_msg: &'static str,
+        limit_msg: &'static str,
+        utf8_msg: &'static str,
+        limit_is_quota: bool,
+    ) -> Result<String, StorageIoError> {
+        let len_u32 = self.read_u32(trunc_msg)?;
+        let len = len_u32 as usize;
+        if (len as u64) > self.remaining_body {
+            return Err(StorageIoError::CorruptFormat(trunc_msg));
+        }
+        if len > max_len {
+            return if limit_is_quota {
+                Err(StorageIoError::Storage(StorageError::QuotaExceeded))
+            } else {
+                Err(StorageIoError::CorruptFormat(limit_msg))
+            };
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        buf.try_reserve_exact(len)
+            .map_err(|_| StorageIoError::Storage(StorageError::QuotaExceeded))?;
+        buf.resize(len, 0);
+        self.read_body_exact(&mut buf, trunc_msg)?;
+        String::from_utf8(buf).map_err(|_| StorageIoError::CorruptFormat(utf8_msg))
     }
 }

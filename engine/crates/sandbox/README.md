@@ -2,17 +2,17 @@
 
 Chromium-style Windows content-process sandboxing and framed IPC for the Feather engine.
 
-A content process (`SandboxPolicy::content_process`) runs in a per-process **AppContainer with no capabilities**, on top of a **Low-integrity restricted token**, on a **desktop of its own**, with **Win32k lockdown**, **Arbitrary Code Guard**, **no child processes**, image-load / font / CFG / CET / ASLR / heap mitigations, inside a **kill-on-close Job Object** with a memory cap, and it inherits exactly **two pipe handles** for framed IPC. Only Win32 APIs, no runtime crates; `cc` builds the C++ layer.
+A content process (`SandboxPolicy::content_process`) runs in a per-process **AppContainer with no capabilities**, on top of a **Low-integrity restricted token**, on a **desktop of its own**, with **Win32k lockdown**, **Arbitrary Code Guard**, **no child processes**, image-load / font / CFG / CET / ASLR / heap mitigations, inside a **kill-on-close Job Object** with a memory cap, and it inherits strictly **two pipe handles** for framed IPC plus any explicitly brokered **`SharedMemory` handles** (`SpawnOptions`). Only Win32 APIs, no runtime crates; `cc` builds the C++ layer.
 
 ```mermaid
 flowchart LR
     classDef win fill:#fde8e8,stroke:#c53030,color:#1a202c
 
-    browser["Browser / broker<br/>SandboxedProcess + IpcChannel"] --> rust["Safe Rust API<br/>lib.rs, policy.rs, ipc.rs"]
+    browser["Browser / broker<br/>SandboxedProcess + IpcChannel + SharedFrameSlot"] --> rust["Safe Rust API<br/>lib.rs, policy.rs, ipc.rs, shm.rs"]
     rust --> ffi["src/ffi.rs<br/>(the only unsafe code)"]
-    ffi --> cpp["native/sandbox.cpp<br/>RAII Win32 launcher, pipes"]
-    cpp --> os["Windows kernel<br/>lowbox token · Low IL · private desktop<br/>Win32k off · ACG · Job Object"]
-    os --> child["Content process<br/>IpcChannel::from_child_env()"]
+    ffi --> cpp["native/sandbox.cpp<br/>RAII Win32 launcher, pipes, sections"]
+    cpp --> os["Windows kernel<br/>lowbox token · Low IL · private desktop<br/>Win32k off · ACG · Job Object · Handle List"]
+    os --> child["Content process<br/>IpcChannel + SharedFrameSlot::from_child_env()"]
 
     class cpp,os win
 ```
@@ -32,7 +32,7 @@ All tests are in `tests/sandbox.rs` and spawn `examples/sandbox_probe.exe`, whic
 | **No child processes** (`CHILD_PROCESS_RESTRICTED` + job `ActiveProcessLimit = 1`) | `CreateProcessW("cmd.exe")`: `ERROR_CHILD_PROCESS_BLOCKED` (367). | Asking the broker to start one (the broker decides). | `child_process_spawning_is_blocked_by_kernel` |
 | **Image-load and other cheap mitigations** | DLLs from UNC/WebDAV paths, Low-labelled DLLs, DLL planting next to the exe (System32 first), non-system fonts, AppInit DLLs / global hooks / Winsock LSPs, use of invalid handles, heap corruption (terminates), low-entropy or non-relocated images. CFG and CET shadow stacks are on: this machine's i5-12600KF reports `cet_shadow_stacks=1`. | Non-Microsoft DLLs (`block_non_microsoft_binaries` is off for unsigned dev builds). CFG checks only code built with `/guard:cf`; Rust builds without it unless `-C control-flow-guard` is set. CET runs in compatibility mode and is a no-op on CPUs without it. | `content_process_reports_every_exploit_mitigation` |
 | **Job Object** | Outliving the broker (`KILL_ON_JOB_CLOSE`: a sleeping child dies in a few ms on drop), private commit over the cap (64 MiB allocation under a 32 MiB cap: `OOM`, incremental allocation stops at 28 MiB), crash dialogs, and job UI limits (clipboard, desktop switching, display settings, USER handles of other processes, global atoms; not tested separately). | CPU time and I/O bandwidth (no rate limits set). | `job_object_ipc_roundtrip_and_kill_on_close_leave_zero_orphans`, `job_memory_limit_blocks_over_budget_allocation_cleanly`, `explicit_kill_terminates_sleeping_child_and_closes_ipc` |
-| **Handle list + framed IPC** | Inheriting anything but the two pipe ends (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), and frames over 16 MiB (refused on send and receive; payloads reserved fallibly). | Malicious *content* of frames: the broker must validate every message. | `job_object_ipc_roundtrip_and_kill_on_close_leave_zero_orphans` (1 MiB echo through the full sandbox), `ipc::tests` |
+| **Handle list + framed IPC + brokered `SharedMemory`** | Inheriting anything outside the allow-list (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`: strictly the 2 IPC pipes + explicitly attached `SharedMemory` handles duplicated with `FILE_MAP_READ` or `FILE_MAP_READ \| FILE_MAP_WRITE`), frames over 16 MiB, sections over 64 MiB, read-write escalation on read-only handles (`ERROR_ACCESS_DENIED`), and oversized `from_inherited` mappings (rejected via `VirtualQuery`). | Malicious *content* of IPC frames or shared-memory headers: the broker validates every message and `SharedFrameSlot::read_frame()` copies and bounds-checks every `FrameHeader` field (`width, height <= 8192`, `stride * height == byte_len <= payload_cap`). | `job_object_ipc_roundtrip_and_kill_on_close_leave_zero_orphans`, `app_container_zero_copy_1080p_rgba_framebuffer` (1920×1080×4 = 7.91 MiB RGBA with 16-byte IPC notice inside full AppContainer), `sandboxed_child_cannot_escalate_readonly_shm_or_open_unlisted_handles`, `sandboxed_child_inherits_multiple_named_shm_handles_and_custom_env`, `ipc::tests`, `shm::tests` |
 
 ## Why AppContainer on top of a restricted token, not Chromium's lockdown token
 
@@ -52,37 +52,50 @@ Two ways to get the AppContainer, both with zero capabilities:
 ## Usage
 
 ```rust
-use feather_sandbox::{SandboxPolicy, SandboxedProcess, grant_read};
+use feather_sandbox::{
+    FrameReadyNotice, SandboxPolicy, SandboxedProcess, SharedFrameSlot, ShmAccess, SpawnOptions,
+    grant_read,
+};
 
 // Broker:
+let slot = SharedFrameSlot::create(1920, 1080)?;
 let policy = SandboxPolicy::content_process(256 * 1024 * 1024);
-let mut child = SandboxedProcess::spawn("content_worker.exe", &[], &policy)?;
+let options = SpawnOptions::new().with_frame_slot(&slot, ShmAccess::ReadWrite);
+let mut child = SandboxedProcess::spawn_with_options("content_worker.exe", &[], &policy, &options)?;
 // Hand one file to this child only:
 grant_read(r"C:\path\to\cached\page.html", child.app_container_sid().unwrap())?;
-child.ipc().send(b"hello")?;
-let reply = child.ipc().recv()?;
+// Receive 16-byte frame-ready notice over IPC, then read RGBA pixels zero-copy:
+let notice = FrameReadyNotice::from_bytes(&child.ipc().recv()?)?;
+let (header, rgba_pixels) = slot.read_frame()?;
+assert_eq!((header.generation, header.width, header.height), (notice.generation, notice.width, notice.height));
 // Dropping `child` closes the Job Object (kills the child) and its desktop.
 ```
 
 ```rust
 // Content process:
 let mut ipc = feather_sandbox::IpcChannel::from_child_env()?;
+let mut slot = feather_sandbox::SharedFrameSlot::from_child_env(false)?;
 let probe = feather_sandbox::probe_current_process();
 assert!(probe.is_app_container && probe.win32k_disabled && probe.acg_enforced);
+let hdr = slot.write_frame_with(1920, 1080, 1, |pixels| {
+    // Render RGBA8888 directly into mapped shared memory with zero extra copies.
+    pixels.fill(0xFF);
+})?;
+ipc.send(&feather_sandbox::FrameReadyNotice::new(hdr.generation, hdr.width, hdr.height).to_bytes())?;
 ```
 
 A content process that must draw: `SandboxPolicy::content_process(n).with_win32k_lockdown(false)` (keeps the private desktop).
 
 ## Verification
 
-Run from `engine/`, through the build-slot lock:
+Run from `engine/`, serialized through `target/.cargo_mutex.lock`:
 
 ```sh
-bash target/cargo-locked.sh clippy -p feather-sandbox --all-targets --target-dir target/sandbox -j 2 -- -D warnings
-bash target/cargo-locked.sh test -p feather-sandbox --target-dir target/sandbox -j 2 -- --test-threads=2 --nocapture
+cargo clippy -p feather-sandbox --all-targets --target-dir target/sandbox -j 1 -- -D warnings
+cargo test -p feather-sandbox --target-dir target/sandbox -j 1 -- --test-threads=2 --nocapture
 ```
 
-Measured on Windows 11 Pro 10.0.26300 (i5-12600KF), 2026-11-29: **15 unit tests + 12 live integration tests = 27 / 27 passing**, clippy clean with `-D warnings`, no MSVC `/W4` warnings. The integration suite takes about 3 s; most of that is the 3 s loopback connect timeout. Each test removes the files it creates in `%USERPROFILE%` and `%TEMP%` (drop guards) and the `Feather.SandboxTest` profile. The window station and desktops go away with their last handle.
+Measured on Windows 11 Pro 10.0.26300 (i5-12600KF): **22 unit tests + 15 live integration tests = 37 / 37 passing**, clippy clean with `-D warnings`, zero MSVC `/W4` warnings. Live AppContainer + Low-IL + Win32k-lockdown + ACG zero-copy 1920×1080 RGBA (7.91 MiB) framebuffer round-trip with 16-byte IPC notice completes in ~14 ms (>530 MiB/s debug build) with zero pixel bytes copied over pipes and zero handle leaks across 200 create/duplicate/drop cycles. Each test removes the files it creates in `%USERPROFILE%` and `%TEMP%` (drop guards) and the `Feather.SandboxTest` profile. The window station and desktops go away with their last handle.
 
 ## Not done yet
 
@@ -90,5 +103,5 @@ Measured on Windows 11 Pro 10.0.26300 (i5-12600KF), 2026-11-29: **15 unit tests 
 - **Per-broker window station:** children share the logon session's non-interactive window station (clipboard, atoms) because creating a *named* station is refused to a normal user (`ERROR_ACCESS_DENIED`); desktops are per child.
 - **LPAC for per-process containers:** the opt-out of `ALL APPLICATION PACKAGES` is applied by `CreateProcess` only on the `SECURITY_CAPABILITIES` path, so LPAC requires `AppContainer::Named` and a registered profile.
 - **Signed-only DLLs and CFG-built binaries:** `block_non_microsoft_binaries` needs signed release builds. CFG and `/CETCOMPAT` need the binaries built with `-C control-flow-guard` and the CET link flag.
-- **Async / overlapped IPC and shared-memory rings:** `IpcChannel` is synchronous blocking pipes. Large framebuffers should move to brokered shared-memory sections.
-- **Broker wiring:** not yet used by `crates/viewer` or the shell.
+- **Async / overlapped IPC:** `IpcChannel` is synchronous blocking pipes (large RGBA framebuffers now move over zero-copy brokered `SharedMemory` / `SharedFrameSlot`).
+- **Broker wiring:** ready for `crates/viewer` (`S1b`) and `feather.exe` (`B2`).

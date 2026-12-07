@@ -355,6 +355,48 @@ impl Interner {
                         }
                     }
                 }
+                if let Some(filters) = extra.filter.allocation()
+                    && shared.insert(Arc::as_ptr(filters) as *const u8 as usize)
+                {
+                    bytes += HEADER + std::mem::size_of_val(&**filters);
+                }
+                if let ClipPath::Shape(shape) = &extra.clip_path {
+                    let clip_radius_heap = |r: &ClipRadius| match r {
+                        ClipRadius::Length(lp) => lp.heap(),
+                        _ => 0,
+                    };
+                    let shape_heap = match &**shape {
+                        BasicShape::Inset {
+                            top,
+                            right,
+                            bottom,
+                            left,
+                            round,
+                        } => {
+                            let mut n = top.heap() + right.heap() + bottom.heap() + left.heap();
+                            if let Some(corners) = round {
+                                for corner in corners {
+                                    n += corner.horizontal.heap() + corner.vertical.heap();
+                                }
+                            }
+                            n
+                        }
+                        BasicShape::Circle { radius, cx, cy } => {
+                            clip_radius_heap(radius) + cx.heap() + cy.heap()
+                        }
+                        BasicShape::Ellipse { rx, ry, cx, cy } => {
+                            clip_radius_heap(rx) + clip_radius_heap(ry) + cx.heap() + cy.heap()
+                        }
+                        BasicShape::Polygon { points, .. } => {
+                            let mut n = std::mem::size_of_val(&**points);
+                            for (x, y) in points.iter() {
+                                n += x.heap() + y.heap();
+                            }
+                            n
+                        }
+                    };
+                    bytes += size_of::<BasicShape>() + shape_heap;
+                }
                 if let Clip::Rect(_) = &extra.clip {
                     bytes += size_of::<ClipRect>();
                 }

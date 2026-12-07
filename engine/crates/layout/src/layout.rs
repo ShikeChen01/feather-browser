@@ -1830,12 +1830,16 @@ impl<'t> Layout<'t> {
         let mut guard = self.t.boxes.len();
         while at != NIL && guard > 0 {
             let b = &self.t.boxes[at as usize];
-            // CSS Transforms 1 §2: a transformable element with `transform != none`
-            // acts as a containing block for all positioned descendants (`absolute` and `fixed`).
-            let has_transform = b.kind != Kind::Inline
-                && (b.kind != Kind::Table || b.has(flag::ANON))
-                && !self.t.style(at).transform().is_none();
-            if has_transform || (!fixed && b.has(flag::REL | flag::ABS | flag::FIXED)) {
+            // CSS Transforms 1 §2 & CSS Filter Effects 1 §2: a transformable
+            // element with `transform != none` (or a non-root element with
+            // `filter != none`) acts as a containing block for all positioned
+            // descendants (`absolute` and `fixed`).
+            let is_cb_box = b.kind != Kind::Inline && (b.kind != Kind::Table || b.has(flag::ANON));
+            let style_at = self.t.style(at);
+            let has_transform_or_filter = is_cb_box
+                && (!style_at.transform().is_none()
+                    || (!b.has(flag::ROOT) && !style_at.filter().is_none()));
+            if has_transform_or_filter || (!fixed && b.has(flag::REL | flag::ABS | flag::FIXED)) {
                 cb = at;
                 break;
             }

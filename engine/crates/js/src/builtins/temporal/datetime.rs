@@ -46,9 +46,9 @@ pub(super) fn create(cx: &mut Cx<'_>) -> ObjRef {
     constructor
 }
 
-fn this_dt(cx: &mut Cx<'_>, this: Value, method: &str) -> JsResult<IsoDateTime> {
+fn this_dt(cx: &mut Cx<'_>, this: Value, method: &str) -> JsResult<(IsoDateTime, Calendar)> {
     let o = this_of(cx, this, T_DATE_TIME, &format!("Temporal.PlainDateTime.prototype.{method}"))?;
-    Ok(read_date_time(cx, o))
+    Ok((read_date_time(cx, o), read_calendar(cx, o)))
 }
 
 fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
@@ -65,7 +65,7 @@ fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
             *v = to_integer_with_truncation(cx, a)?;
         }
     }
-    constructor_calendar(cx, args.get(cx, 9))?;
+    let cal = constructor_calendar(cx, args.get(cx, 9))?;
     if !iso::is_valid_date(y, m, d) || y.abs() > 1e9 {
         return Err(cx.range_error("invalid date"));
     }
@@ -78,7 +78,7 @@ fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
         },
         time,
     };
-    create_date_time(cx, dt, Some(args.new_target))
+    create_date_time(cx, dt, cal, Some(args.new_target))
 }
 
 fn getter(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
@@ -88,27 +88,27 @@ fn getter(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     } else {
         TIME_GETTERS.get(index - DATE_GETTERS.len()).copied().unwrap_or("")
     };
-    let dt = this_dt(cx, this, name)?;
+    let (dt, cal) = this_dt(cx, this, name)?;
     Ok(if index < DATE_GETTERS.len() {
-        date_field(cx, dt.date, index)
+        date_field(cx, dt.date, cal, index)
     } else {
         time_field(dt.time, index - DATE_GETTERS.len())
     })
 }
 
 fn from(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
-    let dt = to_date_time(cx, args.get(cx, 0), args.get(cx, 1))?;
-    create_date_time(cx, dt, None)
+    let (dt, cal) = to_date_time(cx, args.get(cx, 0), args.get(cx, 1))?;
+    create_date_time(cx, dt, cal, None)
 }
 
 fn compare(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
-    let a = to_date_time(cx, args.get(cx, 0), Value::UNDEFINED)?;
-    let b = to_date_time(cx, args.get(cx, 1), Value::UNDEFINED)?;
+    let (a, _) = to_date_time(cx, args.get(cx, 0), Value::UNDEFINED)?;
+    let (b, _) = to_date_time(cx, args.get(cx, 1), Value::UNDEFINED)?;
     Ok(Value::int(iso::compare_date_time(a, b)))
 }
 
 fn add_or_subtract(cx: &mut Cx<'_>, this: Value, args: Args, subtract: bool) -> JsResult<Value> {
-    let dt = this_dt(cx, this, if subtract { "subtract" } else { "add" })?;
+    let (dt, cal) = this_dt(cx, this, if subtract { "subtract" } else { "add" })?;
     let mut f = to_duration(cx, args.get(cx, 0))?;
     if subtract {
         negate_fields(&mut f);
@@ -118,8 +118,8 @@ fn add_or_subtract(cx: &mut Cx<'_>, this: Value, args: Args, subtract: bool) -> 
     let (days, time) = iso::add_time(dt.time, internal.time);
     let dd = round::date_dur(internal.date.y, internal.date.m, internal.date.w, days)
         .or_range(cx, "duration out of range")?;
-    let date = round::date_add(dt.date, dd, constrain).or_range(cx, "date out of range")?;
-    create_date_time(cx, IsoDateTime { date, time }, None)
+    let date = round::date_add(cal, dt.date, dd, constrain).or_range(cx, "date out of range")?;
+    create_date_time(cx, IsoDateTime { date, time }, cal, None)
 }
 
 fn add(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
@@ -131,11 +131,14 @@ fn subtract(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 }
 
 fn difference(cx: &mut Cx<'_>, this: Value, args: Args, since: bool) -> JsResult<Value> {
-    let dt = this_dt(cx, this, if since { "since" } else { "until" })?;
-    let other = to_date_time(cx, args.get(cx, 0), Value::UNDEFINED)?;
+    let (dt, cal) = this_dt(cx, this, if since { "since" } else { "until" })?;
+    let (other, other_cal) = to_date_time(cx, args.get(cx, 0), Value::UNDEFINED)?;
+    if cal != other_cal {
+        return Err(cx.range_error("calendars do not match"));
+    }
     let o = options_object(cx, args.get(cx, 1))?;
     let s = difference_settings(cx, since, o, UnitGroup::DateTime, &[], Unit::Nanosecond, Unit::Day)?;
-    let r = round::difference_plain_with_rounding(dt, other, s.largest, s.increment, s.smallest, s.mode)
+    let r = round::difference_plain_with_rounding(cal, dt, other, s.largest, s.increment, s.smallest, s.mode)
         .or_range(cx, "out of range")?;
     let mut f = round::from_internal(&r, s.largest).or_range(cx, "duration out of range")?;
     if since {
@@ -153,7 +156,7 @@ fn since(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 }
 
 fn round_method(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let dt = this_dt(cx, this, "round")?;
+    let (dt, cal) = this_dt(cx, this, "round")?;
     let (increment, mode, smallest) = instant::round_options(cx, args.get(cx, 0))?;
     validate_unit(cx, smallest, UnitGroup::Time, &[UnitOpt::Unit(Unit::Day)])?;
     let UnitOpt::Unit(unit) = smallest else {
@@ -162,10 +165,10 @@ fn round_method(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let (max, inclusive) = if unit == Unit::Day { (1, true) } else { (unit.max_increment().unwrap_or(1), false) };
     validate_increment(cx, increment, max as i64, inclusive)?;
     if unit == Unit::Nanosecond && increment == 1 {
-        return create_date_time(cx, dt, None);
+        return create_date_time(cx, dt, cal, None);
     }
     let r = round_date_time(dt, i128::from(increment), unit, mode).or_range(cx, "date-time out of range")?;
-    create_date_time(cx, r, None)
+    create_date_time(cx, r, cal, None)
 }
 
 /// RoundISODateTime.
@@ -176,25 +179,25 @@ pub(crate) fn round_date_time(dt: IsoDateTime, increment: i128, unit: Unit, mode
 }
 
 fn equals(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let dt = this_dt(cx, this, "equals")?;
-    let other = to_date_time(cx, args.get(cx, 0), Value::UNDEFINED)?;
-    Ok(Value::boolean(iso::compare_date_time(dt, other) == 0))
+    let (dt, cal) = this_dt(cx, this, "equals")?;
+    let (other, other_cal) = to_date_time(cx, args.get(cx, 0), Value::UNDEFINED)?;
+    Ok(Value::boolean(iso::compare_date_time(dt, other) == 0 && cal == other_cal))
 }
 
 fn with(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let dt = this_dt(cx, this, "with")?;
+    let (dt, cal) = this_dt(cx, this, "with")?;
     let like = args.get(cx, 0);
     let Some(o) = like.as_object() else {
         return Err(cx.type_error("argument must be an object"));
     };
     reject_temporal_like(cx, o)?;
-    let mut fields = date_to_fields(dt.date, FieldsType::Date);
+    let mut fields = date_to_fields(cal, dt.date, FieldsType::Date);
     fields.time = time_as_fields(dt.time);
-    let partial = prepare_fields(cx, o, F_DATE | F_TIME, Required::Partial)?;
-    let mut merged = merge_fields(&fields, &partial);
+    let partial = prepare_fields(cx, cal, o, F_DATE | F_TIME, Required::Partial)?;
+    let mut merged = merge_fields(cal, &fields, &partial);
     let constrain = read_overflow(cx, args.get(cx, 1))?;
-    let r = interpret_date_time_fields(cx, &mut merged, constrain)?;
-    create_date_time(cx, r, None)
+    let r = interpret_date_time_fields(cx, cal, &mut merged, constrain)?;
+    create_date_time(cx, r, cal, None)
 }
 
 pub(crate) fn time_as_fields(t: Time) -> [Option<f64>; 6] {
@@ -209,52 +212,52 @@ pub(crate) fn time_as_fields(t: Time) -> [Option<f64>; 6] {
 }
 
 fn with_calendar(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let dt = this_dt(cx, this, "withCalendar")?;
+    let (dt, _) = this_dt(cx, this, "withCalendar")?;
     let c = args.get(cx, 0);
     if c.is_undefined() {
         return Err(cx.type_error("calendar is required"));
     }
-    to_calendar_identifier(cx, c)?;
-    create_date_time(cx, dt, None)
+    let new_cal = to_calendar_identifier(cx, c)?;
+    create_date_time(cx, dt, new_cal, None)
 }
 
 fn with_plain_time(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let dt = this_dt(cx, this, "withPlainTime")?;
+    let (dt, cal) = this_dt(cx, this, "withPlainTime")?;
     let time = to_time_or_midnight(cx, args.get(cx, 0))?;
-    create_date_time(cx, IsoDateTime { date: dt.date, time }, None)
+    create_date_time(cx, IsoDateTime { date: dt.date, time }, cal, None)
 }
 
 fn to_plain_date(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
-    let dt = this_dt(cx, this, "toPlainDate")?;
-    create_date(cx, dt.date, None)
+    let (dt, cal) = this_dt(cx, this, "toPlainDate")?;
+    create_date(cx, dt.date, cal, None)
 }
 
 fn to_plain_time(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
-    let dt = this_dt(cx, this, "toPlainTime")?;
+    let (dt, _) = this_dt(cx, this, "toPlainTime")?;
     create_time(cx, dt.time, None)
 }
 
 fn to_zoned_date_time(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let dt = this_dt(cx, this, "toZonedDateTime")?;
+    let (dt, cal) = this_dt(cx, this, "toZonedDateTime")?;
     let tz = to_tz_identifier(cx, args.get(cx, 0))?;
     let o = options_object(cx, args.get(cx, 1))?;
     let d = disambiguation_option(cx, o)?;
     let ns = zone::epoch_ns_for(&tz, dt, d).or_range(cx, "no such instant in the time zone")?;
-    create_zoned(cx, ns, &tz, None)
+    create_zoned(cx, ns, &tz, cal, None)
 }
 
 /// ISODateTimeToString.
-pub(crate) fn date_time_string(dt: IsoDateTime, precision: iso::Precision, show: ShowCalendar) -> String {
+pub(crate) fn date_time_string(dt: IsoDateTime, cal: Calendar, precision: iso::Precision, show: ShowCalendar) -> String {
     format!(
         "{}T{}{}",
         iso::date_string(dt.date),
         iso::time_string(dt.time, precision),
-        calendar_annotation(show)
+        calendar_annotation(cal, show)
     )
 }
 
 fn to_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let dt = this_dt(cx, this, "toString")?;
+    let (dt, cal) = this_dt(cx, this, "toString")?;
     let o = options_object(cx, args.get(cx, 0))?;
     let show = show_calendar_option(cx, o)?;
     let (p, mode) = to_string_rounding(cx, o, |_| Ok(()), |_| Ok(()))?;
@@ -262,13 +265,13 @@ fn to_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     if !iso::date_time_within_limits(r) {
         return Err(cx.range_error("date-time out of range"));
     }
-    let text = date_time_string(r, p.precision, show);
+    let text = date_time_string(r, cal, p.precision, show);
     Ok(cx.string(&text))
 }
 
 fn to_json(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
-    let dt = this_dt(cx, this, "toJSON")?;
-    let text = date_time_string(dt, None, ShowCalendar::Auto);
+    let (dt, cal) = this_dt(cx, this, "toJSON")?;
+    let text = date_time_string(dt, cal, None, ShowCalendar::Auto);
     Ok(cx.string(&text))
 }
 

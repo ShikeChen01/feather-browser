@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -20,30 +20,55 @@ use feather_cdp::{
     ServerHandle, TargetInfo,
 };
 use feather_dom::{Document, Namespace, NodeId, NodeKind, QuirksMode};
+use feather_fetch::DomainBlocklist;
 use feather_url::Url;
 
 use crate::interact::{Action, Interaction, Key, Modifiers, Outcome, Pointer, PointerKind, hit_at, key};
 use crate::{
-    BrowserSession, MAX_HISTORY, Page, PageScript, RenderCache, RenderOptions, Rendered, descendants,
-    title,
+    BrowserSession, MAX_HISTORY, Page, RenderCache, RenderOptions, Rendered, descendants, title,
 };
 
-const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Feather/0.1";
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Feather/0.1";
 const ABOUT_BLANK_DATA_URL: &str =
     "data:text/html;charset=utf-8,<!doctype html><html><head></head><body></body></html>";
 
 /// Maximum concurrent page targets (tabs) allowed in a CDP session.
 const MAX_CDP_TABS: usize = 64;
 
+/// Maximum number of `Page.addScriptToEvaluateOnNewDocument` scripts per tab.
+const MAX_NEW_DOC_SCRIPTS: usize = 128;
+
 /// Maximum DOM tree depth serialized by `DOM.getDocument`.
 /// Each DOM level adds two JSON nesting levels (node object + `children` array),
 /// keeping output strictly below `feather_cdp::MAX_JSON_DEPTH` (128).
 const MAX_DOM_SERIALIZE_DEPTH: usize = 48;
 
+/// Default browserContextId advertised on page targets (required by Playwright's
+/// `CRBrowser._onAttachedToTarget` so it attaches to the default context).
+const DEFAULT_BROWSER_CONTEXT_ID: &str = "00000000000000000000000000000001";
+
 /// Maximum total DOM nodes serialized in a single `DOM.getDocument` response.
 const MAX_DOM_SERIALIZE_NODES: usize = 10_000;
 
-static SCREENSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Maximum depth and nodes serialized by `Accessibility.getFullAXTree`.
+const MAX_AX_DEPTH: usize = 48;
+const MAX_AX_NODES: usize = 4_096;
+
+/// Maximum depth and nodes serialized by `DOMSnapshot.captureSnapshot`.
+const MAX_SNAPSHOT_DEPTH: usize = 48;
+const MAX_SNAPSHOT_NODES: usize = 4_096;
+
+/// Options for [`start_cdp_server_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct CdpViewerOptions {
+    /// Loopback server configuration (port, `--remote-allow-origins`, limits).
+    pub server: CdpServerConfig,
+    /// Optional profile directory persisted across sessions (`cookies.bin`,
+    /// `cache.bin`, `storage.bin`).
+    pub profile_dir: Option<PathBuf>,
+    /// Optional shared ad/tracker blocklist attached to every tab's session.
+    pub blocklist: Option<Arc<DomainBlocklist>>,
+}
 
 enum EngineRequest {
     ListTargets {
@@ -56,6 +81,13 @@ enum EngineRequest {
     CloseTarget {
         target_id: String,
         reply: mpsc::SyncSender<Result<bool, CdpError>>,
+    },
+    ActivateTarget {
+        target_id: String,
+        reply: mpsc::SyncSender<Result<(), CdpError>>,
+    },
+    ActiveTarget {
+        reply: mpsc::SyncSender<Option<String>>,
     },
     DispatchCommand {
         target_id: Option<String>,
@@ -98,6 +130,15 @@ impl ViewerCdpBackend {
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
+
+    /// Returns the currently active (frontmost) target ID, if any.
+    pub fn active_target(&self) -> Option<String> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self.send(EngineRequest::ActiveTarget { reply }).is_err() {
+            return None;
+        }
+        rx.recv().unwrap_or(None)
+    }
 }
 
 impl CdpBackend for ViewerCdpBackend {
@@ -107,7 +148,7 @@ impl CdpBackend for ViewerCdpBackend {
             product: "Feather/0.1.0".to_owned(),
             revision: "@feather-viewer".to_owned(),
             user_agent: DEFAULT_USER_AGENT.to_owned(),
-            js_version: "none".to_owned(),
+            js_version: "feather-js/0.1.0".to_owned(),
             webkit_version: "537.36 (@feather-engine)".to_owned(),
         }
     }
@@ -133,6 +174,16 @@ impl CdpBackend for ViewerCdpBackend {
     fn close_target(&self, target_id: &str) -> Result<bool, CdpError> {
         let (reply, rx) = mpsc::sync_channel(1);
         self.send(EngineRequest::CloseTarget {
+            target_id: target_id.to_owned(),
+            reply,
+        })?;
+        rx.recv()
+            .map_err(|_| CdpError::internal_error("viewer CDP engine worker dropped reply"))?
+    }
+
+    fn activate_target(&self, target_id: &str) -> Result<(), CdpError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send(EngineRequest::ActivateTarget {
             target_id: target_id.to_owned(),
             reply,
         })?;
@@ -211,6 +262,11 @@ impl CdpViewerHandle {
         self.backend.is_closed()
     }
 
+    /// Returns the currently active (frontmost) target ID, if any.
+    pub fn active_target(&self) -> Option<String> {
+        self.backend.active_target()
+    }
+
     /// Shuts down the CDP server and joins all server and engine worker threads.
     pub fn shutdown(mut self) {
         self.shutdown_inner();
@@ -245,13 +301,34 @@ pub fn start_cdp_server(
     port: u16,
     initial_url: Option<&str>,
 ) -> Result<CdpViewerHandle, String> {
+    start_cdp_server_with_options(
+        CdpViewerOptions {
+            server: CdpServerConfig::with_port(port),
+            profile_dir: None,
+            blocklist: None,
+        },
+        initial_url,
+    )
+}
+
+/// Like [`start_cdp_server`], with explicit [`CdpViewerOptions`] (including
+/// `--remote-allow-origins`, `--profile-dir`, and `--block-trackers`).
+pub fn start_cdp_server_with_options(
+    options: CdpViewerOptions,
+    initial_url: Option<&str>,
+) -> Result<CdpViewerHandle, String> {
     let event_sink = Arc::new(OnceLock::new());
     let worker_sink = Arc::clone(&event_sink);
     let (tx, rx) = mpsc::channel::<EngineRequest>();
 
+    let profile_dir = options.profile_dir;
+    let blocklist = options.blocklist;
+    let server_config = options.server;
+    let port = server_config.port;
+
     let worker = thread::Builder::new()
         .name("feather-viewer-cdp-engine".to_owned())
-        .spawn(move || run_engine_worker(rx, worker_sink))
+        .spawn(move || run_engine_worker(rx, worker_sink, profile_dir, blocklist))
         .map_err(|e| format!("failed to spawn viewer CDP engine worker: {e}"))?;
 
     let backend = Arc::new(ViewerCdpBackend {
@@ -268,7 +345,7 @@ pub fn start_cdp_server(
     }
 
     let backend_dyn: Arc<dyn CdpBackend> = backend.clone();
-    let server = match CdpServer::start(backend_dyn, CdpServerConfig::with_port(port)) {
+    let server = match CdpServer::start(backend_dyn, server_config) {
         Ok(server) => server,
         Err(err) => {
             backend.shutdown_worker();
@@ -311,6 +388,11 @@ struct TabState {
     rendered: Option<Rendered>,
     options: RenderOptions,
     page_events_enabled: bool,
+    lifecycle_events_enabled: bool,
+    runtime_events_enabled: bool,
+    execution_context_id: i64,
+    scripts_on_new_document: Vec<(String, String)>,
+    next_new_doc_script_id: u64,
     scroll: (f32, f32),
     history: Vec<HistoryEntry>,
     history_index: Option<usize>,
@@ -321,10 +403,8 @@ struct TabState {
 }
 
 impl TabState {
-    fn new(id: String) -> Result<Self, CdpError> {
-        let session = BrowserSession::new(DEFAULT_USER_AGENT)
-            .map_err(|e| CdpError::internal_error(format!("failed to create session: {e}")))?;
-        Ok(Self {
+    fn new(id: String, session: BrowserSession) -> Self {
+        Self {
             id,
             url: "about:blank".to_owned(),
             title: String::new(),
@@ -335,17 +415,73 @@ impl TabState {
             rendered: None,
             options: RenderOptions::default(),
             page_events_enabled: false,
+            lifecycle_events_enabled: false,
+            runtime_events_enabled: false,
+            execution_context_id: 1,
+            scripts_on_new_document: Vec::new(),
+            next_new_doc_script_id: 1,
             scroll: (0.0, 0.0),
             history: Vec::new(),
             history_index: None,
             next_history_id: 1,
             loader_seq: 0,
             interaction: Interaction::new(),
-        })
+        }
     }
 
     fn target_info(&self) -> TargetInfo {
-        TargetInfo::page(self.id.clone(), self.title.clone(), self.url.clone())
+        let mut info = TargetInfo::page(self.id.clone(), self.title.clone(), self.url.clone());
+        info.browser_context_id = Some(DEFAULT_BROWSER_CONTEXT_ID.to_owned());
+        info
+    }
+
+    fn security_origin(&self) -> String {
+        if self.url.eq_ignore_ascii_case("about:blank") {
+            return "null".to_owned();
+        }
+        Url::parse(&self.url, None)
+            .map(|u| u.origin())
+            .unwrap_or_else(|_| "null".to_owned())
+    }
+
+    fn mime_type(&self) -> &'static str {
+        match self.page.as_ref().map(|p| p.syntax) {
+            Some(crate::Syntax::Xml) => "application/xhtml+xml",
+            _ => "text/html",
+        }
+    }
+
+    fn execution_context_params(&self) -> JsonValue {
+        self.execution_context_params_for(self.execution_context_id, "", true, &self.id)
+    }
+
+    fn execution_context_params_for(
+        &self,
+        ctx_id: i64,
+        world_name: &str,
+        is_default: bool,
+        frame_id: &str,
+    ) -> JsonValue {
+        let origin = self.security_origin();
+        let unique_id = format!("{}.{ctx_id}", self.id);
+        let ctx_type = if is_default { "default" } else { "isolated" };
+        JsonValue::obj([(
+            "context",
+            JsonValue::obj([
+                ("id", JsonValue::from(ctx_id)),
+                ("origin", JsonValue::from(origin)),
+                ("name", JsonValue::from(world_name)),
+                ("uniqueId", JsonValue::from(unique_id)),
+                (
+                    "auxData",
+                    JsonValue::obj([
+                        ("isDefault", JsonValue::Bool(is_default)),
+                        ("type", JsonValue::from(ctx_type)),
+                        ("frameId", JsonValue::from(frame_id)),
+                    ]),
+                ),
+            ]),
+        )])
     }
 
     fn load_and_render(&mut self, raw_url: &str, is_reload: bool) -> Result<(), CdpError> {
@@ -393,12 +529,39 @@ impl TabState {
 
     /// Draws a page just loaded and makes it the tab's page.
     fn install(&mut self, mut page: Page, is_blank: bool, is_reload: bool) -> Result<(), CdpError> {
+        // Run any non-empty `Page.addScriptToEvaluateOnNewDocument` scripts before painting.
+        let has_non_empty_script = self
+            .scripts_on_new_document
+            .iter()
+            .any(|(_, s)| !s.trim().is_empty());
+        if has_non_empty_script && page.syntax == crate::Syntax::Html {
+            if page.script.is_none()
+                && let Some(scripting) = self.session.scripting.as_ref()
+            {
+                page.script = self
+                    .session
+                    .attach_script(&page.url, scripting, feather_forms::FormState::new());
+            }
+            if let Some(script) = page.script.as_mut() {
+                for (_, source) in &self.scripts_on_new_document {
+                    if !source.trim().is_empty() {
+                        let _ = script.evaluate(&mut page.document, source);
+                    }
+                }
+                script.run_due(&mut page.document, false);
+            }
+            self.session.refresh_sheets(&mut page);
+        }
+
         let mut cache = RenderCache::new();
         let interaction = Interaction::for_page(&page);
         let rendered = self
             .session
             .render_interactive(&page, &self.options, &mut cache, &interaction, None)
             .map_err(|e| CdpError::internal_error(format!("render failed: {e}")))?;
+        if let Some(script) = page.script.as_mut() {
+            script.mark_drawn(&page.document);
+        }
 
         let final_url = if is_blank {
             "about:blank".to_owned()
@@ -542,16 +705,69 @@ impl TabState {
 
 struct EngineWorker {
     tabs: Vec<TabState>,
+    active_target_id: Option<String>,
+    shared_session: Option<BrowserSession>,
+    profile_dir: Option<PathBuf>,
+    blocklist: Option<Arc<DomainBlocklist>>,
     event_sink: Arc<OnceLock<EventSink>>,
     started_at: Instant,
 }
 
 impl EngineWorker {
-    fn new(event_sink: Arc<OnceLock<EventSink>>) -> Self {
+    fn new(
+        event_sink: Arc<OnceLock<EventSink>>,
+        profile_dir: Option<PathBuf>,
+        blocklist: Option<Arc<DomainBlocklist>>,
+    ) -> Self {
+        let mut shared_session = BrowserSession::new(DEFAULT_USER_AGENT).ok();
+        if let Some(session) = shared_session.as_mut() {
+            if let Some(ref dir) = profile_dir {
+                let _ = session.load_profile(dir);
+            }
+            if let Some(ref bl) = blocklist {
+                session.set_blocklist(Some(Arc::clone(bl)));
+            }
+        }
         Self {
             tabs: Vec::new(),
+            active_target_id: None,
+            shared_session,
+            profile_dir,
+            blocklist,
             event_sink,
             started_at: Instant::now(),
+        }
+    }
+
+    fn new_tab_session(&mut self) -> Result<BrowserSession, CdpError> {
+        if let Some(base) = self.shared_session.as_ref() {
+            let mut session = BrowserSession::from_shared(
+                base.fetcher().clone(),
+                Arc::clone(base.local_storage()),
+            );
+            if let Some(ref bl) = self.blocklist {
+                session.set_blocklist(Some(Arc::clone(bl)));
+            }
+            return Ok(session);
+        }
+        let mut session = BrowserSession::new(DEFAULT_USER_AGENT)
+            .map_err(|e| CdpError::internal_error(format!("failed to create session: {e}")))?;
+        if let Some(ref dir) = self.profile_dir {
+            let _ = session.load_profile(dir);
+        }
+        if let Some(ref bl) = self.blocklist {
+            session.set_blocklist(Some(Arc::clone(bl)));
+        }
+        self.shared_session = Some(BrowserSession::from_shared(
+            session.fetcher().clone(),
+            Arc::clone(session.local_storage()),
+        ));
+        Ok(session)
+    }
+
+    fn save_profile_if_configured(&self) {
+        if let (Some(dir), Some(session)) = (self.profile_dir.as_ref(), self.shared_session.as_ref()) {
+            let _ = session.save_profile(dir);
         }
     }
 
@@ -564,14 +780,16 @@ impl EngineWorker {
             return Err(CdpError::server_error("maximum number of open targets reached"));
         }
         let id = loop {
-            let id = random_target_id();
+            let id = feather_cdp::random_target_id()?;
             if !self.tabs.iter().any(|tab| tab.id == id) {
                 break id;
             }
         };
-        let mut tab = TabState::new(id)?;
+        let session = self.new_tab_session()?;
+        let mut tab = TabState::new(id, session);
         tab.load_and_render(url, false)?;
         let info = tab.target_info();
+        self.active_target_id = Some(tab.id.clone());
         self.tabs.push(tab);
         Ok(info)
     }
@@ -579,7 +797,57 @@ impl EngineWorker {
     fn close_target(&mut self, target_id: &str) -> Result<bool, CdpError> {
         let before = self.tabs.len();
         self.tabs.retain(|t| t.id != target_id);
-        Ok(self.tabs.len() != before)
+        let closed = self.tabs.len() != before;
+        if closed && self.active_target_id.as_deref() == Some(target_id) {
+            self.active_target_id = self.tabs.last().map(|t| t.id.clone());
+        }
+        Ok(closed)
+    }
+
+    fn activate_target(&mut self, target_id: &str) -> Result<(), CdpError> {
+        if !self.tabs.iter().any(|t| t.id == target_id) {
+            return Err(CdpError::server_error(format!(
+                "No target with given id found: {target_id}"
+            )));
+        }
+        self.active_target_id = Some(target_id.to_owned());
+        Ok(())
+    }
+
+    fn emit_target_info_changed(&self, info: &TargetInfo) {
+        if let Some(sink) = self.event_sink.get() {
+            sink.notify_target_info_changed(info);
+        }
+    }
+
+    fn emit_execution_context_created(&self, target_id: &str, params: JsonValue) {
+        if let Some(sink) = self.event_sink.get() {
+            sink.emit_event(Some(target_id), "Runtime.executionContextCreated", params);
+        }
+    }
+
+    fn emit_after_navigation(
+        &self,
+        info: &TargetInfo,
+        page_events_enabled: bool,
+        runtime_transition: Option<(i64, JsonValue)>,
+    ) {
+        self.emit_target_info_changed(info);
+        if let Some((old_ctx_id, new_ctx_params)) = runtime_transition
+            && let Some(sink) = self.event_sink.get()
+        {
+            sink.emit_event(
+                Some(&info.target_id),
+                "Runtime.executionContextDestroyed",
+                JsonValue::obj([("executionContextId", JsonValue::from(old_ctx_id))]),
+            );
+            sink.emit_event(
+                Some(&info.target_id),
+                "Runtime.executionContextCreated",
+                new_ctx_params,
+            );
+        }
+        self.emit_load_event(&info.target_id, page_events_enabled);
     }
 
     fn emit_load_event(&self, target_id: &str, enabled: bool) {
@@ -622,34 +890,104 @@ impl EngineWorker {
                 tab.page_events_enabled = false;
                 Ok(JsonValue::empty_object())
             }
+            "Page.setLifecycleEventsEnabled" => {
+                let enabled = params
+                    .get("enabled")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let tab = self.find_tab_mut(target_id)?;
+                tab.lifecycle_events_enabled = enabled;
+                Ok(JsonValue::empty_object())
+            }
+            "Page.setBypassCSP" => {
+                let _ = self.find_tab_mut(target_id)?;
+                Ok(JsonValue::empty_object())
+            }
+            "Page.getFrameTree" => {
+                let tab = self.find_tab_mut(target_id)?;
+                let loader_id = format!("loader-{}", tab.loader_seq);
+                let frame = JsonValue::obj([
+                    ("id", JsonValue::from(tab.id.as_str())),
+                    ("loaderId", JsonValue::from(loader_id)),
+                    ("url", JsonValue::from(tab.url.as_str())),
+                    ("securityOrigin", JsonValue::from(tab.security_origin())),
+                    ("mimeType", JsonValue::from(tab.mime_type())),
+                ]);
+                Ok(JsonValue::obj([(
+                    "frameTree",
+                    JsonValue::obj([("frame", frame)]),
+                )]))
+            }
+            "Page.addScriptToEvaluateOnNewDocument" => {
+                let source = params
+                    .get("source")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing or invalid 'source' string parameter")
+                    })?;
+                let tab = self.find_tab_mut(target_id)?;
+                if tab.scripts_on_new_document.len() >= MAX_NEW_DOC_SCRIPTS {
+                    return Err(CdpError::server_error(
+                        "maximum number of new-document scripts reached",
+                    ));
+                }
+                let identifier = tab.next_new_doc_script_id.to_string();
+                tab.next_new_doc_script_id = tab.next_new_doc_script_id.saturating_add(1);
+                tab.scripts_on_new_document
+                    .push((identifier.clone(), source.to_owned()));
+                Ok(JsonValue::obj([("identifier", JsonValue::from(identifier))]))
+            }
+            "Page.removeScriptToEvaluateOnNewDocument" => {
+                let identifier = params
+                    .get("identifier")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing or invalid 'identifier' string parameter")
+                    })?;
+                let tab = self.find_tab_mut(target_id)?;
+                tab.scripts_on_new_document
+                    .retain(|(id, _)| id != identifier);
+                Ok(JsonValue::empty_object())
+            }
             "Page.navigate" => {
                 let url = params
                     .get("url")
                     .and_then(JsonValue::as_str)
                     .ok_or_else(|| CdpError::invalid_params("missing or invalid 'url' parameter"))?;
-                let (tid, loader_id, emit) = {
+                let (info, loader_id, emit, runtime_transition) = {
                     let tab = self.find_tab_mut(target_id)?;
+                    let old_ctx = tab.execution_context_id;
                     tab.load_and_render(url, false)?;
+                    tab.execution_context_id = tab.execution_context_id.saturating_add(1);
+                    let transition = tab
+                        .runtime_events_enabled
+                        .then(|| (old_ctx, tab.execution_context_params()));
                     (
-                        tab.id.clone(),
+                        tab.target_info(),
                         format!("loader-{}", tab.loader_seq),
                         tab.page_events_enabled,
+                        transition,
                     )
                 };
-                self.emit_load_event(&tid, emit);
+                self.emit_after_navigation(&info, emit, runtime_transition);
                 Ok(JsonValue::obj([
-                    ("frameId", JsonValue::from(tid)),
+                    ("frameId", JsonValue::from(info.target_id)),
                     ("loaderId", JsonValue::from(loader_id)),
                 ]))
             }
             "Page.reload" => {
-                let (tid, emit) = {
+                let (info, emit, runtime_transition) = {
                     let tab = self.find_tab_mut(target_id)?;
+                    let old_ctx = tab.execution_context_id;
                     let current = tab.url.clone();
                     tab.load_and_render(&current, true)?;
-                    (tab.id.clone(), tab.page_events_enabled)
+                    tab.execution_context_id = tab.execution_context_id.saturating_add(1);
+                    let transition = tab
+                        .runtime_events_enabled
+                        .then(|| (old_ctx, tab.execution_context_params()));
+                    (tab.target_info(), tab.page_events_enabled, transition)
                 };
-                self.emit_load_event(&tid, emit);
+                self.emit_after_navigation(&info, emit, runtime_transition);
                 Ok(JsonValue::empty_object())
             }
             "Page.getNavigationHistory" => {
@@ -930,8 +1268,9 @@ impl EngineWorker {
                             "mouseReleased" => PointerKind::Up,
                             _ => PointerKind::Move,
                         };
-                        let (navigated, tid, emit) = {
+                        let nav = {
                             let tab = self.find_tab_mut(target_id)?;
+                            let old_ctx = tab.execution_context_id;
                             let pointer = Pointer {
                                 hit: tab.hit(x as f32, y as f32),
                                 x: x as f32,
@@ -944,10 +1283,18 @@ impl EngineWorker {
                                 None => Outcome::default(),
                             };
                             let navigated = tab.apply(outcome)?;
-                            (navigated, tab.id.clone(), tab.page_events_enabled)
+                            if navigated {
+                                tab.execution_context_id = tab.execution_context_id.saturating_add(1);
+                                let transition = tab
+                                    .runtime_events_enabled
+                                    .then(|| (old_ctx, tab.execution_context_params()));
+                                Some((tab.target_info(), tab.page_events_enabled, transition))
+                            } else {
+                                None
+                            }
                         };
-                        if navigated {
-                            self.emit_load_event(&tid, emit);
+                        if let Some((info, emit, transition)) = nav {
+                            self.emit_after_navigation(&info, emit, transition);
                         }
                         Ok(JsonValue::empty_object())
                     }
@@ -960,8 +1307,9 @@ impl EngineWorker {
                                 .unwrap_or(0.0) as f32
                         };
                         let (delta_x, delta_y) = (delta("deltaX"), delta("deltaY"));
-                        let (navigated, tid, emit) = {
+                        let nav = {
                             let tab = self.find_tab_mut(target_id)?;
+                            let old_ctx = tab.execution_context_id;
                             let pointer = Pointer {
                                 hit: tab.hit(x as f32, y as f32),
                                 x: x as f32,
@@ -993,10 +1341,18 @@ impl EngineWorker {
                                     }
                                 }
                             }
-                            (navigated, tab.id.clone(), tab.page_events_enabled)
+                            if navigated {
+                                tab.execution_context_id = tab.execution_context_id.saturating_add(1);
+                                let transition = tab
+                                    .runtime_events_enabled
+                                    .then(|| (old_ctx, tab.execution_context_params()));
+                                Some((tab.target_info(), tab.page_events_enabled, transition))
+                            } else {
+                                None
+                            }
                         };
-                        if navigated {
-                            self.emit_load_event(&tid, emit);
+                        if let Some((info, emit, transition)) = nav {
+                            self.emit_after_navigation(&info, emit, transition);
                         }
                         Ok(JsonValue::empty_object())
                     }
@@ -1049,8 +1405,9 @@ impl EngineWorker {
                     modifiers: mods,
                     key: dom_key,
                 };
-                let (navigated, tid, emit) = {
+                let nav = {
                     let tab = self.find_tab_mut(target_id)?;
+                    let old_ctx = tab.execution_context_id;
                     let mut navigated = false;
                     if matches!(event_type, "keyDown" | "rawKeyDown")
                         && (vk.is_some() || input.key.is_some())
@@ -1078,15 +1435,274 @@ impl EngineWorker {
                         let outcome = tab.interaction.key_up(page, &input);
                         navigated = tab.apply(outcome)?;
                     }
-                    (navigated, tab.id.clone(), tab.page_events_enabled)
+                    if navigated {
+                        tab.execution_context_id = tab.execution_context_id.saturating_add(1);
+                        let transition = tab
+                            .runtime_events_enabled
+                            .then(|| (old_ctx, tab.execution_context_params()));
+                        Some((tab.target_info(), tab.page_events_enabled, transition))
+                    } else {
+                        None
+                    }
                 };
-                if navigated {
-                    self.emit_load_event(&tid, emit);
+                if let Some((info, emit, transition)) = nav {
+                    self.emit_after_navigation(&info, emit, transition);
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Input.insertText" => {
+                let text = params
+                    .get("text")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| CdpError::invalid_params("missing 'text' parameter"))?;
+                let nav = {
+                    let tab = self.find_tab_mut(target_id)?;
+                    let old_ctx = tab.execution_context_id;
+                    let outcome = match tab.page.as_mut() {
+                        Some(page) => tab.interaction.typed(page, text, Modifiers::default()),
+                        None => Outcome::default(),
+                    };
+                    let navigated = tab.apply(outcome)?;
+                    if navigated {
+                        tab.execution_context_id = tab.execution_context_id.saturating_add(1);
+                        let transition = tab
+                            .runtime_events_enabled
+                            .then(|| (old_ctx, tab.execution_context_params()));
+                        Some((tab.target_info(), tab.page_events_enabled, transition))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((info, emit, transition)) = nav {
+                    self.emit_after_navigation(&info, emit, transition);
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Accessibility.getFullAXTree" => {
+                let max_depth = match params.get("depth") {
+                    None | Some(JsonValue::Null) => MAX_AX_DEPTH,
+                    Some(v) => match v.as_i64() {
+                        Some(d) if d < 0 => MAX_AX_DEPTH,
+                        Some(d) => (d as usize).min(MAX_AX_DEPTH),
+                        None => {
+                            return Err(CdpError::invalid_params("'depth' must be an integer"));
+                        }
+                    },
+                };
+                let tab = self.find_tab_mut(target_id)?;
+                let Some(page) = tab.page.as_ref() else {
+                    return Err(CdpError::server_error("no document loaded"));
+                };
+                let nodes = build_full_ax_tree(&page.document, &tab.title, max_depth);
+                Ok(JsonValue::obj([("nodes", JsonValue::Array(nodes))]))
+            }
+            "DOMSnapshot.captureSnapshot" => {
+                let computed_styles: Vec<String> = match params.get("computedStyles") {
+                    None | Some(JsonValue::Null) => Vec::new(),
+                    Some(JsonValue::Array(items)) => items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .take(64)
+                        .collect(),
+                    Some(_) => {
+                        return Err(CdpError::invalid_params(
+                            "'computedStyles' must be an array of strings",
+                        ));
+                    }
+                };
+                let tab = self.find_tab_mut(target_id)?;
+                let Some(page) = tab.page.as_ref() else {
+                    return Err(CdpError::server_error("no document loaded"));
+                };
+                Ok(build_dom_snapshot(
+                    &page.document,
+                    tab.rendered.as_ref(),
+                    &tab.url,
+                    page.base.href(),
+                    &tab.title,
+                    &tab.id,
+                    &computed_styles,
+                ))
+            }
+            "Page.createIsolatedWorld" => {
+                let frame_id_param = params.get("frameId").and_then(JsonValue::as_str);
+                let world_name = params
+                    .get("worldName")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let (tid, ctx_id, ctx_params) = {
+                    let tab = self.find_tab_mut(target_id)?;
+                    let frame_id = frame_id_param.unwrap_or(tab.id.as_str()).to_owned();
+                    tab.execution_context_id = tab.execution_context_id.saturating_add(1);
+                    let id = tab.execution_context_id;
+                    let params = tab.execution_context_params_for(id, world_name, false, &frame_id);
+                    (tab.id.clone(), id, params)
+                };
+                self.emit_execution_context_created(&tid, ctx_params);
+                Ok(JsonValue::obj([(
+                    "executionContextId",
+                    JsonValue::from(ctx_id),
+                )]))
+            }
+            "Page.bringToFront" => {
+                let tab = self.find_tab_mut(target_id)?;
+                let tid = tab.id.clone();
+                self.active_target_id = Some(tid);
+                Ok(JsonValue::empty_object())
+            }
+            "Runtime.addBinding" => {
+                let name = params
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing or invalid 'name' string parameter")
+                    })?;
+                let tab = self.find_tab_mut(target_id)?;
+                if let Some(page) = tab.page.as_mut()
+                    && let Some(script) = page.script.as_mut()
+                {
+                    let escaped = JsonValue::from(name).to_json_string();
+                    let stub = format!(
+                        "if (typeof window[{escaped}] !== 'function') {{ window[{escaped}] = function() {{}}; }}"
+                    );
+                    let _ = script.evaluate(&mut page.document, &stub);
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "SystemInfo.getProcessInfo" => {
+                let procs = vec![JsonValue::obj([
+                    ("type", JsonValue::from("browser")),
+                    ("id", JsonValue::from(i64::from(std::process::id()))),
+                    ("cpuTime", JsonValue::Number(0.0)),
+                ])];
+                Ok(JsonValue::obj([("processInfo", JsonValue::Array(procs))]))
+            }
+            "Performance.getMetrics" => {
+                if target_id.is_some() {
+                    let _ = self.find_tab_mut(target_id)?;
+                }
+                let mem = crate::process_memory().map_or(0_u64, |m| m.private_bytes as u64);
+                Ok(JsonValue::obj([(
+                    "metrics",
+                    JsonValue::Array(vec![JsonValue::obj([
+                        ("name", JsonValue::from("JSHeapUsedSize")),
+                        ("value", JsonValue::from(mem as f64)),
+                    ])]),
+                )]))
+            }
+            "Network.getCookies" => {
+                let cookies_json: Vec<JsonValue> = if let Some(tid) = target_id {
+                    let tab = self.find_tab_mut(Some(tid))?;
+                    let jar = tab.session.fetcher().cookies();
+                    jar.cookies()
+                        .iter()
+                        .map(|c| {
+                            JsonValue::obj([
+                                ("name", JsonValue::from(c.name.as_str())),
+                                ("value", JsonValue::from(c.value.as_str())),
+                                ("domain", JsonValue::from(c.domain.as_str())),
+                                ("path", JsonValue::from(c.path.as_str())),
+                                ("secure", JsonValue::Bool(c.secure)),
+                                ("httpOnly", JsonValue::Bool(c.http_only)),
+                            ])
+                        })
+                        .collect()
+                } else if let Some(shared) = self.shared_session.as_ref() {
+                    let jar = shared.fetcher().cookies();
+                    jar.cookies()
+                        .iter()
+                        .map(|c| {
+                            JsonValue::obj([
+                                ("name", JsonValue::from(c.name.as_str())),
+                                ("value", JsonValue::from(c.value.as_str())),
+                                ("domain", JsonValue::from(c.domain.as_str())),
+                                ("path", JsonValue::from(c.path.as_str())),
+                                ("secure", JsonValue::Bool(c.secure)),
+                                ("httpOnly", JsonValue::Bool(c.http_only)),
+                            ])
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Ok(JsonValue::obj([(
+                    "cookies",
+                    JsonValue::Array(cookies_json),
+                )]))
+            }
+            "Network.enable"
+            | "Network.disable"
+            | "Network.setExtraHTTPHeaders"
+            | "Network.setCacheDisabled"
+            | "Network.setUserAgentOverride"
+            | "Network.setBypassServiceWorker"
+            | "Network.emulateNetworkConditions"
+            | "Network.clearBrowserCache"
+            | "DOM.disable"
+            | "Accessibility.enable"
+            | "Accessibility.disable"
+            | "DOMSnapshot.enable"
+            | "DOMSnapshot.disable"
+            | "Page.setInterceptFileChooserDialog"
+            | "Page.setFontFamilies"
+            | "Page.setFontSizes"
+            | "Page.setAdBlockingEnabled"
+            | "Emulation.setFocusEmulationEnabled"
+            | "Emulation.setEmulatedMedia"
+            | "Emulation.setDefaultBackgroundColorOverride"
+            | "Emulation.setTouchEmulationEnabled"
+            | "Emulation.setEmitTouchEventsForMouse"
+            | "Emulation.setLocaleOverride"
+            | "Emulation.setTimezoneOverride"
+            | "Emulation.setGeolocationOverride"
+            | "Emulation.setUserAgentOverride"
+            | "Emulation.setScriptExecutionDisabled"
+            | "Overlay.setInspectMode"
+            | "CSS.enable"
+            | "CSS.disable"
+            | "Debugger.enable"
+            | "Debugger.disable"
+            | "Inspector.enable"
+            | "Inspector.disable"
+            | "Performance.enable"
+            | "Performance.disable"
+            | "Log.enable"
+            | "Log.disable"
+            | "Security.enable"
+            | "Security.disable"
+            | "Security.setIgnoreCertificateErrors"
+            | "HeapProfiler.collectGarbage"
+            | "Runtime.runIfWaitingForDebugger" => {
+                if target_id.is_some() {
+                    let _ = self.find_tab_mut(target_id)?;
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Network.clearBrowserCookies" => {
+                if target_id.is_some() {
+                    let _ = self.find_tab_mut(target_id)?;
+                }
+                if let Some(shared) = self.shared_session.as_ref() {
+                    shared.fetcher().cookies().clear();
+                }
+                for tab in &self.tabs {
+                    tab.session.fetcher().cookies().clear();
                 }
                 Ok(JsonValue::empty_object())
             }
             "Runtime.enable" => {
-                let _ = self.find_tab_mut(target_id)?;
+                let (tid, ctx_params) = {
+                    let tab = self.find_tab_mut(target_id)?;
+                    tab.runtime_events_enabled = true;
+                    (tab.id.clone(), tab.execution_context_params())
+                };
+                self.emit_execution_context_created(&tid, ctx_params);
+                Ok(JsonValue::empty_object())
+            }
+            "Runtime.disable" => {
+                let tab = self.find_tab_mut(target_id)?;
+                tab.runtime_events_enabled = false;
                 Ok(JsonValue::empty_object())
             }
             "Runtime.evaluate" => {
@@ -1096,34 +1712,53 @@ impl EngineWorker {
                     .ok_or_else(|| {
                         CdpError::invalid_params("missing or invalid 'expression' parameter")
                     })?;
-                let tab = self.find_tab_mut(target_id)?;
-                // A page whose text has no script got no runtime when it
-                // loaded: it gets one now, as a complete document.
-                if let Some(page) = tab.page.as_mut()
-                    && page.script.is_none()
-                    && page.syntax == crate::Syntax::Html
-                    && let Some(scripting) = tab.session.scripting.as_ref()
-                {
-                    page.script =
-                        PageScript::attach(&page.url, scripting, tab.interaction.forms.clone());
-                }
-                // A page with scripts: the engine evaluates it.
-                if let Some(page) = tab.page.as_mut()
-                    && let Some(script) = page.script.as_mut()
-                {
-                    let evaluation = script.evaluate(&mut page.document, expr);
-                    script.run_due(&mut page.document, false);
-                    let changed = script.changed(&page.document);
-                    if changed {
-                        script.mark_drawn(&page.document);
-                        tab.session.refresh_sheets(page);
-                        tab.interaction.sync(page);
-                        tab.node_map = build_node_map(&page.document);
-                        tab.title = title(&page.document).unwrap_or_default();
-                        tab.rerender()?;
+                let (eval_reply, title_changed_info) = {
+                    let tab = self.find_tab_mut(target_id)?;
+                    // A page whose text has no script got no runtime when it
+                    // loaded: it gets one now, as a complete document.
+                    if let Some(page) = tab.page.as_mut()
+                        && page.script.is_none()
+                        && page.syntax == crate::Syntax::Html
+                        && let Some(scripting) = tab.session.scripting.as_ref()
+                    {
+                        page.script = tab.session.attach_script(
+                            &page.url,
+                            scripting,
+                            tab.interaction.forms.clone(),
+                        );
                     }
-                    return Ok(evaluation_json(&evaluation));
+                    // A page with scripts: the engine evaluates it.
+                    if let Some(page) = tab.page.as_mut()
+                        && let Some(script) = page.script.as_mut()
+                    {
+                        let evaluation = script.evaluate(&mut page.document, expr);
+                        script.run_due(&mut page.document, false);
+                        let changed = script.changed(&page.document);
+                        let mut title_changed = None;
+                        if changed {
+                            script.mark_drawn(&page.document);
+                            tab.session.refresh_sheets(page);
+                            tab.interaction.sync(page);
+                            tab.node_map = build_node_map(&page.document);
+                            let new_title = title(&page.document).unwrap_or_default();
+                            if new_title != tab.title {
+                                tab.title = new_title;
+                                title_changed = Some(tab.target_info());
+                            }
+                            tab.rerender()?;
+                        }
+                        (Some(evaluation_json(&evaluation)), title_changed)
+                    } else {
+                        (None, None)
+                    }
+                };
+                if let Some(info) = title_changed_info {
+                    self.emit_target_info_changed(&info);
                 }
+                if let Some(reply) = eval_reply {
+                    return Ok(reply);
+                }
+                let tab = self.find_tab_mut(target_id)?;
                 let normalized = expr.trim().trim_end_matches(';').trim();
                 let result = match normalized {
                     "document.title" => remote_string(&tab.title),
@@ -1154,8 +1789,13 @@ impl EngineWorker {
     }
 }
 
-fn run_engine_worker(rx: mpsc::Receiver<EngineRequest>, event_sink: Arc<OnceLock<EventSink>>) {
-    let mut worker = EngineWorker::new(event_sink);
+fn run_engine_worker(
+    rx: mpsc::Receiver<EngineRequest>,
+    event_sink: Arc<OnceLock<EventSink>>,
+    profile_dir: Option<PathBuf>,
+    blocklist: Option<Arc<DomainBlocklist>>,
+) {
+    let mut worker = EngineWorker::new(event_sink, profile_dir, blocklist);
     while let Ok(request) = rx.recv() {
         match request {
             EngineRequest::ListTargets { reply } => {
@@ -1166,6 +1806,12 @@ fn run_engine_worker(rx: mpsc::Receiver<EngineRequest>, event_sink: Arc<OnceLock
             }
             EngineRequest::CloseTarget { target_id, reply } => {
                 let _ = reply.send(worker.close_target(&target_id));
+            }
+            EngineRequest::ActivateTarget { target_id, reply } => {
+                let _ = reply.send(worker.activate_target(&target_id));
+            }
+            EngineRequest::ActiveTarget { reply } => {
+                let _ = reply.send(worker.active_target_id.clone());
             }
             EngineRequest::DispatchCommand {
                 target_id,
@@ -1178,6 +1824,7 @@ fn run_engine_worker(rx: mpsc::Receiver<EngineRequest>, event_sink: Arc<OnceLock
             EngineRequest::Shutdown => break,
         }
     }
+    worker.save_profile_if_configured();
     // Drop all tabs (and their feather_gfx Surface/FontLibrary/Image handles)
     // explicitly before this thread exits COM cleanly.
     worker.tabs.clear();
@@ -1186,26 +1833,6 @@ fn run_engine_worker(rx: mpsc::Receiver<EngineRequest>, event_sink: Arc<OnceLock
 // =========================================================================
 // Helpers
 // =========================================================================
-
-/// A target id nobody can guess: 128 bits from two randomly keyed hashers
-/// (as Chrome's are, 32 hexadecimal digits).
-fn random_target_id() -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    let half = |salt: u64| {
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u64(seq);
-        hasher.write_u128(nanos);
-        hasher.write_u64(salt);
-        hasher.finish()
-    };
-    format!("{:016X}{:016X}", half(1), half(2))
-}
 
 /// The modifier keys of a CDP input event (`modifiers`: Alt 1, Ctrl 2,
 /// Meta 4, Shift 8).
@@ -1339,27 +1966,10 @@ fn remote_number(value: f64) -> JsonValue {
     ])
 }
 
-struct TempFileGuard {
-    path: PathBuf,
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
 fn capture_surface_png(surface: &feather_gfx::Surface) -> Result<Vec<u8>, CdpError> {
-    let seq = SCREENSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let guard = TempFileGuard {
-        path: std::env::temp_dir().join(format!("feather-cdp-shot-{pid}-{seq}.png")),
-    };
     surface
-        .save_png(&guard.path)
-        .map_err(|e| CdpError::internal_error(format!("failed to encode PNG screenshot: {e}")))?;
-    std::fs::read(&guard.path)
-        .map_err(|e| CdpError::internal_error(format!("failed to read PNG screenshot: {e}")))
+        .encode_png()
+        .map_err(|e| CdpError::internal_error(format!("failed to encode PNG screenshot: {e}")))
 }
 
 /// Iteratively serializes a [`Document`] subtree rooted at `root` into a CDP
@@ -1554,4 +2164,542 @@ fn build_dom_node_json(
     }
 
     obj
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (count, ch) in text.chars().enumerate() {
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn find_attr_value<'a>(document: &'a Document, node: NodeId, name: &str) -> Option<&'a str> {
+    document
+        .attributes(node)
+        .iter()
+        .find(|attr| {
+            document.attr_prefix(attr).is_none()
+                && document.atom_str(attr.name).eq_ignore_ascii_case(name)
+        })
+        .map(|attr| document.attr_value(attr))
+}
+
+fn has_attr(document: &Document, node: NodeId, name: &str) -> bool {
+    find_attr_value(document, node, name).is_some()
+}
+
+/// Iteratively collects trimmed accessible text inside `root` (bounded by node
+/// and character caps) without recursion.
+fn collect_accessible_text(document: &Document, root: NodeId, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+
+    while let Some(node) = stack.pop() {
+        visited += 1;
+        if visited > 256 || out.chars().count() >= max_chars {
+            break;
+        }
+        match document.kind(node) {
+            NodeKind::Text => {
+                let piece = document.text(node).unwrap_or("").trim();
+                if !piece.is_empty() {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    let remaining = max_chars.saturating_sub(out.chars().count());
+                    out.push_str(&truncate_chars(piece, remaining));
+                }
+            }
+            NodeKind::Element => {
+                if node != root {
+                    let local = document
+                        .element_name(node)
+                        .map(|en| document.atom_str(en.local))
+                        .unwrap_or("");
+                    if matches!(
+                        local,
+                        "script" | "style" | "noscript" | "template" | "head" | "title"
+                    ) || find_attr_value(document, node, "aria-hidden")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                        || has_attr(document, node, "hidden")
+                    {
+                        continue;
+                    }
+                }
+                let mut child = document.last_child(node);
+                while let Some(c) = child {
+                    stack.push(c);
+                    child = document.prev_sibling(c);
+                }
+            }
+            NodeKind::Document | NodeKind::DocumentFragment => {
+                let mut child = document.last_child(node);
+                while let Some(c) = child {
+                    stack.push(c);
+                    child = document.prev_sibling(c);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn ax_role_for_element(document: &Document, node: NodeId, local: &str) -> (&'static str, Option<i64>) {
+    let heading_level = match local {
+        "h1" => Some(1),
+        "h2" => Some(2),
+        "h3" => Some(3),
+        "h4" => Some(4),
+        "h5" => Some(5),
+        "h6" => Some(6),
+        _ => None,
+    };
+    let role = match local {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "heading",
+        "a" if has_attr(document, node, "href") => "link",
+        "button" => "button",
+        "input" => match find_attr_value(document, node, "type")
+            .unwrap_or("text")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "button" | "submit" | "reset" => "button",
+            "checkbox" => "checkbox",
+            "radio" => "radio",
+            _ => "textbox",
+        },
+        "textarea" => "textbox",
+        "select" => "combobox",
+        "img" => "image",
+        "nav" => "navigation",
+        "main" => "main",
+        "header" => "banner",
+        "footer" => "contentinfo",
+        "form" => "form",
+        "ul" | "ol" => "list",
+        "li" => "listitem",
+        "p" => "paragraph",
+        "table" => "table",
+        "tr" => "row",
+        "th" => "columnheader",
+        "td" => "cell",
+        "article" => "article",
+        "section" => "region",
+        _ => "generic",
+    };
+    (role, heading_level)
+}
+
+/// Iteratively constructs CDP `Accessibility.AXNode` objects from the live DOM.
+fn build_full_ax_tree(document: &Document, page_title: &str, max_depth: usize) -> Vec<JsonValue> {
+    struct AxEntry {
+        backend_id: i64,
+        parent_idx: Option<usize>,
+        role: String,
+        name: String,
+        heading_level: Option<i64>,
+        child_indices: Vec<usize>,
+    }
+
+    let mut entries: Vec<AxEntry> = Vec::new();
+    let mut stack: Vec<(NodeId, Option<usize>, usize)> = vec![(document.root(), None, 0)];
+
+    while let Some((node, parent_idx, depth)) = stack.pop() {
+        if entries.len() >= MAX_AX_NODES {
+            break;
+        }
+        match document.kind(node) {
+            NodeKind::Document => {
+                let idx = entries.len();
+                entries.push(AxEntry {
+                    backend_id: i64::from(node.get()),
+                    parent_idx: None,
+                    role: "RootWebArea".to_owned(),
+                    name: truncate_chars(page_title.trim(), 256),
+                    heading_level: None,
+                    child_indices: Vec::new(),
+                });
+                if depth < max_depth {
+                    let mut child = document.last_child(node);
+                    while let Some(c) = child {
+                        stack.push((c, Some(idx), depth + 1));
+                        child = document.prev_sibling(c);
+                    }
+                }
+            }
+            NodeKind::Element => {
+                let local = document
+                    .element_name(node)
+                    .map(|en| document.atom_str(en.local))
+                    .unwrap_or("");
+                if matches!(
+                    local,
+                    "head" | "meta" | "link" | "style" | "script" | "noscript" | "title" | "template"
+                ) {
+                    continue;
+                }
+                if has_attr(document, node, "hidden")
+                    || find_attr_value(document, node, "aria-hidden")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                {
+                    continue;
+                }
+                if local == "input"
+                    && find_attr_value(document, node, "type")
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("hidden"))
+                {
+                    continue;
+                }
+
+                let explicit_role = find_attr_value(document, node, "role")
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty());
+                let (default_role, heading_level) = ax_role_for_element(document, node, local);
+                let role = explicit_role.unwrap_or(default_role).to_owned();
+
+                let name = if let Some(label) = find_attr_value(document, node, "aria-label")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    truncate_chars(label, 256)
+                } else if local == "img" {
+                    truncate_chars(find_attr_value(document, node, "alt").unwrap_or("").trim(), 256)
+                } else if local == "input" {
+                    let v = find_attr_value(document, node, "value")
+                        .or_else(|| find_attr_value(document, node, "placeholder"))
+                        .or_else(|| find_attr_value(document, node, "title"))
+                        .unwrap_or("");
+                    truncate_chars(v.trim(), 256)
+                } else if matches!(
+                    local,
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "a" | "button" | "label"
+                ) {
+                    collect_accessible_text(document, node, 256)
+                } else {
+                    truncate_chars(
+                        find_attr_value(document, node, "title").unwrap_or("").trim(),
+                        256,
+                    )
+                };
+
+                let idx = entries.len();
+                entries.push(AxEntry {
+                    backend_id: i64::from(node.get()),
+                    parent_idx,
+                    role,
+                    name,
+                    heading_level,
+                    child_indices: Vec::new(),
+                });
+                if let Some(p) = parent_idx {
+                    entries[p].child_indices.push(idx);
+                }
+
+                if depth < max_depth {
+                    let mut child = document.last_child(node);
+                    while let Some(c) = child {
+                        stack.push((c, Some(idx), depth + 1));
+                        child = document.prev_sibling(c);
+                    }
+                }
+            }
+            NodeKind::Text => {
+                let text = document.text(node).unwrap_or("").trim();
+                if text.is_empty() {
+                    continue;
+                }
+                let idx = entries.len();
+                entries.push(AxEntry {
+                    backend_id: i64::from(node.get()),
+                    parent_idx,
+                    role: "StaticText".to_owned(),
+                    name: truncate_chars(text, 512),
+                    heading_level: None,
+                    child_indices: Vec::new(),
+                });
+                if let Some(p) = parent_idx {
+                    entries[p].child_indices.push(idx);
+                }
+            }
+            NodeKind::DocumentFragment => {
+                if depth < max_depth {
+                    let mut child = document.last_child(node);
+                    while let Some(c) = child {
+                        stack.push((c, parent_idx, depth + 1));
+                        child = document.prev_sibling(c);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    entries
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| {
+            let child_ids: Vec<JsonValue> = entry
+                .child_indices
+                .iter()
+                .map(|c| JsonValue::from((c + 1).to_string()))
+                .collect();
+            let mut obj = JsonValue::obj([
+                ("nodeId", JsonValue::from((idx + 1).to_string())),
+                ("ignored", JsonValue::Bool(false)),
+                (
+                    "role",
+                    JsonValue::obj([
+                        ("type", JsonValue::from("role")),
+                        ("value", JsonValue::from(entry.role.as_str())),
+                    ]),
+                ),
+                (
+                    "name",
+                    JsonValue::obj([
+                        ("type", JsonValue::from("computedString")),
+                        ("value", JsonValue::from(entry.name.as_str())),
+                    ]),
+                ),
+                ("backendDOMNodeId", JsonValue::from(entry.backend_id)),
+                ("childIds", JsonValue::Array(child_ids)),
+            ]);
+            if let Some(p) = entry.parent_idx {
+                obj.set("parentId", JsonValue::from((p + 1).to_string()));
+            }
+            if let Some(level) = entry.heading_level {
+                obj.set(
+                    "properties",
+                    JsonValue::Array(vec![JsonValue::obj([
+                        ("name", JsonValue::from("level")),
+                        (
+                            "value",
+                            JsonValue::obj([
+                                ("type", JsonValue::from("integer")),
+                                ("value", JsonValue::from(level)),
+                            ]),
+                        ),
+                    ])]),
+                );
+            }
+            obj
+        })
+        .collect()
+}
+
+/// Iteratively constructs a CDP `DOMSnapshot.captureSnapshot` payload from the
+/// live DOM and computed layout boxes.
+fn build_dom_snapshot(
+    document: &Document,
+    rendered: Option<&Rendered>,
+    document_url: &str,
+    base_url: &str,
+    page_title: &str,
+    frame_id: &str,
+    computed_styles: &[String],
+) -> JsonValue {
+    struct StringTable {
+        strings: Vec<String>,
+        map: HashMap<String, i64>,
+    }
+
+    impl StringTable {
+        fn new() -> Self {
+            Self {
+                strings: Vec::new(),
+                map: HashMap::new(),
+            }
+        }
+
+        fn intern(&mut self, value: &str) -> i64 {
+            if let Some(&idx) = self.map.get(value) {
+                return idx;
+            }
+            let idx = self.strings.len() as i64;
+            let owned = value.to_owned();
+            self.map.insert(owned.clone(), idx);
+            self.strings.push(owned);
+            idx
+        }
+    }
+
+    let mut table = StringTable::new();
+    let doc_url_idx = table.intern(document_url);
+    let title_idx = table.intern(page_title);
+    let empty_idx = table.intern("");
+    let encoding_idx = table.intern("UTF-8");
+    let frame_id_idx = table.intern(frame_id);
+    let base_url_idx = table.intern(base_url);
+
+    let mut parent_index: Vec<JsonValue> = Vec::new();
+    let mut node_type: Vec<JsonValue> = Vec::new();
+    let mut node_name: Vec<JsonValue> = Vec::new();
+    let mut node_value: Vec<JsonValue> = Vec::new();
+    let mut backend_node_id: Vec<JsonValue> = Vec::new();
+    let mut node_attributes: Vec<JsonValue> = Vec::new();
+
+    let mut layout_node_index: Vec<JsonValue> = Vec::new();
+    let mut layout_bounds: Vec<JsonValue> = Vec::new();
+    let mut layout_text: Vec<JsonValue> = Vec::new();
+    let mut layout_styles: Vec<JsonValue> = Vec::new();
+
+    let mut stack: Vec<(NodeId, i64, usize)> = vec![(document.root(), -1, 0)];
+
+    while let Some((node, parent_idx, depth)) = stack.pop() {
+        if parent_index.len() >= MAX_SNAPSHOT_NODES {
+            break;
+        }
+        let cur_idx = parent_index.len() as i64;
+        let kind = document.kind(node);
+        let (nt, name_str, val_str): (i64, String, String) = match kind {
+            NodeKind::Element => {
+                let local = document
+                    .element_name(node)
+                    .map(|en| document.atom_str(en.local))
+                    .unwrap_or("");
+                let qualified = match document.element_prefix(node) {
+                    Some(prefix) => format!("{prefix}:{local}"),
+                    None => local.to_owned(),
+                };
+                let name = if document.known_namespace(node) == Some(Namespace::Html) {
+                    qualified.to_ascii_uppercase()
+                } else {
+                    qualified
+                };
+                (1, name, String::new())
+            }
+            NodeKind::Text => (
+                3,
+                "#text".to_owned(),
+                document.text(node).unwrap_or("").to_owned(),
+            ),
+            NodeKind::ProcessingInstruction => {
+                let (t, d) = document
+                    .processing_instruction(node)
+                    .map(|pi| (pi.target.to_string(), pi.data.to_string()))
+                    .unwrap_or_default();
+                (7, t, d)
+            }
+            NodeKind::Comment => (
+                8,
+                "#comment".to_owned(),
+                document.comment(node).unwrap_or("").to_owned(),
+            ),
+            NodeKind::Document => (9, "#document".to_owned(), String::new()),
+            NodeKind::Doctype => {
+                let name = document
+                    .doctype(node)
+                    .map(|dt| dt.name.to_string())
+                    .unwrap_or_default();
+                (10, name, String::new())
+            }
+            NodeKind::DocumentFragment => (11, "#document-fragment".to_owned(), String::new()),
+        };
+
+        let name_idx = table.intern(&name_str);
+        let val_idx = table.intern(&val_str);
+        parent_index.push(JsonValue::from(parent_idx));
+        node_type.push(JsonValue::from(nt));
+        node_name.push(JsonValue::from(name_idx));
+        node_value.push(JsonValue::from(val_idx));
+        backend_node_id.push(JsonValue::from(i64::from(node.get())));
+
+        let mut attr_pairs = Vec::new();
+        if kind == NodeKind::Element {
+            for attr in document.attributes(node) {
+                let local = document.atom_str(attr.name);
+                let attr_name = match document.attr_prefix(attr) {
+                    Some(prefix) => format!("{prefix}:{local}"),
+                    None => local.to_owned(),
+                };
+                let k_idx = table.intern(&attr_name);
+                let v_idx = table.intern(document.attr_value(attr));
+                attr_pairs.push(JsonValue::from(k_idx));
+                attr_pairs.push(JsonValue::from(v_idx));
+            }
+        }
+        node_attributes.push(JsonValue::Array(attr_pairs));
+
+        if let Some(rend) = rendered
+            && let Some(rect) = rend.layout.border_box(node)
+        {
+            layout_node_index.push(JsonValue::from(cur_idx));
+            layout_bounds.push(JsonValue::Array(vec![
+                JsonValue::from(f64::from(rect.x)),
+                JsonValue::from(f64::from(rect.y)),
+                JsonValue::from(f64::from(rect.width)),
+                JsonValue::from(f64::from(rect.height)),
+            ]));
+            layout_text.push(JsonValue::from(if kind == NodeKind::Text {
+                val_idx
+            } else {
+                empty_idx
+            }));
+            let style_row: Vec<JsonValue> = computed_styles
+                .iter()
+                .map(|_| JsonValue::from(empty_idx))
+                .collect();
+            layout_styles.push(JsonValue::Array(style_row));
+        }
+
+        if depth < MAX_SNAPSHOT_DEPTH {
+            let mut child = document.last_child(node);
+            while let Some(c) = child {
+                stack.push((c, cur_idx, depth + 1));
+                child = document.prev_sibling(c);
+            }
+        }
+    }
+
+    let doc_snapshot = JsonValue::obj([
+        ("documentURL", JsonValue::from(doc_url_idx)),
+        ("title", JsonValue::from(title_idx)),
+        ("baseURL", JsonValue::from(base_url_idx)),
+        ("contentLanguage", JsonValue::from(empty_idx)),
+        ("encodingName", JsonValue::from(encoding_idx)),
+        ("publicId", JsonValue::from(empty_idx)),
+        ("systemId", JsonValue::from(empty_idx)),
+        ("frameId", JsonValue::from(frame_id_idx)),
+        (
+            "nodes",
+            JsonValue::obj([
+                ("parentIndex", JsonValue::Array(parent_index)),
+                ("nodeType", JsonValue::Array(node_type)),
+                ("nodeName", JsonValue::Array(node_name)),
+                ("nodeValue", JsonValue::Array(node_value)),
+                ("backendNodeId", JsonValue::Array(backend_node_id)),
+                ("attributes", JsonValue::Array(node_attributes)),
+            ]),
+        ),
+        (
+            "layout",
+            JsonValue::obj([
+                ("nodeIndex", JsonValue::Array(layout_node_index)),
+                ("bounds", JsonValue::Array(layout_bounds)),
+                ("text", JsonValue::Array(layout_text)),
+                ("styles", JsonValue::Array(layout_styles)),
+            ]),
+        ),
+        (
+            "textBoxes",
+            JsonValue::obj([
+                ("layoutIndex", JsonValue::Array(Vec::new())),
+                ("bounds", JsonValue::Array(Vec::new())),
+                ("start", JsonValue::Array(Vec::new())),
+                ("length", JsonValue::Array(Vec::new())),
+            ]),
+        ),
+    ]);
+
+    let strings_json: Vec<JsonValue> = table.strings.into_iter().map(JsonValue::from).collect();
+    JsonValue::obj([
+        ("documents", JsonValue::Array(vec![doc_snapshot])),
+        ("strings", JsonValue::Array(strings_json)),
+    ])
 }

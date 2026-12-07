@@ -242,6 +242,10 @@ pub struct PaintExtra {
     pub transform: TransformList,
     /// `transform-origin`.
     pub transform_origin: TransformOrigin,
+    /// `filter`. Empty for `none`.
+    pub filter: FilterList,
+    /// `clip-path`. `ClipPath::None` for `none`.
+    pub clip_path: ClipPath,
     /// `object-position`: where a replaced element's picture sits in
     /// its box, like `background-position` (initially `50% 50%`).
     pub object_position: BackgroundPosition,
@@ -276,6 +280,8 @@ hash_struct!(PaintExtra {
     box_shadow,
     transform,
     transform_origin,
+    filter,
+    clip_path,
     object_position,
     clip,
     counter_reset,
@@ -314,6 +320,8 @@ impl ExtraValues for PaintExtra {
             box_shadow: BoxShadowList::NONE,
             transform: TransformList::NONE,
             transform_origin: TransformOrigin::INITIAL,
+            filter: FilterList::NONE,
+            clip_path: ClipPath::None,
             object_position: BackgroundPosition::CENTER,
             clip: Clip::Auto,
             counter_reset: CounterList::NONE,
@@ -884,6 +892,16 @@ impl ComputedStyle {
     /// `transform-origin`.
     pub fn transform_origin(&self) -> &TransformOrigin {
         &self.paint.extra.transform_origin
+    }
+
+    /// `filter`. Empty for `none`.
+    pub fn filter(&self) -> &FilterList {
+        &self.paint.extra.filter
+    }
+
+    /// `clip-path`. `ClipPath::None` for `none`.
+    pub fn clip_path(&self) -> &ClipPath {
+        &self.paint.extra.clip_path
     }
 
     /// The `transition-*` and `animation-*` properties.

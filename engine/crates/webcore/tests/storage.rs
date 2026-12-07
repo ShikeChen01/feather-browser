@@ -222,3 +222,230 @@ fn storage_manager_ipv6_and_malformed_origin_checks() {
         assert_eq!(mgr.set_item(bad, "k", "v"), Err(StorageError::SecurityError));
     }
 }
+
+fn temp_test_path(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "feather_webcore_storage_{}_{}.bin",
+        std::process::id(),
+        tag
+    ))
+}
+
+#[test]
+fn storage_manager_atomic_disk_save_load_roundtrip_and_overwrite() {
+    use feather_webcore::StorageIoError;
+
+    let path = temp_test_path("roundtrip");
+    let tmp_path = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&tmp_path);
+
+    // 1. Empty manager round-trip.
+    let empty = StorageManager::new();
+    empty.save_to_file(&path).unwrap();
+    assert!(path.exists());
+    assert!(!tmp_path.exists(), "temp file must be atomically renamed away");
+    let loaded_empty = StorageManager::load_from_file(&path).unwrap();
+    assert_eq!(loaded_empty.origin_count(), 0);
+    assert_eq!(loaded_empty.total_bytes_used(), 0);
+
+    // 2. Populated manager with multiple origins, empty key, NUL, newlines, and emoji surrogate pairs.
+    let mut mgr = StorageManager::new();
+    mgr.set_item("https://alpha.example", "", "").unwrap();
+    mgr.set_item("https://alpha.example", "greeting", "hello\0world\r\n😀中").unwrap();
+    mgr.set_item("https://alpha.example", "count", "42").unwrap();
+    mgr.set_item("http://localhost:8080", "theme", "dark").unwrap();
+    mgr.set_item("http://[::1]:9000", "k", "v").unwrap();
+
+    // Atomically overwrite the existing file.
+    mgr.save_to_file(&path).unwrap();
+    assert!(!tmp_path.exists());
+
+    let loaded = StorageManager::load_from_file(&path).unwrap();
+    assert_eq!(loaded.origin_count(), 3);
+    assert_eq!(loaded.total_bytes_used(), mgr.total_bytes_used());
+    assert_eq!(loaded.get_item("https://alpha.example", ""), Ok(Some("")));
+    assert_eq!(
+        loaded.get_item("https://alpha.example", "greeting"),
+        Ok(Some("hello\0world\r\n😀中"))
+    );
+    assert_eq!(loaded.get_item("https://alpha.example", "count"), Ok(Some("42")));
+    assert_eq!(loaded.get_item("http://localhost:8080", "theme"), Ok(Some("dark")));
+    assert_eq!(loaded.get_item("http://[::1]:9000", "k"), Ok(Some("v")));
+
+    // 3. Loading a non-existent path returns Io(NotFound).
+    let missing = temp_test_path("does_not_exist");
+    let _ = std::fs::remove_file(&missing);
+    let err = StorageManager::load_from_file(&missing).unwrap_err();
+    assert!(matches!(err, StorageIoError::Io(e) if e.kind() == std::io::ErrorKind::NotFound));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn storage_manager_load_rejects_corrupt_and_hostile_files_without_oom_or_panic() {
+    use feather_webcore::StorageIoError;
+
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    fn seal(body: Vec<u8>) -> Vec<u8> {
+        let mut out = body;
+        let csum = fnv1a(&out);
+        out.extend_from_slice(&csum.to_le_bytes());
+        out
+    }
+
+    let path = temp_test_path("hostile");
+
+    // 1. Truncated file (< 24 bytes).
+    std::fs::write(&path, b"FTHRSTG").unwrap();
+    assert!(matches!(
+        StorageManager::load_from_file(&path),
+        Err(StorageIoError::CorruptFormat(_))
+    ));
+
+    // 2. Bad magic header.
+    let mut bad_magic = Vec::new();
+    bad_magic.extend_from_slice(b"BADMAGIC");
+    bad_magic.extend_from_slice(&1u32.to_le_bytes());
+    bad_magic.extend_from_slice(&0u32.to_le_bytes());
+    std::fs::write(&path, seal(bad_magic)).unwrap();
+    assert!(matches!(
+        StorageManager::load_from_file(&path),
+        Err(StorageIoError::CorruptFormat(_))
+    ));
+
+    // 3. Unsupported version (99).
+    let mut bad_ver = Vec::new();
+    bad_ver.extend_from_slice(b"FTHRSTG\0");
+    bad_ver.extend_from_slice(&99u32.to_le_bytes());
+    bad_ver.extend_from_slice(&0u32.to_le_bytes());
+    std::fs::write(&path, seal(bad_ver)).unwrap();
+    assert!(matches!(
+        StorageManager::load_from_file(&path),
+        Err(StorageIoError::CorruptFormat(_))
+    ));
+
+    // 4. Bit-flipped valid file (checksum mismatch) and trailing garbage.
+    let mut good = StorageManager::new();
+    good.set_item("https://a.example", "k", "hello").unwrap();
+    good.save_to_file(&path).unwrap();
+    let mut raw = std::fs::read(&path).unwrap();
+    raw[20] ^= 0x01;
+    std::fs::write(&path, &raw).unwrap();
+    assert!(matches!(
+        StorageManager::load_from_file(&path),
+        Err(StorageIoError::CorruptFormat(_))
+    ));
+
+    good.save_to_file(&path).unwrap();
+    let mut trailing = std::fs::read(&path).unwrap();
+    trailing.push(0xAA);
+    std::fs::write(&path, &trailing).unwrap();
+    assert!(matches!(
+        StorageManager::load_from_file(&path),
+        Err(StorageIoError::CorruptFormat(_))
+    ));
+
+    // 5. Hostile 4 GiB origin_count (must reject immediately without OOM!).
+    let mut huge_origins = Vec::new();
+    huge_origins.extend_from_slice(b"FTHRSTG\0");
+    huge_origins.extend_from_slice(&1u32.to_le_bytes());
+    huge_origins.extend_from_slice(&u32::MAX.to_le_bytes());
+    std::fs::write(&path, seal(huge_origins)).unwrap();
+    assert!(matches!(
+        StorageManager::load_from_file(&path),
+        Err(StorageIoError::CorruptFormat(_))
+    ));
+
+    // 6. Hostile 4 GiB string length in a tiny file (must reject before allocating!).
+    let mut huge_str = Vec::new();
+    huge_str.extend_from_slice(b"FTHRSTG\0");
+    huge_str.extend_from_slice(&1u32.to_le_bytes());
+    huge_str.extend_from_slice(&1u32.to_le_bytes());
+    huge_str.extend_from_slice(&u32::MAX.to_le_bytes());
+    std::fs::write(&path, seal(huge_str)).unwrap();
+    assert!(matches!(
+        StorageManager::load_from_file(&path),
+        Err(StorageIoError::CorruptFormat(_))
+    ));
+
+    // 7. Invalid UTF-8 in origin.
+    let mut bad_utf8 = Vec::new();
+    bad_utf8.extend_from_slice(b"FTHRSTG\0");
+    bad_utf8.extend_from_slice(&1u32.to_le_bytes());
+    bad_utf8.extend_from_slice(&1u32.to_le_bytes());
+    bad_utf8.extend_from_slice(&2u32.to_le_bytes());
+    bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
+    bad_utf8.extend_from_slice(&0u32.to_le_bytes());
+    std::fs::write(&path, seal(bad_utf8)).unwrap();
+    assert!(matches!(
+        StorageManager::load_from_file(&path),
+        Err(StorageIoError::CorruptFormat(_))
+    ));
+
+    // 8. Opaque "null" origin rejected with SecurityError.
+    let mut null_origin = Vec::new();
+    null_origin.extend_from_slice(b"FTHRSTG\0");
+    null_origin.extend_from_slice(&1u32.to_le_bytes());
+    null_origin.extend_from_slice(&1u32.to_le_bytes());
+    null_origin.extend_from_slice(&4u32.to_le_bytes());
+    null_origin.extend_from_slice(b"null");
+    null_origin.extend_from_slice(&0u32.to_le_bytes());
+    std::fs::write(&path, seal(null_origin)).unwrap();
+    assert!(matches!(
+        StorageManager::load_from_file(&path),
+        Err(StorageIoError::Storage(StorageError::SecurityError))
+    ));
+
+    // 9. Duplicate key inside an origin rejected.
+    let mut dup_key = Vec::new();
+    dup_key.extend_from_slice(b"FTHRSTG\0");
+    dup_key.extend_from_slice(&1u32.to_le_bytes());
+    dup_key.extend_from_slice(&1u32.to_le_bytes());
+    let origin = b"https://dup.example";
+    dup_key.extend_from_slice(&(origin.len() as u32).to_le_bytes());
+    dup_key.extend_from_slice(origin);
+    dup_key.extend_from_slice(&2u32.to_le_bytes());
+    for v in [b"v1", b"v2"] {
+        dup_key.extend_from_slice(&1u32.to_le_bytes());
+        dup_key.extend_from_slice(b"k");
+        dup_key.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        dup_key.extend_from_slice(v);
+    }
+    std::fs::write(&path, seal(dup_key)).unwrap();
+    assert!(matches!(
+        StorageManager::load_from_file(&path),
+        Err(StorageIoError::CorruptFormat(_))
+    ));
+
+    // 10. Quota caps enforced strictly on load (both per-origin and global budget!).
+    let mut big_mgr = StorageManager::with_limits(200, 300);
+    big_mgr.set_item("https://a.example", "a", &"x".repeat(70)).unwrap(); // 142 bytes
+    big_mgr.set_item("https://b.example", "b", &"y".repeat(70)).unwrap(); // 142 bytes (total 284)
+    big_mgr.save_to_file(&path).unwrap();
+
+    // Per-origin cap (100 < 142) -> QuotaExceeded!
+    assert!(matches!(
+        StorageManager::load_from_file_with_limits(&path, 100, 300),
+        Err(StorageIoError::Storage(StorageError::QuotaExceeded))
+    ));
+    // Global budget cap (200 < 284) -> QuotaExceeded!
+    assert!(matches!(
+        StorageManager::load_from_file_with_limits(&path, 200, 200),
+        Err(StorageIoError::Storage(StorageError::QuotaExceeded))
+    ));
+    // Exact fit succeeds!
+    let ok = StorageManager::load_from_file_with_limits(&path, 142, 284).unwrap();
+    assert_eq!(ok.total_bytes_used(), 284);
+    assert_eq!(ok.origin_count(), 2);
+
+    let _ = std::fs::remove_file(&path);
+}

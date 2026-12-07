@@ -2706,6 +2706,284 @@ impl HashBits for GridLine {
     }
 }
 
+/// One filter function of CSS `filter` (CSS Filter Effects 1).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum FilterFunction {
+    /// `blur(<length>)`: Gaussian blur radius in CSS pixels (`>= 0`).
+    Blur(f32),
+    /// `brightness(<number-percentage>)`: multiplier (`>= 0`; `1.0` unchanged).
+    Brightness(f32),
+    /// `contrast(<number-percentage>)`: multiplier (`>= 0`; `1.0` unchanged).
+    Contrast(f32),
+    /// `grayscale(<number-percentage>)`: amount in `[0.0, 1.0]`.
+    Grayscale(f32),
+    /// `hue-rotate(<angle>)`: rotation in degrees.
+    HueRotate(f32),
+    /// `invert(<number-percentage>)`: amount in `[0.0, 1.0]`.
+    Invert(f32),
+    /// `opacity(<number-percentage>)`: amount in `[0.0, 1.0]`.
+    Opacity(f32),
+    /// `saturate(<number-percentage>)`: multiplier (`>= 0`; `1.0` unchanged).
+    Saturate(f32),
+    /// `sepia(<number-percentage>)`: amount in `[0.0, 1.0]`.
+    Sepia(f32),
+    /// `drop-shadow(<offset-x> <offset-y> <blur-radius>? <color>?)`.
+    DropShadow {
+        dx: f32,
+        dy: f32,
+        blur: f32,
+        color: Color,
+    },
+}
+
+impl HashBits for FilterFunction {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            FilterFunction::Blur(r) => {
+                state.write_u8(0);
+                r.hash_bits(state);
+            }
+            FilterFunction::Brightness(v) => {
+                state.write_u8(1);
+                v.hash_bits(state);
+            }
+            FilterFunction::Contrast(v) => {
+                state.write_u8(2);
+                v.hash_bits(state);
+            }
+            FilterFunction::Grayscale(v) => {
+                state.write_u8(3);
+                v.hash_bits(state);
+            }
+            FilterFunction::HueRotate(deg) => {
+                state.write_u8(4);
+                deg.hash_bits(state);
+            }
+            FilterFunction::Invert(v) => {
+                state.write_u8(5);
+                v.hash_bits(state);
+            }
+            FilterFunction::Opacity(v) => {
+                state.write_u8(6);
+                v.hash_bits(state);
+            }
+            FilterFunction::Saturate(v) => {
+                state.write_u8(7);
+                v.hash_bits(state);
+            }
+            FilterFunction::Sepia(v) => {
+                state.write_u8(8);
+                v.hash_bits(state);
+            }
+            FilterFunction::DropShadow {
+                dx,
+                dy,
+                blur,
+                color,
+            } => {
+                state.write_u8(9);
+                dx.hash_bits(state);
+                dy.hash_bits(state);
+                blur.hash_bits(state);
+                color.hash_bits(state);
+            }
+        }
+    }
+}
+
+/// `filter`: `none` (empty) or an ordered list of [`FilterFunction`]s.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct FilterList(Option<Arc<[FilterFunction]>>);
+
+impl FilterList {
+    pub const NONE: FilterList = FilterList(None);
+
+    pub fn new(ops: Vec<FilterFunction>) -> FilterList {
+        if ops.is_empty() {
+            FilterList(None)
+        } else {
+            FilterList(Some(Arc::from(ops)))
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub fn as_slice(&self) -> &[FilterFunction] {
+        match &self.0 {
+            Some(list) => list,
+            None => &[],
+        }
+    }
+
+    pub(crate) fn allocation(&self) -> Option<&Arc<[FilterFunction]>> {
+        self.0.as_ref()
+    }
+}
+
+impl std::ops::Deref for FilterList {
+    type Target = [FilterFunction];
+
+    fn deref(&self) -> &[FilterFunction] {
+        self.as_slice()
+    }
+}
+
+impl HashBits for FilterList {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash_bits(state);
+    }
+}
+
+/// Fill rule of `clip-path: polygon(...)`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[repr(u8)]
+pub enum ClipFillRule {
+    #[default]
+    NonZero = 0,
+    EvenOdd = 1,
+}
+
+impl HashBits for ClipFillRule {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        state.write_u8(*self as u8);
+    }
+}
+
+/// Shape radius for `circle()` and `ellipse()` in `clip-path`.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub enum ClipRadius {
+    #[default]
+    ClosestSide,
+    FarthestSide,
+    Length(LengthPercentage),
+}
+
+impl HashBits for ClipRadius {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            ClipRadius::ClosestSide => state.write_u8(0),
+            ClipRadius::FarthestSide => state.write_u8(1),
+            ClipRadius::Length(lp) => {
+                state.write_u8(2);
+                lp.hash_bits(state);
+            }
+        }
+    }
+}
+
+/// A `<basic-shape>` for `clip-path` (CSS Shapes 1 / CSS Masking 1).
+#[derive(Clone, PartialEq, Debug)]
+pub enum BasicShape {
+    Inset {
+        top: LengthPercentage,
+        right: LengthPercentage,
+        bottom: LengthPercentage,
+        left: LengthPercentage,
+        round: Option<[crate::computed::CornerRadius; 4]>,
+    },
+    Circle {
+        radius: ClipRadius,
+        cx: LengthPercentage,
+        cy: LengthPercentage,
+    },
+    Ellipse {
+        rx: ClipRadius,
+        ry: ClipRadius,
+        cx: LengthPercentage,
+        cy: LengthPercentage,
+    },
+    Polygon {
+        fill_rule: ClipFillRule,
+        points: Box<[(LengthPercentage, LengthPercentage)]>,
+    },
+}
+
+impl HashBits for BasicShape {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            BasicShape::Inset {
+                top,
+                right,
+                bottom,
+                left,
+                round,
+            } => {
+                state.write_u8(0);
+                top.hash_bits(state);
+                right.hash_bits(state);
+                bottom.hash_bits(state);
+                left.hash_bits(state);
+                match round {
+                    None => state.write_u8(0),
+                    Some(corners) => {
+                        state.write_u8(1);
+                        for corner in corners {
+                            corner.hash_bits(state);
+                        }
+                    }
+                }
+            }
+            BasicShape::Circle { radius, cx, cy } => {
+                state.write_u8(1);
+                radius.hash_bits(state);
+                cx.hash_bits(state);
+                cy.hash_bits(state);
+            }
+            BasicShape::Ellipse { rx, ry, cx, cy } => {
+                state.write_u8(2);
+                rx.hash_bits(state);
+                ry.hash_bits(state);
+                cx.hash_bits(state);
+                cy.hash_bits(state);
+            }
+            BasicShape::Polygon { fill_rule, points } => {
+                state.write_u8(3);
+                fill_rule.hash_bits(state);
+                state.write_usize(points.len());
+                for (x, y) in points.iter() {
+                    x.hash_bits(state);
+                    y.hash_bits(state);
+                }
+            }
+        }
+    }
+}
+
+/// `clip-path`: `none` or a [`BasicShape`].
+#[derive(Clone, PartialEq, Debug, Default)]
+pub enum ClipPath {
+    #[default]
+    None,
+    Shape(Box<BasicShape>),
+}
+
+impl ClipPath {
+    pub fn is_none(&self) -> bool {
+        matches!(self, ClipPath::None)
+    }
+
+    pub fn shape(&self) -> Option<&BasicShape> {
+        match self {
+            ClipPath::None => None,
+            ClipPath::Shape(shape) => Some(shape),
+        }
+    }
+}
+
+impl HashBits for ClipPath {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            ClipPath::None => state.write_u8(0),
+            ClipPath::Shape(shape) => {
+                state.write_u8(1);
+                shape.hash_bits(state);
+            }
+        }
+    }
+}
+
 /// Makes a float safe to store: finite, and never negative zero.
 pub(crate) fn clean(value: f32) -> f32 {
     if value.is_finite() {

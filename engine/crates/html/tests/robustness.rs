@@ -447,3 +447,28 @@ fn selectedcontent_mirroring_does_not_panic() {
         }
     });
 }
+
+#[test]
+fn deep_declarative_shadow_roots_do_not_overflow_or_leak() {
+    on_small_stack(|| {
+        let depth = 2_000;
+        let open_chain = "<div><template shadowrootmode=open>".repeat(depth);
+        let close_chain = "</template></div>".repeat(depth);
+        let input = format!("<!DOCTYPE html>{open_chain}<p>leaf</p>{close_chain}");
+        let doc = feather_html::parse_document(&input);
+        touch(&doc, doc.root());
+        // Walk all 2,000 nested shadow roots iteratively.
+        let body = doc.last_child(doc.last_child(doc.root()).unwrap()).unwrap();
+        let mut cur = doc.first_child(body).unwrap();
+        for _ in 0..depth {
+            let sr = doc.shadow_root(cur).expect("nested shadow root");
+            cur = doc.first_child(sr).expect("child inside shadow root");
+        }
+        assert!(doc.is_html_element(cur, feather_dom::atom::P));
+
+        // Unclosed chain at EOF also cleans up all scaffolding nodes cleanly.
+        let unclosed = format!("<!DOCTYPE html>{open_chain}<span>eof</span>");
+        let doc_unclosed = feather_html::parse_document(&unclosed);
+        touch(&doc_unclosed, doc_unclosed.root());
+    });
+}

@@ -164,7 +164,11 @@ pub(crate) fn fire_next(cx: &mut Cx<'_>) -> JsResult<()> {
         };
         (event, id)
     };
-    cx.in_realm(realm_id, |cx| -> JsResult<()> {
+    let event_realm = event.realm;
+    if let Some(h) = host_opt(cx) {
+        h.incumbent_realm.push(event_realm);
+    }
+    let result = cx.in_realm(realm_id, |cx| -> JsResult<()> {
         let window = cx.global_object();
         let ctor = cx.get_named(window, "StorageEvent")?;
         if !cx.is_constructor(ctor) {
@@ -200,5 +204,9 @@ pub(crate) fn fire_next(cx: &mut Cx<'_>) -> JsResult<()> {
         let r = cx.call(dispatch, Value::object(window), &[ev]);
         cx.reset_roots(mark);
         r.map(|_| ())
-    })
+    });
+    if let Some(h) = host_opt(cx) {
+        h.incumbent_realm.pop();
+    }
+    result
 }

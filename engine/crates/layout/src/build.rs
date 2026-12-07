@@ -36,10 +36,17 @@ enum TextSrc {
 /// No text.
 const NO_TEXT: u32 = u32::MAX;
 
+enum Children {
+    /// Fast path: light-tree sibling chain (zero allocation).
+    Light(Option<NodeId>),
+    /// Flat-tree children list (allocated only for shadow `<slot>` elements).
+    Flat { list: Vec<NodeId>, index: usize },
+}
+
 struct Frame {
     /// The node whose children are being added.
     node: NodeId,
-    next: Option<NodeId>,
+    children: Children,
     /// The box the children go into.
     box_id: BoxId,
     /// The frame made `box_id` (and must finish it); false for the
@@ -465,22 +472,53 @@ impl<'a, 'r> Builder<'a, 'r> {
 
     // ----- the walk -----
 
+    fn children_of(&self, node: NodeId) -> Children {
+        if let Some(sr) = self.doc.shadow_root(node) {
+            return Children::Light(self.doc.first_child(sr));
+        }
+        if self.doc.is_slot(node) && self.doc.is_in_shadow_tree(node) {
+            return Children::Flat {
+                list: self.doc.flat_tree_children(node),
+                index: 0,
+            };
+        }
+        Children::Light(self.doc.first_child(node))
+    }
+
     pub(crate) fn run(mut self) -> Tree {
         let doc = self.doc;
         let viewport_style = 0;
         let viewport = self.new_box(Kind::Viewport, None, viewport_style, flag::BFC | flag::ANON);
         self.stack.push(Frame {
             node: doc.root(),
-            next: doc.first_child(doc.root()),
+            children: Children::Light(doc.first_child(doc.root())),
             box_id: viewport,
             owns_box: true,
             element: false,
             depth: 0,
         });
+        let max_visits = doc.node_count().saturating_mul(4).saturating_add(1024);
+        let mut visits = 0usize;
         while let Some(frame) = self.stack.last_mut() {
-            match frame.next {
-                Some(child) => {
-                    frame.next = doc.next_sibling(child);
+            let next_child = match &mut frame.children {
+                Children::Light(slot) => {
+                    let c = *slot;
+                    if let Some(child) = c {
+                        *slot = doc.next_sibling(child);
+                    }
+                    c
+                }
+                Children::Flat { list, index } => {
+                    let c = list.get(*index).copied();
+                    if c.is_some() {
+                        *index += 1;
+                    }
+                    c
+                }
+            };
+            match next_child {
+                Some(child) if visits < max_visits => {
+                    visits += 1;
                     let (parent_box, depth) = (frame.box_id, frame.depth);
                     match doc.kind(child) {
                         NodeKind::Text => self.add_text(parent_box, child),
@@ -488,7 +526,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                         _ => {}
                     }
                 }
-                None => self.close_frame(),
+                _ => self.close_frame(),
             }
         }
         if !self.raw_first_lines.is_empty() {
@@ -587,9 +625,10 @@ impl<'a, 'r> Builder<'a, 'r> {
 
         let too_deep = parent_depth >= MAX_BOX_DEPTH;
         if (display == Display::Contents && !is_root) || too_deep {
+            let children = self.children_of(node);
             self.stack.push(Frame {
                 node,
-                next: doc.first_child(node),
+                children,
                 box_id: parent_box,
                 owns_box: false,
                 element: true,
@@ -737,9 +776,10 @@ impl<'a, 'r> Builder<'a, 'r> {
             let span = parse_span(doc.attribute(node, atom::SPAN), 1, 1000, 1);
             self.t.boxes[box_id as usize].b = span;
         }
+        let children = self.children_of(node);
         self.stack.push(Frame {
             node,
-            next: doc.first_child(node),
+            children,
             box_id,
             owns_box: true,
             element: true,
@@ -966,8 +1006,10 @@ impl<'a, 'r> Builder<'a, 'r> {
             return Some(Replaced::Image(self.res.canvas(node, width, height)));
         }
         if self.html(node, atom::VIDEO) {
-            // Its current frame, through the same path as a canvas's.
-            return Some(Replaced::Image(self.res.video(node)));
+            // Its current frame, or its `poster` image when no live frame is active.
+            return Some(Replaced::Image(
+                self.res.video(node, doc.attribute(node, atom::POSTER)),
+            ));
         }
         if self.html(node, atom::IFRAME) {
             return Some(Replaced::Empty { default_size: true });

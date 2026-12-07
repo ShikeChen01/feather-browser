@@ -43,8 +43,13 @@ namespace {
 enum class LayerKind : uint8_t {
     AxisClip,
     RoundedClip,
+    PathClip,
     Opacity,
 };
+
+bool is_geometry_clip(LayerKind kind) {
+    return kind == LayerKind::RoundedClip || kind == LayerKind::PathClip;
+}
 
 enum class GroupState : uint8_t {
     Pending,  // nothing drawn into it yet (except a held item): no pixels
@@ -300,7 +305,8 @@ void retarget(FgSurface* s) {
 void push_clip_on(FgSurface* s, LayerEntry& e, const TargetRef& t) {
     t.target->SetTransform(with_origin(s, e.transform, t.x, t.y));
     ComPtr<ID2D1Layer> layer;
-    if (e.kind == LayerKind::RoundedClip && SUCCEEDED(t.target->CreateLayer(nullptr, &layer))) {
+    if (is_geometry_clip(e.kind) && e.geometry &&
+        SUCCEEDED(t.target->CreateLayer(nullptr, &layer))) {
         // A layer is a resource of the target it is pushed on, so it is made
         // here; it holds no pixels until something is drawn through it.
         const D2D1_LAYER_PARAMETERS params = D2D1::LayerParameters(
@@ -309,7 +315,7 @@ void push_clip_on(FgSurface* s, LayerEntry& e, const TargetRef& t) {
         t.target->PushLayer(&params, layer.Get());
     } else {
         // No layer to be had: clip to the rectangle rather than not at all.
-        e.as_axis = e.kind == LayerKind::RoundedClip;
+        e.as_axis = is_geometry_clip(e.kind);
         t.target->PushAxisAlignedClip(e.clip, D2D1_ANTIALIAS_MODE_ALIASED);
     }
     e.on = t.target;
@@ -581,15 +587,11 @@ HRESULT end(FgSurface* s) {
     return hr;
 }
 
-// Runs one drawing call: skipped when it cannot show, held when it may be
-// alone in pending groups, otherwise drawn (opening pending groups first).
-// `bounds` is what it can touch, in CSS pixels under the current transform.
+// Runs one drawing call given its touched bounds already in device pixels.
 template <typename Draw>
-FgStatus draw_item(FgSurface* s, const D2D1_RECT_F& bounds, bool holdable, Draw&& draw) {
+FgStatus draw_item_device(FgSurface* s, const DevRect& touched, bool holdable, Draw&& draw) {
     begin(s);
     const DevRect clip = current_clip(s);
-    DevRect touched = device_bounds(s, bounds, s->current_transform);
-    touched = {touched.x0 - 1.0f, touched.y0 - 1.0f, touched.x1 + 1.0f, touched.y1 + 1.0f};
     if (intersect(touched, clip).empty()) {
         ++s->stats.culled_items;
         return FG_OK;
@@ -600,11 +602,11 @@ FgStatus draw_item(FgSurface* s, const D2D1_RECT_F& bounds, bool holdable, Draw&
     size_t lowest = kNone, highest = kNone;
     pending_range(s, &lowest, &highest);
     if (lowest != kNone) {
-        bool rounded = false;
+        bool geom_clip = false;
         for (size_t i = lowest + 1; i < s->layers.size(); ++i) {
-            if (s->layers[i].kind == LayerKind::RoundedClip) rounded = true;
+            if (is_geometry_clip(s->layers[i].kind)) geom_clip = true;
         }
-        if (holdable && !rounded) {
+        if (holdable && !geom_clip) {
             HeldItem item;
             item.draw = std::forward<Draw>(draw);
             item.owner = highest;
@@ -617,6 +619,16 @@ FgStatus draw_item(FgSurface* s, const D2D1_RECT_F& bounds, bool holdable, Draw&
     }
     s->brush->SetOpacity(s->alpha);
     return draw(s);
+}
+
+// Runs one drawing call: skipped when it cannot show, held when it may be
+// alone in pending groups, otherwise drawn (opening pending groups first).
+// `bounds` is what it can touch, in CSS pixels under the current transform.
+template <typename Draw>
+FgStatus draw_item(FgSurface* s, const D2D1_RECT_F& bounds, bool holdable, Draw&& draw) {
+    DevRect touched = device_bounds(s, bounds, s->current_transform);
+    touched = {touched.x0 - 1.0f, touched.y0 - 1.0f, touched.x1 + 1.0f, touched.y1 + 1.0f};
+    return draw_item_device(s, touched, holdable, std::forward<Draw>(draw));
 }
 
 void fill(FgSurface* s, float left, float top, float right, float bottom, FgColor color) {
@@ -1820,16 +1832,62 @@ extern "C" FgStatus fg_surface_draw_image_sampled(FgSurface* surface, const FgIm
     });
 }
 
+extern "C" FgStatus fg_surface_blit_image_device(FgSurface* surface, const FgImage* image,
+                                                 int32_t dev_x, int32_t dev_y) {
+    return fg::guarded([&]() -> FgStatus {
+        FG_REQUIRE(surface && image);
+        FG_ON_THREAD(surface->ctx);
+        FG_REQUIRE(image->ctx == surface->ctx);
+
+        ComPtr<IWICBitmap> pixels = image->bitmap;
+        const uint32_t iw = image->width, ih = image->height;
+        const DevRect touched{static_cast<float>(dev_x), static_cast<float>(dev_y),
+                              static_cast<float>(dev_x) + static_cast<float>(iw),
+                              static_cast<float>(dev_y) + static_cast<float>(ih)};
+        return draw_item_device(surface, touched, true,
+                                [pixels, iw, ih, dev_x, dev_y](FgSurface* s) -> FgStatus {
+            const D2D1_BITMAP_PROPERTIES properties = D2D1::BitmapProperties(
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            ComPtr<ID2D1Bitmap> bitmap;
+            ComPtr<IWICBitmapLock> lock;
+            const WICRect whole{0, 0, static_cast<INT>(iw), static_cast<INT>(ih)};
+            HRESULT hr = pixels->Lock(&whole, WICBitmapLockRead, &lock);
+            if (SUCCEEDED(hr)) {
+                hr = s->target->CreateSharedBitmap(__uuidof(IWICBitmapLock), lock.Get(),
+                                                   &properties, &bitmap);
+            }
+            if (FAILED(hr)) {
+                lock.Reset();
+                FG_HR(s->target->CreateBitmapFromWicBitmap(pixels.Get(), &properties, &bitmap),
+                      FG_ERR_D2D);
+            }
+            s->target->SetTransform(
+                with_origin(s, D2D1::Matrix3x2F::Identity(), s->origin_x, s->origin_y));
+            const float inv = 1.0f / s->scale;
+            const D2D1_RECT_F dest = D2D1::RectF(
+                static_cast<float>(dev_x) * inv, static_cast<float>(dev_y) * inv,
+                (static_cast<float>(dev_x) + static_cast<float>(iw)) * inv,
+                (static_cast<float>(dev_y) + static_cast<float>(ih)) * inv);
+            s->target->DrawBitmap(bitmap.Get(), dest, s->alpha,
+                                  D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, nullptr);
+            apply_transform(s);
+            return FG_OK;
+        });
+    });
+}
+
 // Pushes a clip entry; `geometry` is null for an axis-aligned one.
 static FgStatus push_clip_entry(FgSurface* surface, LayerKind kind, FgRect rect,
                          ComPtr<ID2D1Geometry> geometry) {
     LayerEntry entry;
     entry.kind = kind;
     entry.clip = to_d2d(rect);
+    const bool empty_path = (kind == LayerKind::PathClip && !geometry);
     entry.geometry = std::move(geometry);
     entry.transform = surface->current_transform;
-    entry.clip_dev =
-        intersect(current_clip(surface), device_bounds(surface, entry.clip, entry.transform));
+    entry.clip_dev = empty_path
+        ? DevRect{}
+        : intersect(current_clip(surface), device_bounds(surface, entry.clip, entry.transform));
     if (kind == LayerKind::AxisClip && !surface->layers.empty()) {
         // The first thing pushed into a group that has nothing yet bounds it.
         LayerEntry& below = surface->layers.back();
@@ -1912,6 +1970,146 @@ extern "C" FgStatus fg_surface_pop_rounded_clip(FgSurface* surface) {
         FG_REQUIRE(surface);
         FG_ON_THREAD(surface->ctx);
         return pop_clip_entry(surface, LayerKind::RoundedClip);
+    });
+}
+
+extern "C" FgStatus fg_surface_push_clip_path(FgSurface* surface, const uint8_t* verbs,
+                                              size_t verb_count, const float* coords,
+                                              size_t coord_count, uint8_t fill_rule,
+                                              FgRect bounds) {
+    return fg::guarded([&]() -> FgStatus {
+        FG_REQUIRE(surface && is_finite(bounds));
+        FG_REQUIRE(fill_rule == FG_FILL_NON_ZERO || fill_rule == FG_FILL_EVEN_ODD);
+        FG_REQUIRE(verbs || verb_count == 0);
+        FG_REQUIRE(coords || coord_count == 0);
+        FG_ON_THREAD(surface->ctx);
+        if (verb_count > FG_MAX_CLIP_CMDS) {
+            return fg::fail(FG_ERR_TOO_LARGE, E_INVALIDARG);
+        }
+
+        // Validate verbs, exact coordinate count, and finiteness up front so
+        // an invalid call never mutates the clip stack.
+        size_t needed_coords = 0;
+        for (size_t i = 0; i < verb_count; ++i) {
+            switch (verbs[i]) {
+                case FG_PATH_MOVE:
+                case FG_PATH_LINE:
+                    needed_coords += 2;
+                    break;
+                case FG_PATH_QUAD:
+                    needed_coords += 4;
+                    break;
+                case FG_PATH_CUBIC:
+                    needed_coords += 6;
+                    break;
+                case FG_PATH_CLOSE:
+                    break;
+                default:
+                    return fg::fail(FG_ERR_INVALID_ARG, E_INVALIDARG);
+            }
+        }
+        FG_REQUIRE(needed_coords == coord_count);
+        for (size_t i = 0; i < coord_count; ++i) {
+            FG_REQUIRE(std::isfinite(coords[i]));
+        }
+
+        if (is_empty(bounds) || verb_count == 0) {
+            return push_clip_entry(surface, LayerKind::PathClip, bounds, nullptr);
+        }
+
+        ComPtr<ID2D1PathGeometry> path;
+        FG_HR(surface->d2d->CreatePathGeometry(&path), FG_ERR_D2D);
+        ComPtr<ID2D1GeometrySink> sink;
+        FG_HR(path->Open(&sink), FG_ERR_D2D);
+        sink->SetFillMode(fill_rule == FG_FILL_EVEN_ODD ? D2D1_FILL_MODE_ALTERNATE
+                                                        : D2D1_FILL_MODE_WINDING);
+
+        bool in_figure = false;
+        bool has_segment = false;
+        D2D1_POINT_2F start = D2D1::Point2F(0.0f, 0.0f);
+        D2D1_POINT_2F cur = D2D1::Point2F(0.0f, 0.0f);
+        size_t at = 0;
+        for (size_t i = 0; i < verb_count; ++i) {
+            switch (verbs[i]) {
+                case FG_PATH_MOVE: {
+                    if (in_figure) sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                    const D2D1_POINT_2F pt = D2D1::Point2F(coords[at], coords[at + 1]);
+                    at += 2;
+                    sink->BeginFigure(pt, D2D1_FIGURE_BEGIN_FILLED);
+                    in_figure = true;
+                    start = cur = pt;
+                    break;
+                }
+                case FG_PATH_LINE: {
+                    const D2D1_POINT_2F pt = D2D1::Point2F(coords[at], coords[at + 1]);
+                    at += 2;
+                    if (!in_figure) {
+                        sink->BeginFigure(pt, D2D1_FIGURE_BEGIN_FILLED);
+                        in_figure = true;
+                        start = cur = pt;
+                    } else {
+                        sink->AddLine(pt);
+                        cur = pt;
+                        has_segment = true;
+                    }
+                    break;
+                }
+                case FG_PATH_QUAD: {
+                    const D2D1_POINT_2F c1 = D2D1::Point2F(coords[at], coords[at + 1]);
+                    const D2D1_POINT_2F end_pt = D2D1::Point2F(coords[at + 2], coords[at + 3]);
+                    at += 4;
+                    if (!in_figure) {
+                        sink->BeginFigure(cur, D2D1_FIGURE_BEGIN_FILLED);
+                        in_figure = true;
+                        start = cur;
+                    }
+                    sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(c1, end_pt));
+                    cur = end_pt;
+                    has_segment = true;
+                    break;
+                }
+                case FG_PATH_CUBIC: {
+                    const D2D1_POINT_2F c1 = D2D1::Point2F(coords[at], coords[at + 1]);
+                    const D2D1_POINT_2F c2 = D2D1::Point2F(coords[at + 2], coords[at + 3]);
+                    const D2D1_POINT_2F end_pt = D2D1::Point2F(coords[at + 4], coords[at + 5]);
+                    at += 6;
+                    if (!in_figure) {
+                        sink->BeginFigure(cur, D2D1_FIGURE_BEGIN_FILLED);
+                        in_figure = true;
+                        start = cur;
+                    }
+                    sink->AddBezier(D2D1::BezierSegment(c1, c2, end_pt));
+                    cur = end_pt;
+                    has_segment = true;
+                    break;
+                }
+                case FG_PATH_CLOSE: {
+                    if (in_figure) {
+                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                        in_figure = false;
+                        cur = start;
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+        if (in_figure) {
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+        }
+        FG_HR(sink->Close(), FG_ERR_D2D);
+        ComPtr<ID2D1Geometry> geom;
+        if (has_segment) geom = path;
+        return push_clip_entry(surface, LayerKind::PathClip, bounds, std::move(geom));
+    });
+}
+
+extern "C" FgStatus fg_surface_pop_clip_path(FgSurface* surface) {
+    return fg::guarded([&]() -> FgStatus {
+        FG_REQUIRE(surface);
+        FG_ON_THREAD(surface->ctx);
+        return pop_clip_entry(surface, LayerKind::PathClip);
     });
 }
 
@@ -2417,6 +2615,61 @@ extern "C" FgStatus fg_surface_save_png(FgSurface* surface, const uint16_t* path
         FG_HR(frame->Commit(), FG_ERR_IO);
         FG_HR(encoder->Commit(), FG_ERR_IO);
         return FG_OK;
+    });
+}
+
+namespace {
+
+struct SurfaceRows {
+    const BYTE* data = nullptr;
+    UINT stride = 0;
+    uint32_t width = 0;
+};
+
+void surface_to_bgra_row(uint32_t y, uint8_t* out, void* ctx) {
+    const auto* rows = static_cast<const SurfaceRows*>(ctx);
+    fg::unpremultiply_row(rows->data + size_t{y} * rows->stride, out, rows->width, false);
+}
+
+void surface_to_bgr_row(uint32_t y, uint8_t* out, void* ctx) {
+    const auto* rows = static_cast<const SurfaceRows*>(ctx);
+    const BYTE* src = rows->data + size_t{y} * rows->stride;
+    for (uint32_t x = 0; x < rows->width; ++x, src += 4, out += 3) {
+        out[0] = src[0];
+        out[1] = src[1];
+        out[2] = src[2];
+    }
+}
+
+}  // namespace
+
+extern "C" FgStatus fg_surface_encode_png(FgSurface* surface, FgAllocFn alloc, void* user,
+                                          size_t* out_len) {
+    return fg::guarded([&]() -> FgStatus {
+        FG_REQUIRE(out_len);
+        *out_len = 0;
+        FG_REQUIRE(surface && alloc);
+        FG_ON_THREAD(surface->ctx);
+        Pixels pixels;
+        if (const FgStatus status = lock_pixels(surface, &pixels)) return status;
+        SurfaceRows rows{pixels.data, pixels.stride, surface->width};
+        return fg::encode_mem_png(surface->ctx->wic.Get(), surface->width, surface->height,
+                                  surface_to_bgra_row, &rows, alloc, user, out_len);
+    });
+}
+
+extern "C" FgStatus fg_surface_encode_jpeg(FgSurface* surface, float quality, FgAllocFn alloc,
+                                           void* user, size_t* out_len) {
+    return fg::guarded([&]() -> FgStatus {
+        FG_REQUIRE(out_len);
+        *out_len = 0;
+        FG_REQUIRE(surface && alloc && std::isfinite(quality));
+        FG_ON_THREAD(surface->ctx);
+        Pixels pixels;
+        if (const FgStatus status = lock_pixels(surface, &pixels)) return status;
+        SurfaceRows rows{pixels.data, pixels.stride, surface->width};
+        return fg::encode_mem_jpeg(surface->ctx->wic.Get(), surface->width, surface->height,
+                                   quality, surface_to_bgr_row, &rows, alloc, user, out_len);
     });
 }
 

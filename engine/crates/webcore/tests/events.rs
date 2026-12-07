@@ -601,3 +601,275 @@ fn default_propagation_path_bound_on_a_deep_tree() {
     let mut ev = Event::with_options("x", true, false, false);
     assert_eq!(registry.dispatch(&doc, EventTargetId::Node(below), &mut ev, |_, _| {}), Ok(true));
 }
+
+#[test]
+fn shadow_event_composed_false_stops_at_shadow_root_and_clears_target() {
+    use feather_dom::ShadowRootInit;
+    use feather_webcore::{build_event_path, composed_path};
+
+    let mut doc = Document::new();
+    let body = doc.create_element(Namespace::Html, atom::BODY);
+    let host = doc.create_element(Namespace::Html, atom::DIV);
+    doc.append_child(doc.root(), body);
+    doc.append_child(body, host);
+
+    let sr = doc.attach_shadow(host, ShadowRootInit::open()).unwrap();
+    let inner = doc.create_element(Namespace::Html, atom::BUTTON);
+    doc.append_child(sr, inner);
+
+    // build_event_path with composed = false stops at shadow root.
+    let path = build_event_path(&doc, inner, false, None);
+    let targets: Vec<_> = path.iter().map(|e| e.invocation_target).collect();
+    assert_eq!(targets, vec![inner, sr]);
+    assert!(path.iter().all(|e| e.shadow_adjusted_target == inner));
+    assert_eq!(composed_path(&doc, inner, &path), vec![inner, sr]);
+
+    // Dispatch with composed = false never reaches host, body, Document, or Window.
+    let reg = EventRegistry::new();
+    reg.add_listener(EventTargetId::Window, "ping", ListenerId(1), ListenerOptions::capture());
+    reg.add_listener(EventTargetId::Document, "ping", ListenerId(2), ListenerOptions::default());
+    reg.add_listener(EventTargetId::Node(host), "ping", ListenerId(3), ListenerOptions::capture());
+    reg.add_listener(EventTargetId::Node(host), "ping", ListenerId(4), ListenerOptions::default());
+    reg.add_listener(EventTargetId::Node(sr), "ping", ListenerId(5), ListenerOptions::capture());
+    reg.add_listener(EventTargetId::Node(sr), "ping", ListenerId(6), ListenerOptions::default());
+    reg.add_listener(EventTargetId::Node(inner), "ping", ListenerId(7), ListenerOptions::default());
+
+    let mut log = Vec::new();
+    let mut ev = Event::new("ping").with_bubbles(true).with_composed(false);
+    assert_eq!(
+        reg.dispatch(&doc, EventTargetId::Node(inner), &mut ev, |e, id| {
+            log.push((id.get(), e.phase, e.target, e.current_target));
+        }),
+        Ok(true)
+    );
+    assert_eq!(
+        log,
+        vec![
+            (5, EventPhase::Capturing, Some(EventTargetId::Node(inner)), Some(EventTargetId::Node(sr))),
+            (7, EventPhase::AtTarget, Some(EventTargetId::Node(inner)), Some(EventTargetId::Node(inner))),
+            (6, EventPhase::Bubbling, Some(EventTargetId::Node(inner)), Some(EventTargetId::Node(sr))),
+        ]
+    );
+    // WHATWG DOM §2.9 step 5.15 clearTargets: target was in shadow tree -> cleared to None.
+    assert_eq!(ev.target, None);
+}
+
+#[test]
+fn shadow_event_composed_true_retargets_and_hides_closed_shadow_in_composed_path() {
+    use feather_dom::ShadowRootInit;
+    use feather_webcore::{build_event_path, composed_path};
+
+    let mut doc = Document::new();
+    let body = doc.create_element(Namespace::Html, atom::BODY);
+    let host = doc.create_element(Namespace::Html, atom::DIV);
+    doc.append_child(doc.root(), body);
+    doc.append_child(body, host);
+
+    // Closed shadow root containing an inner host with an OPEN shadow root.
+    let closed_sr = doc.attach_shadow(host, ShadowRootInit::closed()).unwrap();
+    let inner_host = doc.create_element(Namespace::Html, atom::DIV);
+    doc.append_child(closed_sr, inner_host);
+    let open_sr = doc.attach_shadow(inner_host, ShadowRootInit::open()).unwrap();
+    let btn = doc.create_element(Namespace::Html, atom::BUTTON);
+    doc.append_child(open_sr, btn);
+
+    // Node-level build_event_path + composed_path checks:
+    let path = build_event_path(&doc, btn, true, None);
+    let expected_inv: Vec<_> = path.iter().map(|e| e.invocation_target).collect();
+    assert_eq!(
+        expected_inv,
+        vec![btn, open_sr, inner_host, closed_sr, host, body, doc.root()]
+    );
+    let expected_sat: Vec<_> = path.iter().map(|e| e.shadow_adjusted_target).collect();
+    assert_eq!(
+        expected_sat,
+        vec![btn, btn, inner_host, inner_host, host, host, host]
+    );
+
+    // Inside closed_sr (and inside open_sr nested within closed_sr): full path visible!
+    assert_eq!(composed_path(&doc, btn, &path), expected_inv);
+    assert_eq!(composed_path(&doc, inner_host, &path), expected_inv);
+    assert_eq!(composed_path(&doc, closed_sr, &path), expected_inv);
+    // Outside closed_sr (host, body, doc.root()): BOTH closed_sr AND open_sr inside it are HIDDEN!
+    assert_eq!(composed_path(&doc, host, &path), vec![host, body, doc.root()]);
+    assert_eq!(composed_path(&doc, body, &path), vec![host, body, doc.root()]);
+
+    // Full EventRegistry::dispatch verifies event.target, event.phase, and event.composed_path()!
+    let reg = EventRegistry::new();
+    reg.add_listener(EventTargetId::Window, "click", ListenerId(1), ListenerOptions::default());
+    reg.add_listener(EventTargetId::Node(host), "click", ListenerId(2), ListenerOptions::capture());
+    reg.add_listener(EventTargetId::Node(host), "click", ListenerId(3), ListenerOptions::default());
+    reg.add_listener(EventTargetId::Node(closed_sr), "click", ListenerId(4), ListenerOptions::default());
+    reg.add_listener(EventTargetId::Node(btn), "click", ListenerId(5), ListenerOptions::default());
+
+    let mut observed = Vec::new();
+    let mut ev = Event::new("click").with_bubbles(true).with_composed(true);
+    assert_eq!(
+        reg.dispatch(&doc, EventTargetId::Node(btn), &mut ev, |e, id| {
+            observed.push((id.get(), e.phase, e.target, e.composed_path().to_vec()));
+        }),
+        Ok(true)
+    );
+
+    let outer_cp = vec![
+        EventTargetId::Node(host),
+        EventTargetId::Node(body),
+        EventTargetId::Document,
+        EventTargetId::Window,
+    ];
+    let inner_cp = vec![
+        EventTargetId::Node(btn),
+        EventTargetId::Node(open_sr),
+        EventTargetId::Node(inner_host),
+        EventTargetId::Node(closed_sr),
+        EventTargetId::Node(host),
+        EventTargetId::Node(body),
+        EventTargetId::Document,
+        EventTargetId::Window,
+    ];
+
+    assert_eq!(
+        observed,
+        vec![
+            // Capture on host: phase is AtTarget because event.target retargeted to host!
+            (2, EventPhase::AtTarget, Some(EventTargetId::Node(host)), outer_cp.clone()),
+            // AtTarget on btn: sees full path including closed_sr & open_sr.
+            (5, EventPhase::AtTarget, Some(EventTargetId::Node(btn)), inner_cp.clone()),
+            // Bubble on closed_sr: target retargeted to inner_host, sees full path.
+            (4, EventPhase::Bubbling, Some(EventTargetId::Node(inner_host)), inner_cp),
+            // Bubble on host: phase is AtTarget, target is host, closed shadow hidden!
+            (3, EventPhase::AtTarget, Some(EventTargetId::Node(host)), outer_cp.clone()),
+            // Bubble on Window: target is host, closed shadow hidden!
+            (1, EventPhase::Bubbling, Some(EventTargetId::Node(host)), outer_cp),
+        ]
+    );
+    // Post-dispatch target is the retargeted light-tree host, never the closed shadow node!
+    assert_eq!(ev.target, Some(EventTargetId::Node(host)));
+}
+
+#[test]
+fn shadow_event_slotted_light_node_and_fallback_in_closed_shadow() {
+    use feather_dom::ShadowRootInit;
+    use feather_webcore::{build_event_path, composed_path};
+
+    let mut doc = Document::new();
+    let host = doc.create_element(Namespace::Html, atom::DIV);
+    let light_btn = doc.create_element(Namespace::Html, atom::BUTTON);
+    doc.append_child(doc.root(), host);
+    doc.append_child(host, light_btn);
+
+    let sr = doc.attach_shadow(host, ShadowRootInit::closed()).unwrap();
+    let wrap = doc.create_element(Namespace::Html, atom::DIV);
+    let slot = doc.create_element(Namespace::Html, atom::SLOT);
+    let fallback_slot = doc.create_element(Namespace::Html, atom::SLOT);
+    doc.set_attribute(fallback_slot, atom::NAME, "unused");
+    let fb_span = doc.create_element(Namespace::Html, atom::SPAN);
+    doc.append_child(fallback_slot, fb_span);
+    doc.append_child(wrap, slot);
+    doc.append_child(sr, wrap);
+    doc.append_child(sr, fallback_slot);
+
+    // 1. Non-composed event on slotted light_btn STILL bubbles through <slot>, wrap, SR, host, root!
+    let path = build_event_path(&doc, light_btn, false, None);
+    let inv: Vec<_> = path.iter().map(|e| e.invocation_target).collect();
+    assert_eq!(inv, vec![light_btn, slot, wrap, sr, host, doc.root()]);
+    // Target is light_btn everywhere (never retargeted because it's in the light tree).
+    assert!(path.iter().all(|e| e.shadow_adjusted_target == light_btn));
+    assert!(path[1].slot_in_closed_tree);
+    assert!(path[3].root_of_closed_tree);
+
+    // From light tree (light_btn, host, root): closed shadow (<slot>, wrap, sr) is HIDDEN!
+    assert_eq!(composed_path(&doc, light_btn, &path), vec![light_btn, host, doc.root()]);
+    assert_eq!(composed_path(&doc, host, &path), vec![light_btn, host, doc.root()]);
+    // From inside closed shadow (slot, wrap, sr): full path visible!
+    assert_eq!(composed_path(&doc, slot, &path), inv);
+    assert_eq!(composed_path(&doc, wrap, &path), inv);
+    assert_eq!(composed_path(&doc, sr, &path), inv);
+
+    // 2. Fallback child inside <slot> in closed shadow does NOT set slot_in_closed_tree
+    //    and MUST NOT leak out of closed shadow to host!
+    let fb_path = build_event_path(&doc, fb_span, true, None);
+    let fb_inv: Vec<_> = fb_path.iter().map(|e| e.invocation_target).collect();
+    assert_eq!(fb_inv, vec![fb_span, fallback_slot, sr, host, doc.root()]);
+    assert!(!fb_path[1].slot_in_closed_tree);
+    assert_eq!(composed_path(&doc, host, &fb_path), vec![host, doc.root()]);
+    assert_eq!(composed_path(&doc, fb_span, &fb_path), fb_inv);
+}
+
+#[test]
+fn shadow_event_related_target_retargeting_and_non_bubbling_focus() {
+    use feather_dom::ShadowRootInit;
+    use feather_webcore::{EventInit, EventPayload, FocusEventData, build_event_path};
+
+    let mut doc = Document::new();
+    let host = doc.create_element(Namespace::Html, atom::DIV);
+    let outside = doc.create_element(Namespace::Html, atom::SPAN);
+    doc.append_child(doc.root(), host);
+    doc.append_child(doc.root(), outside);
+
+    let sr = doc.attach_shadow(host, ShadowRootInit::open()).unwrap();
+    let a = doc.create_element(Namespace::Html, atom::INPUT);
+    let b = doc.create_element(Namespace::Html, atom::INPUT);
+    doc.append_child(sr, a);
+    doc.append_child(sr, b);
+
+    // 1. Focus moves between sibling nodes `a` and `b` inside the same shadow root:
+    //    propagation stops at `sr` and does NOT reach `host` because both retarget to `host`!
+    let internal_path = build_event_path(&doc, a, true, Some(b));
+    let inv: Vec<_> = internal_path.iter().map(|e| e.invocation_target).collect();
+    assert_eq!(inv, vec![a, sr]);
+    assert_eq!(internal_path[0].related_target, Some(b));
+
+    // 2. Focus moves from shadow child `a` to its host `host` (target=host, related=a):
+    //    retarget(a, host) == host == target while originally a != host -> empty path / no dispatch!
+    assert!(build_event_path(&doc, host, true, Some(a)).is_empty());
+
+    let reg = EventRegistry::new();
+    reg.add_listener(EventTargetId::Node(host), "focus", ListenerId(1), ListenerOptions::default());
+    let mut suppressed = Event::with_payload(
+        "focus",
+        EventInit::new(false, false, true),
+        EventPayload::Focus(FocusEventData {
+            related_target: Some(EventTargetId::Node(a)),
+            ..Default::default()
+        }),
+    );
+    let mut fired = Vec::new();
+    assert_eq!(
+        reg.dispatch(&doc, EventTargetId::Node(host), &mut suppressed, |_, id| {
+            fired.push(id.get());
+        }),
+        Ok(true)
+    );
+    assert!(fired.is_empty());
+
+    // 3. Non-bubbling composed `focus` event on `a` with relatedTarget = `outside`:
+    //    host's non-capture listener STILL fires with phase == AtTarget, target == host,
+    //    relatedTarget == outside!
+    reg.add_listener(EventTargetId::Node(a), "focus", ListenerId(2), ListenerOptions::default());
+    reg.add_listener(EventTargetId::Document, "focus", ListenerId(3), ListenerOptions::default());
+    let mut focus_ev = Event::with_payload(
+        "focus",
+        EventInit::new(false, false, true),
+        EventPayload::Focus(FocusEventData {
+            related_target: Some(EventTargetId::Node(outside)),
+            ..Default::default()
+        }),
+    );
+    let mut log = Vec::new();
+    assert_eq!(
+        reg.dispatch(&doc, EventTargetId::Node(a), &mut focus_ev, |e, id| {
+            log.push((id.get(), e.phase, e.target, e.payload.related_target()));
+        }),
+        Ok(true)
+    );
+    assert_eq!(
+        log,
+        vec![
+            (2, EventPhase::AtTarget, Some(EventTargetId::Node(a)), Some(EventTargetId::Node(outside))),
+            (1, EventPhase::AtTarget, Some(EventTargetId::Node(host)), Some(EventTargetId::Node(outside))),
+        ]
+    );
+    assert_eq!(focus_ev.target, Some(EventTargetId::Node(host)));
+    assert_eq!(focus_ev.payload.related_target(), Some(EventTargetId::Node(outside)));
+}

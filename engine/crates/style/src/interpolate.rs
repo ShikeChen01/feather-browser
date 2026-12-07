@@ -98,6 +98,8 @@ discrete!(
     BackgroundRepeat,
     BackgroundAttachment,
     BackgroundBox,
+    FilterList,
+    ClipPath,
     CounterList,
     FlexDirection,
     FlexWrap,

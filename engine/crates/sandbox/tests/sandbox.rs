@@ -14,10 +14,12 @@ use std::time::{Duration, Instant};
 
 use feather_sandbox::{
     ALL_APPLICATION_PACKAGES_SID, AppContainer, AppContainerProfile, ERROR_ACCESS_DENIED,
-    ERROR_CHILD_PROCESS_BLOCKED, ERROR_DYNAMIC_CODE_BLOCKED, IpcError, PROCESS_DUP_HANDLE,
-    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    PROCESS_VM_READ, PROCESS_VM_WRITE, SECURITY_MANDATORY_LOW_RID, SandboxPolicy, SandboxedProcess,
-    UserCall, attempt_find_window, delete_app_container_profile, grant_read, is_process_alive,
+    ERROR_CHILD_PROCESS_BLOCKED, ERROR_DYNAMIC_CODE_BLOCKED, FRAME_READY_NOTICE_BYTES,
+    FrameReadyNotice, IpcError, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ, PROCESS_VM_WRITE,
+    SECURITY_MANDATORY_LOW_RID, SandboxPolicy, SandboxedProcess, SharedFrameSlot, SharedMemory,
+    ShmAccess, SpawnOptions, UserCall, attempt_find_window, delete_app_container_profile,
+    grant_read, is_process_alive,
 };
 
 /// The only AppContainer profile these tests register; always deleted.
@@ -708,4 +710,270 @@ fn named_app_container_profile_and_lpac_then_profile_is_deleted() {
     again
         .delete()
         .expect("delete test AppContainer profile again");
+}
+
+fn verify_deterministic_rgba(pixels: &[u8], width: u32, height: u32, generation: u64) {
+    let expected_len = (width as usize) * (height as usize) * 4;
+    assert_eq!(pixels.len(), expected_len);
+    let gen_lo = (generation & 0xFF) as u8;
+    let row_bytes = (width as usize) * 4;
+    for (y, row) in pixels.chunks_exact(row_bytes).enumerate() {
+        let y_byte = (y & 0xFF) as u8;
+        let b_val = y_byte.wrapping_mul(7).wrapping_add(gen_lo);
+        for (x, px) in row.chunks_exact(4).enumerate() {
+            let x_byte = (x & 0xFF) as u8;
+            let expected = [
+                (x_byte ^ y_byte).wrapping_add(gen_lo),
+                x_byte.wrapping_mul(3).wrapping_add(y_byte),
+                b_val,
+                0xFF,
+            ];
+            assert_eq!(
+                px, expected,
+                "pixel mismatch at ({x}, {y}) gen={generation}"
+            );
+        }
+    }
+}
+
+#[test]
+fn app_container_zero_copy_1080p_rgba_framebuffer() {
+    let exe = probe_exe_path();
+    let width = 1920u32;
+    let height = 1080u32;
+    let expected_bytes = (width as usize) * (height as usize) * 4;
+
+    let slot = SharedFrameSlot::create(width, height).expect("create 1080p SharedFrameSlot");
+    assert_eq!(slot.payload_capacity(), expected_bytes);
+
+    let policy = SandboxPolicy::content_process(64 * 1024 * 1024);
+    let options = SpawnOptions::new().with_frame_slot(&slot, ShmAccess::ReadWrite);
+
+    // Spawn in `shm-render` probe mode inside full AppContainer + Low-IL +
+    // private desktop + Win32k lockdown + ACG + no child processes + Job Object.
+    let mut child = SandboxedProcess::spawn_with_options(
+        &exe,
+        &["shm-render", "1920", "1080", "1"],
+        &policy,
+        &options,
+    )
+    .expect("spawn shm-render sandboxed child");
+    assert_eq!(child.inherited_shm_handles().len(), 1);
+
+    // 1. Receive ONLY the tiny 16-byte FrameReadyNotice over IPC (zero pixel
+    //    bytes serialized over the pipe!).
+    let notice_bytes = child.ipc().recv().expect("recv 16-byte frame notice");
+    assert_eq!(
+        notice_bytes.len(),
+        FRAME_READY_NOTICE_BYTES,
+        "IPC notification must be exactly 16 bytes, not a pipe pixel copy"
+    );
+    let notice = FrameReadyNotice::from_bytes(&notice_bytes).expect("decode FrameReadyNotice");
+    assert_eq!(notice, FrameReadyNotice::new(1, width, height));
+
+    // Read the 8.29 MiB RGBA framebuffer directly from shared memory with zero copies.
+    let (hdr1, pixels1) = slot.read_frame().expect("read gen 1 frame from shm");
+    assert_eq!(hdr1.width, width);
+    assert_eq!(hdr1.height, height);
+    assert_eq!(hdr1.stride, width * 4);
+    assert_eq!(hdr1.generation, 1);
+    assert_eq!(hdr1.byte_len as usize, expected_bytes);
+    verify_deterministic_rgba(pixels1, width, height, 1);
+
+    // Confirm every hardened sandbox mitigation is active inside this exact worker.
+    let probe = parse_kv(&send_and_recv(&mut child, b"PROBE"));
+    for key in [
+        "is_app_container",
+        "win32k_disabled",
+        "acg_enforced",
+        "child_process_restricted",
+        "strict_handle_checks",
+        "in_job",
+    ] {
+        assert_eq!(
+            probe.get(key).map(String::as_str),
+            Some("1"),
+            "expected {key}=1 in shm-render worker: {probe:?}"
+        );
+    }
+    assert_eq!(
+        probe.get("integrity_rid").map(String::as_str),
+        Some(SECURITY_MANDATORY_LOW_RID.to_string().as_str())
+    );
+
+    // 2. Render a second 1920x1080 frame in place (reusing the mapped section)
+    //    and measure end-to-end zero-copy frame handoff latency & throughput.
+    let start = Instant::now();
+    let notice2_bytes = send_and_recv(&mut child, b"SHM_RENDER:1920:1080:2");
+    let elapsed = start.elapsed();
+    assert_eq!(notice2_bytes.len(), FRAME_READY_NOTICE_BYTES);
+    let notice2 = FrameReadyNotice::from_bytes(&notice2_bytes).expect("decode notice 2");
+    assert_eq!(notice2, FrameReadyNotice::new(2, width, height));
+
+    let (hdr2, pixels2) = slot.read_frame().expect("read gen 2 frame from shm");
+    assert_eq!(hdr2.generation, 2);
+    assert_eq!(hdr2.byte_len as usize, expected_bytes);
+    verify_deterministic_rgba(pixels2, width, height, 2);
+
+    let mib = expected_bytes as f64 / (1024.0 * 1024.0);
+    let secs = elapsed.as_secs_f64().max(1e-6);
+    eprintln!(
+        "[sandbox test] AppContainer zero-copy 1920x1080 RGBA ({mib:.2} MiB) rendered + 16B IPC notice in {:.2} ms ({:.1} MiB/s)",
+        elapsed.as_secs_f64() * 1000.0,
+        mib / secs
+    );
+
+    shutdown_cleanly(child);
+}
+
+#[test]
+fn sandboxed_child_cannot_escalate_readonly_shm_or_open_unlisted_handles() {
+    const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
+
+    let exe = probe_exe_path();
+    let mut shared_ro = SharedMemory::create(4096).expect("create shared_ro");
+    shared_ro.as_mut_slice().expect("rw")[..16].copy_from_slice(b"broker-config-ro");
+
+    // A second section that is intentionally NOT passed in SpawnOptions.
+    let mut unshared_secret = SharedMemory::create(4096).expect("create unshared_secret");
+    unshared_secret.as_mut_slice().expect("rw")[..16].copy_from_slice(b"broker-secret!!!");
+
+    // Full hardened content_process policy (AppContainer + Low-IL + Win32k
+    // lockdown + ACG + strict handle checks + Job Object).
+    let policy = SandboxPolicy::content_process(64 * 1024 * 1024);
+    let options = SpawnOptions::new().with_shared_memory(&shared_ro, ShmAccess::ReadOnly);
+    let mut child = SandboxedProcess::spawn_with_options(&exe, &[], &policy, &options)
+        .expect("spawn child with read-only shm");
+
+    let probe = parse_kv(&send_and_recv(&mut child, b"PROBE"));
+    assert_eq!(probe.get("is_app_container").map(String::as_str), Some("1"));
+    assert_eq!(probe.get("win32k_disabled").map(String::as_str), Some("1"));
+    assert_eq!(probe.get("acg_enforced").map(String::as_str), Some("1"));
+    assert_eq!(
+        probe.get("strict_handle_checks").map(String::as_str),
+        Some("1")
+    );
+
+    // 1. Oversized mapping attempt on the 4096-byte inherited handle is rejected.
+    assert_eq!(
+        reply_str(&mut child, "SHM_TRY_OVERSIZED:4096"),
+        "SIZE_MISMATCH"
+    );
+
+    // 2. Trying to map the kernel read-only handle as read-write fails with
+    //    ERROR_ACCESS_DENIED (5); mapping read-only succeeds, refuses writes,
+    //    blocks double-adoption, and reads the parent's bytes.
+    assert_eq!(
+        reply_str(&mut child, "SHM_TRY_WRITE_RO"),
+        format!(
+            "OK:MAP_ERR_{ERROR_ACCESS_DENIED}:RO_DENIED:DOUBLE_TAKEN_BLOCKED:broker-config-ro"
+        )
+    );
+
+    // 3. The parent's unlisted SharedMemory handle was NOT inherited by the
+    //    AppContainer child: referencing it either terminates the child with
+    //    STATUS_INVALID_HANDLE (0xC0000008, kernel strict handle check) or
+    //    fails with ERROR_INVALID_HANDLE (6) if an unrelated kernel object
+    //    happens to occupy that numeric slot in the child.
+    let unlisted_cmd = format!("SHM_TRY_UNINHERITED:{}:4096", unshared_secret.raw_handle());
+    child
+        .ipc()
+        .send(unlisted_cmd.as_bytes())
+        .expect("send unlisted handle probe");
+    match child.ipc().recv() {
+        Ok(reply) => {
+            assert_eq!(
+                String::from_utf8_lossy(&reply),
+                "INVALID_HANDLE:6",
+                "child must NOT map an unlisted handle"
+            );
+            shutdown_cleanly(child);
+        }
+        Err(IpcError::Closed) => {
+            let exit_code = child
+                .wait_timeout(Duration::from_secs(5))
+                .expect("wait_timeout")
+                .expect("child exited on invalid handle");
+            assert_eq!(
+                exit_code, STATUS_INVALID_HANDLE,
+                "expected STATUS_INVALID_HANDLE (0xC0000008), got {exit_code:#010x}"
+            );
+            eprintln!(
+                "[sandbox test] AppContainer child probing unlisted shm handle terminated by kernel with STATUS_INVALID_HANDLE (0x{exit_code:08x})"
+            );
+        }
+        Err(other) => panic!("unexpected IPC error probing unlisted handle: {other}"),
+    }
+
+    // 4. Control without AppContainer / strict handle checks: confirms
+    //    PROC_THREAD_ATTRIBUTE_HANDLE_LIST alone withholds `unshared_secret`
+    //    cleanly with ERROR_INVALID_HANDLE (6).
+    let minimal = SandboxPolicy::minimal();
+    let mut ctrl = SandboxedProcess::spawn_with_options(&exe, &[], &minimal, &options)
+        .expect("spawn minimal control child");
+    assert_eq!(
+        reply_str(&mut ctrl, &unlisted_cmd),
+        "INVALID_HANDLE:6",
+        "PROC_THREAD_ATTRIBUTE_HANDLE_LIST must withhold unlisted handles"
+    );
+    shutdown_cleanly(ctrl);
+}
+
+#[test]
+fn sandboxed_child_inherits_multiple_named_shm_handles_and_custom_env() {
+    let exe = probe_exe_path();
+    let mut shm_a = SharedMemory::create(4096).expect("shm_a");
+    shm_a.as_mut_slice().expect("rw")[..10].copy_from_slice(b"slot-alpha");
+
+    let mut shm_b = SharedMemory::create(8192).expect("shm_b");
+    shm_b.as_mut_slice().expect("rw")[..10].copy_from_slice(b"slot-bravo");
+
+    let mut shm_ipc = SharedMemory::create(4096).expect("shm_ipc");
+    shm_ipc.as_mut_slice().expect("rw")[..10].copy_from_slice(b"slot-ipc!!");
+
+    let policy = SandboxPolicy::content_process(64 * 1024 * 1024);
+    let options = SpawnOptions::new()
+        .with_named_shared_memory(
+            &shm_a,
+            ShmAccess::ReadOnly,
+            "FEATHER_SHM_A",
+            Some("FEATHER_SHM_A_SIZE".to_string()),
+        )
+        .with_named_shared_memory(
+            &shm_b,
+            ShmAccess::ReadOnly,
+            "FEATHER_SHM_B",
+            Some("FEATHER_SHM_B_SIZE".to_string()),
+        )
+        .with_shared_memory_handle(&shm_ipc, ShmAccess::ReadOnly)
+        .with_env("FEATHER_WORKER_MODE", "content-renderer");
+
+    let mut child = SandboxedProcess::spawn_with_options(&exe, &[], &policy, &options)
+        .expect("spawn child with multiple shm handles");
+
+    let handles = child.inherited_shm_handles().to_vec();
+    assert_eq!(handles.len(), 3);
+    assert!(handles.iter().all(|&h| h != 0));
+    assert_ne!(handles[0], handles[1]);
+    assert_ne!(handles[1], handles[2]);
+    assert_ne!(handles[0], handles[2]);
+
+    assert_eq!(
+        reply_str(&mut child, "SHM_READ_NAMED:FEATHER_SHM_A:FEATHER_SHM_A_SIZE:10"),
+        "OK:slot-alpha"
+    );
+    assert_eq!(
+        reply_str(&mut child, "SHM_READ_NAMED:FEATHER_SHM_B:FEATHER_SHM_B_SIZE:10"),
+        "OK:slot-bravo"
+    );
+    assert_eq!(
+        reply_str(&mut child, &format!("SHM_OPEN_HANDLE:{}:4096:10", handles[2])),
+        "OK:slot-ipc!!"
+    );
+    assert_eq!(
+        reply_str(&mut child, "GET_ENV:FEATHER_WORKER_MODE"),
+        "OK:content-renderer"
+    );
+
+    shutdown_cleanly(child);
 }

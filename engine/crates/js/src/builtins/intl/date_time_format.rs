@@ -998,13 +998,13 @@ pub(crate) fn date_to_locale_string(
 
 // ----- Temporal objects (Temporal proposal, Intl part) -----
 
-/// A Temporal object to format: its type tag and the time value to give
-/// ICU (wall-clock time as UTC for the plain types).
+/// A Temporal object to format: its type tag, the time value to give ICU
+/// (wall-clock time as UTC for the plain types), and its calendar (if any).
 #[derive(Clone, Debug)]
 struct TemporalValue {
     tag: i32,
     ms: f64,
-    calendar_free: bool,
+    calendar: Option<crate::builtins::temporal::Calendar>,
 }
 
 /// The Temporal object `value` is, as a time value; `None` when it is not
@@ -1026,22 +1026,20 @@ fn temporal_value(cx: &mut Cx<'_>, value: Value) -> JsResult<Option<TemporalValu
             + f64::from(tm.second) * 1000.0
             + f64::from(tm.millisecond)
     };
-    let ms = match tag {
-        t::T_INSTANT => t::read_ns(cx, o).div_euclid(1_000_000) as f64,
-        t::T_DATE | t::T_YEAR_MONTH | t::T_MONTH_DAY => day_ms(t::read_date(cx, o)) + 43_200_000.0,
-        t::T_TIME => time_ms(t::read_time(cx, o)),
+    let (ms, calendar) = match tag {
+        t::T_INSTANT => (t::read_ns(cx, o).div_euclid(1_000_000) as f64, None),
+        t::T_DATE | t::T_YEAR_MONTH | t::T_MONTH_DAY => {
+            (day_ms(t::read_date(cx, o)) + 43_200_000.0, Some(t::read_calendar(cx, o)))
+        }
+        t::T_TIME => (time_ms(t::read_time(cx, o)), None),
         t::T_DATE_TIME => {
             let dt = t::read_date_time(cx, o);
-            day_ms(dt.date) + time_ms(dt.time)
+            (day_ms(dt.date) + time_ms(dt.time), Some(t::read_calendar(cx, o)))
         }
-        t::T_ZONED => f64::NAN,
+        t::T_ZONED => (f64::NAN, Some(t::read_calendar(cx, o))),
         _ => return Ok(None),
     };
-    Ok(Some(TemporalValue {
-        tag,
-        ms,
-        calendar_free: matches!(tag, t::T_INSTANT | t::T_TIME),
-    }))
+    Ok(Some(TemporalValue { tag, ms, calendar }))
 }
 
 /// GetDateTimeFormat (Temporal, 15.6.x): the fields to format a Temporal
@@ -1122,7 +1120,7 @@ fn temporal_fields(asked: &Fields, tag: i32, zoned: bool) -> Option<Fields> {
             out.minute = numeric.clone();
             out.second = numeric;
         }
-        if zoned {
+        if zoned && out.time_zone_name.is_none() {
             out.time_zone_name = Some("short".to_string());
         }
     }
@@ -1205,20 +1203,35 @@ fn temporal_pattern(s: &DateTimeFormatState, tag: i32, zoned: bool) -> Result<Op
     }))
 }
 
+const GREGORIAN_CUTOVER_MS: f64 = -12_219_292_800_000.0; // 1582-10-15T00:00:00Z
+
+fn check_temporal_calendar(cx: &mut Cx<'_>, object: ObjRef, x: &TemporalValue) -> JsResult<()> {
+    use crate::builtins::temporal as t;
+    let Some(s) = state::<DateTimeFormatState>(cx, Value::object(object)) else {
+        return Err(incompatible(cx, "Intl.DateTimeFormat.prototype.format"));
+    };
+    let Some(cal) = x.calendar else {
+        return Ok(());
+    };
+    let must_match = matches!(x.tag, t::T_YEAR_MONTH | t::T_MONTH_DAY);
+    if (must_match || cal != t::Calendar::Iso8601) && cal.id() != s.calendar {
+        let fmt_cal = s.calendar.clone();
+        return Err(cx.range_error(&format!(
+            "The calendar of the value ({}) is not the format's calendar ({fmt_cal})",
+            cal.id()
+        )));
+    }
+    Ok(())
+}
+
 /// Makes (once) the formatter of a Temporal type and checks the calendar.
 fn temporal_formatter(cx: &mut Cx<'_>, object: ObjRef, x: &TemporalValue, zoned: bool) -> JsResult<()> {
     use crate::builtins::temporal as t;
+    check_temporal_calendar(cx, object, x)?;
     let value = Value::object(object);
     let Some(s) = state::<DateTimeFormatState>(cx, value) else {
         return Err(incompatible(cx, "Intl.DateTimeFormat.prototype.format"));
     };
-    if matches!(x.tag, t::T_YEAR_MONTH | t::T_MONTH_DAY) && s.calendar != "iso8601" {
-        let calendar = s.calendar.clone();
-        return Err(cx.range_error(&format!(
-            "The calendar of the value (iso8601) is not the format's calendar ({calendar})"
-        )));
-    }
-    let _ = x.calendar_free;
     let key = if zoned { 100 + x.tag } else { x.tag };
     if s.temporal.iter().any(|(k, _, _)| *k == key) {
         return Ok(());
@@ -1260,6 +1273,56 @@ fn format_temporal(cx: &mut Cx<'_>, object: ObjRef, x: &TemporalValue) -> JsResu
     format_temporal_with(cx, object, x, false)
 }
 
+/// Joins two proleptic `PatternFormatter` outputs with the locale's range
+/// separator when an endpoint predates ICU's 1582-10-15 Julian cutover.
+fn join_proleptic_range(fa: Formatted, fb: Formatted, interval: &IntervalFormatter) -> Formatted {
+    if fa.text == fb.text {
+        return fa;
+    }
+    // Extract the locale's range separator from two safe distinct Gregorian years (2000 & 2001).
+    let sep: Vec<u16> = interval
+        .format(946_684_800_000.0, 978_307_200_000.0)
+        .ok()
+        .and_then(|sample| {
+            let s0 = sample
+                .fields
+                .iter()
+                .find(|f| f.category == 0x1005 && f.field == 0)?;
+            let s1 = sample
+                .fields
+                .iter()
+                .find(|f| f.category == 0x1005 && f.field == 1)?;
+            (s0.end <= s1.start && s1.start <= sample.text.len()).then(|| sample.text[s0.end..s1.start].to_vec())
+        })
+        .unwrap_or_else(|| vec![0x0020, 0x2013, 0x0020]);
+    let a_len = fa.text.len();
+    let offset = a_len + sep.len();
+    let b_len = fb.text.len();
+    let mut text = Vec::with_capacity(offset + b_len);
+    text.extend_from_slice(&fa.text);
+    text.extend_from_slice(&sep);
+    text.extend_from_slice(&fb.text);
+    let mut fields = fa.fields;
+    fields.push(feather_icu::intl::Field {
+        category: 0x1005,
+        field: 0,
+        start: 0,
+        end: a_len,
+    });
+    for mut fld in fb.fields {
+        fld.start += offset;
+        fld.end += offset;
+        fields.push(fld);
+    }
+    fields.push(feather_icu::intl::Field {
+        category: 0x1005,
+        field: 1,
+        start: offset,
+        end: offset + b_len,
+    });
+    Formatted { text, fields }
+}
+
 fn format_temporal_range(
     cx: &mut Cx<'_>,
     object: ObjRef,
@@ -1267,6 +1330,7 @@ fn format_temporal_range(
     b: &TemporalValue,
 ) -> JsResult<Formatted> {
     temporal_formatter(cx, object, a, false)?;
+    check_temporal_calendar(cx, object, b)?;
     let value = Value::object(object);
     let key = a.tag;
     let needs = state::<DateTimeFormatState>(cx, value)
@@ -1297,6 +1361,21 @@ fn format_temporal_range(
         {
             entry.2 = Some(made);
         }
+    }
+    let use_proleptic = state::<DateTimeFormatState>(cx, value).is_some_and(|s| {
+        (s.calendar == "gregory" || s.calendar == "iso8601")
+            && (a.ms < GREGORIAN_CUTOVER_MS || b.ms < GREGORIAN_CUTOVER_MS)
+    });
+    if use_proleptic {
+        let result = match state::<DateTimeFormatState>(cx, value)
+            .and_then(|s| s.temporal.iter().find(|(k, _, _)| *k == key))
+        {
+            Some((_, pat, Some(itv))) => pat
+                .format(a.ms)
+                .and_then(|fa| pat.format(b.ms).map(|fb| join_proleptic_range(fa, fb, itv))),
+            _ => Err(feather_icu::IcuError::Unavailable),
+        };
+        return result.map_err(|e| icu_error(cx, e));
     }
     let result = match state::<DateTimeFormatState>(cx, value)
         .and_then(|s| s.temporal.iter().find(|(k, _, _)| *k == key))
@@ -1334,12 +1413,12 @@ pub(crate) fn temporal_to_locale_string(
         let Some(o) = value.as_object() else {
             return Err(cx.type_error("not a Temporal object"));
         };
-        let (ns, tz) = t::read_zoned(cx, o);
+        let (ns, tz, cal) = t::read_zoned(cx, o);
         (
             TemporalValue {
                 tag: t::T_INSTANT,
                 ms: ns.div_euclid(1_000_000) as f64,
-                calendar_free: false,
+                calendar: Some(cal),
             },
             Some(tz),
         )

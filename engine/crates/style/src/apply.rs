@@ -633,6 +633,24 @@ pub(crate) fn apply(id: PropertyId, spec: &Spec, style: &mut ComputedStyle, cx: 
             };
             set!(style.paint.extra.transform_origin = value);
         }
+        P::Filter => {
+            let value = match spec {
+                Spec::None => FilterList::NONE,
+                Spec::Filters(ops) => {
+                    FilterList::new(ops.iter().map(|op| op.compute(&cx.lengths)).collect())
+                }
+                _ => return false,
+            };
+            set!(style.paint.extra.filter = value);
+        }
+        P::ClipPath => {
+            let value = match spec {
+                Spec::None => ClipPath::None,
+                Spec::ClipPath(shape) => ClipPath::Shape(Box::new(shape.compute(&cx.lengths))),
+                _ => return false,
+            };
+            set!(style.paint.extra.clip_path = value);
+        }
         P::Clip => {
             let value = match spec {
                 Spec::Auto => Clip::Auto,

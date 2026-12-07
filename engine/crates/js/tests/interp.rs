@@ -2435,3 +2435,101 @@ fn error_stacks() {
     assert_eq!(run_with(source, Limits::default(), true), run(source));
     assert_eq!(run("var o = {stack: 1}; typeof Object.getOwnPropertyDescriptor(Error.prototype, 'stack').get.call(o)"), "undefined");
 }
+
+/// Non-ISO Temporal calendars, era boundaries, leap months, Table 6
+/// PlainMonthDay references, `Intl.PluralRules.prototype.selectRange`,
+/// `Intl.Locale.prototype.getWeekInfo`, and `Intl.DateTimeFormat` Temporal
+/// formatting (normal and GC stress).
+#[test]
+fn temporal_non_iso_calendars_and_intl_gaps() {
+    let cases: &[(&str, &str)] = &[
+        // Canonicalization + aliases + rejected legacy Islamic IDs
+        (
+            "var errs = [];\
+             for (const bad of ['islamic', 'islamic-rgsa']) {\
+               try { Temporal.PlainDate.from({ year: 1445, month: 1, day: 1, calendar: bad }); errs.push('no'); }\
+               catch (e) { errs.push(e.name); }\
+             }\
+             [\
+               new Temporal.PlainDate(2024, 1, 1, 'islamicc').calendarId,\
+               new Temporal.PlainDate(2024, 1, 1, 'ethiopic-amete-alem').calendarId,\
+               new Temporal.PlainDate(2024, 1, 1, 'gregory').weekOfYear === undefined,\
+               errs.join(',')\
+             ].join('|')",
+            "islamic-civil|ethioaa|true|RangeError,RangeError",
+        ),
+        // Japanese era boundaries (Meiji 6 = 1873-01-01, 1872-12-31 = CE 1872, Taisho/Showa/Heisei/Reiwa, ad/bc aliases)
+        (
+            "var dates = [\
+               new Temporal.PlainDate(1872, 12, 31, 'japanese'),\
+               new Temporal.PlainDate(1873, 1, 1, 'japanese'),\
+               new Temporal.PlainDate(1912, 7, 30, 'japanese'),\
+               new Temporal.PlainDate(1926, 12, 25, 'japanese'),\
+               new Temporal.PlainDate(1989, 1, 8, 'japanese'),\
+               new Temporal.PlainDate(2019, 5, 1, 'japanese'),\
+               Temporal.PlainDate.from({ calendar: 'japanese', era: 'ad', eraYear: 2024, month: 1, day: 1 }),\
+               Temporal.PlainDate.from({ calendar: 'gregory', era: 'bc', eraYear: 1, month: 1, day: 1 }),\
+               Temporal.PlainDate.from({ calendar: 'ethiopic', era: 'am', eraYear: 0, monthCode: 'M01', day: 1 })\
+             ];\
+             dates.map(d => d.era + ':' + d.eraYear + ':' + d.year).join('|')",
+            "ce:1872:1872|meiji:6:1873|taisho:1:1912|showa:1:1926|heisei:1:1989|reiwa:1:2019|reiwa:6:2024|bce:1:0|aa:5500:0",
+        ),
+        // Hebrew leap month M05L: round-trip, constrain to M06 in common year, reject, until/add
+        (
+            "var adar1 = Temporal.PlainDate.from({ calendar: 'hebrew', year: 5784, monthCode: 'M05L', day: 15 });\
+             var next = adar1.add({ years: 1 });\
+             var rej = 'ok';\
+             try { adar1.add({ years: 1 }, { overflow: 'reject' }); } catch (e) { rej = e.name; }\
+             var diff = adar1.until(Temporal.PlainDate.from({ calendar: 'hebrew', year: 5785, monthCode: 'M06', day: 15 }), { largestUnit: 'year' });\
+             var h5806 = Temporal.PlainDate.from({ calendar: 'hebrew', year: 5806, month: 1, day: 1 });\
+             [adar1.month, adar1.monthsInYear, next.monthCode, next.month, rej, diff.toString(), h5806.daysInYear].join('|')",
+            "6|13|M06|6|RangeError|P1Y|384",
+        ),
+        // Chinese & Dangi leap months, ICU-22460/22382 accuracy, Table 6 PlainMonthDay reference years
+        (
+            "var cn1987 = Temporal.PlainDate.from({ calendar: 'chinese', year: 1987, month: 7, day: 1 });\
+             var cn2026 = Temporal.PlainDate.from({ calendar: 'chinese', year: 2026, month: 1, day: 1 });\
+             var md11l = Temporal.PlainMonthDay.from({ calendar: 'chinese', monthCode: 'M11L', day: 29 });\
+             var md3l30 = Temporal.PlainMonthDay.from({ calendar: 'dangi', monthCode: 'M03L', day: 30 });\
+             var mdRare = Temporal.PlainMonthDay.from({ calendar: 'chinese', monthCode: 'M01L', day: 29 });\
+             [cn1987.monthCode, cn2026.daysInYear, md11l.toString(), md3l30.toString(), mdRare.monthCode].join('|')",
+            "M06L|354|2034-01-19[u-ca=chinese]|1955-05-21[u-ca=dangi]|M01",
+        ),
+        // Coptic 13th month, Indian, Persian, Islamic civil/tbla/umalqura + calendar mismatch errors
+        (
+            "var c = Temporal.PlainDate.from({ calendar: 'coptic', year: 1739, monthCode: 'M13', day: 6 });\
+             var p = Temporal.PlainDate.from('2024-03-20[u-ca=persian]');\
+             var ind = Temporal.PlainDate.from('2024-03-21[u-ca=indian]');\
+             var uq = Temporal.PlainDate.from({ calendar: 'islamic-umalqura', year: 1445, month: 1, day: 1 });\
+             var mismatch = 'ok';\
+             try { c.until(p); } catch (e) { mismatch = e.name; }\
+             [c.monthsInYear, c.inLeapYear, p.year + '-' + p.monthCode + '-' + p.day, ind.year + '-' + ind.monthCode + '-' + ind.day, uq.era + ':' + uq.year, mismatch].join('|')",
+            "13|true|1403-M01-1|1946-M01-1|ah:1445|RangeError",
+        ),
+        // Intl.PluralRules.prototype.selectRange (CLDR pluralRanges + identical formatted strings)
+        (
+            "var en = new Intl.PluralRules('en-US');\
+             var enInt = new Intl.PluralRules('en-US', { maximumFractionDigits: 0 });\
+             var fr = new Intl.PluralRules('fr');\
+             var sl = new Intl.PluralRules('sl');\
+             [en.selectRange(0, 1), en.selectRange(1, 1), enInt.selectRange(1.1, 1.2), fr.selectRange(0, 1), sl.selectRange(1, 2), sl.selectRange(1, 3)].join('|')",
+            "other|one|one|one|two|few",
+        ),
+        // Intl.Locale.prototype.getWeekInfo exact keys & Intl.DateTimeFormat Temporal extreme + ZDT timeZoneName
+        (
+            "var wi = new Intl.Locale('en-US').getWeekInfo();\
+             var dtf = new Intl.DateTimeFormat('en', { calendar: 'gregory' });\
+             var rng = dtf.formatRange(new Temporal.PlainDate(-271821, 4, 19, 'gregory'), new Temporal.PlainDate(275760, 9, 13, 'gregory'));\
+             var zdt = new Temporal.ZonedDateTime(0n, 'Europe/Vienna');\
+             var zLong = zdt.toLocaleString('en-US', { timeZoneName: 'long' });\
+             [Reflect.ownKeys(wi).join(','), wi.firstDay, rng.includes('271822') && rng.includes('275760'), zLong.includes('Central European Standard Time')].join('|')",
+            "firstDay,weekend|7|true|true",
+        ),
+    ];
+    for &(source, expected) in cases {
+        for stress in [false, true] {
+            let got = run_with(source, Limits::default(), stress);
+            assert_eq!(got, expected, "{source} (stress {stress})");
+        }
+    }
+}

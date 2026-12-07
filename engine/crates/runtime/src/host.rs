@@ -39,6 +39,8 @@ pub(crate) const TAG_VALIDITY: u64 = 14;
 pub(crate) const TAG_IMPL: u64 = 15;
 /// `DOMParser` and `XMLSerializer` objects.
 pub(crate) const TAG_PARSER: u64 = 16;
+/// `CustomElementRegistry` (`window.customElements`).
+pub(crate) const TAG_REGISTRY: u64 = 17;
 
 /// An input's checkedness (see `forms::is_checked`).
 #[derive(Clone, Copy)]
@@ -295,6 +297,9 @@ pub(crate) struct HostState {
     pub parked: Vec<RealmData>,
     /// Which realm's data `realm` holds.
     pub realm_index: usize,
+    /// Stack of incumbent JS execution realms (used by cross-realm APIs such
+    /// as `postMessage` to identify the calling window/origin).
+    pub incumbent_realm: Vec<usize>,
     /// `fetch`, `XMLHttpRequest`, sockets.
     pub net: crate::net::NetState,
     /// The page's Content Security Policy.
@@ -325,6 +330,15 @@ pub(crate) struct HostState {
     pub anim_external: bool,
     /// The script half of animations, once used.
     pub anim: Option<Box<crate::anim::AnimState>>,
+    /// Custom element upgrade/lifecycle state by element node.
+    pub custom_element_nodes: HashMap<NodeId, crate::custom_elements::CustomState>,
+    /// `<slot>` elements queued to fire `slotchange` in the next microtask.
+    pub pending_slotchange: Vec<NodeId>,
+    /// Whether the `slotchange` microtask has already been queued.
+    pub slotchange_queued: bool,
+    /// Queued cross-frame / window `postMessage` tasks.
+    pub pending_messages: Vec<Option<crate::frames::PendingMessage>>,
+    pub message_free: Vec<u32>,
 }
 
 impl HostState {
@@ -421,6 +435,7 @@ impl HostState {
             realm_ids: Vec::new(),
             parked: Vec::new(),
             realm_index: 0,
+            incumbent_realm: Vec::new(),
             net: crate::net::NetState::default(),
             csp: crate::csp::CspState::default(),
             referrer_policy: String::new(),
@@ -435,11 +450,24 @@ impl HostState {
             anim_events: Vec::new(),
             anim_external: false,
             anim: None,
+            custom_element_nodes: HashMap::new(),
+            pending_slotchange: Vec::new(),
+            slotchange_queued: false,
+            pending_messages: Vec::new(),
+            message_free: Vec::new(),
         }
     }
 
     pub(crate) fn now_ms(&self) -> f64 {
         self.start.elapsed().as_secs_f64() * 1000.0
+    }
+
+    pub(crate) fn realm_index_for_id(&self, realm: feather_js::RealmId) -> usize {
+        self.realm_ids.iter().position(|&r| r == realm).unwrap_or(0)
+    }
+
+    pub(crate) fn incumbent_realm_index(&self) -> usize {
+        self.incumbent_realm.last().copied().unwrap_or(0)
     }
 
     pub(crate) fn log(&mut self, level: ConsoleLevel, text: String) {
@@ -497,10 +525,30 @@ impl HostState {
         }
     }
 
+    pub(crate) fn add_message(&mut self, msg: crate::frames::PendingMessage) -> u32 {
+        if let Some(slot) = self.message_free.pop() {
+            self.pending_messages[slot as usize] = Some(msg);
+            slot
+        } else {
+            self.pending_messages.push(Some(msg));
+            (self.pending_messages.len() - 1) as u32
+        }
+    }
+
+    pub(crate) fn take_message(&mut self, slot: u32) -> Option<crate::frames::PendingMessage> {
+        let entry = self.pending_messages.get_mut(slot as usize)?;
+        let msg = entry.take()?;
+        self.message_free.push(slot);
+        Some(msg)
+    }
+
     /// Whether `node`'s wrapper must live whatever script holds: its node
     /// is in the document.
     fn node_is_held(&self, node: NodeId) -> bool {
-        node == self.doc.root() || self.doc.is_connected(node) || self.media.keeps_alive(node)
+        node == self.doc.root()
+            || self.doc.is_connected(node)
+            || self.media.keeps_alive(node)
+            || self.images.keeps_alive(node)
     }
 
     /// The wrapper of an event target, if it has one.
@@ -538,7 +586,7 @@ impl HostState {
             }
             let mut root = node;
             let mut steps = 0usize;
-            while let Some(parent) = self.doc.parent(root) {
+            while let Some(parent) = self.doc.parent(root).or_else(|| self.doc.shadow_host(root)) {
                 root = parent;
                 steps += 1;
                 if steps > limit {

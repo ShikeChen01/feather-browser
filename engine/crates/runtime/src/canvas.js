@@ -730,10 +730,10 @@ const getContext = (canvas, contextId, options) => {
   return ctx;
 };
 const handleOf = (canvas) => { const c = EC.get(canvas); return c ? S.get(c.ctx).h : canvas; };
-const toDataURL = (canvas) => N.dataURL(handleOf(canvas), 'image/png');
-const toBlob = (canvas, callback, type) => {
-  const bytes = N.encode(handleOf(canvas), 'image/png');
-  setTimeout(() => callback(bytes === null ? null : new G.Blob([bytes], { type: 'image/png' })), 0);
+const toDataURL = (canvas, type, quality) => N.dataURL(handleOf(canvas), type === undefined ? 'image/png' : String(type), quality);
+const toBlob = (canvas, callback, type, quality) => {
+  const res = N.encode(handleOf(canvas), type === undefined ? 'image/png' : String(type), quality);
+  setTimeout(() => callback(res === null ? null : new G.Blob([res[0]], { type: res[1] })), 0);
 };
 
 // ----- ImageBitmap -----
@@ -827,9 +827,11 @@ class OffscreenCanvas extends Base {
       if (!o) throw new TypeError('Illegal invocation');
       if (o.w === 0 || o.h === 0) throw DOMEx("Failed to execute 'convertToBlob' on 'OffscreenCanvas': The canvas has no pixels", 'IndexSizeError');
       const h = o.ctx ? S.get(o.ctx).h : N.newContext(null, o.w, o.h, true, 'srgb', false, false);
-      const bytes = N.encode(h, 'image/png');
-      if (bytes === null) { reject(DOMEx('Encoding failed', 'EncodingError')); return; }
-      resolve(new G.Blob([bytes], { type: 'image/png' }));
+      const type = options !== undefined && options !== null && options.type !== undefined ? String(options.type) : 'image/png';
+      const quality = options !== undefined && options !== null && options.quality !== undefined ? Number(options.quality) : undefined;
+      const res = N.encode(h, type, quality);
+      if (res === null) { reject(DOMEx('Encoding failed', 'EncodingError')); return; }
+      resolve(new G.Blob([res[0]], { type: res[1] }));
     });
   }
 }

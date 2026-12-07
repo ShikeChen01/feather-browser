@@ -49,27 +49,50 @@ pub(crate) const DATE_GETTERS: [&str; 16] = [
     "inLeapYear",
 ];
 
-/// The value of calendar getter `index` (of [`DATE_GETTERS`]) for `d`.
-pub(crate) fn date_field(cx: &mut Cx<'_>, d: IsoDate, index: usize) -> Value {
+/// The value of calendar getter `index` (of [`DATE_GETTERS`]) for `d` in `cal`.
+pub(crate) fn date_field(cx: &mut Cx<'_>, d: IsoDate, cal: Calendar, index: usize) -> Value {
     match index {
-        0 => cx.string("iso8601"),
-        1 | 2 => Value::UNDEFINED,
-        3 => Value::number(d.year as f64),
-        4 => Value::int(i32::from(d.month)),
+        0 => return cx.string(cal.id()),
+        7 => return Value::int(i32::from(iso::day_of_week(d))),
+        9 => {
+            return if cal == Calendar::Iso8601 {
+                Value::int(i32::from(iso::week_of_year(d).0))
+            } else {
+                Value::UNDEFINED
+            };
+        }
+        10 => {
+            return if cal == Calendar::Iso8601 {
+                Value::number(iso::week_of_year(d).1 as f64)
+            } else {
+                Value::UNDEFINED
+            };
+        }
+        11 => return Value::int(7),
+        _ => {}
+    }
+    let c = calendar::iso_to_cal(cal, d);
+    match index {
+        1 => match c.era {
+            Some(e) => cx.string(e),
+            None => Value::UNDEFINED,
+        },
+        2 => match c.era_year {
+            Some(y) => Value::number(y as f64),
+            None => Value::UNDEFINED,
+        },
+        3 => Value::number(c.year as f64),
+        4 => Value::int(i32::from(c.month)),
         5 => {
-            let code = format!("M{:02}", d.month);
+            let code = calendar::format_month_code(c.month_code);
             cx.string(&code)
         }
-        6 => Value::int(i32::from(d.day)),
-        7 => Value::int(i32::from(iso::day_of_week(d))),
-        8 => Value::int(i32::from(iso::day_of_year(d))),
-        9 => Value::int(i32::from(iso::week_of_year(d).0)),
-        10 => Value::number(iso::week_of_year(d).1 as f64),
-        11 => Value::int(7),
-        12 => Value::int(i32::from(iso::days_in_month(d.year, d.month))),
-        13 => Value::int(i32::from(iso::days_in_year(d.year))),
-        14 => Value::int(12),
-        _ => Value::boolean(iso::is_leap(d.year)),
+        6 => Value::int(i32::from(c.day)),
+        8 => Value::int(i32::from(c.day_of_year)),
+        12 => Value::int(i32::from(c.days_in_month)),
+        13 => Value::int(i32::from(c.days_in_year)),
+        14 => Value::int(i32::from(c.months_in_year)),
+        _ => Value::boolean(c.in_leap_year),
     }
 }
 
@@ -85,9 +108,9 @@ pub(super) fn create(cx: &mut Cx<'_>) -> ObjRef {
     constructor
 }
 
-fn this_date(cx: &mut Cx<'_>, this: Value, method: &str) -> JsResult<IsoDate> {
+fn this_date(cx: &mut Cx<'_>, this: Value, method: &str) -> JsResult<(IsoDate, Calendar)> {
     let o = this_of(cx, this, T_DATE, &format!("Temporal.PlainDate.prototype.{method}"))?;
-    Ok(read_date(cx, o))
+    Ok((read_date(cx, o), read_calendar(cx, o)))
 }
 
 fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
@@ -97,7 +120,7 @@ fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     let y = to_integer_with_truncation(cx, args.get(cx, 0))?;
     let m = to_integer_with_truncation(cx, args.get(cx, 1))?;
     let d = to_integer_with_truncation(cx, args.get(cx, 2))?;
-    constructor_calendar(cx, args.get(cx, 3))?;
+    let cal = constructor_calendar(cx, args.get(cx, 3))?;
     if !iso::is_valid_date(y, m, d) || y.abs() > 1e9 {
         return Err(cx.range_error("invalid date"));
     }
@@ -106,23 +129,23 @@ fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
         month: m as u8,
         day: d as u8,
     };
-    create_date(cx, date, Some(args.new_target))
+    create_date(cx, date, cal, Some(args.new_target))
 }
 
 fn getter(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let index = args.captured(cx, 0).as_int().unwrap_or(0) as usize;
-    let d = this_date(cx, this, DATE_GETTERS.get(index).copied().unwrap_or(""))?;
-    Ok(date_field(cx, d, index))
+    let (d, cal) = this_date(cx, this, DATE_GETTERS.get(index).copied().unwrap_or(""))?;
+    Ok(date_field(cx, d, cal, index))
 }
 
 fn from(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
-    let d = to_date(cx, args.get(cx, 0), args.get(cx, 1))?;
-    create_date(cx, d, None)
+    let (d, cal) = to_date(cx, args.get(cx, 0), args.get(cx, 1))?;
+    create_date(cx, d, cal, None)
 }
 
 fn compare(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
-    let a = to_date(cx, args.get(cx, 0), Value::UNDEFINED)?;
-    let b = to_date(cx, args.get(cx, 1), Value::UNDEFINED)?;
+    let (a, _) = to_date(cx, args.get(cx, 0), Value::UNDEFINED)?;
+    let (b, _) = to_date(cx, args.get(cx, 1), Value::UNDEFINED)?;
     Ok(Value::int(iso::compare_date(a, b)))
 }
 
@@ -135,15 +158,15 @@ pub(crate) fn date_duration_without_time(cx: &mut Cx<'_>, f: &round::Fields) -> 
 }
 
 fn add_or_subtract(cx: &mut Cx<'_>, this: Value, args: Args, subtract: bool) -> JsResult<Value> {
-    let d = this_date(cx, this, if subtract { "subtract" } else { "add" })?;
+    let (d, cal) = this_date(cx, this, if subtract { "subtract" } else { "add" })?;
     let mut f = to_duration(cx, args.get(cx, 0))?;
     if subtract {
         negate_fields(&mut f);
     }
     let dd = date_duration_without_time(cx, &f)?;
     let constrain = read_overflow(cx, args.get(cx, 1))?;
-    let r = round::date_add(d, dd, constrain).or_range(cx, "date out of range")?;
-    create_date(cx, r, None)
+    let r = round::date_add(cal, d, dd, constrain).or_range(cx, "date out of range")?;
+    create_date(cx, r, cal, None)
 }
 
 fn add(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
@@ -155,14 +178,17 @@ fn subtract(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 }
 
 fn difference(cx: &mut Cx<'_>, this: Value, args: Args, since: bool) -> JsResult<Value> {
-    let d = this_date(cx, this, if since { "since" } else { "until" })?;
-    let other = to_date(cx, args.get(cx, 0), Value::UNDEFINED)?;
+    let (d, cal) = this_date(cx, this, if since { "since" } else { "until" })?;
+    let (other, other_cal) = to_date(cx, args.get(cx, 0), Value::UNDEFINED)?;
+    if cal != other_cal {
+        return Err(cx.range_error("calendars do not match"));
+    }
     let o = options_object(cx, args.get(cx, 1))?;
     let s = difference_settings(cx, since, o, UnitGroup::Date, &[], Unit::Day, Unit::Day)?;
     if iso::compare_date(d, other) == 0 {
         return create_duration(cx, &[0.0; 10], None);
     }
-    let diff = round::date_until(d, other, s.largest);
+    let diff = round::date_until(cal, d, other, s.largest);
     let mut duration = round::Internal {
         date: round::date_dur(diff.y, diff.m, diff.w, diff.d).or_range(cx, "duration out of range")?,
         time: 0,
@@ -176,7 +202,7 @@ fn difference(cx: &mut Cx<'_>, this: Value, args: Args, since: bool) -> JsResult
             date: other,
             time: iso::MIDNIGHT,
         });
-        duration = round::round_relative(duration, dest, start, None, s.largest, s.increment, s.smallest, s.mode)
+        duration = round::round_relative(cal, duration, dest, start, None, s.largest, s.increment, s.smallest, s.mode)
             .or_range(cx, "out of range")?;
     }
     let mut f = round::from_internal(&duration, Unit::Day).or_range(cx, "duration out of range")?;
@@ -195,58 +221,58 @@ fn since(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 }
 
 fn equals(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let d = this_date(cx, this, "equals")?;
-    let other = to_date(cx, args.get(cx, 0), Value::UNDEFINED)?;
-    Ok(Value::boolean(iso::compare_date(d, other) == 0))
+    let (d, cal) = this_date(cx, this, "equals")?;
+    let (other, other_cal) = to_date(cx, args.get(cx, 0), Value::UNDEFINED)?;
+    Ok(Value::boolean(iso::compare_date(d, other) == 0 && cal == other_cal))
 }
 
 fn with(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let d = this_date(cx, this, "with")?;
+    let (d, cal) = this_date(cx, this, "with")?;
     let like = args.get(cx, 0);
     let Some(o) = like.as_object() else {
         return Err(cx.type_error("argument must be an object"));
     };
     reject_temporal_like(cx, o)?;
-    let fields = date_to_fields(d, FieldsType::Date);
-    let partial = prepare_fields(cx, o, F_DATE, Required::Partial)?;
-    let mut merged = merge_fields(&fields, &partial);
+    let fields = date_to_fields(cal, d, FieldsType::Date);
+    let partial = prepare_fields(cx, cal, o, F_DATE, Required::Partial)?;
+    let mut merged = merge_fields(cal, &fields, &partial);
     let constrain = read_overflow(cx, args.get(cx, 1))?;
-    let r = date_from_fields(cx, &mut merged, constrain)?;
-    create_date(cx, r, None)
+    let r = date_from_fields(cx, cal, &mut merged, constrain)?;
+    create_date(cx, r, cal, None)
 }
 
 fn with_calendar(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let d = this_date(cx, this, "withCalendar")?;
+    let (d, _) = this_date(cx, this, "withCalendar")?;
     let c = args.get(cx, 0);
     if c.is_undefined() {
         return Err(cx.type_error("calendar is required"));
     }
-    to_calendar_identifier(cx, c)?;
-    create_date(cx, d, None)
+    let new_cal = to_calendar_identifier(cx, c)?;
+    create_date(cx, d, new_cal, None)
 }
 
 fn to_plain_date_time(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let d = this_date(cx, this, "toPlainDateTime")?;
+    let (d, cal) = this_date(cx, this, "toPlainDateTime")?;
     let time = to_time_or_midnight(cx, args.get(cx, 0))?;
-    create_date_time(cx, IsoDateTime { date: d, time }, None)
+    create_date_time(cx, IsoDateTime { date: d, time }, cal, None)
 }
 
 fn to_plain_year_month(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
-    let d = this_date(cx, this, "toPlainYearMonth")?;
-    let mut f = date_to_fields(d, FieldsType::Date);
-    let r = year_month_from_fields(cx, &mut f, true)?;
-    create_year_month(cx, r, None)
+    let (d, cal) = this_date(cx, this, "toPlainYearMonth")?;
+    let mut f = date_to_fields(cal, d, FieldsType::Date);
+    let r = year_month_from_fields(cx, cal, &mut f, true)?;
+    create_year_month(cx, r, cal, None)
 }
 
 fn to_plain_month_day(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
-    let d = this_date(cx, this, "toPlainMonthDay")?;
-    let mut f = date_to_fields(d, FieldsType::Date);
-    let r = month_day_from_fields(cx, &mut f, true)?;
-    create_month_day(cx, r, None)
+    let (d, cal) = this_date(cx, this, "toPlainMonthDay")?;
+    let mut f = date_to_fields(cal, d, FieldsType::Date);
+    let r = month_day_from_fields(cx, cal, &mut f, true)?;
+    create_month_day(cx, r, cal, None)
 }
 
 fn to_zoned_date_time(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let d = this_date(cx, this, "toZonedDateTime")?;
+    let (d, cal) = this_date(cx, this, "toZonedDateTime")?;
     let item = args.get(cx, 0);
     let (tz, time_value) = if let Some(o) = item.as_object() {
         let tz_like = cx.get_named(o, "timeZone")?;
@@ -270,25 +296,25 @@ fn to_zoned_date_time(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Valu
         }
         zone::epoch_ns_for(&tz, dt, zone::Disambiguation::Compatible).or_range(cx, "date-time out of range")?
     };
-    create_zoned(cx, ns, &tz, None)
+    create_zoned(cx, ns, &tz, cal, None)
 }
 
 /// TemporalDateToString.
-pub(crate) fn date_to_string(d: IsoDate, show: ShowCalendar) -> String {
-    format!("{}{}", iso::date_string(d), calendar_annotation(show))
+pub(crate) fn date_to_string(d: IsoDate, cal: Calendar, show: ShowCalendar) -> String {
+    format!("{}{}", iso::date_string(d), calendar_annotation(cal, show))
 }
 
 fn to_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let d = this_date(cx, this, "toString")?;
+    let (d, cal) = this_date(cx, this, "toString")?;
     let o = options_object(cx, args.get(cx, 0))?;
     let show = show_calendar_option(cx, o)?;
-    let text = date_to_string(d, show);
+    let text = date_to_string(d, cal, show);
     Ok(cx.string(&text))
 }
 
 fn to_json(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
-    let d = this_date(cx, this, "toJSON")?;
-    let text = date_to_string(d, ShowCalendar::Auto);
+    let (d, cal) = this_date(cx, this, "toJSON")?;
+    let text = date_to_string(d, cal, ShowCalendar::Auto);
     Ok(cx.string(&text))
 }
 

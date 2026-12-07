@@ -130,6 +130,8 @@ struct Api {
   UCalendar* (*ucal_open)(const UChar*, int32_t, const char*, int32_t, UErrorCode*) = nullptr;
   UCalendar* (*ucal_clone)(const UCalendar*, UErrorCode*) = nullptr;
   void (*ucal_close)(UCalendar*) = nullptr;
+  void (*ucal_setMillis)(UCalendar*, UDate, UErrorCode*) = nullptr;
+  int32_t (*ucal_get)(const UCalendar*, int32_t, UErrorCode*) = nullptr;
   void (*ucal_setGregorianChange)(UCalendar*, UDate, UErrorCode*) = nullptr;
   const char* (*ucal_getType)(const UCalendar*, UErrorCode*) = nullptr;
   int32_t (*ucal_getAttribute)(const UCalendar*, int32_t) = nullptr;
@@ -162,6 +164,7 @@ struct Api {
   void (*unumf_closeResult)(UFormattedNumber*) = nullptr;
   void (*unumf_formatDecimal)(const UNumberFormatter*, const char*, int32_t, UFormattedNumber*,
                               UErrorCode*) = nullptr;
+  const UFormattedValue* (*unumf_resultAsValue)(const UFormattedNumber*, UErrorCode*) = nullptr;
   UPluralRules* (*uplrules_openForType)(const char*, int32_t, UErrorCode*) = nullptr;
   void (*uplrules_close)(UPluralRules*) = nullptr;
   int32_t (*uplrules_selectFormatted)(const UPluralRules*, const UFormattedNumber*, UChar*,
@@ -246,6 +249,8 @@ const Api* api() {
     S(ucal_open);
     S(ucal_clone);
     S(ucal_close);
+    S(ucal_setMillis);
+    S(ucal_get);
     S(ucal_setGregorianChange);
     S(ucal_getType);
     S(ucal_getAttribute);
@@ -269,6 +274,7 @@ const Api* api() {
     S(unumf_openResult);
     S(unumf_closeResult);
     S(unumf_formatDecimal);
+    S(unumf_resultAsValue);
     S(uplrules_openForType);
     S(uplrules_close);
     S(uplrules_selectFormatted);
@@ -604,7 +610,7 @@ void make_proleptic(const Api* a, UDateFormat* fmt) {
   if (!ok(ec) || !type || std::strcmp(type, "gregorian") != 0) return;
   UCalendar* copy = a->ucal_clone(cal, &ec);
   if (!copy || !ok(ec)) return;
-  a->ucal_setGregorianChange(copy, -8.64e15, &ec);
+  a->ucal_setGregorianChange(copy, -std::numeric_limits<double>::infinity(), &ec);
   if (ok(ec)) a->udat_setCalendar(fmt, copy);
   a->ucal_close(copy);
 }
@@ -1193,6 +1199,49 @@ extern "C" int32_t feather_icu_plural2_select(void* handle, const char* decimal,
   });
 }
 
+extern "C" int32_t feather_icu_plural2_select_formatted(void* handle, const char* decimal,
+                                                        size_t decimal_len,
+                                                        FeatherIcuU16Buf* out_keyword,
+                                                        FeatherIcuU16Buf* out_formatted) {
+  return guard([&]() -> int32_t {
+    if (!handle || !decimal || decimal_len == 0 || decimal_len > 4096 || !out_keyword ||
+        !out_formatted) {
+      return FEATHER_ICU_INVALID_ARGUMENT;
+    }
+    *out_keyword = {};
+    *out_formatted = {};
+    const Api* a = api();
+    if (!a) return FEATHER_ICU_UNAVAILABLE;
+    auto* h = static_cast<Plural*>(handle);
+    UErrorCode ec = U_ZERO_ERROR;
+    Scoped<UFormattedNumber, void (*)(UFormattedNumber*)> res(a->unumf_openResult(&ec),
+                                                              a->unumf_closeResult);
+    if (!res.p || !ok(ec)) return ok(ec) ? FEATHER_ICU_OUT_OF_MEMORY : map_error(ec);
+    a->unumf_formatDecimal(h->fmt, decimal, static_cast<int32_t>(decimal_len), res.p, &ec);
+    if (!ok(ec)) return map_error(ec);
+    std::vector<UChar> keyword;
+    int32_t st = u16_call(
+        [&](UChar* buf, int32_t cap, UErrorCode* e) {
+          return a->uplrules_selectFormatted(h->rules, res.p, buf, cap, e);
+        },
+        keyword);
+    if (st != FEATHER_ICU_OK) return st;
+    const UFormattedValue* fv = a->unumf_resultAsValue(res.p, &ec);
+    if (!fv || !ok(ec)) return ok(ec) ? FEATHER_ICU_INTERNAL_ERROR : map_error(ec);
+    int32_t fmt_len = 0;
+    const UChar* fmt_str = a->ufmtval_getString(fv, &fmt_len, &ec);
+    if (!ok(ec) || fmt_len < 0) return ok(ec) ? FEATHER_ICU_INTERNAL_ERROR : map_error(ec);
+    st = copy_u16(keyword.data(), keyword.size(), out_keyword);
+    if (st != FEATHER_ICU_OK) return st;
+    st = copy_u16(fmt_str, static_cast<size_t>(fmt_len), out_formatted);
+    if (st != FEATHER_ICU_OK) {
+      feather_icu_u16_free(out_keyword);
+      return st;
+    }
+    return FEATHER_ICU_OK;
+  });
+}
+
 extern "C" int32_t feather_icu_plural2_keywords(void* handle, FeatherIcuStringList* out) {
   return guard([&]() -> int32_t {
     if (!handle || !out) return FEATHER_ICU_INVALID_ARGUMENT;
@@ -1299,6 +1348,161 @@ extern "C" int32_t feather_icu_character_orientation(const char* locale, size_t 
     int32_t o = a->uloc_getCharacterOrientation(loc.c_str(), &ec);
     if (!ok(ec)) return map_error(ec);
     *out = o;
+    return FEATHER_ICU_OK;
+  });
+}
+
+namespace {
+
+int64_t floor_div64(int64_t a, int64_t b) {
+  int64_t q = a / b;
+  int64_t r = a % b;
+  if (r != 0 && (r < 0) != (b < 0)) --q;
+  return q;
+}
+
+int64_t iso_epoch_days(int64_t y, int64_t m, int64_t d) {
+  int64_t yy = (m <= 2) ? (y - 1) : y;
+  int64_t era = floor_div64(yy, 400);
+  int64_t yoe = yy - era * 400;
+  int64_t mp = (m + 9) % 12;
+  int64_t doy = (153 * mp + 2) / 5;
+  int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + doe - 719468 + (d - 1);
+}
+
+struct CachedCal {
+  std::mutex mu;
+  UCalendar* cal = nullptr;
+};
+
+CachedCal g_cals[3];
+
+}  // namespace
+
+extern "C" int32_t feather_icu_cal_year_info(int32_t kind, int32_t year, int64_t* out_start_day,
+                                             uint8_t* out_month_count, uint8_t* out_leap_month,
+                                             uint16_t* out_lengths_mask) {
+  return guard([&]() -> int32_t {
+    if (kind < 0 || kind > 2 || !out_start_day || !out_month_count || !out_leap_month ||
+        !out_lengths_mask) {
+      return FEATHER_ICU_INVALID_ARGUMENT;
+    }
+    if (year < -300000 || year > 300000) return FEATHER_ICU_INVALID_ARGUMENT;
+    *out_start_day = 0;
+    *out_month_count = 0;
+    *out_leap_month = 0;
+    *out_lengths_mask = 0;
+    const Api* a = api();
+    if (!a) return FEATHER_ICU_UNAVAILABLE;
+
+    constexpr int32_t UCAL_MONTH = 2;
+    constexpr int32_t UCAL_DATE = 5;
+    constexpr int32_t UCAL_EXTENDED_YEAR = 19;
+    constexpr int32_t UCAL_IS_LEAP_MONTH = 22;
+    static const UChar kUtc[] = {'U', 'T', 'C'};
+    static const char* const kLocs[3] = {
+        "en_US@calendar=chinese",
+        "en_US@calendar=dangi",
+        "en_US@calendar=islamic-umalqura",
+    };
+
+    CachedCal& slot = g_cals[kind];
+    std::lock_guard<std::mutex> lock(slot.mu);
+    UErrorCode ec = U_ZERO_ERROR;
+    if (!slot.cal) {
+      // UCAL_DEFAULT (0) honors the @calendar= keyword.
+      slot.cal = a->ucal_open(kUtc, 3, kLocs[kind], 0, &ec);
+      if (!slot.cal || !ok(ec)) {
+        if (slot.cal) {
+          a->ucal_close(slot.cal);
+          slot.cal = nullptr;
+        }
+        return ok(ec) ? FEATHER_ICU_INTERNAL_ERROR : map_error(ec);
+      }
+    }
+
+    int32_t target_ey = year;
+    int64_t ed = 0;
+    if (kind == FEATHER_ICU_CAL_CHINESE) {
+      target_ey = year + 2637;
+      ed = iso_epoch_days(year, 2, 1);
+    } else if (kind == FEATHER_ICU_CAL_DANGI) {
+      target_ey = year + 2333;
+      ed = iso_epoch_days(year, 2, 1);
+    } else {
+      constexpr int64_t kIslamicCivilEpoch = -492148;  // 622-07-19
+      ed = kIslamicCivilEpoch + static_cast<int64_t>(year - 1) * 354 +
+           floor_div64(3 + 11 * static_cast<int64_t>(year), 30);
+    }
+
+    auto set_day = [&](int64_t day) -> bool {
+      ec = U_ZERO_ERROR;
+      a->ucal_setMillis(slot.cal, static_cast<double>(day) * 86400000.0 + 43200000.0, &ec);
+      return ok(ec);
+    };
+    auto get_f = [&](int32_t field, int32_t& val) -> bool {
+      ec = U_ZERO_ERROR;
+      val = a->ucal_get(slot.cal, field, &ec);
+      return ok(ec);
+    };
+
+    if (!set_day(ed)) return map_error(ec);
+    int32_t da = 1;
+    if (!get_f(UCAL_DATE, da)) return map_error(ec);
+    ed -= static_cast<int64_t>(da - 1);
+
+    bool found = false;
+    for (int iter = 0; iter < 48; ++iter) {
+      if (!set_day(ed)) return map_error(ec);
+      int32_t ey = 0, mo = 0, lm = 0;
+      if (!get_f(UCAL_EXTENDED_YEAR, ey) || !get_f(UCAL_MONTH, mo)) return map_error(ec);
+      if (kind != FEATHER_ICU_CAL_ISLAMIC_UMALQURA) {
+        if (!get_f(UCAL_IS_LEAP_MONTH, lm)) return map_error(ec);
+      }
+      if (ey < target_ey) {
+        ed += 29;
+        if (!set_day(ed)) return map_error(ec);
+        if (!get_f(UCAL_DATE, da)) return map_error(ec);
+        if (da == 30) ed += 1;
+      } else if (ey > target_ey || mo > 0 || lm > 0) {
+        ed -= 1;
+        if (!set_day(ed)) return map_error(ec);
+        if (!get_f(UCAL_DATE, da)) return map_error(ec);
+        ed -= static_cast<int64_t>(da - 1);
+      } else {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return FEATHER_ICU_INTERNAL_ERROR;
+
+    int64_t cur = ed;
+    uint8_t mc = 0;
+    uint8_t leap_month = 0;
+    uint16_t mask = 0;
+    for (int step = 0; step < 14; ++step) {
+      if (!set_day(cur)) return map_error(ec);
+      int32_t ey = 0, mo = 0, lm = 0;
+      if (!get_f(UCAL_EXTENDED_YEAR, ey) || !get_f(UCAL_MONTH, mo)) return map_error(ec);
+      if (ey != target_ey) break;
+      if (kind != FEATHER_ICU_CAL_ISLAMIC_UMALQURA) {
+        if (!get_f(UCAL_IS_LEAP_MONTH, lm)) return map_error(ec);
+        if (lm != 0) leap_month = static_cast<uint8_t>(mo + 1);
+      }
+      if (!set_day(cur + 29)) return map_error(ec);
+      if (!get_f(UCAL_DATE, da)) return map_error(ec);
+      int64_t len = (da == 30) ? 30 : 29;
+      if (len == 30) mask |= static_cast<uint16_t>(1u << mc);
+      cur += len;
+      ++mc;
+    }
+    if (mc != 12 && mc != 13) return FEATHER_ICU_INTERNAL_ERROR;
+
+    *out_start_day = ed;
+    *out_month_count = mc;
+    *out_leap_month = leap_month;
+    *out_lengths_mask = mask;
     return FEATHER_ICU_OK;
   });
 }

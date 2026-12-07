@@ -324,6 +324,17 @@ void unpremultiply_row(const uint8_t* pbgra, uint8_t* out, uint32_t width, bool 
 // `width * 4` bytes.
 HRESULT read_rgba(IWICBitmap* bitmap, uint32_t width, uint32_t height, uint8_t* out);
 
+// Encodes rows produced by `fill_row` to PNG (32bpp straight BGRA) or JPEG
+// (24bpp BGR, quality in 0..=1) into an in-memory SHCreateMemStream and copies
+// the result directly into the buffer allocated by `alloc`.
+FgStatus encode_mem_png(IWICImagingFactory* wic, uint32_t width, uint32_t height,
+                        void (*fill_row)(uint32_t y, uint8_t* bgra_out, void* row_ctx),
+                        void* row_ctx, FgAllocFn alloc, void* user, size_t* out_len);
+
+FgStatus encode_mem_jpeg(IWICImagingFactory* wic, uint32_t width, uint32_t height, float quality,
+                         void (*fill_row)(uint32_t y, uint8_t* bgr_out, void* row_ctx),
+                         void* row_ctx, FgAllocFn alloc, void* user, size_t* out_len);
+
 }  // namespace fg
 
 // Returns the matching status from the enclosing function if an HRESULT failed.

@@ -12,18 +12,23 @@
 //! ```
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use feather_dom::{Document, NodeId, NodeKind, atom};
 use feather_encoding::{Encoding, Sniffed};
-use feather_fetch::{CacheMode, FetchError, Fetcher};
+use feather_fetch::{
+    CacheMode, CookieJar, DomainBlocklist, FetchError, Fetcher, HttpCache, PersistError,
+};
 use feather_net::Client;
 use feather_security::{
     CspViolation, MixedContentKind, NavigationDirective, PolicySet, ReferrerPolicy, ResourceKind,
 };
 use feather_url::Url;
+use feather_webcore::{StorageIoError, StorageManager};
 
+mod broker;
 mod cdp;
 mod fonts;
 mod images;
@@ -32,11 +37,20 @@ mod memory;
 mod render;
 mod resource;
 mod script;
-mod socket;
 mod security;
+mod socket;
 mod window;
+mod worker;
 
-pub use cdp::{CdpViewerHandle, ViewerCdpBackend, start_cdp_server};
+pub use broker::{
+    BrokerError, CompactMemoryResult, DEFAULT_MAX_FRAME_HEIGHT, DEFAULT_MAX_FRAME_WIDTH,
+    JsEvalResult, MAX_BROKER_FETCH_BODY_BYTES, SandboxedTab, SandboxedTabConfig, TabCursor,
+    TabFrameMeta, WorkerSecurityStatus,
+};
+pub use cdp::{
+    CdpViewerHandle, CdpViewerOptions, ViewerCdpBackend, start_cdp_server,
+    start_cdp_server_with_options,
+};
 pub use fonts::{CharacterBlocks, FontFace, FontSource, Slant, font_faces};
 pub use images::{MAX_IMAGE_BYTES, MAX_IMAGES, PageImages};
 pub use interact::{
@@ -52,6 +66,7 @@ pub use resource::{
 pub use script::{PageScript, SCRIPT_TIME, SETTLE_TIME, ScriptLayout};
 pub use security::PageSecurity;
 pub use window::{Event, Window, WindowOptions, show, show_session};
+pub use worker::run_content_worker;
 
 use crate::render::{render_state, render_with_fetcher};
 use crate::resource::{FetcherTransport, ResourceFetcher};
@@ -320,7 +335,7 @@ pub struct Scripting {
 impl Default for Scripting {
     fn default() -> Scripting {
         Scripting {
-            user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Feather/0.1".into(),
+            user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Feather/0.1".into(),
             viewport: (1024, 768),
             settle: SETTLE_TIME,
         }
@@ -378,18 +393,41 @@ pub(crate) fn load_with_fetcher(
                     xml_error: None,
                 }
             } else {
-            let network = page_network(fetcher.session_fetcher(), &response_headers);
-            match PageScript::parse(&text, &url, &scripting.user_agent, scripting.viewport, scripting.settle, network) {
-                Some((document, page_script)) => {
-                    script = Some(page_script);
-                    Parsed {
-                        document,
-                        encoding,
-                        xml_error: None,
+                let network = page_network(
+                    fetcher.session_fetcher(),
+                    fetcher.local_storage(),
+                    &response_headers,
+                );
+                let parsed_script = match fetcher.script_loader(&url, &scripting.user_agent) {
+                    Some(loader) => PageScript::parse_with_loader(
+                        &text,
+                        &url,
+                        &scripting.user_agent,
+                        scripting.viewport,
+                        scripting.settle,
+                        network,
+                        loader,
+                    ),
+                    None => PageScript::parse(
+                        &text,
+                        &url,
+                        &scripting.user_agent,
+                        scripting.viewport,
+                        scripting.settle,
+                        network,
+                    ),
+                };
+                match parsed_script {
+                    Some((document, page_script)) => {
+                        script = Some(page_script);
+                        Parsed {
+                            document,
+                            encoding,
+                            xml_error: None,
+                        }
                     }
+                    None => parse_page(&response.body, response.charset.as_deref(), syntax),
                 }
-                None => parse_page(&response.body, response.charset.as_deref(), syntax),
-            }
             }
         }
         _ => parse_page(&response.body, response.charset.as_deref(), syntax),
@@ -451,26 +489,93 @@ pub(crate) fn load_with_fetcher(
 }
 
 /// What a page's scripts get from the session: its fetcher (cookies,
-/// cache) and the policies of the document's response headers.
-fn page_network(fetcher: Option<Fetcher>, headers: &[(String, String)]) -> feather_runtime::Network {
-    let named = |name: &str| -> Vec<String> { headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()).collect() };
-    let mut csp: Vec<(String, bool)> = named("content-security-policy").into_iter().map(|v| (v, false)).collect();
-    csp.extend(named("content-security-policy-report-only").into_iter().map(|v| (v, true)));
+/// cache), its `localStorage`, and the policies of the document's response headers.
+fn page_network(
+    fetcher: Option<Fetcher>,
+    local_storage: Option<feather_runtime::SharedStorage>,
+    headers: &[(String, String)],
+) -> feather_runtime::Network {
+    let named = |name: &str| -> Vec<String> {
+        headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+            .collect()
+    };
+    let mut csp: Vec<(String, bool)> = named("content-security-policy")
+        .into_iter()
+        .map(|v| (v, false))
+        .collect();
+    csp.extend(
+        named("content-security-policy-report-only")
+            .into_iter()
+            .map(|v| (v, true)),
+    );
     feather_runtime::Network {
         fetcher,
         sockets: Some(std::sync::Arc::new(socket::Connector)),
-        local_storage: Some(socket::local_storage()),
+        local_storage: Some(local_storage.unwrap_or_else(socket::local_storage)),
         csp,
         referrer_policy: named("referrer-policy").pop(),
         ..feather_runtime::Network::default()
     }
 }
 
+/// Errors returned by [`BrowserSession::load_profile`] and
+/// [`BrowserSession::save_profile`].
+#[derive(Debug)]
+pub enum ProfileError {
+    /// Filesystem I/O failure creating or accessing the profile directory.
+    Io(std::io::Error),
+    /// Saving or loading `cookies.bin` or `cache.bin` failed.
+    Fetch(PersistError),
+    /// Saving or loading `storage.bin` failed.
+    Storage(StorageIoError),
+}
+
+impl std::fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProfileError::Io(err) => write!(f, "profile I/O error: {err}"),
+            ProfileError::Fetch(err) => write!(f, "profile fetch state error: {err}"),
+            ProfileError::Storage(err) => write!(f, "profile storage error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for ProfileError {}
+
+impl From<std::io::Error> for ProfileError {
+    fn from(err: std::io::Error) -> Self {
+        ProfileError::Io(err)
+    }
+}
+
+impl From<PersistError> for ProfileError {
+    fn from(err: PersistError) -> Self {
+        ProfileError::Fetch(err)
+    }
+}
+
+impl From<StorageIoError> for ProfileError {
+    fn from(err: StorageIoError) -> Self {
+        ProfileError::Storage(err)
+    }
+}
+
+fn current_unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
 /// Stateful browsing session combining a [`feather_fetch::Fetcher`] (RFC 9111
-/// HTTP cache, RFC 6265 cookie jar, and HTTP/2 connection pool) with a
+/// HTTP cache, RFC 6265 cookie jar, tracker [`DomainBlocklist`], and HTTP/2
+/// connection pool), per-session `localStorage` ([`StorageManager`]), and a
 /// Back/Forward URL history stack.
 pub struct BrowserSession {
     fetcher: Fetcher,
+    local_storage: feather_runtime::SharedStorage,
     history: Vec<String>,
     cursor: Option<usize>,
     /// Pages run their scripts (on unless turned off).
@@ -490,8 +595,16 @@ impl BrowserSession {
 
     /// Creates a browsing session wrapping an existing [`Fetcher`].
     pub fn from_fetcher(fetcher: Fetcher) -> Self {
+        Self::from_shared(fetcher, Arc::new(Mutex::new(StorageManager::new())))
+    }
+
+    pub(crate) fn from_shared(
+        fetcher: Fetcher,
+        local_storage: feather_runtime::SharedStorage,
+    ) -> Self {
         Self {
             fetcher,
+            local_storage,
             history: Vec::new(),
             cursor: None,
             scripting: Some(Scripting::default()),
@@ -510,6 +623,108 @@ impl BrowserSession {
 
     pub fn fetcher_mut(&mut self) -> &mut Fetcher {
         &mut self.fetcher
+    }
+
+    /// Returns this session's shared `localStorage` store.
+    pub fn local_storage(&self) -> &feather_runtime::SharedStorage {
+        &self.local_storage
+    }
+
+    /// Attaches, replaces, or clears an ad/tracker [`DomainBlocklist`] on this
+    /// session's underlying [`Fetcher`].
+    pub fn set_blocklist(&mut self, blocklist: Option<Arc<DomainBlocklist>>) {
+        self.fetcher.set_blocklist(blocklist);
+    }
+
+    /// Returns the currently attached [`DomainBlocklist`], if any.
+    pub fn blocklist(&self) -> Option<Arc<DomainBlocklist>> {
+        self.fetcher.blocklist()
+    }
+
+    /// Loads persisted profile state (`cookies.bin`, `cache.bin`, `storage.bin`)
+    /// from `dir` into this session. Missing files are treated as empty; corrupt
+    /// files return [`ProfileError`].
+    pub fn load_profile(&mut self, dir: &Path) -> Result<(), ProfileError> {
+        let now = current_unix_seconds();
+
+        let cookies_path = dir.join("cookies.bin");
+        let cookie_limits = self.fetcher.cookies().limits();
+        match CookieJar::load_from_file_with_limits(&cookies_path, cookie_limits, now) {
+            Ok(jar) => {
+                *self.fetcher.cookies() = jar;
+            }
+            Err(PersistError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(ProfileError::Fetch(err)),
+        }
+
+        let cache_path = dir.join("cache.bin");
+        let (max_cache_bytes, max_entry_bytes) = {
+            let cache = self.fetcher.cache();
+            (cache.max_bytes(), cache.max_entry_bytes())
+        };
+        match HttpCache::load_from_file_with_limits(&cache_path, max_cache_bytes, max_entry_bytes) {
+            Ok(cache) => {
+                *self.fetcher.cache() = cache;
+            }
+            Err(PersistError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(ProfileError::Fetch(err)),
+        }
+
+        let storage_path = dir.join("storage.bin");
+        match StorageManager::load_from_file(&storage_path) {
+            Ok(mgr) => {
+                let mut guard = self
+                    .local_storage
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = mgr;
+            }
+            Err(StorageIoError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(ProfileError::Storage(err)),
+        }
+
+        Ok(())
+    }
+
+    /// Atomically persists this session's cookies (`cookies.bin`), HTTP cache
+    /// (`cache.bin`), and `localStorage` (`storage.bin`) into `dir`.
+    pub fn save_profile(&self, dir: &Path) -> Result<(), ProfileError> {
+        std::fs::create_dir_all(dir)?;
+        let now = current_unix_seconds();
+
+        {
+            let cookies = self.fetcher.cookies();
+            cookies.save_to_file(dir.join("cookies.bin"), now)?;
+        }
+        {
+            let cache = self.fetcher.cache();
+            cache.save_to_file_at(dir.join("cache.bin"), now)?;
+        }
+        {
+            let storage = self
+                .local_storage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            storage.save_to_file(&dir.join("storage.bin"))?;
+        }
+        Ok(())
+    }
+
+    /// Attaches a fresh [`PageScript`] wired to this session's fetcher and
+    /// `localStorage` (used by CDP `Runtime.evaluate` and
+    /// `Page.addScriptToEvaluateOnNewDocument` on scriptless HTML pages).
+    pub(crate) fn attach_script(
+        &self,
+        url: &Url,
+        scripting: &Scripting,
+        forms: feather_forms::FormState,
+    ) -> Option<PageScript> {
+        let network = page_network(
+            Some(self.fetcher.clone()),
+            Some(Arc::clone(&self.local_storage)),
+            &[],
+        );
+        PageScript::attach_with_network(url, scripting, forms, Some(network))
     }
 
     /// The current URL in the history stack, if any page has been navigated to.
@@ -554,6 +769,7 @@ impl BrowserSession {
             fetcher: &mut self.fetcher,
             cache_mode,
             post: None,
+            local_storage: Some(&self.local_storage),
         };
         load_with_fetcher(&mut transport, address, self.scripting.as_ref())
     }
@@ -573,6 +789,7 @@ impl BrowserSession {
             fetcher: &mut self.fetcher,
             cache_mode: CacheMode::NoStore,
             post: Some((body, content_type)),
+            local_storage: Some(&self.local_storage),
         };
         let page = load_with_fetcher(&mut transport, url.href(), self.scripting.as_ref())?;
         self.push_history(page.url.href());
@@ -657,6 +874,7 @@ impl BrowserSession {
             fetcher: &mut self.fetcher,
             cache_mode: CacheMode::Default,
             post: None,
+            local_storage: Some(&self.local_storage),
         };
         render_with_fetcher(page, &mut transport, options, cache)
     }
@@ -678,6 +896,7 @@ impl BrowserSession {
             fetcher: &mut self.fetcher,
             cache_mode: CacheMode::Default,
             post: None,
+            local_storage: Some(&self.local_storage),
         };
         render_state(page, &mut transport, options, cache, Some(state), styles)
     }
@@ -686,35 +905,13 @@ impl BrowserSession {
     /// removed or changed a `<style>` or `<link rel=stylesheet>` element.
     /// Returns whether they changed.
     pub fn refresh_sheets(&mut self, page: &mut Page) -> bool {
-        let epoch = page.script.as_ref().map_or(0, |s| s.script_sheets_epoch());
-        let signature = sheets_signature(&page.document).wrapping_add(epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        if signature == page.sheets_signature {
-            return false;
-        }
-        page.sheets_signature = signature;
-        let script = match page.script.as_mut() {
-            Some(s) if epoch != 0 => s.script_sheets(&mut page.document),
-            _ => None,
-        };
         let mut transport = FetcherTransport {
             fetcher: &mut self.fetcher,
             cache_mode: CacheMode::Default,
             post: None,
+            local_storage: Some(&self.local_storage),
         };
-        let (sheets, failed) = collect_sheets(
-            &mut transport,
-            &page.document,
-            page.syntax,
-            &page.url,
-            &page.base,
-            &mut page.security,
-            page.encoding.encoding,
-            &mut page.timing,
-            script.as_ref(),
-        );
-        page.sheets = sheets;
-        page.failed = failed;
-        true
+        refresh_sheets_with_fetcher(&mut transport, page)
     }
 
     /// The styles of `page` with `state`, without laying it out.
@@ -757,6 +954,40 @@ impl BrowserSession {
         *drawn = self.render_interactive(page, options, cache, state, styles)?;
         Ok(true)
     }
+}
+
+pub(crate) fn refresh_sheets_with_fetcher(
+    fetcher: &mut dyn ResourceFetcher,
+    page: &mut Page,
+) -> bool {
+    let epoch = page
+        .script
+        .as_ref()
+        .map_or(0, PageScript::script_sheets_epoch);
+    let signature =
+        sheets_signature(&page.document).wrapping_add(epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    if signature == page.sheets_signature {
+        return false;
+    }
+    page.sheets_signature = signature;
+    let script_sheets = match page.script.as_mut() {
+        Some(script) if epoch != 0 => script.script_sheets(&mut page.document),
+        _ => None,
+    };
+    let (sheets, failed) = collect_sheets(
+        fetcher,
+        &page.document,
+        page.syntax,
+        &page.url,
+        &page.base,
+        &mut page.security,
+        page.encoding.encoding,
+        &mut page.timing,
+        script_sheets.as_ref(),
+    );
+    page.sheets = sheets;
+    page.failed = failed;
+    true
 }
 
 /// Walks `node` and its DOM ancestors looking for an HTML `<a href="...">` (or

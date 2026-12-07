@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::json::JsonValue;
-use crate::protocol::{CdpBackend, protocol_descriptor_json};
+use crate::protocol::{CdpBackend, TargetInfo, protocol_descriptor_json};
 use crate::ws::{HandshakeError, validate_upgrade_headers};
 
 /// Maximum total byte size of an HTTP request line plus headers (64 KiB).
@@ -160,6 +160,15 @@ pub enum HttpAction {
     Respond(HttpResponse),
     UpgradeBrowser { accept_key: String },
     UpgradePage { target_id: String, accept_key: String },
+}
+
+/// Target lifecycle side-effect triggered by a successful HTTP endpoint
+/// (`PUT /json/new` or `/json/close/<id>`), consumed by the server to emit
+/// `Target.*` events to subscribed browser WebSocket clients.
+#[derive(Debug)]
+pub(crate) enum HttpSideEffect {
+    TargetCreated(TargetInfo),
+    TargetClosed(String),
 }
 
 /// Returns `true` iff `host` is a strict loopback host (`localhost`, `127.0.0.1`,
@@ -437,116 +446,173 @@ pub fn route_request_with_origins(
     backend: &dyn CdpBackend,
     allowed_origins: &[String],
 ) -> HttpAction {
+    route_request_with_side_effects(req, port, browser_id, backend, allowed_origins).0
+}
+
+pub(crate) fn route_request_with_side_effects(
+    req: &HttpRequest,
+    port: u16,
+    browser_id: &str,
+    backend: &dyn CdpBackend,
+    allowed_origins: &[String],
+) -> (HttpAction, Option<HttpSideEffect>) {
     // 1. Strict DNS-rebinding defense: require exactly one loopback Host header.
     let host_count = req.header_count("Host");
     if host_count != 1 {
-        return HttpAction::Respond(HttpResponse::text(
-            400,
-            "Bad Request",
-            "Missing or duplicate Host header.",
-        ));
+        return (
+            HttpAction::Respond(HttpResponse::text(
+                400,
+                "Bad Request",
+                "Missing or duplicate Host header.",
+            )),
+            None,
+        );
     }
     let Some(host) = req.header("Host") else {
-        return HttpAction::Respond(HttpResponse::text(
-            400,
-            "Bad Request",
-            "Missing Host header.",
-        ));
+        return (
+            HttpAction::Respond(HttpResponse::text(
+                400,
+                "Bad Request",
+                "Missing Host header.",
+            )),
+            None,
+        );
     };
     if !is_allowed_host(host) {
-        return HttpAction::Respond(HttpResponse::text(
-            403,
-            "Forbidden",
-            "Host header is specified and is not an IP address or localhost.",
-        ));
+        return (
+            HttpAction::Respond(HttpResponse::text(
+                403,
+                "Forbidden",
+                "Host header is specified and is not an IP address or localhost.",
+            )),
+            None,
+        );
     }
 
     // 2. Cross-site defence (Chrome's `--remote-allow-origins`): a request
     //    from a web page carries `Origin`; refuse it unless allow-listed, on
     //    the WebSocket upgrades and the HTTP endpoints alike.
     if req.header_count("Origin") > 1 {
-        return HttpAction::Respond(HttpResponse::text(
-            400,
-            "Bad Request",
-            "Duplicate Origin header.",
-        ));
+        return (
+            HttpAction::Respond(HttpResponse::text(
+                400,
+                "Bad Request",
+                "Duplicate Origin header.",
+            )),
+            None,
+        );
     }
     let origin = req.header("Origin");
     if !is_allowed_origin(origin, allowed_origins) {
-        return HttpAction::Respond(HttpResponse::text(
-            403,
-            "Forbidden",
-            format!(
-                "Rejected an incoming request from the {} origin. Add it to the                  server's allowed origins to permit it.",
-                origin.unwrap_or_default()
-            ),
-        ));
+        return (
+            HttpAction::Respond(HttpResponse::text(
+                403,
+                "Forbidden",
+                format!(
+                    "Rejected an incoming request from the {} origin. Add it to the server's allowed origins to permit it.",
+                    origin.unwrap_or_default()
+                ),
+            )),
+            None,
+        );
     }
 
     // 3. WebSocket upgrade endpoints:
     let browser_ws_path = format!("/devtools/browser/{browser_id}");
     if req.path == browser_ws_path {
         if req.method != "GET" {
-            return HttpAction::Respond(HttpResponse::text(
-                405,
-                "Method Not Allowed",
-                "Method Not Allowed",
-            ));
+            return (
+                HttpAction::Respond(HttpResponse::text(
+                    405,
+                    "Method Not Allowed",
+                    "Method Not Allowed",
+                )),
+                None,
+            );
         }
-        return match validate_ws_upgrade(req) {
-            Ok(accept_key) => HttpAction::UpgradeBrowser { accept_key },
-            Err(resp) => HttpAction::Respond(resp),
-        };
+        return (
+            match validate_ws_upgrade(req) {
+                Ok(accept_key) => HttpAction::UpgradeBrowser { accept_key },
+                Err(resp) => HttpAction::Respond(resp),
+            },
+            None,
+        );
     }
 
     if let Some(target_id) = req.path.strip_prefix("/devtools/page/") {
         if req.method != "GET" {
-            return HttpAction::Respond(HttpResponse::text(
-                405,
-                "Method Not Allowed",
-                "Method Not Allowed",
-            ));
+            return (
+                HttpAction::Respond(HttpResponse::text(
+                    405,
+                    "Method Not Allowed",
+                    "Method Not Allowed",
+                )),
+                None,
+            );
         }
         if target_id.is_empty() || target_id.contains('/') {
-            return HttpAction::Respond(HttpResponse::text(404, "Not Found", "No such target"));
+            return (
+                HttpAction::Respond(HttpResponse::text(404, "Not Found", "No such target")),
+                None,
+            );
         }
         let exists_and_exposed = backend
             .list_targets()
             .into_iter()
             .any(|t| t.is_exposed() && t.target_id == target_id);
         if !exists_and_exposed {
-            return HttpAction::Respond(HttpResponse::text(404, "Not Found", "No such target"));
+            return (
+                HttpAction::Respond(HttpResponse::text(404, "Not Found", "No such target")),
+                None,
+            );
         }
-        return match validate_ws_upgrade(req) {
-            Ok(accept_key) => HttpAction::UpgradePage {
-                target_id: target_id.to_owned(),
-                accept_key,
+        return (
+            match validate_ws_upgrade(req) {
+                Ok(accept_key) => HttpAction::UpgradePage {
+                    target_id: target_id.to_owned(),
+                    accept_key,
+                },
+                Err(resp) => HttpAction::Respond(resp),
             },
-            Err(resp) => HttpAction::Respond(resp),
-        };
+            None,
+        );
     }
 
-    // 4. CDP HTTP discovery endpoints:
-    match req.path.as_str() {
+    // 4. CDP HTTP discovery endpoints (strip a single trailing '/' when
+    //    `path.len() > 1` so clients like Playwright requesting
+    //    `GET /json/version/` match cleanly while `/json/close/<id>` still
+    //    extracts `<id>`):
+    let normalized_path = if req.path.len() > 1 {
+        req.path.strip_suffix('/').unwrap_or(req.path.as_str())
+    } else {
+        req.path.as_str()
+    };
+    match normalized_path {
         "/json/version" => {
             if req.method != "GET" {
-                return HttpAction::Respond(HttpResponse::text(
-                    405,
-                    "Method Not Allowed",
-                    "Method Not Allowed",
-                ));
+                return (
+                    HttpAction::Respond(HttpResponse::text(
+                        405,
+                        "Method Not Allowed",
+                        "Method Not Allowed",
+                    )),
+                    None,
+                );
             }
             let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/{browser_id}");
             let body = backend.browser_version().to_http_version_json(&ws_url);
-            HttpAction::Respond(HttpResponse::json(200, "OK", &body))
+            (HttpAction::Respond(HttpResponse::json(200, "OK", &body)), None)
         }
         "/json" | "/json/list" => {
             if req.method != "GET" {
-                return HttpAction::Respond(HttpResponse::text(
-                    405,
-                    "Method Not Allowed",
-                    "Method Not Allowed",
-                ));
+                return (
+                    HttpAction::Respond(HttpResponse::text(
+                        405,
+                        "Method Not Allowed",
+                        "Method Not Allowed",
+                    )),
+                    None,
+                );
             }
             let targets: Vec<JsonValue> = backend
                 .list_targets()
@@ -554,23 +620,29 @@ pub fn route_request_with_origins(
                 .filter(|t| t.is_exposed())
                 .map(|t| t.to_http_target_json(port))
                 .collect();
-            HttpAction::Respond(HttpResponse::json(200, "OK", &JsonValue::Array(targets)))
+            (
+                HttpAction::Respond(HttpResponse::json(200, "OK", &JsonValue::Array(targets))),
+                None,
+            )
         }
         "/json/new" => {
             // Opening a target changes state, so as in Chrome only PUT is
             // accepted: a cross-site page can make a GET without `Origin`
             // (`<img src>`), but not a PUT.
             if req.method != "PUT" {
-                return HttpAction::Respond(
-                    HttpResponse::text(
-                        405,
-                        "Method Not Allowed",
-                        format!(
-                            "Using unsafe HTTP verb {} to invoke /json/new. This action                              supports only PUT verb.",
-                            req.method
-                        ),
-                    )
-                    .with_header("Allow", "PUT"),
+                return (
+                    HttpAction::Respond(
+                        HttpResponse::text(
+                            405,
+                            "Method Not Allowed",
+                            format!(
+                                "Using unsafe HTTP verb {} to invoke /json/new. This action supports only PUT verb.",
+                                req.method
+                            ),
+                        )
+                        .with_header("Allow", "PUT"),
+                    ),
+                    None,
                 );
             }
             let url = match req.query.as_deref() {
@@ -580,50 +652,68 @@ pub fn route_request_with_origins(
             match backend.create_target(&url) {
                 Ok(target) => {
                     if !target.is_exposed() {
-                        return HttpAction::Respond(HttpResponse::text(
-                            403,
-                            "Forbidden",
-                            "Internal targets cannot be exposed over CDP",
-                        ));
+                        return (
+                            HttpAction::Respond(HttpResponse::text(
+                                403,
+                                "Forbidden",
+                                "Internal targets cannot be exposed over CDP",
+                            )),
+                            None,
+                        );
                     }
-                    HttpAction::Respond(HttpResponse::json(
-                        200,
-                        "OK",
-                        &target.to_http_target_json(port),
-                    ))
+                    let resp = HttpResponse::json(200, "OK", &target.to_http_target_json(port));
+                    (
+                        HttpAction::Respond(resp),
+                        Some(HttpSideEffect::TargetCreated(target)),
+                    )
                 }
-                Err(err) => HttpAction::Respond(HttpResponse::json(
-                    500,
-                    "Internal Server Error",
-                    &err.to_json(),
-                )),
+                Err(err) => (
+                    HttpAction::Respond(HttpResponse::json(
+                        500,
+                        "Internal Server Error",
+                        &err.to_json(),
+                    )),
+                    None,
+                ),
             }
         }
         "/json/protocol" => {
             if req.method != "GET" {
-                return HttpAction::Respond(HttpResponse::text(
-                    405,
-                    "Method Not Allowed",
-                    "Method Not Allowed",
-                ));
+                return (
+                    HttpAction::Respond(HttpResponse::text(
+                        405,
+                        "Method Not Allowed",
+                        "Method Not Allowed",
+                    )),
+                    None,
+                );
             }
-            HttpAction::Respond(HttpResponse::json(200, "OK", &protocol_descriptor_json()))
+            (
+                HttpAction::Respond(HttpResponse::json(200, "OK", &protocol_descriptor_json())),
+                None,
+            )
         }
         path => {
             if let Some(target_id) = path.strip_prefix("/json/close/") {
                 if !matches!(req.method.as_str(), "GET" | "PUT" | "DELETE") {
-                    return HttpAction::Respond(HttpResponse::text(
-                        405,
-                        "Method Not Allowed",
-                        "Method Not Allowed",
-                    ));
+                    return (
+                        HttpAction::Respond(HttpResponse::text(
+                            405,
+                            "Method Not Allowed",
+                            "Method Not Allowed",
+                        )),
+                        None,
+                    );
                 }
                 if target_id.is_empty() || target_id.contains('/') {
-                    return HttpAction::Respond(HttpResponse::text(
-                        404,
-                        "Not Found",
-                        format!("No such target id: {target_id}"),
-                    ));
+                    return (
+                        HttpAction::Respond(HttpResponse::text(
+                            404,
+                            "Not Found",
+                            format!("No such target id: {target_id}"),
+                        )),
+                        None,
+                    );
                 }
                 // Refuse to close internal browser UI targets.
                 let is_hidden_internal = backend
@@ -631,31 +721,42 @@ pub fn route_request_with_origins(
                     .into_iter()
                     .any(|t| t.target_id == target_id && !t.is_exposed());
                 if is_hidden_internal {
-                    return HttpAction::Respond(HttpResponse::text(
-                        404,
-                        "Not Found",
-                        format!("No such target id: {target_id}"),
-                    ));
+                    return (
+                        HttpAction::Respond(HttpResponse::text(
+                            404,
+                            "Not Found",
+                            format!("No such target id: {target_id}"),
+                        )),
+                        None,
+                    );
                 }
                 return match backend.close_target(target_id) {
-                    Ok(true) => HttpAction::Respond(HttpResponse::text(
-                        200,
-                        "OK",
-                        "Target is closing",
-                    )),
-                    Ok(false) => HttpAction::Respond(HttpResponse::text(
-                        404,
-                        "Not Found",
-                        format!("No such target id: {target_id}"),
-                    )),
-                    Err(err) => HttpAction::Respond(HttpResponse::text(
-                        500,
-                        "Internal Server Error",
-                        err.message,
-                    )),
+                    Ok(true) => (
+                        HttpAction::Respond(HttpResponse::text(200, "OK", "Target is closing")),
+                        Some(HttpSideEffect::TargetClosed(target_id.to_owned())),
+                    ),
+                    Ok(false) => (
+                        HttpAction::Respond(HttpResponse::text(
+                            404,
+                            "Not Found",
+                            format!("No such target id: {target_id}"),
+                        )),
+                        None,
+                    ),
+                    Err(err) => (
+                        HttpAction::Respond(HttpResponse::text(
+                            500,
+                            "Internal Server Error",
+                            err.message,
+                        )),
+                        None,
+                    ),
                 };
             }
-            HttpAction::Respond(HttpResponse::text(404, "Not Found", "Not Found"))
+            (
+                HttpAction::Respond(HttpResponse::text(404, "Not Found", "Not Found")),
+                None,
+            )
         }
     }
 }
@@ -929,5 +1030,135 @@ Sec-WebSocket-Version: 13\r\n\
         let req = request("PUT", "/json/new?https://example.org", &[host]);
         assert_eq!(status(route_request(&req, 9222, "b1", &backend)), 200);
         assert_eq!(backend.list_targets().len(), 2);
+    }
+
+    #[test]
+    fn route_tolerates_trailing_slash_on_json_endpoints() {
+        let backend = MockBackend::with_targets(vec![
+            TargetInfo::page("p1", "Home", "https://example.com"),
+            TargetInfo::internal_ui("ui-toolbar", "Feather UI", "feather://toolbar"),
+        ]);
+        let host = ("Host", "127.0.0.1:9222");
+
+        // GET /json/version/ (sent by Playwright connectOverCDP)
+        let req = request("GET", "/json/version/", &[host]);
+        match route_request(&req, 9222, "b1", &backend) {
+            HttpAction::Respond(resp) => {
+                assert_eq!(resp.status, 200);
+                let json = JsonValue::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+                assert_eq!(
+                    json.get("Protocol-Version").and_then(JsonValue::as_str),
+                    Some("1.3")
+                );
+                assert_eq!(
+                    json.get("webSocketDebuggerUrl").and_then(JsonValue::as_str),
+                    Some("ws://127.0.0.1:9222/devtools/browser/b1")
+                );
+            }
+            other => panic!("expected 200 version, got {other:?}"),
+        }
+
+        // GET /json/ and GET /json/list/ return exposed targets only
+        for path in ["/json/", "/json/list/"] {
+            let req = request("GET", path, &[host]);
+            match route_request(&req, 9222, "b1", &backend) {
+                HttpAction::Respond(resp) => {
+                    assert_eq!(resp.status, 200, "{path}");
+                    let json = JsonValue::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+                    let arr = json.as_array().unwrap();
+                    assert_eq!(arr.len(), 1);
+                    assert_eq!(arr[0].get("id").and_then(JsonValue::as_str), Some("p1"));
+                }
+                other => panic!("expected 200 list for {path}, got {other:?}"),
+            }
+        }
+
+        // GET /json/protocol/ advertises Browser.setDownloadBehavior
+        let req = request("GET", "/json/protocol/", &[host]);
+        match route_request(&req, 9222, "b1", &backend) {
+            HttpAction::Respond(resp) => {
+                assert_eq!(resp.status, 200);
+                let json = JsonValue::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+                let domains = json.get("domains").and_then(JsonValue::as_array).unwrap();
+                let browser = domains
+                    .iter()
+                    .find(|d| d.get("domain").and_then(JsonValue::as_str) == Some("Browser"))
+                    .unwrap();
+                let cmds = browser.get("commands").and_then(JsonValue::as_array).unwrap();
+                assert!(
+                    cmds.iter().any(|c| {
+                        c.get("name").and_then(JsonValue::as_str) == Some("setDownloadBehavior")
+                    }),
+                    "expected Browser.setDownloadBehavior in /json/protocol/"
+                );
+            }
+            other => panic!("expected 200 protocol, got {other:?}"),
+        }
+
+        // /json/new/ still enforces PUT and opens a target
+        let req = request("GET", "/json/new/?https://example.org", &[host]);
+        assert_eq!(status(route_request(&req, 9222, "b1", &backend)), 405);
+        let req = request("PUT", "/json/new/?https://example.org", &[host]);
+        let created_id = match route_request(&req, 9222, "b1", &backend) {
+            HttpAction::Respond(resp) => {
+                assert_eq!(resp.status, 200);
+                let json = JsonValue::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+                json.get("id").and_then(JsonValue::as_str).unwrap().to_owned()
+            }
+            other => panic!("expected 200 /json/new/, got {other:?}"),
+        };
+
+        // /json/close/<id> still extracts <id> without breaking, while bare /json/close/ is 404
+        assert_eq!(
+            status(route_request(
+                &request("GET", "/json/close/", &[host]),
+                9222,
+                "b1",
+                &backend,
+            )),
+            404
+        );
+        assert_eq!(
+            status(route_request(
+                &request("GET", &format!("/json/close/{created_id}"), &[host]),
+                9222,
+                "b1",
+                &backend,
+            )),
+            200
+        );
+
+        // Double trailing slash is not matched and security guards still apply
+        assert_eq!(
+            status(route_request(
+                &request("GET", "/json/version//", &[host]),
+                9222,
+                "b1",
+                &backend,
+            )),
+            404
+        );
+        assert_eq!(
+            status(route_request(
+                &request("GET", "/json/version/", &[("Host", "evil.example:9222")]),
+                9222,
+                "b1",
+                &backend,
+            )),
+            403
+        );
+        assert_eq!(
+            status(route_request(
+                &request(
+                    "GET",
+                    "/json/version/",
+                    &[host, ("Origin", "https://evil.example")],
+                ),
+                9222,
+                "b1",
+                &backend,
+            )),
+            403
+        );
     }
 }

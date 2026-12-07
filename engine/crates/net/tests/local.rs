@@ -1,11 +1,13 @@
 //! Requests against a small HTTP server running inside the test, so the
 //! behaviour checked here does not depend on the internet.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 
-use feather_net::{Client, Error, Redirects, Request};
+use feather_net::{CancelToken, Client, Error, Redirects, Request};
 
 const GZIPPED: &[u8] = include_bytes!("data/hello.gz");
 /// 16 MiB of text, gzipped.
@@ -742,6 +744,615 @@ fn several_threads_post_through_one_client_at_once() {
             });
         }
     });
+}
+
+/// Reads the HTTP request head (up to `\r\n\r\n`) from `stream`.
+fn read_request_head(stream: &mut TcpStream) -> bool {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            return true;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+/// Proves true incremental streaming: headers and chunk 1 arrive at the caller
+/// BEFORE the server ever writes chunk 2 or finishes the response.
+#[test]
+fn streaming_chunked_delivers_chunk_before_eof() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/events", listener.local_addr().unwrap());
+    let (allow_chunk2_tx, allow_chunk2_rx) = mpsc::channel::<()>();
+
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        assert!(read_request_head(&mut sock));
+        sock.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=UTF-8\r\nX-Stream: yes\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        sock.write_all(b"8\r\nchunk-1\n\r\n").unwrap();
+        sock.flush().unwrap();
+
+        // Wait until the client proves it received headers AND chunk 1!
+        allow_chunk2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("client must read chunk-1 before server sends chunk-2");
+
+        sock.write_all(b"8\r\nchunk-2\n\r\n0\r\n\r\n").unwrap();
+        sock.flush().unwrap();
+    });
+
+    let mut stream = client()
+        .send_stream(&Request::get(&url), Redirects::Follow, None)
+        .unwrap();
+
+    // Headers arrived before chunk-2 was sent.
+    assert_eq!(stream.status(), 200);
+    assert_eq!(stream.status_text(), "OK");
+    assert_eq!(stream.url(), url);
+    assert_eq!(stream.header("x-stream"), Some("yes"));
+    assert!(stream
+        .headers()
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("x-stream") && v == "yes"));
+    assert_eq!(stream.media_type(), Some("text/event-stream"));
+    assert_eq!(stream.charset(), Some("utf-8"));
+    assert_eq!(stream.content_length(), None);
+    assert_eq!(stream.bytes_read(), 0);
+
+    // Read chunk 1 BEFORE releasing the server to send chunk 2.
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    while got.len() < 8 {
+        let n = stream.read_chunk(&mut buf).unwrap();
+        assert!(n > 0);
+        got.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got, b"chunk-1\n");
+    assert_eq!(stream.bytes_read(), 8);
+
+    // Now let the server send chunk 2 and EOF.
+    allow_chunk2_tx.send(()).unwrap();
+
+    let mut got2 = Vec::new();
+    loop {
+        let n = stream.read_chunk(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        got2.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got2, b"chunk-2\n");
+    assert_eq!(stream.bytes_read(), 16);
+    // Subsequent reads after EOF keep returning Ok(0).
+    assert_eq!(stream.read_chunk(&mut buf).unwrap(), 0);
+
+    server.join().unwrap();
+}
+
+#[test]
+fn streaming_io_read_gzip_read_all_and_outliving_client() {
+    let origin = serve();
+
+    // StreamingResponse implements std::io::Read and works with BufReader.
+    let stream = client()
+        .send_stream(&Request::get(&format!("{origin}/chunked")), Redirects::Follow, None)
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut text = String::new();
+    reader.read_line(&mut text).unwrap();
+    assert_eq!(text, "hello chunked");
+
+    // Gzip responses decompress transparently while streaming.
+    let mut gz = client()
+        .send_stream(&Request::get(&format!("{origin}/gzip")), Redirects::Follow, None)
+        .unwrap();
+    assert_eq!(gz.media_type(), Some("text/html"));
+    let mut gz_body = Vec::new();
+    gz.read_to_end(&mut gz_body).unwrap();
+    assert_eq!(
+        String::from_utf8(gz_body).unwrap(),
+        "hello gzip ".repeat(40)
+    );
+
+    // Large gzipped stream via read_all matches full size.
+    let large_gz = client()
+        .send_stream(
+            &Request::get(&format!("{origin}/large-gzip")),
+            Redirects::Follow,
+            None,
+        )
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(large_gz.body.len(), LARGE_BYTES);
+
+    // Partial read_chunk followed by read_all returns remaining bytes.
+    let mut partial = client()
+        .send_stream(&Request::get(&format!("{origin}/hello")), Redirects::Follow, None)
+        .unwrap();
+    assert_eq!(partial.content_length(), Some(5));
+    let mut first2 = [0u8; 2];
+    assert_eq!(partial.read_chunk(&mut first2).unwrap(), 2);
+    assert_eq!(&first2, b"he");
+    assert_eq!(partial.bytes_read(), 2);
+    let rest = partial.read_all().unwrap();
+    assert_eq!(rest.status, 200);
+    assert_eq!(rest.body, b"llo");
+
+    // Redirects::Manual works on send_stream.
+    let manual = client()
+        .send_stream(
+            &Request::get(&format!("{origin}/status/302")),
+            Redirects::Manual,
+            None,
+        )
+        .unwrap();
+    assert_eq!(manual.status(), 302);
+    assert!(manual.is_redirect());
+    assert_eq!(manual.location(), Some("/hello?from=redirect"));
+    assert_eq!(manual.read_all().unwrap().body, b"redirect body");
+
+    // StreamingResponse safely outlives the Client that created it.
+    let orphan_stream = {
+        let ephemeral = client();
+        ephemeral
+            .send_stream(&Request::get(&format!("{origin}/hello")), Redirects::Follow, None)
+            .unwrap()
+    };
+    let resp = orphan_stream.read_all().unwrap();
+    assert_eq!(resp.body, b"hello");
+}
+
+#[test]
+fn streaming_max_body_head_204_zero_buf_and_midstream_drop() {
+    let origin = serve();
+
+    // HEAD with large Content-Length and 204 both return Ok(0) immediately even under max_body(0).
+    let zero_limit = client().with_max_body(0);
+    let mut head = zero_limit
+        .send_stream(
+            &Request::head(&format!("{origin}/head-sized")),
+            Redirects::Follow,
+            None,
+        )
+        .unwrap();
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.content_length(), Some(12345));
+    let mut buf = [0u8; 64];
+    assert_eq!(head.read_chunk(&mut buf).unwrap(), 0);
+
+    for path in ["/empty", "/empty-204"] {
+        let mut s = zero_limit
+            .send_stream(&Request::get(&format!("{origin}{path}")), Redirects::Follow, None)
+            .unwrap();
+        assert_eq!(s.status(), 204);
+        assert_eq!(s.read_chunk(&mut buf).unwrap(), 0);
+    }
+
+    // Non-empty body fails under max_body(0).
+    let mut over_zero = zero_limit
+        .send_stream(&Request::get(&format!("{origin}/hello")), Redirects::Follow, None)
+        .unwrap();
+    assert_eq!(over_zero.read_chunk(&mut buf).unwrap_err(), Error::TooLarge);
+    // Repeated reads after TooLarge stay TooLarge (never falsely report EOF).
+    assert_eq!(over_zero.read_chunk(&mut buf).unwrap_err(), Error::TooLarge);
+
+    // Exact boundary (5 bytes) succeeds; 4 bytes fails with TooLarge.
+    let exact = client()
+        .with_max_body(5)
+        .send_stream(&Request::get(&format!("{origin}/hello")), Redirects::Follow, None)
+        .unwrap();
+    assert_eq!(exact.read_all().unwrap().body, b"hello");
+
+    let too_small = client()
+        .with_max_body(4)
+        .send_stream(&Request::get(&format!("{origin}/hello")), Redirects::Follow, None)
+        .unwrap();
+    assert_eq!(too_small.read_all().unwrap_err(), Error::TooLarge);
+
+    // Zero-length buffer returns Ok(0) without marking EOF.
+    let mut zero_buf = client()
+        .send_stream(&Request::get(&format!("{origin}/hello")), Redirects::Follow, None)
+        .unwrap();
+    assert_eq!(zero_buf.read_chunk(&mut []).unwrap(), 0);
+    assert_eq!(zero_buf.bytes_read(), 0);
+    assert_eq!(zero_buf.read_all().unwrap().body, b"hello");
+
+    // Dropping a StreamingResponse mid-stream cleanly closes the TCP connection.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mid_url = format!("http://{}/infinite", listener.local_addr().unwrap());
+    let (closed_tx, closed_rx) = mpsc::channel::<bool>();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        assert!(read_request_head(&mut sock));
+        let _ = sock.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        );
+        let chunk = format!("{:x}\r\n{}\r\n", 4096, "a".repeat(4096));
+        let mut saw_close = false;
+        for _ in 0..2000 {
+            if sock.write_all(chunk.as_bytes()).is_err() {
+                saw_close = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let _ = closed_tx.send(saw_close);
+    });
+
+    {
+        let mut stream = client()
+            .send_stream(&Request::get(&mid_url), Redirects::Follow, None)
+            .unwrap();
+        let mut small = [0u8; 16];
+        let n = stream.read_chunk(&mut small).unwrap();
+        assert!(n > 0);
+        // Drop `stream` mid-stream here.
+    }
+    assert!(
+        closed_rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false),
+        "dropping StreamingResponse mid-stream should close the connection"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn cancel_stalled_headers_send_cancellable_completes_quickly() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/stall-headers", listener.local_addr().unwrap());
+    let (connected_tx, connected_rx) = mpsc::channel::<()>();
+    let (release_server_tx, release_server_rx) = mpsc::channel::<()>();
+
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        if read_request_head(&mut sock) {
+            let _ = connected_tx.send(());
+            // Hold the connection open without ever sending response headers.
+            let _ = release_server_rx.recv_timeout(Duration::from_secs(5));
+        }
+    });
+
+    let token = CancelToken::new();
+    let worker_token = token.clone();
+    let worker_url = url.clone();
+    let worker = thread::spawn(move || {
+        client().send_cancellable(&Request::get(&worker_url), Redirects::Follow, &worker_token)
+    });
+
+    connected_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("server should receive request");
+    thread::sleep(Duration::from_millis(20));
+
+    let started = Instant::now();
+    token.cancel();
+    let res = worker.join().unwrap();
+    let elapsed = started.elapsed();
+
+    let _ = release_server_tx.send(());
+    server.join().unwrap();
+
+    assert_eq!(res.unwrap_err(), Error::Canceled);
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "canceling stalled send_cancellable took {elapsed:?} (limit 250ms)"
+    );
+}
+
+#[test]
+fn cancel_blocked_stream_read_completes_quickly() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/stall-body", listener.local_addr().unwrap());
+    let (release_server_tx, release_server_rx) = mpsc::channel::<()>();
+
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        if read_request_head(&mut sock) {
+            let _ = sock.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\nchunk-1\n\r\n",
+            );
+            let _ = sock.flush();
+            // Stall forever before chunk 2.
+            let _ = release_server_rx.recv_timeout(Duration::from_secs(5));
+        }
+    });
+
+    let token = CancelToken::new();
+    let mut stream = client()
+        .send_stream(&Request::get(&url), Redirects::Follow, Some(&token))
+        .unwrap();
+
+    let mut first = [0u8; 64];
+    let n = stream.read_chunk(&mut first).unwrap();
+    assert_eq!(&first[..n], b"chunk-1\n");
+
+    let (reading_tx, reading_rx) = mpsc::channel::<()>();
+    let worker = thread::spawn(move || {
+        let _ = reading_tx.send(());
+        let mut buf = [0u8; 64];
+        let err = stream.read_chunk(&mut buf).unwrap_err();
+        // Also ensure std::io::Read does not loop on a canceled stream.
+        let mut sink = Vec::new();
+        let io_err = stream.read_to_end(&mut sink).unwrap_err();
+        (err, io_err)
+    });
+
+    reading_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    thread::sleep(Duration::from_millis(30));
+
+    let started = Instant::now();
+    token.cancel();
+    let (err, io_err) = worker.join().unwrap();
+    let elapsed = started.elapsed();
+
+    let _ = release_server_tx.send(());
+    server.join().unwrap();
+
+    assert_eq!(err, Error::Canceled);
+    assert_eq!(io_err.kind(), std::io::ErrorKind::ConnectionAborted);
+    assert_eq!(
+        io_err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+        Some(&Error::Canceled)
+    );
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "canceling blocked stream read took {elapsed:?} (limit 250ms)"
+    );
+}
+
+#[test]
+fn cancel_pre_canceled_shared_multi_request_and_isolation() {
+    let origin = serve();
+    let client = client();
+
+    // Pre-canceled token fails immediately without touching the network.
+    let pre = CancelToken::new();
+    pre.cancel();
+    assert_eq!(
+        client
+            .send_cancellable(&Request::get(&format!("{origin}/hello")), Redirects::Follow, &pre)
+            .unwrap_err(),
+        Error::Canceled
+    );
+    assert_eq!(
+        client
+            .send_stream(
+                &Request::get(&format!("{origin}/hello")),
+                Redirects::Follow,
+                Some(&pre),
+            )
+            .unwrap_err(),
+        Error::Canceled
+    );
+
+    // One shared CancelToken cancels 4 concurrent stalled requests at once while
+    // leaving an independent request on the same Client unaffected.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stall_url = format!("http://{}/stall", listener.local_addr().unwrap());
+    let (accepted_tx, accepted_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            let (mut sock, _) = listener.accept().unwrap();
+            if read_request_head(&mut sock) {
+                let _ = accepted_tx.send(());
+                held.push(sock);
+            }
+        }
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        drop(held);
+    });
+
+    let shared = CancelToken::new();
+    let mut results = Vec::new();
+    thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let tok = shared.clone();
+            let c = &client;
+            let u = &stall_url;
+            handles.push(scope.spawn(move || {
+                if i % 2 == 0 {
+                    c.send_cancellable(&Request::get(u), Redirects::Follow, &tok)
+                        .map(|_| ())
+                } else {
+                    c.send_stream(&Request::get(u), Redirects::Follow, Some(&tok))
+                        .map(|_| ())
+                }
+            }));
+        }
+
+        for _ in 0..4 {
+            accepted_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        thread::sleep(Duration::from_millis(20));
+
+        // Independent request on the same Client succeeds concurrently before & after cancel.
+        assert_eq!(client.get(&format!("{origin}/hello")).unwrap().body, b"hello");
+
+        let started = Instant::now();
+        shared.cancel();
+        for h in handles {
+            results.push(h.join().unwrap());
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "canceling 4 shared requests took {elapsed:?}"
+        );
+    });
+
+    let _ = done_tx.send(());
+    server.join().unwrap();
+
+    for res in results {
+        assert_eq!(res.unwrap_err(), Error::Canceled);
+    }
+
+    // Client remains completely healthy after cancellation.
+    assert_eq!(client.get(&format!("{origin}/hello")).unwrap().body, b"hello");
+
+    // Dropping an uncanceled CancelToken does NOT cancel an active stream.
+    let stream = {
+        let tok = CancelToken::new();
+        client
+            .send_stream(
+                &Request::get(&format!("{origin}/chunked")),
+                Redirects::Follow,
+                Some(&tok),
+            )
+            .unwrap()
+    };
+    assert_eq!(stream.read_all().unwrap().text_lossy(), "hello chunked");
+}
+
+#[test]
+fn streaming_gzip_exact_max_body_and_one_byte_chunks() {
+    let origin = serve();
+    let expected = "hello gzip ".repeat(40);
+    assert_eq!(expected.len(), 440);
+
+    // Exact decompressed max_body boundary on a gzipped response succeeds.
+    let exact_gz = client()
+        .with_max_body(expected.len())
+        .send_stream(&Request::get(&format!("{origin}/gzip")), Redirects::Follow, None)
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(exact_gz.text_lossy(), expected);
+
+    // One byte below decompressed size fails with TooLarge.
+    let under_gz = client()
+        .with_max_body(expected.len() - 1)
+        .send_stream(&Request::get(&format!("{origin}/gzip")), Redirects::Follow, None)
+        .unwrap()
+        .read_all();
+    assert_eq!(under_gz.unwrap_err(), Error::TooLarge);
+
+    // Cumulative multi-chunk cap enforcement on chunked body ("hello chunked" = 13 bytes).
+    let mut capped_chunked = client()
+        .with_max_body(10)
+        .send_stream(&Request::get(&format!("{origin}/chunked")), Redirects::Follow, None)
+        .unwrap();
+    let mut small = [0u8; 4];
+    let mut total = Vec::new();
+    let mut saw_too_large = false;
+    loop {
+        match capped_chunked.read_chunk(&mut small) {
+            Ok(0) => break,
+            Ok(n) => total.extend_from_slice(&small[..n]),
+            Err(Error::TooLarge) => {
+                saw_too_large = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+    assert!(saw_too_large, "expected TooLarge after reading {total:?}");
+    assert!(total.len() <= 10);
+
+    // Tiny 1-byte buffer reads all chunks intact without dropping bytes.
+    let mut one_byte = client()
+        .send_stream(&Request::get(&format!("{origin}/chunked")), Redirects::Follow, None)
+        .unwrap();
+    let mut collected = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = one_byte.read_chunk(&mut byte).unwrap();
+        if n == 0 {
+            break;
+        }
+        assert_eq!(n, 1);
+        collected.push(byte[0]);
+    }
+    assert_eq!(collected, b"hello chunked");
+    assert_eq!(one_byte.bytes_read(), 13);
+}
+
+#[test]
+fn cancel_stalled_body_send_cancellable_and_race_stress() {
+    // 1. Cancel `send_cancellable` while blocked mid-body (after headers + chunk 1 arrived).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stall_url = format!("http://{}/stall-mid-body", listener.local_addr().unwrap());
+    let (sent_chunk1_tx, sent_chunk1_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        if read_request_head(&mut sock) {
+            let _ = sock.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\nchunk-1\n\r\n",
+            );
+            let _ = sock.flush();
+            let _ = sent_chunk1_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        }
+    });
+
+    let token = CancelToken::new();
+    let worker_tok = token.clone();
+    let worker_url = stall_url.clone();
+    let worker = thread::spawn(move || {
+        client().send_cancellable(&Request::get(&worker_url), Redirects::Follow, &worker_tok)
+    });
+
+    sent_chunk1_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    thread::sleep(Duration::from_millis(30));
+
+    let started = Instant::now();
+    token.cancel();
+    let res = worker.join().unwrap();
+    let elapsed = started.elapsed();
+
+    let _ = release_tx.send(());
+    server.join().unwrap();
+
+    assert_eq!(res.unwrap_err(), Error::Canceled);
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "canceling stalled mid-body send_cancellable took {elapsed:?} (limit 250ms)"
+    );
+
+    // 2. Concurrent cancel-vs-complete stress test: must never panic, deadlock, or double-close.
+    let origin = serve();
+    let shared_client = client();
+    for iter in 0..20u64 {
+        let tok = CancelToken::new();
+        let cancel_tok = tok.clone();
+        let url = format!("{origin}/hello");
+        thread::scope(|scope| {
+            let canceller = scope.spawn(move || {
+                if iter % 3 == 1 {
+                    thread::sleep(Duration::from_micros(iter * 50));
+                }
+                cancel_tok.cancel();
+            });
+            let res = if iter % 2 == 0 {
+                shared_client
+                    .send_cancellable(&Request::get(&url), Redirects::Follow, &tok)
+                    .map(|r| r.body)
+            } else {
+                shared_client
+                    .send_stream(&Request::get(&url), Redirects::Follow, Some(&tok))
+                    .and_then(|s| s.read_all())
+                    .map(|r| r.body)
+            };
+            canceller.join().unwrap();
+            match res {
+                Ok(body) => assert_eq!(body, b"hello"),
+                Err(Error::Canceled) => {}
+                Err(other) => panic!("unexpected error on race iter {iter}: {other:?}"),
+            }
+        });
+    }
 }
 
 /// Needs the internet: `cargo test -p feather-net -- --ignored`.

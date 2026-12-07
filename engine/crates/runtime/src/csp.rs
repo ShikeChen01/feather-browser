@@ -178,6 +178,25 @@ pub(crate) fn allow_script_url(cx: &mut Cx<'_>, node: NodeId, url: &str, parser_
     allowed
 }
 
+/// May the image `node` load from `url`?
+pub(crate) fn allow_image_url(h: &mut HostState, node: NodeId, url: &str) -> bool {
+    scan_meta(h);
+    if h.csp.is_empty() {
+        return true;
+    }
+    let page = page_url(h);
+    let Ok(target) = Url::parse(url, Some(&page)) else {
+        return true;
+    };
+    let decision = h
+        .csp
+        .set
+        .check_request(feather_security::csp::ResourceKind::Image, &target, &page, None, None);
+    let allowed = decision.allowed;
+    queue(h, decision.violations, Some(node), "");
+    allowed
+}
+
 /// May the event handler attribute `source` on `node` be compiled?
 pub(crate) fn allow_handler(cx: &mut Cx<'_>, node: NodeId, source: &str) -> bool {
     let Some(h) = host_opt(cx) else {

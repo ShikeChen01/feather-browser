@@ -6,11 +6,15 @@
 
 use std::path::Path;
 
+use crate::audio::AudioSink;
 use crate::error::{Error, ErrorKind, Result};
+use crate::vtt::{TextTrack, TextTrackMode, WebVttCue};
 use crate::wmf::{AudioChunk, MediaDecoder, MediaProbe, OpenOptions, VideoFrame};
 
 const MAX_QUEUED_EVENTS: usize = 1024;
 const MAX_PULL_FRAMES_PER_STEP: usize = 240;
+const MAX_AUDIO_PUMP_ITERATIONS: usize = 32;
+const MAX_TEXT_TRACKS: usize = 64;
 const SEEK_FAST_FORWARD_THRESHOLD_SECS: f64 = 2.0;
 const FRAME_EPSILON_SECS: f64 = 1e-6;
 
@@ -55,8 +59,17 @@ pub enum MediaEvent {
     Error,
 }
 
+#[derive(Debug)]
+struct PendingAudio {
+    samples: Vec<f32>,
+    offset: usize,
+    channels: usize,
+}
+
 /// Pure-Rust HTML5 `<audio>`/`<video>` playback controller owning an optional
-/// [`MediaDecoder`] and a single-frame decoded [`VideoFrame`] cache.
+/// [`MediaDecoder`], a single-frame decoded [`VideoFrame`] cache, optional
+/// pending audio slice for non-blocking [`AudioSink`] pumping, and attached
+/// [`TextTrack`] subtitle tracks.
 #[derive(Debug)]
 pub struct MediaController {
     decoder: Option<MediaDecoder>,
@@ -72,8 +85,12 @@ pub struct MediaController {
     loop_: bool,
     playback_rate: f64,
     video_eof: bool,
+    audio_eof: bool,
+    audio_needs_reset: bool,
+    pending_audio: Option<PendingAudio>,
     frame_released: bool,
     events: Vec<MediaEvent>,
+    text_tracks: Vec<TextTrack>,
 }
 
 impl Default for MediaController {
@@ -100,8 +117,12 @@ impl MediaController {
             loop_: false,
             playback_rate: 1.0,
             video_eof: false,
+            audio_eof: false,
+            audio_needs_reset: false,
+            pending_audio: None,
             frame_released: false,
             events: Vec::new(),
+            text_tracks: Vec::new(),
         }
     }
 
@@ -162,6 +183,7 @@ impl MediaController {
     }
 
     fn reset_media_state(&mut self) {
+        let had_decoder = self.decoder.is_some();
         self.decoder = None;
         self.probe = None;
         self.current_frame = None;
@@ -170,6 +192,11 @@ impl MediaController {
         self.paused = true;
         self.ended = false;
         self.video_eof = false;
+        self.audio_eof = false;
+        self.pending_audio = None;
+        if had_decoder {
+            self.audio_needs_reset = true;
+        }
         self.frame_released = false;
     }
 
@@ -402,6 +429,150 @@ impl MediaController {
         }
     }
 
+    /// Pumps decoded PCM audio frames into `sink`, synchronizing playback state
+    /// (`start` / `stop` / `reset` after seek or source reload) and applying
+    /// [`Self::effective_volume`].
+    ///
+    /// Returns the number of sample frames written to `sink` during this call.
+    /// Non-blocking: retains any partial decoded chunk internally if `sink`'s
+    /// buffer fills before the chunk is consumed.
+    pub fn pump_audio(&mut self, sink: &mut dyn AudioSink) -> Result<usize> {
+        if self.audio_needs_reset {
+            sink.reset()?;
+            self.audio_needs_reset = false;
+        }
+
+        sink.set_volume(self.effective_volume() as f32)?;
+
+        if !self.is_playing() || self.playback_rate <= 0.0 {
+            sink.stop()?;
+            return Ok(0);
+        }
+
+        let Some(probe) = self.probe else {
+            sink.stop()?;
+            return Ok(0);
+        };
+        if !probe.has_audio {
+            return Ok(0);
+        }
+
+        sink.start()?;
+
+        let mut total_written: usize = 0;
+        for _ in 0..MAX_AUDIO_PUMP_ITERATIONS {
+            let avail = sink.available_frames()? as usize;
+            if avail == 0 {
+                break;
+            }
+
+            if self.pending_audio.is_none() {
+                if self.audio_eof {
+                    break;
+                }
+                let Some(dec) = self.decoder.as_mut() else {
+                    break;
+                };
+                match dec.next_audio_chunk()? {
+                    Some(chunk) => {
+                        let channels = chunk.channels as usize;
+                        if channels == 0 || chunk.samples.len() < channels {
+                            continue;
+                        }
+                        let usable = (chunk.samples.len() / channels) * channels;
+                        let mut samples = chunk.samples;
+                        samples.truncate(usable);
+                        self.pending_audio = Some(PendingAudio {
+                            samples,
+                            offset: 0,
+                            channels,
+                        });
+                    }
+                    None => {
+                        self.audio_eof = true;
+                        break;
+                    }
+                }
+            }
+
+            let Some(pending) = self.pending_audio.as_mut() else {
+                break;
+            };
+            let remaining_samples = pending.samples.len().saturating_sub(pending.offset);
+            let remaining_frames = remaining_samples / pending.channels;
+            let frames_to_write = remaining_frames.min(avail);
+            if frames_to_write == 0 {
+                self.pending_audio = None;
+                continue;
+            }
+
+            let end_offset = pending.offset + frames_to_write * pending.channels;
+            let written = sink.write_frames(&pending.samples[pending.offset..end_offset])?;
+            let consumed_frames = written.min(frames_to_write);
+            pending.offset += consumed_frames * pending.channels;
+            total_written = total_written.saturating_add(consumed_frames);
+
+            if pending.offset >= pending.samples.len() {
+                self.pending_audio = None;
+            }
+            if written == 0 {
+                break;
+            }
+        }
+
+        Ok(total_written)
+    }
+
+    /// Attaches an HTML5 `<track>` ([`TextTrack`]) to this controller and
+    /// returns its index.
+    pub fn add_text_track(&mut self, track: TextTrack) -> Result<usize> {
+        if self.text_tracks.len() >= MAX_TEXT_TRACKS {
+            return Err(Error::new(ErrorKind::TooLarge));
+        }
+        if self.text_tracks.try_reserve(1).is_err() {
+            return Err(Error::new(ErrorKind::OutOfMemory));
+        }
+        let idx = self.text_tracks.len();
+        self.text_tracks.push(track);
+        Ok(idx)
+    }
+
+    /// Read-only slice of all attached text tracks.
+    pub fn text_tracks(&self) -> &[TextTrack] {
+        &self.text_tracks
+    }
+
+    /// Mutable slice of all attached text tracks (for toggling [`TextTrackMode`]
+    /// or updating cues asynchronously).
+    pub fn text_tracks_mut(&mut self) -> &mut [TextTrack] {
+        &mut self.text_tracks
+    }
+
+    /// Removes all attached text tracks.
+    pub fn clear_text_tracks(&mut self) {
+        self.text_tracks.clear();
+    }
+
+    /// Returns all active [`WebVttCue`]s at [`Self::current_time`] across all
+    /// attached text tracks whose `mode` is [`TextTrackMode::Showing`].
+    pub fn active_cues(&self) -> Vec<&WebVttCue> {
+        let t = self.current_time;
+        if !t.is_finite() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for track in &self.text_tracks {
+            if track.mode == TextTrackMode::Showing {
+                for cue in &track.cues {
+                    if cue.is_active_at(t) {
+                        out.push(cue);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Drains all queued [`MediaEvent`]s since the previous drain.
     pub fn drain_events(&mut self) -> Vec<MediaEvent> {
         std::mem::take(&mut self.events)
@@ -516,6 +687,9 @@ impl MediaController {
 
         dec.seek(target_secs)?;
         self.video_eof = false;
+        self.audio_eof = false;
+        self.pending_audio = None;
+        self.audio_needs_reset = true;
 
         if !probe.has_video {
             return Ok(());

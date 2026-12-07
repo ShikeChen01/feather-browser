@@ -6,7 +6,9 @@ Everything is plain data addressed by ids (`NodeId`, `EventTargetId`, `ListenerI
 
 ## Modules
 
-- **`events`** (WHATWG DOM §2): `EventRegistry` with Capture → AtTarget → Bubble dispatch over the document, `once` / `passive` / `capture`, listener dedup, safe add/remove during dispatch, `load` not reaching `Window`, and detached subtrees, fragments and template contents stopping at their root.
+- **`events`** (WHATWG DOM §2): `EventRegistry` with Capture → AtTarget → Bubble dispatch over the document, `once` / `passive` / `capture`, listener dedup, safe add/remove during dispatch, `load` not reaching `Window`, detached subtrees, fragments and template contents stopping at their root, and full Shadow DOM support:
+  - `build_event_path(doc, target, composed, related_target) -> Vec<EventPathEntry>` and `composed_path(doc, current_target, path) -> Vec<NodeId>` implement WHATWG DOM §2.9 / §2.2 in O(depth): climbing through assigned `<slot>`s and shadow hosts, clamping `composed: false` at the target's shadow root, retargeting `event.target` and `relatedTarget` across shadow boundaries, stopping propagation when retargeted `target == relatedTarget`, and hiding closed shadow trees from outer `composedPath()` callers.
+  - `EventRegistry::dispatch` uses this path directly (with zero extra per-step work when no closed shadow roots are on the path).
   - Re-entrant dispatch is capped at `MAX_DISPATCH_DEPTH = 64`.
   - **The event path has an explicit bound: `MAX_PROPAGATION_PATH_LEN = 65,536` entries** (target, ancestors, `Document`, `Window`). You can change it per registry with `set_max_path_len`. If a path would be longer, or the ancestor chain is longer than the document's node count (a cycle), `dispatch` returns `DispatchError::PathTooLong` before any listener runs. Paths used to be cut short without a word. If allocating the path fails, `dispatch` returns `DispatchError::OutOfMemory`.
 - **`ui_events`**: typed payloads on `Event::payload`:
@@ -37,16 +39,16 @@ Everything is plain data addressed by ids (`NodeId`, `EventTargetId`, `ListenerI
   - The update steps do not create an absent attribute for an empty set.
   - `supports()` takes the supported tokens the caller passes in.
   - The `_observed` form records mutations.
-- **`serialize`** (HTML §13.3): `innerHTML` / `outerHTML` serialization.
+- **`serialize`** (HTML §13.3): `innerHTML` / `outerHTML` and `getHTML({ serializableShadowRoots, shadowRoots })` serialization (`serialize_children_with_shadow`, `serialize_children_with_shadow_options`, `serialize_shadow_root`).
   - Escaping: `&`, U+00A0 and, in text, `<` / `>`. In attributes, `"` and, per the 2025 standard (on by default, like `feather-dom`), `<` / `>`.
-  - It handles void elements, raw-text parents (including `noscript` with a scripting switch), template contents, attribute namespace prefixes, comments, processing instructions and doctypes.
-  - It uses an explicit stack, caps output at 32 MiB, and detects template-contents cycles.
+  - It handles void elements, raw-text parents (including `noscript` with a scripting switch), template contents, declarative shadow roots (`<template shadowrootmode="open|closed" ...>`), attribute namespace prefixes, comments, processing instructions and doctypes.
+  - It uses an explicit stack, caps output at 32 MiB, and detects template-contents / shadow-tree cycles.
 - **`url_params`** (URL §5, §6): `UrlSearchParams` on top of `feather_url::form_urlencoded`, so there is one encoder for the engine.
   - It implements `append`, `delete(name, value)`, `get`, `getAll`, `has(name, value)`, `set`, a stable UTF-16 `sort`, `size` and the stringifier.
   - `from_url` / `update_url` link it to a `feather_url::Url` query; an empty list removes the query.
   - A list holds at most 2^20 pairs.
 - **`event_loop`** (HTML §8.1.7, §8.6): `EventLoop<T>` with round-robin task sources, timers with the nesting clamp, microtask checkpoints with a runaway cap, and `requestAnimationFrame`.
-- **`storage`** (HTML §11.2): origin-partitioned `StorageArea` / `StorageManager` with UTF-16 quota accounting.
+- **`storage`** (HTML §11.2): origin-partitioned `StorageArea` / `StorageManager` with UTF-16 quota accounting (5 MiB/origin, 50 MiB global) and atomic on-disk profile persistence (`save_to_file`, `load_from_file`, `load_from_file_with_limits` with versioned magic header, FNV-1a checksum, temp-file write + rename, and pre-allocation quota/bounds checks against corrupt or hostile files).
 - **`abort`** (DOM §3.1): `AbortController` / `AbortSignal`, including `AbortSignal::any`.
 
 ## Tests
@@ -54,14 +56,14 @@ Everything is plain data addressed by ids (`NodeId`, `EventTargetId`, `ListenerI
 Run from `engine/`:
 
 ```
-bash target/cargo-locked.sh test -p feather-webcore --target-dir target/webcore -j 2 -- --test-threads=4
-bash target/cargo-locked.sh clippy -p feather-webcore --all-targets --target-dir target/webcore -j 2 -- -D warnings
+cargo clippy -p feather-dom -p feather-webcore --all-targets --target-dir target/w5a -j 1 -- -D warnings
+cargo test -p feather-dom -p feather-webcore --target-dir target/w5a -j 1 -- --test-threads=2
 ```
 
-2026-11-29: **108 tests pass**, and clippy reports 0 warnings.
+2026-12-07: **115 `feather-webcore` tests pass** (and 43 + 1 doctest in `feather-dom`), and clippy reports 0 warnings.
 
-- 72 unit tests: `mutation` 16, `range` 15, `serialize` 8, `token_list` 8, `traversal` 8, `url_params` 8, `event_source` 6, `ui_events` 3.
-- 36 integration tests: `events` 16, `event_loop` 9, `storage` 6, `abort` 5.
+- 73 unit tests: `mutation` 16, `range` 15, `serialize` 9, `token_list` 8, `traversal` 8, `url_params` 8, `event_source` 6, `ui_events` 3.
+- 42 integration tests: `events` 20, `event_loop` 9, `storage` 8, `abort` 5.
 
 The deep-tree tests (10,000 levels for serialization, ranges and traversal; 65,534 levels for the event path bound) check that nothing recurses. A seeded random-bytes test checks the stream parser's bounds.
 
@@ -77,7 +79,7 @@ These are this crate's own tests, written from the specifications. No web-platfo
   - `Node.normalize()`, and its live-range steps.
   - `StaticRange`, and `Range.getClientRects()` / `getBoundingClientRect()` (layout).
   - Selection.
-  - Shadow DOM (event retargeting, `composed` clamping, `slotchange`).
+  - Shadow DOM `slotchange` signal scheduling (event path, retargeting, `composed` clamping, and `composedPath()` closed-tree hiding are now implemented in `events`).
   - Composition, wheel and pointer payload types.
   - `InputEvent.dataTransfer` / `getTargetRanges()`.
   - `MouseEvent` `offsetX/Y` (needs layout; `pageX/Y` is derived from a scroll offset).
@@ -86,4 +88,4 @@ These are this crate's own tests, written from the specifications. No web-platfo
   - Setting a `URLSearchParams` list from a URL that changed elsewhere.
   - The traversers' *active flag* against re-entrant filters.
 - **Attribute records cover null-namespace attributes only.** Mutation-recording wrappers exist for those; namespaced attribute changes have to be queued with `queue_attribute` directly.
-- **Storage and bindings.** Persistent `localStorage`, and the JS realm bindings for all of the above.
+- **Storage host wiring & JS bindings.** Wiring `StorageManager::save_to_file`/`load_from_file` to the viewer profile path and the JS realm bindings for all of the above.

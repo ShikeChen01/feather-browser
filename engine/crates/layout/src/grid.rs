@@ -2200,11 +2200,14 @@ impl Layout<'_> {
                 };
 
                 let grid_is_cb = descendant.is_some() || {
-                    let has_transform = !self.t.style(id).transform().is_none();
+                    let st = self.t.style(id);
+                    let has_transform_or_filter = !st.transform().is_none()
+                        || (!self.t.boxes[id as usize].has(flag::ROOT) && !st.filter().is_none());
                     if self.t.boxes[abs_id as usize].has(flag::FIXED) {
-                        has_transform
+                        has_transform_or_filter
                     } else {
-                        has_transform || self.t.boxes[id as usize].has(flag::REL | flag::ABS | flag::FIXED)
+                        has_transform_or_filter
+                            || self.t.boxes[id as usize].has(flag::REL | flag::ABS | flag::FIXED)
                     }
                 };
                 let resolve_abs_axis = |start_line: &GridLine,

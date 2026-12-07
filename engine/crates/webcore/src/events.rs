@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 
-use feather_dom::{Document, NodeId};
+use feather_dom::{Document, NodeId, ShadowRootMode};
 
 use crate::ui_events::{EventInit, EventPayload};
 
@@ -254,6 +254,25 @@ impl Event {
         ev
     }
 
+    /// Builder setting `self.composed` (whether this event crosses shadow root
+    /// boundaries into the light tree).
+    pub fn with_composed(mut self, composed: bool) -> Self {
+        self.composed = composed;
+        self
+    }
+
+    /// Builder setting `self.bubbles`.
+    pub fn with_bubbles(mut self, bubbles: bool) -> Self {
+        self.bubbles = bubbles;
+        self
+    }
+
+    /// Builder setting `self.cancelable`.
+    pub fn with_cancelable(mut self, cancelable: bool) -> Self {
+        self.cancelable = cancelable;
+        self
+    }
+
     /// Sets the canceled flag if `self.cancelable` is `true` and
     /// `self.in_passive_listener` is `false` (WHATWG DOM §2.2).
     pub fn prevent_default(&mut self) {
@@ -346,12 +365,16 @@ impl EventRegistryInner {
 struct DispatchGuard<'a, 'e> {
     inner: &'a RefCell<EventRegistryInner>,
     event: &'e mut Event,
+    final_target: Option<EventTargetId>,
+    final_related_target: Option<EventTargetId>,
 }
 
 impl Drop for DispatchGuard<'_, '_> {
     fn drop(&mut self) {
         self.event.phase = EventPhase::None;
         self.event.current_target = None;
+        self.event.target = self.final_target;
+        set_event_related_target(self.event, self.final_related_target);
         self.event.dispatching = false;
         self.event.propagation_stopped = false;
         self.event.immediate_propagation_stopped = false;
@@ -607,12 +630,32 @@ impl EventRegistry {
         // The path is complete or the event is not dispatched: a listener
         // never sees a truncated path.
         let event_type = event.kind.clone();
-        let path = build_propagation_path(doc, target, &event_type, max_path_len)?;
-        let mut path_copy = Vec::new();
-        path_copy
+        let orig_related = event.payload.related_target();
+        let path = build_dispatch_path(
+            doc,
+            target,
+            &event_type,
+            event.composed,
+            orig_related,
+            max_path_len,
+        )?;
+        let Some(&last_entry) = path.last() else {
+            // WHATWG DOM §2.9 step 5.3: target == retargeted relatedTarget (not originally equal).
+            return Ok(true);
+        };
+
+        let has_closed_shadow = path
+            .iter()
+            .any(|e| e.root_of_closed_tree || e.slot_in_closed_tree);
+        let mut path_targets = Vec::new();
+        path_targets
             .try_reserve_exact(path.len())
             .map_err(|_| DispatchError::OutOfMemory)?;
-        path_copy.extend_from_slice(&path);
+        if !has_closed_shadow {
+            for entry in &path {
+                path_targets.push(entry.invocation_target);
+            }
+        }
 
         {
             let Ok(mut inner) = self.inner.try_borrow_mut() else {
@@ -621,28 +664,55 @@ impl EventRegistry {
             inner.dispatch_depth += 1;
         }
 
+        let target_in_shadow = matches!(
+            last_entry.shadow_adjusted_target,
+            EventTargetId::Node(n) if doc.is_in_shadow_tree(n)
+        );
+        let related_in_shadow = matches!(
+            last_entry.related_target,
+            Some(EventTargetId::Node(n)) if doc.is_in_shadow_tree(n)
+        );
+        let clear_targets = target_in_shadow || related_in_shadow;
+        let (final_target, final_related_target) = if clear_targets {
+            (None, None)
+        } else {
+            (Some(last_entry.shadow_adjusted_target), last_entry.related_target)
+        };
+
         event.dispatching = true;
-        event.target = Some(target);
+        event.target = Some(path[0].shadow_adjusted_target);
+        set_event_related_target(event, path[0].related_target);
         event.current_target = None;
         event.phase = EventPhase::None;
         event.in_passive_listener = false;
-        event.path = path_copy;
+        event.path = path_targets;
 
         let guard = DispatchGuard {
             inner: &self.inner,
             event,
+            final_target,
+            final_related_target,
         };
 
         // 1. Capture phase: outermost ancestor -> direct parent.
         if path.len() > 1 {
-            for &ancestor in path[1..].iter().rev() {
+            for idx in (1..path.len()).rev() {
                 if guard.event.propagation_stopped {
                     break;
                 }
-                self.invoke_phase(
-                    ancestor,
+                let entry = path[idx];
+                let phase = if entry.invocation_target == entry.shadow_adjusted_target {
+                    EventPhase::AtTarget
+                } else {
+                    EventPhase::Capturing
+                };
+                self.invoke_entry(
+                    &path,
+                    idx,
+                    has_closed_shadow,
                     &event_type,
-                    EventPhase::Capturing,
+                    phase,
+                    ListenerMatch::CaptureOnly,
                     guard.event,
                     &mut invoke,
                 );
@@ -651,25 +721,43 @@ impl EventRegistry {
 
         // 2. AtTarget phase: target's listeners in registration order (capture + bubble).
         if !guard.event.propagation_stopped {
-            self.invoke_phase(
-                target,
+            self.invoke_entry(
+                &path,
+                0,
+                has_closed_shadow,
                 &event_type,
                 EventPhase::AtTarget,
+                ListenerMatch::All,
                 guard.event,
                 &mut invoke,
             );
         }
 
-        // 3. Bubble phase: direct parent -> outermost ancestor (only if `event.bubbles`).
-        if guard.event.bubbles && !guard.event.propagation_stopped && path.len() > 1 {
-            for &ancestor in &path[1..] {
+        // 3. Bubble phase: direct parent -> outermost ancestor.
+        //    Runs for `event.bubbles` AND on retargeted shadow hosts (where
+        //    `invocation_target == shadow_adjusted_target`, e.g., non-bubbling
+        //    composed events like `focus`/`blur` per WHATWG DOM §2.9 step 5.12).
+        if !guard.event.propagation_stopped && path.len() > 1 {
+            for (idx, entry) in path.iter().enumerate().skip(1) {
                 if guard.event.propagation_stopped {
                     break;
                 }
-                self.invoke_phase(
-                    ancestor,
+                let is_retargeted_host = entry.invocation_target == entry.shadow_adjusted_target;
+                if !guard.event.bubbles && !is_retargeted_host {
+                    continue;
+                }
+                let phase = if is_retargeted_host {
+                    EventPhase::AtTarget
+                } else {
+                    EventPhase::Bubbling
+                };
+                self.invoke_entry(
+                    &path,
+                    idx,
+                    has_closed_shadow,
                     &event_type,
-                    EventPhase::Bubbling,
+                    phase,
+                    ListenerMatch::BubbleOnly,
                     guard.event,
                     &mut invoke,
                 );
@@ -681,31 +769,41 @@ impl EventRegistry {
         Ok(!canceled)
     }
 
-    fn invoke_phase(
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_entry(
         &self,
-        current_target: EventTargetId,
+        path: &[DispatchEntry],
+        idx: usize,
+        has_closed_shadow: bool,
         event_type: &str,
         phase: EventPhase,
+        filter: ListenerMatch,
         event: &mut Event,
         invoke: &mut impl FnMut(&mut Event, ListenerId),
     ) {
-        let snapshot = self.snapshot_listeners(current_target, event_type, phase);
+        let entry = path[idx];
+        let snapshot = self.snapshot_listeners(entry.invocation_target, event_type, filter);
         if snapshot.is_empty() {
             return;
         }
 
+        event.target = Some(entry.shadow_adjusted_target);
+        set_event_related_target(event, entry.related_target);
+        if has_closed_shadow {
+            composed_path_for_dispatch(path, idx, &mut event.path);
+        }
         event.phase = phase;
-        event.current_target = Some(current_target);
+        event.current_target = Some(entry.invocation_target);
 
-        for entry in snapshot {
+        for listener in snapshot {
             if event.immediate_propagation_stopped {
                 break;
             }
-            if !self.prepare_entry_for_invoke(current_target, event_type, entry) {
+            if !self.prepare_entry_for_invoke(entry.invocation_target, event_type, listener) {
                 continue;
             }
-            event.in_passive_listener = entry.options.passive;
-            invoke(event, entry.id);
+            event.in_passive_listener = listener.options.passive;
+            invoke(event, listener.id);
             event.in_passive_listener = false;
         }
     }
@@ -714,7 +812,7 @@ impl EventRegistry {
         &self,
         target: EventTargetId,
         event_type: &str,
-        phase: EventPhase,
+        filter: ListenerMatch,
     ) -> Vec<ListenerEntry> {
         let Ok(inner) = self.inner.try_borrow() else {
             return Vec::new();
@@ -729,13 +827,12 @@ impl EventRegistry {
         let mut snapshot = Vec::new();
         let _ = snapshot.try_reserve(list.len());
         for &entry in list {
-            let matches_phase = match phase {
-                EventPhase::Capturing => entry.options.capture,
-                EventPhase::AtTarget => true,
-                EventPhase::Bubbling => !entry.options.capture,
-                EventPhase::None => false,
+            let matches_filter = match filter {
+                ListenerMatch::CaptureOnly => entry.options.capture,
+                ListenerMatch::All => true,
+                ListenerMatch::BubbleOnly => !entry.options.capture,
             };
-            if matches_phase {
+            if matches_filter {
                 snapshot.push(entry);
             }
         }
@@ -768,19 +865,384 @@ impl EventRegistry {
     }
 }
 
-/// Builds the propagation path from `target` up to its root, failing with
-/// [`DispatchError::PathTooLong`] if it would hold more than `max_len`
-/// entries or the ancestor chain is longer than the document has nodes (a
-/// cycle in a malformed tree).
-fn build_propagation_path(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListenerMatch {
+    CaptureOnly,
+    All,
+    BubbleOnly,
+}
+
+fn set_event_related_target(event: &mut Event, related: Option<EventTargetId>) {
+    match &mut event.payload {
+        EventPayload::Mouse(m) => m.related_target = related,
+        EventPayload::Focus(f) => f.related_target = related,
+        _ => {}
+    }
+}
+
+/// One entry in a DOM node event's propagation path (WHATWG DOM §2.9).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct EventPathEntry {
+    /// The node whose listeners are invoked at this step (`invocationTarget`).
+    pub invocation_target: NodeId,
+    /// `true` if `invocation_target` is in a shadow tree.
+    pub invocation_target_in_shadow_tree: bool,
+    /// Retargeted `event.target` (`doc.retarget(original_target, invocation_target)`).
+    pub shadow_adjusted_target: NodeId,
+    /// Retargeted `relatedTarget` (`original_related.map(|rt| doc.retarget(rt, invocation_target))`).
+    pub related_target: Option<NodeId>,
+    /// `true` if `invocation_target` is an assigned `<slot>` inside a closed
+    /// shadow tree (entered from a slottable).
+    pub slot_in_closed_tree: bool,
+    /// `true` if `invocation_target` is a closed `ShadowRoot`.
+    pub root_of_closed_tree: bool,
+}
+
+/// Step kind taken while climbing the WHATWG DOM §2.9 event path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParentStep {
+    /// Regular light-tree parent (same tree root).
+    LightParent(NodeId),
+    /// Stepped from a slottable child of a shadow host into its assigned `<slot>`
+    /// (carrying both the `<slot>` and the shadow root containing that `<slot>`).
+    AssignedSlot { slot: NodeId, shadow_root: NodeId },
+    /// Stepped from a `ShadowRoot` out to its shadow host.
+    ShadowHost(NodeId),
+}
+
+/// Computes the next parent in an event path per WHATWG DOM §4.2.3 & §4.8.
+fn next_event_parent(
+    doc: &Document,
+    curr: NodeId,
+    target_root: NodeId,
+    composed: bool,
+) -> Option<ParentStep> {
+    if let Some(host) = doc.shadow_host(curr) {
+        if !composed && curr == target_root {
+            return None;
+        }
+        return Some(ParentStep::ShadowHost(host));
+    }
+    if let Some(slot) = doc.find_slot(curr, false) {
+        let sr = doc
+            .parent(curr)
+            .and_then(|host| doc.shadow_root(host))
+            .unwrap_or_else(|| doc.root_node(slot));
+        return Some(ParentStep::AssignedSlot {
+            slot,
+            shadow_root: sr,
+        });
+    }
+    doc.parent(curr).map(ParentStep::LightParent)
+}
+
+fn build_node_event_path_bounded(
+    doc: &Document,
+    target: NodeId,
+    composed: bool,
+    related_target: Option<NodeId>,
+    max_len: usize,
+) -> Result<Vec<EventPathEntry>, DispatchError> {
+    let target_root = doc.root_node(target);
+    let first_related = related_target.map(|rt| doc.retarget(rt, target));
+    // WHATWG DOM §2.9 step 5.3: if retargeting collapsed relatedTarget onto target
+    // (when they were originally distinct), the event is not dispatched.
+    if let Some(rt) = first_related
+        && rt == target
+        && related_target != Some(target)
+    {
+        return Ok(Vec::new());
+    }
+
+    let mut path = Vec::new();
+    if max_len == 0 {
+        return Err(DispatchError::PathTooLong);
+    }
+    let mut curr_root = target_root;
+    let mut curr_in_shadow = doc.is_shadow_root(curr_root);
+    let mut current_target = target;
+    let mut current_target_root = target_root;
+    let mut current_related = first_related;
+
+    path.try_reserve(1).map_err(|_| DispatchError::OutOfMemory)?;
+    path.push(EventPathEntry {
+        invocation_target: target,
+        invocation_target_in_shadow_tree: curr_in_shadow,
+        shadow_adjusted_target: target,
+        related_target: current_related,
+        slot_in_closed_tree: false,
+        root_of_closed_tree: doc
+            .shadow_root_data(target)
+            .is_some_and(|d| d.mode == ShadowRootMode::Closed),
+    });
+
+    let max_steps = doc.node_count();
+    let mut steps = 0usize;
+    let mut curr = target;
+
+    while let Some(step) = next_event_parent(doc, curr, target_root, composed) {
+        if steps >= max_steps {
+            return Err(DispatchError::PathTooLong);
+        }
+        steps += 1;
+
+        let (parent, slot_in_closed_tree, left_target_root) = match step {
+            ParentStep::LightParent(p) => {
+                // Same light tree: `curr_root`, `curr_in_shadow`, `current_target`,
+                // and `current_related` are all invariant — strictly O(1)!
+                (p, false, false)
+            }
+            ParentStep::AssignedSlot { slot, shadow_root } => {
+                curr_root = shadow_root;
+                curr_in_shadow = true;
+                let closed = doc
+                    .shadow_root_data(shadow_root)
+                    .is_some_and(|d| d.mode == ShadowRootMode::Closed);
+                if let Some(rt) = related_target {
+                    current_related = Some(doc.retarget(rt, slot));
+                }
+                (slot, closed, false)
+            }
+            ParentStep::ShadowHost(host) => {
+                // Leaving `curr` (a ShadowRoot) to its host.
+                let left = curr == current_target_root;
+                curr_root = doc.root_node(host);
+                curr_in_shadow = doc.is_shadow_root(curr_root);
+                if let Some(rt) = related_target {
+                    current_related = Some(doc.retarget(rt, host));
+                }
+                (host, false, left)
+            }
+        };
+
+        if left_target_root {
+            if current_related == Some(parent) {
+                // WHATWG DOM §2.9 step 5.9.5: stop propagation when retargeted target and
+                // relatedTarget collapse onto the same shadow host.
+                break;
+            }
+            // WHATWG DOM §2.9 step 5.9.6: retarget event.target to `parent`.
+            current_target = parent;
+            current_target_root = curr_root;
+        }
+
+        if path.len() >= max_len {
+            return Err(DispatchError::PathTooLong);
+        }
+        path.try_reserve(1).map_err(|_| DispatchError::OutOfMemory)?;
+        path.push(EventPathEntry {
+            invocation_target: parent,
+            invocation_target_in_shadow_tree: curr_in_shadow,
+            shadow_adjusted_target: current_target,
+            related_target: current_related,
+            slot_in_closed_tree,
+            root_of_closed_tree: doc
+                .shadow_root_data(parent)
+                .is_some_and(|d| d.mode == ShadowRootMode::Closed),
+        });
+        curr = parent;
+    }
+
+    Ok(path)
+}
+
+/// Builds the WHATWG DOM §2.9 node event propagation path starting at `target`.
+///
+/// Climbs through `parent`, assigned `<slot>`s (`doc.find_slot(node, false)`),
+/// and shadow hosts (stopping at `target`'s shadow root when `composed == false`).
+/// Computes per-entry retargeted `shadow_adjusted_target` and `related_target`,
+/// and flags `slot_in_closed_tree` / `root_of_closed_tree` for [`composed_path`].
+///
+/// Bounded by [`MAX_PROPAGATION_PATH_LEN`] and document node count (never
+/// overflows stack or loops on cycles).
+pub fn build_event_path(
+    doc: &Document,
+    target: NodeId,
+    composed: bool,
+    related_target: Option<NodeId>,
+) -> Vec<EventPathEntry> {
+    build_node_event_path_bounded(
+        doc,
+        target,
+        composed,
+        related_target,
+        MAX_PROPAGATION_PATH_LEN,
+    )
+    .unwrap_or_default()
+}
+
+/// Computes `Event.prototype.composedPath()` (WHATWG DOM §2.2) from the
+/// perspective of `current_target`, hiding nodes inside closed shadow trees
+/// that are not shadow-including ancestors of `current_target`.
+pub fn composed_path(
+    doc: &Document,
+    current_target: NodeId,
+    path: &[EventPathEntry],
+) -> Vec<NodeId> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    let is_closed_root = |entry: &EventPathEntry| -> bool {
+        entry.root_of_closed_tree
+            || doc
+                .shadow_root_data(entry.invocation_target)
+                .is_some_and(|d| d.mode == ShadowRootMode::Closed)
+    };
+
+    let mut current_target_index: Option<usize> = None;
+    let mut current_target_hidden_level: i64 = 0;
+
+    for idx in (0..path.len()).rev() {
+        let entry = &path[idx];
+        if is_closed_root(entry) {
+            current_target_hidden_level += 1;
+        }
+        if entry.invocation_target == current_target {
+            current_target_index = Some(idx);
+            break;
+        }
+        if entry.slot_in_closed_tree {
+            current_target_hidden_level -= 1;
+        }
+    }
+
+    let Some(ct_idx) = current_target_index else {
+        return Vec::new();
+    };
+
+    let mut before_rev = Vec::new();
+    let mut current_hidden = current_target_hidden_level;
+    let mut max_hidden = current_target_hidden_level;
+    for idx in (0..ct_idx).rev() {
+        let entry = &path[idx];
+        if is_closed_root(entry) {
+            current_hidden += 1;
+        }
+        if current_hidden <= max_hidden && before_rev.try_reserve(1).is_ok() {
+            before_rev.push(entry.invocation_target);
+        }
+        if entry.slot_in_closed_tree {
+            current_hidden -= 1;
+            if current_hidden < max_hidden {
+                max_hidden = current_hidden;
+            }
+        }
+    }
+    before_rev.reverse();
+
+    let mut result = before_rev;
+    if result.try_reserve(1).is_ok() {
+        result.push(current_target);
+    }
+
+    current_hidden = current_target_hidden_level;
+    max_hidden = current_target_hidden_level;
+    for entry in &path[ct_idx + 1..] {
+        if entry.slot_in_closed_tree {
+            current_hidden += 1;
+        }
+        if current_hidden <= max_hidden && result.try_reserve(1).is_ok() {
+            result.push(entry.invocation_target);
+        }
+        if is_closed_root(entry) {
+            current_hidden -= 1;
+            if current_hidden < max_hidden {
+                max_hidden = current_hidden;
+            }
+        }
+    }
+
+    result
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DispatchEntry {
+    invocation_target: EventTargetId,
+    shadow_adjusted_target: EventTargetId,
+    related_target: Option<EventTargetId>,
+    slot_in_closed_tree: bool,
+    root_of_closed_tree: bool,
+}
+
+fn composed_path_for_dispatch(
+    path: &[DispatchEntry],
+    ct_idx: usize,
+    out: &mut Vec<EventTargetId>,
+) {
+    out.clear();
+    if ct_idx >= path.len() {
+        return;
+    }
+
+    let mut ct_hidden_level: i64 = 0;
+    for idx in (ct_idx..path.len()).rev() {
+        let entry = &path[idx];
+        if entry.root_of_closed_tree {
+            ct_hidden_level += 1;
+        }
+        if idx == ct_idx {
+            break;
+        }
+        if entry.slot_in_closed_tree {
+            ct_hidden_level -= 1;
+        }
+    }
+
+    let mut current_hidden = ct_hidden_level;
+    let mut max_hidden = ct_hidden_level;
+    for idx in (0..ct_idx).rev() {
+        let entry = &path[idx];
+        if entry.root_of_closed_tree {
+            current_hidden += 1;
+        }
+        if current_hidden <= max_hidden && out.try_reserve(1).is_ok() {
+            out.push(entry.invocation_target);
+        }
+        if entry.slot_in_closed_tree {
+            current_hidden -= 1;
+            if current_hidden < max_hidden {
+                max_hidden = current_hidden;
+            }
+        }
+    }
+    out.reverse();
+
+    if out.try_reserve(1).is_ok() {
+        out.push(path[ct_idx].invocation_target);
+    }
+
+    current_hidden = ct_hidden_level;
+    max_hidden = ct_hidden_level;
+    for entry in &path[ct_idx + 1..] {
+        if entry.slot_in_closed_tree {
+            current_hidden += 1;
+        }
+        if current_hidden <= max_hidden && out.try_reserve(1).is_ok() {
+            out.push(entry.invocation_target);
+        }
+        if entry.root_of_closed_tree {
+            current_hidden -= 1;
+            if current_hidden < max_hidden {
+                max_hidden = current_hidden;
+            }
+        }
+    }
+}
+
+/// Builds the full dispatch propagation path (including `Document` and `Window`
+/// entries) from `target`, failing with [`DispatchError::PathTooLong`] if it
+/// would hold more than `max_len` entries or encounters a cycle.
+fn build_dispatch_path(
     doc: &Document,
     target: EventTargetId,
     event_type: &str,
+    composed: bool,
+    related_target: Option<EventTargetId>,
     max_len: usize,
-) -> Result<Vec<EventTargetId>, DispatchError> {
+) -> Result<Vec<DispatchEntry>, DispatchError> {
     fn push(
-        path: &mut Vec<EventTargetId>,
-        entry: EventTargetId,
+        path: &mut Vec<DispatchEntry>,
+        entry: DispatchEntry,
         max_len: usize,
     ) -> Result<(), DispatchError> {
         if path.len() >= max_len {
@@ -790,44 +1252,123 @@ fn build_propagation_path(
         path.push(entry);
         Ok(())
     }
+
     let propagate_document_to_window = event_type != "load";
     let mut path = Vec::new();
     match target {
-        EventTargetId::Window | EventTargetId::Custom(_) => push(&mut path, target, max_len)?,
+        EventTargetId::Window | EventTargetId::Custom(_) => {
+            let rel = match related_target {
+                Some(EventTargetId::Node(rt)) => Some(EventTargetId::Node(doc.retarget(rt, doc.root()))),
+                other => other,
+            };
+            push(
+                &mut path,
+                DispatchEntry {
+                    invocation_target: target,
+                    shadow_adjusted_target: target,
+                    related_target: rel,
+                    slot_in_closed_tree: false,
+                    root_of_closed_tree: false,
+                },
+                max_len,
+            )?;
+        }
         EventTargetId::Document => {
-            push(&mut path, EventTargetId::Document, max_len)?;
+            let rel = match related_target {
+                Some(EventTargetId::Node(rt)) => Some(EventTargetId::Node(doc.retarget(rt, doc.root()))),
+                other => other,
+            };
+            let entry = DispatchEntry {
+                invocation_target: EventTargetId::Document,
+                shadow_adjusted_target: EventTargetId::Document,
+                related_target: rel,
+                slot_in_closed_tree: false,
+                root_of_closed_tree: false,
+            };
+            push(&mut path, entry, max_len)?;
             if propagate_document_to_window {
-                push(&mut path, EventTargetId::Window, max_len)?;
+                push(
+                    &mut path,
+                    DispatchEntry {
+                        invocation_target: EventTargetId::Window,
+                        ..entry
+                    },
+                    max_len,
+                )?;
             }
         }
         EventTargetId::Node(id) => {
-            push(&mut path, EventTargetId::Node(id), max_len)?;
             let doc_root = doc.root();
+            let orig_rt_node = match related_target {
+                Some(EventTargetId::Node(n)) => Some(n),
+                _ => None,
+            };
             if id == doc_root {
+                let rel = match orig_rt_node {
+                    Some(rt) => Some(EventTargetId::Node(doc.retarget(rt, doc_root))),
+                    None => related_target,
+                };
+                let entry = DispatchEntry {
+                    invocation_target: EventTargetId::Node(doc_root),
+                    shadow_adjusted_target: EventTargetId::Node(doc_root),
+                    related_target: rel,
+                    slot_in_closed_tree: false,
+                    root_of_closed_tree: false,
+                };
+                push(&mut path, entry, max_len)?;
                 if propagate_document_to_window {
-                    push(&mut path, EventTargetId::Window, max_len)?;
+                    push(
+                        &mut path,
+                        DispatchEntry {
+                            invocation_target: EventTargetId::Window,
+                            ..entry
+                        },
+                        max_len,
+                    )?;
                 }
                 return Ok(path);
             }
-            // A well-formed tree has no ancestor chain longer than its node
-            // count; a longer one is a cycle.
-            let max_steps = doc.node_count();
-            let mut curr = doc.parent(id);
-            let mut steps = 0usize;
-            while let Some(parent) = curr {
-                if steps >= max_steps {
-                    return Err(DispatchError::PathTooLong);
-                }
-                steps += 1;
-                if parent == doc_root {
-                    push(&mut path, EventTargetId::Document, max_len)?;
+
+            let node_path =
+                build_node_event_path_bounded(doc, id, composed, orig_rt_node, max_len)?;
+            for entry in node_path {
+                let rel = match orig_rt_node {
+                    Some(_) => entry.related_target.map(EventTargetId::Node),
+                    None => related_target,
+                };
+                let sat = EventTargetId::Node(entry.shadow_adjusted_target);
+                if entry.invocation_target == doc_root {
+                    let doc_entry = DispatchEntry {
+                        invocation_target: EventTargetId::Document,
+                        shadow_adjusted_target: sat,
+                        related_target: rel,
+                        slot_in_closed_tree: false,
+                        root_of_closed_tree: false,
+                    };
+                    push(&mut path, doc_entry, max_len)?;
                     if propagate_document_to_window {
-                        push(&mut path, EventTargetId::Window, max_len)?;
+                        push(
+                            &mut path,
+                            DispatchEntry {
+                                invocation_target: EventTargetId::Window,
+                                ..doc_entry
+                            },
+                            max_len,
+                        )?;
                     }
                     break;
                 }
-                push(&mut path, EventTargetId::Node(parent), max_len)?;
-                curr = doc.parent(parent);
+                push(
+                    &mut path,
+                    DispatchEntry {
+                        invocation_target: EventTargetId::Node(entry.invocation_target),
+                        shadow_adjusted_target: sat,
+                        related_target: rel,
+                        slot_in_closed_tree: entry.slot_in_closed_tree,
+                        root_of_closed_tree: entry.root_of_closed_tree,
+                    },
+                    max_len,
+                )?;
             }
         }
     }

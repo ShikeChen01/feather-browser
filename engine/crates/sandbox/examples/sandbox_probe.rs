@@ -2,15 +2,56 @@
 //!
 //! Connects to the parent process via [`IpcChannel::from_child_env`] and
 //! services live security inspection, dynamic-code, child-spawn, filesystem,
-//! network, process, window-station, memory-cap, IPC echo, and sleep commands.
+//! network, process, window-station, memory-cap, IPC echo, shared-memory
+//! framebuffer rendering (`shm-render` / `SHM_*`), and sleep commands.
+
+#![deny(unsafe_code)]
 
 use std::time::Duration;
 
 use feather_sandbox::{
-    IpcChannel, IpcError, UserCall, attempt_find_window, attempt_open_process,
+    ENV_SHM_HANDLE, ENV_SHM_SIZE, FrameReadyNotice, IpcChannel, IpcError, SharedFrameSlot,
+    SharedMemory, ShmError, UserCall, attempt_find_window, attempt_open_process,
     attempt_open_window_station, attempt_spawn_child, attempt_thread_desktop_name,
     attempt_virtual_alloc_rwx, attempt_virtual_protect_rx, probe_current_process,
 };
+
+fn fill_deterministic_rgba(pixels: &mut [u8], width: u32, height: u32, generation: u64) {
+    let gen_lo = (generation & 0xFF) as u8;
+    let row_bytes = (width as usize).saturating_mul(4);
+    for (y, row) in pixels.chunks_exact_mut(row_bytes).enumerate() {
+        if y >= height as usize {
+            break;
+        }
+        let y_byte = (y & 0xFF) as u8;
+        let b_val = y_byte.wrapping_mul(7).wrapping_add(gen_lo);
+        for (x, px) in row.chunks_exact_mut(4).enumerate() {
+            let x_byte = (x & 0xFF) as u8;
+            px[0] = (x_byte ^ y_byte).wrapping_add(gen_lo);
+            px[1] = x_byte.wrapping_mul(3).wrapping_add(y_byte);
+            px[2] = b_val;
+            px[3] = 0xFF;
+        }
+    }
+}
+
+fn render_into_slot(
+    slot: &mut Option<SharedFrameSlot>,
+    width: u32,
+    height: u32,
+    generation: u64,
+) -> Result<[u8; 16], ShmError> {
+    if slot.is_none() {
+        *slot = Some(SharedFrameSlot::from_child_env(false)?);
+    }
+    let Some(active) = slot.as_mut() else {
+        return Err(ShmError::InvalidFrame("slot unavailable"));
+    };
+    let hdr = active.write_frame_with(width, height, generation, |pixels| {
+        fill_deterministic_rgba(pixels, width, height, generation);
+    })?;
+    Ok(FrameReadyNotice::new(hdr.generation, hdr.width, hdr.height).to_bytes())
+}
 
 fn user_call_reply(outcome: UserCall) -> String {
     match outcome {
@@ -30,6 +71,38 @@ fn main() {
     };
 
     let mut held_buffers: Vec<Vec<u8>> = Vec::new();
+    let mut primary_slot: Option<SharedFrameSlot> = None;
+
+    // Optional immediate `shm-render <width> <height> <generation>` probe mode:
+    // paints a deterministic RGBA framebuffer directly into the inherited
+    // SharedMemory section and pushes the 16-byte FrameReadyNotice over IPC
+    // before entering the interactive command loop.
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if cli_args.first().map(String::as_str) == Some("shm-render") {
+        let width = cli_args
+            .get(1)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1920);
+        let height = cli_args
+            .get(2)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1080);
+        let generation = cli_args
+            .get(3)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(1);
+        match render_into_slot(&mut primary_slot, width, height, generation) {
+            Ok(notice) => {
+                if ipc.send(&notice).is_err() {
+                    std::process::exit(4);
+                }
+            }
+            Err(err) => {
+                let _ = ipc.send(format!("ERR:{err}").as_bytes());
+                std::process::exit(5);
+            }
+        }
+    }
 
     loop {
         let msg = match ipc.recv() {
@@ -330,6 +403,189 @@ fn main() {
             }
             std::thread::sleep(Duration::from_millis(ms));
             let _ = ipc.send(b"WOKE");
+            continue;
+        }
+
+        if let Some(spec_bytes) = msg.strip_prefix(b"SHM_RENDER:") {
+            let spec = String::from_utf8_lossy(spec_bytes);
+            let parts: Vec<&str> = spec.trim().split(':').collect();
+            let parsed = if parts.len() == 3 {
+                match (
+                    parts[0].parse::<u32>(),
+                    parts[1].parse::<u32>(),
+                    parts[2].parse::<u64>(),
+                ) {
+                    (Ok(w), Ok(h), Ok(g)) => Some((w, h, g)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let send_res = match parsed {
+                Some((w, h, g)) => match render_into_slot(&mut primary_slot, w, h, g) {
+                    Ok(notice) => ipc.send(&notice),
+                    Err(err) => ipc.send(format!("ERR:{err}").as_bytes()),
+                },
+                None => ipc.send(b"ERR:BAD_SPEC"),
+            };
+            if send_res.is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if msg == b"SHM_TRY_WRITE_RO" {
+            let reply = match (
+                std::env::var(ENV_SHM_HANDLE)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok()),
+                std::env::var(ENV_SHM_SIZE)
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok()),
+            ) {
+                (Some(raw_h), Some(size)) => {
+                    let escalate = match SharedMemory::from_inherited(raw_h, size, false) {
+                        Err(ShmError::MapFailed { code }) => format!("MAP_ERR_{code}"),
+                        Err(other) => format!("OTHER_{other}"),
+                        Ok(_) => "UNEXPECTED_RW_OK".to_string(),
+                    };
+                    match SharedMemory::from_child_env(true) {
+                        Ok(mut ro) => {
+                            let ro_write = match ro.as_mut_slice() {
+                                Err(ShmError::ReadOnly) => "RO_DENIED",
+                                Ok(_) => "UNEXPECTED_MUT",
+                                Err(_) => "OTHER_ERR",
+                            };
+                            let double_take = match SharedMemory::from_child_env(true) {
+                                Err(ShmError::AlreadyTaken) => "DOUBLE_TAKEN_BLOCKED",
+                                Ok(_) => "UNEXPECTED_DOUBLE",
+                                Err(_) => "OTHER_DOUBLE_ERR",
+                            };
+                            let prefix_len = ro.as_slice().iter().position(|&b| b == 0).unwrap_or(
+                                ro.as_slice().len().min(64),
+                            );
+                            let text = String::from_utf8_lossy(&ro.as_slice()[..prefix_len]);
+                            format!("OK:{escalate}:{ro_write}:{double_take}:{text}")
+                        }
+                        Err(err) => format!("ERR_RO_OPEN:{err}"),
+                    }
+                }
+                _ => "ERR:MISSING_ENV".to_string(),
+            };
+            if ipc.send(reply.as_bytes()).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if let Some(extra_bytes) = msg.strip_prefix(b"SHM_TRY_OVERSIZED:") {
+            let extra_str = String::from_utf8_lossy(extra_bytes);
+            let reply = match (
+                extra_str.trim().parse::<usize>(),
+                std::env::var(ENV_SHM_HANDLE)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok()),
+                std::env::var(ENV_SHM_SIZE)
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok()),
+            ) {
+                (Ok(extra), Some(raw_h), Some(size)) => {
+                    match SharedMemory::from_inherited(raw_h, size.saturating_add(extra), true) {
+                        Err(ShmError::SizeMismatch { .. }) => "SIZE_MISMATCH".to_string(),
+                        Err(err) => format!("ERR:{err}"),
+                        Ok(_) => "UNEXPECTED_OK".to_string(),
+                    }
+                }
+                _ => "ERR:BAD_SPEC".to_string(),
+            };
+            if ipc.send(reply.as_bytes()).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if let Some(spec_bytes) = msg.strip_prefix(b"SHM_TRY_UNINHERITED:") {
+            let spec = String::from_utf8_lossy(spec_bytes);
+            let reply = match spec.trim().split_once(':') {
+                Some((h_s, sz_s)) => match (h_s.parse::<u64>(), sz_s.parse::<usize>()) {
+                    (Ok(raw_h), Ok(size)) => match SharedMemory::from_inherited(raw_h, size, true) {
+                        Err(ShmError::InvalidHandle { code }) => format!("INVALID_HANDLE:{code}"),
+                        Err(ShmError::MapFailed { code }) => format!("MAP_FAILED:{code}"),
+                        Err(err) => format!("ERR:{err}"),
+                        Ok(_) => "UNEXPECTED_OK".to_string(),
+                    },
+                    _ => "ERR:BAD_SPEC".to_string(),
+                },
+                None => "ERR:BAD_SPEC".to_string(),
+            };
+            if ipc.send(reply.as_bytes()).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if let Some(spec_bytes) = msg.strip_prefix(b"SHM_READ_NAMED:") {
+            let spec = String::from_utf8_lossy(spec_bytes);
+            let parts: Vec<&str> = spec.trim().split(':').collect();
+            let reply = if parts.len() == 3 {
+                match parts[2].parse::<usize>() {
+                    Ok(read_len) => match SharedMemory::from_child_env_named(parts[0], parts[1], true)
+                    {
+                        Ok(shm) => {
+                            let n = read_len.min(shm.len());
+                            format!("OK:{}", String::from_utf8_lossy(&shm.as_slice()[..n]))
+                        }
+                        Err(err) => format!("ERR:{err}"),
+                    },
+                    Err(_) => "ERR:BAD_LEN".to_string(),
+                }
+            } else {
+                "ERR:BAD_SPEC".to_string()
+            };
+            if ipc.send(reply.as_bytes()).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if let Some(spec_bytes) = msg.strip_prefix(b"SHM_OPEN_HANDLE:") {
+            let spec = String::from_utf8_lossy(spec_bytes);
+            let parts: Vec<&str> = spec.trim().split(':').collect();
+            let reply = if parts.len() == 3 {
+                match (
+                    parts[0].parse::<u64>(),
+                    parts[1].parse::<usize>(),
+                    parts[2].parse::<usize>(),
+                ) {
+                    (Ok(raw_h), Ok(size), Ok(read_len)) => {
+                        match SharedMemory::from_inherited(raw_h, size, true) {
+                            Ok(shm) => {
+                                let n = read_len.min(shm.len());
+                                format!("OK:{}", String::from_utf8_lossy(&shm.as_slice()[..n]))
+                            }
+                            Err(err) => format!("ERR:{err}"),
+                        }
+                    }
+                    _ => "ERR:BAD_SPEC".to_string(),
+                }
+            } else {
+                "ERR:BAD_SPEC".to_string()
+            };
+            if ipc.send(reply.as_bytes()).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if let Some(key_bytes) = msg.strip_prefix(b"GET_ENV:") {
+            let key = String::from_utf8_lossy(key_bytes);
+            let reply = match std::env::var(key.trim()) {
+                Ok(v) => format!("OK:{v}"),
+                Err(_) => "MISSING".to_string(),
+            };
+            if ipc.send(reply.as_bytes()).is_err() {
+                break;
+            }
             continue;
         }
 

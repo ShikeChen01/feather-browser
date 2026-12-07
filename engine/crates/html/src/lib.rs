@@ -59,15 +59,36 @@ pub struct ParseOptions {
     /// Collect parse errors. Off by default; parsing is the same either
     /// way.
     pub collect_errors: bool,
+    /// Whether `<template shadowrootmode="open|closed">` attaches a
+    /// declarative shadow root (WHATWG HTML §13.2.6.4.4).
+    ///
+    /// When `None` (the default), follows the WHATWG HTML default for the
+    /// entry point: enabled (`true`) for document parsing ([`parse_document`],
+    /// [`parse_document_with`], [`parse_document_scripted`]) and disabled
+    /// (`false`) for fragment parsing ([`parse_fragment`],
+    /// [`parse_fragment_with`], [`parse_fragment_into`]). Pass `Some(true)`
+    /// for `setHTMLUnsafe` / `parseHTMLUnsafe`, or `Some(false)` for
+    /// `DOMParser.parseFromString`.
+    pub allow_declarative_shadow_roots: Option<bool>,
 }
 
 impl ParseOptions {
-    fn builder(self) -> BuilderOptions {
+    /// Returns a copy of these options with declarative shadow roots
+    /// explicitly enabled or disabled.
+    pub const fn with_declarative_shadow_roots(mut self, allow: bool) -> Self {
+        self.allow_declarative_shadow_roots = Some(allow);
+        self
+    }
+
+    fn builder(self, default_allow_dsd: bool) -> BuilderOptions {
         BuilderOptions {
             pause_at_scripts: false,
             scripting: self.scripting,
             iframe_srcdoc: self.iframe_srcdoc,
             collect_errors: self.collect_errors,
+            allow_declarative_shadow_roots: self
+                .allow_declarative_shadow_roots
+                .unwrap_or(default_allow_dsd),
         }
     }
 }
@@ -86,7 +107,7 @@ pub fn parse_document(input: &str) -> Document {
 /// Parses a document.
 pub fn parse_document_with(input: &str, options: &ParseOptions) -> ParseOutput {
     let mut document = Document::new();
-    let mut builder = TreeBuilder::new(&mut document, options.builder());
+    let mut builder = TreeBuilder::new(&mut document, options.builder(true));
     Tokenizer::new(input).run(&mut builder);
     let errors = finish_errors(input, builder.take_errors(), options);
     document.shrink_to_fit();
@@ -120,7 +141,7 @@ pub fn parse_document_scripted(
     hook: &mut dyn ScriptHook,
 ) -> ParseOutput {
     let mut document = Document::new();
-    let mut builder_options = options.builder();
+    let mut builder_options = options.builder(true);
     builder_options.pause_at_scripts = true;
     let mut builder = TreeBuilder::new(&mut document, builder_options);
     // The input, or what is left of it after an insertion.
@@ -266,7 +287,7 @@ pub fn parse_fragment_into(
         Some(_) => context_element,
         None => document.create_element(Namespace::Html, feather_dom::atom::BODY),
     };
-    let mut builder = TreeBuilder::new(document, options.builder());
+    let mut builder = TreeBuilder::new(document, options.builder(false));
     let (state, fragment) = builder.begin_fragment(context_element);
     let mut tokenizer = Tokenizer::new(input);
     tokenizer.set_state(state);

@@ -68,6 +68,19 @@ pub(crate) trait ResourceFetcher {
     fn session_fetcher(&self) -> Option<Fetcher> {
         None
     }
+
+    /// The session's shared `localStorage`, if this fetcher belongs to a
+    /// stateful [`crate::BrowserSession`] or sandboxed content worker.
+    fn local_storage(&self) -> Option<feather_runtime::SharedStorage> {
+        None
+    }
+
+    /// Optional custom script loader (used by the sandboxed content worker so
+    /// external `<script src>` fetches proxy over broker IPC without needing a
+    /// direct network client).
+    fn script_loader(&self, _page: &Url, _user_agent: &str) -> Option<Box<dyn feather_runtime::ScriptLoader>> {
+        None
+    }
 }
 
 impl ResourceFetcher for &Client {
@@ -126,11 +139,18 @@ pub(crate) struct FetcherTransport<'a> {
     /// The document is asked for with `POST` and this body and media type
     /// (a form being sent); subresources are always `GET`.
     pub post: Option<(&'a [u8], &'a str)>,
+    /// Session-scoped `localStorage` shared across pages in the same
+    /// [`crate::BrowserSession`].
+    pub local_storage: Option<&'a feather_runtime::SharedStorage>,
 }
 
 impl ResourceFetcher for FetcherTransport<'_> {
     fn session_fetcher(&self) -> Option<Fetcher> {
         Some(self.fetcher.clone())
+    }
+
+    fn local_storage(&self) -> Option<feather_runtime::SharedStorage> {
+        self.local_storage.map(std::sync::Arc::clone)
     }
 
     fn fetch_document(&mut self, url: &Url) -> Result<FetchedDocument, LoadError> {
@@ -168,7 +188,7 @@ impl ResourceFetcher for FetcherTransport<'_> {
             }
             _ => Ok(FetchedDocument {
                 status: 200,
-                resource: fetch(self.fetcher.client(), url).map_err(LoadError::Address)?,
+                resource: fetch_local(url).map_err(LoadError::Address)?,
                 headers: Vec::new(),
             }),
         }
@@ -185,6 +205,18 @@ impl ResourceFetcher for FetcherTransport<'_> {
         }
         match url.scheme() {
             "http" | "https" => {
+                // Enforce the session's ad/tracker blocklist for subresources
+                // (when `blocks_top_level()` is true, `Fetcher::fetch` checks
+                // it itself without double-counting).
+                if let Some(blocklist) = self.fetcher.blocklist()
+                    && !blocklist.blocks_top_level()
+                    && blocklist.check_and_count_host(url.hostname())
+                {
+                    return Err(FetchError::BlockedByTracker(
+                        url.href_without_fragment().to_owned(),
+                    )
+                    .to_string());
+                }
                 let mut request = FetchRequest::get(url.href_without_fragment())
                     .origin_url(from)
                     .mode(RequestMode::Navigate)
@@ -207,7 +239,7 @@ impl ResourceFetcher for FetcherTransport<'_> {
                     body: response.body,
                 })
             }
-            _ => fetch(self.fetcher.client(), url),
+            _ => fetch_local(url),
         }
     }
 }
@@ -290,6 +322,16 @@ pub fn fetch(client: &Client, url: &Url) -> Result<Resource, String> {
     fetch_with_referer(client, url, None)
 }
 
+/// Fetches a non-HTTP/HTTPS URL (`data:` or `file:`) without needing a network client.
+pub(crate) fn fetch_local(url: &Url) -> Result<Resource, String> {
+    match url.scheme() {
+        "data" => data_url(url.href_without_fragment())
+            .ok_or_else(|| "not a valid data: address".to_string()),
+        "file" => file(url),
+        other => Err(format!("cannot fetch {other}: addresses yet")),
+    }
+}
+
 fn fetch_with_referer(
     client: &Client,
     url: &Url,
@@ -312,10 +354,7 @@ fn fetch_with_referer(
                 body: response.body,
             })
         }
-        "data" => data_url(url.href_without_fragment())
-            .ok_or_else(|| "not a valid data: address".to_string()),
-        "file" => file(url),
-        other => Err(format!("cannot fetch {other}: addresses yet")),
+        _ => fetch_local(url),
     }
 }
 
@@ -411,6 +450,11 @@ pub fn address_of_file(path: &Path) -> Option<String> {
         }
     }
     Some(address)
+}
+
+/// Decodes a `data:` URL completely in memory (no network client required).
+pub(crate) fn fetch_data_url(url: &Url) -> Result<Resource, String> {
+    data_url(url.href_without_fragment()).ok_or_else(|| "not a valid data: address".to_string())
 }
 
 /// The Fetch standard's `data:` URL processor: `data:[type][;base64],body`.

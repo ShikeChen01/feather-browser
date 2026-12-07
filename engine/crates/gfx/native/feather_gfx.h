@@ -63,6 +63,15 @@ enum {
 #define FG_MAX_FONT_BYTES (1u << 28)
 // Largest number of gradient stops accepted in one call.
 #define FG_MAX_GRADIENT_STOPS 65536u
+// Largest side for standalone RGBA in-memory PNG/JPEG encoding.
+#define FG_MAX_ENCODE_SIDE 8192u
+// Largest number of path commands accepted in one clip-path call.
+#define FG_MAX_CLIP_CMDS 65536u
+
+// Callback used by in-memory encoders to allocate the output buffer once the
+// encoded byte length is known. Must return a writable buffer of at least
+// `len` bytes, or NULL on allocation failure (reported as FG_ERR_OUT_OF_MEMORY).
+typedef uint8_t* (*FgAllocFn)(void* user, size_t len);
 
 // The HRESULT of the most recent failure on the calling thread (0 if none).
 int32_t fg_last_hresult(void);
@@ -255,7 +264,14 @@ enum {
     FG_PATH_MOVE = 0,   // 2: start a figure
     FG_PATH_LINE = 1,   // 2
     FG_PATH_CUBIC = 2,  // 6: two control points, then the end point
-    FG_PATH_CLOSE = 3   // 0: close the figure
+    FG_PATH_CLOSE = 3,  // 0: close the figure
+    FG_PATH_QUAD = 4    // 4: one quadratic control point, then the end point
+};
+
+// Path fill rules for clip-path geometries.
+enum {
+    FG_FILL_NON_ZERO = 0,
+    FG_FILL_EVEN_ODD = 1
 };
 
 typedef struct FgTextRun FgTextRun;
@@ -382,6 +398,17 @@ FgStatus fg_image_size(const FgImage* image, uint32_t* width, uint32_t* height);
 // pixels with alpha below 255 comes back rounded (and is lost at alpha 0).
 FgStatus fg_image_read_rgba(const FgImage* image, uint8_t* out, size_t out_len);
 
+// Encodes straight-alpha RGBA pixels to PNG in memory (zero temp files on disk)
+// via WIC + SHCreateMemStream, reserving the exact result buffer through `alloc`.
+FgStatus fg_encode_rgba_png(FgContext* ctx, uint32_t width, uint32_t height, const uint8_t* rgba,
+                            size_t len, FgAllocFn alloc, void* user, size_t* out_len);
+
+// Encodes straight-alpha RGBA pixels to JPEG in memory (zero temp files on disk;
+// transparent pixels composited over black; `quality` clamped to 0.0..=1.0).
+FgStatus fg_encode_rgba_jpeg(FgContext* ctx, uint32_t width, uint32_t height, const uint8_t* rgba,
+                             size_t len, float quality, FgAllocFn alloc, void* user,
+                             size_t* out_len);
+
 // ---- Surfaces --------------------------------------------------------------
 
 typedef struct FgColor {
@@ -457,6 +484,12 @@ FgStatus fg_surface_draw_image(FgSurface* surface, const FgImage* image, FgRect 
 FgStatus fg_surface_draw_image_sampled(FgSurface* surface, const FgImage* image, FgRect dest,
                                        uint8_t nearest);
 
+// Draws `image` at device-pixel origin `(dev_x, dev_y)` 1:1 with nearest
+// sampling, bypassing the active CSS transform while respecting active clips
+// and opacity groups (used to composite filtered offscreen layers).
+FgStatus fg_surface_blit_image_device(FgSurface* surface, const FgImage* image, int32_t dev_x,
+                                      int32_t dev_y);
+
 // Restricts drawing to the intersection of `rect` and the current clip until
 // the matching pop. Clip edges snap to device pixels.
 FgStatus fg_surface_push_clip(FgSurface* surface, FgRect rect);
@@ -466,6 +499,13 @@ FgStatus fg_surface_pop_clip(FgSurface* surface);
 // matching pop.
 FgStatus fg_surface_push_rounded_clip(FgSurface* surface, FgRect rect, const float* radii);
 FgStatus fg_surface_pop_rounded_clip(FgSurface* surface);
+
+// Restricts drawing to the arbitrary path mask `(verbs, coords, fill_rule)`
+// bounded by `bounds` until the matching pop.
+FgStatus fg_surface_push_clip_path(FgSurface* surface, const uint8_t* verbs, size_t verb_count,
+                                   const float* coords, size_t coord_count, uint8_t fill_rule,
+                                   FgRect bounds);
+FgStatus fg_surface_pop_clip_path(FgSurface* surface);
 
 // Fills `(rect, radii)` with a linear gradient from (start_x, start_y) to
 // (end_x, end_y).
@@ -530,6 +570,15 @@ FgStatus fg_surface_read_rgba(FgSurface* surface, uint8_t* out, size_t out_len);
 
 // Writes the surface as a PNG with alpha. `path` is NUL-terminated UTF-16.
 FgStatus fg_surface_save_png(FgSurface* surface, const uint16_t* path);
+
+// Encodes the surface as PNG in memory (zero temp files on disk) via WIC +
+// SHCreateMemStream, writing directly into the buffer returned by `alloc`.
+FgStatus fg_surface_encode_png(FgSurface* surface, FgAllocFn alloc, void* user, size_t* out_len);
+
+// Encodes the surface as JPEG in memory (zero temp files on disk; `quality`
+// clamped to 0.0..=1.0), writing directly into the buffer returned by `alloc`.
+FgStatus fg_surface_encode_jpeg(FgSurface* surface, float quality, FgAllocFn alloc, void* user,
+                                size_t* out_len);
 
 // Copies the surface, unscaled, into the client area of the window `hwnd`
 // with its top-left corner at device pixel (x, y). Does not validate the

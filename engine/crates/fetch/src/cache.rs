@@ -14,11 +14,17 @@
 //! - RFC 9111 §4.4 invalidation on unsafe methods (`POST`, `PUT`, `DELETE`, `PATCH`)
 
 use std::collections::HashMap;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
 
 use feather_url::Url;
 
 use crate::cors::trim_http_whitespace;
 use crate::date::parse_http_date;
+use crate::persist::{HashingReader, HashingWriter, atomic_write_with, open_bounded_file};
+use crate::range::{ByteRangeSpec, ContentRange, parse_range_header};
+
+pub use crate::persist::PersistError;
 
 /// Default total memory budget for [`HttpCache`] (32 MiB).
 pub const DEFAULT_MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -28,6 +34,20 @@ pub const DEFAULT_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_VARIANTS_PER_URL: usize = 8;
 /// Cap on heuristic freshness lifetime (24 hours).
 const MAX_HEURISTIC_FRESHNESS_SECS: u64 = 86_400;
+/// Binary persistence magic header for Feather HTTP cache files.
+const CACHE_FILE_MAGIC: &[u8; 4] = b"FHTC";
+/// Current binary persistence format version for [`HttpCache`].
+const CACHE_FILE_VERSION: u8 = 1;
+/// Framing/header overhead cap added on top of the byte budget for persisted cache files (8 MiB).
+const CACHE_FILE_OVERHEAD_CAP: u64 = 8 * 1024 * 1024;
+/// Hard entry count cap when loading a persisted cache file.
+const MAX_PERSISTED_CACHE_ENTRIES: usize = 100_000;
+const MAX_PERSISTED_URL_LEN: usize = 65_536;
+const MAX_PERSISTED_HEADERS_PER_ENTRY: usize = 512;
+const MAX_PERSISTED_HEADER_NAME_LEN: usize = 4_096;
+const MAX_PERSISTED_HEADER_VALUE_LEN: usize = 65_536;
+const MAX_PERSISTED_VARY_HEADERS: usize = 64;
+const MAX_PERSISTED_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Parsed RFC 9111 `Cache-Control` directives.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -279,6 +299,27 @@ pub enum RevalidateOutcome<'a> {
     Evicted(Box<CachedResponse>),
     /// The cached entry was already evicted or invalidated before `304` arrived.
     Missing,
+}
+
+/// Result of looking up a single-range `GET` request against [`HttpCache`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RangeLookup {
+    /// No fresh full `200 OK` cached entry could satisfy this range request, or the
+    /// `Range` header was invalid/multi-range and should be forwarded to the origin.
+    Miss,
+    /// Synthesized `206 Partial Content` response from a cached `200 OK` entry.
+    Partial {
+        final_url: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        content_range: ContentRange,
+    },
+    /// Synthesized `416 Range Not Satisfiable` response from a cached `200 OK` entry.
+    Unsatisfiable {
+        final_url: String,
+        headers: Vec<(String, String)>,
+        content_range: ContentRange,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -634,9 +675,158 @@ impl HttpCache {
         ))
     }
 
+    /// Synthesizes a `206 Partial Content` or `416 Range Not Satisfiable` response
+    /// from a fresh full `200 OK` cached entry for a single `Range: bytes=...` header.
+    ///
+    /// Returns [`RangeLookup::Miss`] when no fresh `200 OK` entry matches, or when
+    /// `range_header` is invalid or specifies multiple ranges (caller should forward
+    /// to the origin server).
+    pub fn lookup_range<K, V>(
+        &mut self,
+        url: &Url,
+        req_headers: &[(K, V)],
+        range_header: &str,
+        now: u64,
+    ) -> RangeLookup
+    where
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let Some(specs) = parse_range_header(range_header) else {
+            return RangeLookup::Miss;
+        };
+        if specs.len() != 1 {
+            return RangeLookup::Miss;
+        }
+        let Some(&spec) = specs.first() else {
+            return RangeLookup::Miss;
+        };
+        match self.lookup("GET", url, req_headers, now) {
+            CacheLookup::Fresh { entry, .. }
+                if entry.method == CachedMethod::Get && entry.status == 200 =>
+            {
+                synthesize_range_response(entry, spec)
+            }
+            _ => RangeLookup::Miss,
+        }
+    }
+
+    /// Synthesizes a single-range `206` or `416` response from any matching cached `200 OK`
+    /// entry regardless of staleness (used for `CacheMode::ForceCache`).
+    pub fn lookup_range_force_cache<K, V>(
+        &mut self,
+        url: &Url,
+        req_headers: &[(K, V)],
+        range_header: &str,
+    ) -> RangeLookup
+    where
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let Some(specs) = parse_range_header(range_header) else {
+            return RangeLookup::Miss;
+        };
+        if specs.len() != 1 {
+            return RangeLookup::Miss;
+        }
+        let Some(&spec) = specs.first() else {
+            return RangeLookup::Miss;
+        };
+        match self.lookup_force_cache("GET", url, req_headers) {
+            Some((_, entry)) if entry.method == CachedMethod::Get && entry.status == 200 => {
+                synthesize_range_response(entry, spec)
+            }
+            _ => RangeLookup::Miss,
+        }
+    }
+
+    /// Checks whether a response with these headers is eligible to be stored in
+    /// the cache once its body completes, returning the maximum body byte budget
+    /// available for buffering (or `None` when the response is not cacheable or
+    /// its declared `content_length` already exceeds the entry/cache cap).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stream_cache_budget<K, V>(
+        &self,
+        method: &str,
+        request_url: &Url,
+        req_headers: &[(K, V)],
+        status: u16,
+        resp_headers: &[(String, String)],
+        content_length: Option<u64>,
+        request_time: u64,
+        response_time: u64,
+    ) -> Option<usize>
+    where
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
+            return None;
+        }
+        if status == 206 || status == 416 {
+            return None;
+        }
+        let req_cc = CacheControl::from_headers(req_headers);
+        let resp_cc = CacheControl::from_headers(resp_headers);
+        if req_cc.no_store || resp_cc.no_store {
+            return None;
+        }
+        let vary_names = parse_vary_headers(resp_headers)?;
+        let etag = first_header(resp_headers, "etag").map(str::to_owned);
+        let last_modified = first_header(resp_headers, "last-modified").map(str::to_owned);
+        let has_explicit_freshness = resp_cc.max_age.is_some()
+            || first_header(resp_headers, "expires").is_some()
+            || resp_cc.public
+            || resp_cc.private;
+        if !is_heuristically_cacheable_status(status) && !has_explicit_freshness {
+            return None;
+        }
+        let (freshness_lifetime, _) = compute_freshness_and_age(
+            status,
+            &resp_cc,
+            resp_headers,
+            request_time,
+            response_time,
+        );
+        if (freshness_lifetime == 0 || resp_cc.no_cache)
+            && etag.is_none()
+            && last_modified.is_none()
+        {
+            return None;
+        }
+        let vary_headers: Vec<(String, Option<String>)> = vary_names
+            .into_iter()
+            .map(|name| {
+                let val = combined_request_header(req_headers, &name);
+                (name, val)
+            })
+            .collect();
+        let url_key = request_url.href_without_fragment();
+        let final_url_str = request_url.href();
+        let base_overhead = estimate_entry_size(
+            url_key,
+            final_url_str,
+            resp_headers,
+            0,
+            &vary_headers,
+            etag.as_deref(),
+            last_modified.as_deref(),
+        );
+        let cap = self.max_entry_bytes.min(self.max_bytes);
+        let max_body = cap.checked_sub(base_overhead)?;
+        if let Some(cl) = content_length
+            && cl > max_body as u64
+        {
+            return None;
+        }
+        Some(max_body)
+    }
+
     /// Attempts to store a response in the cache per RFC 9111 §3.
     ///
     /// Returns `true` if stored, `false` if non-cacheable or exceeding byte budgets.
+    /// Never stores `206 Partial Content` or `416 Range Not Satisfiable` responses
+    /// as full-resource cache entries.
     #[allow(clippy::too_many_arguments)]
     pub fn store<K, V>(
         &mut self,
@@ -661,6 +851,12 @@ impl HttpCache {
         } else {
             return false;
         };
+
+        // Never store partial (206) or range-error (416) responses as full cache entries;
+        // doing so would corrupt or overwrite full 200 OK entries for the same URL.
+        if status == 206 || status == 416 {
+            return false;
+        }
 
         let req_cc = CacheControl::from_headers(req_headers);
         let resp_cc = CacheControl::from_headers(resp_headers);
@@ -733,7 +929,7 @@ impl HttpCache {
 
         let entry = CachedResponse {
             method: cached_method,
-            url_key: url_key.clone(),
+            url_key,
             final_url: final_url_str,
             status,
             headers: resp_headers.to_vec(),
@@ -747,7 +943,15 @@ impl HttpCache {
             request_time,
             response_time,
         };
+        self.insert_entry(entry)
+    }
+
+    fn insert_entry(&mut self, entry: CachedResponse) -> bool {
         let byte_size = entry.byte_size();
+        if byte_size > self.max_entry_bytes || byte_size > self.max_bytes {
+            return false;
+        }
+        let url_key = entry.url_key.clone();
 
         // Replace any existing variant with identical (method, vary_headers) for this URL.
         let existing_same = self.by_url.get(&url_key).and_then(|bucket| {
@@ -791,10 +995,12 @@ impl HttpCache {
             next: None,
         };
         let slot_idx = if let Some(idx) = self.free_slots.pop() {
-            self.slots[idx] = Slot {
-                generation,
-                node: Some(node),
-            };
+            if let Some(slot) = self.slots.get_mut(idx) {
+                *slot = Slot {
+                    generation,
+                    node: Some(node),
+                };
+            }
             idx
         } else {
             let idx = self.slots.len();
@@ -978,6 +1184,466 @@ impl HttpCache {
         self.live_count = self.live_count.saturating_sub(1);
         self.free_slots.push(idx);
         Some(node.entry)
+    }
+
+    /// Atomically persists all cacheable (fresh or revalidatable, non-`no-store`) entries
+    /// to `path`, ordered LRU -> MRU so reloading preserves LRU priority.
+    ///
+    /// Streams directly into a buffered sibling temporary file with rolling CRC32 (avoiding
+    /// duplicating response bodies in RAM), syncs to disk, then renames into place.
+    pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), PersistError> {
+        self.save_to_file_internal(path.as_ref(), None)
+    }
+
+    /// Like [`Self::save_to_file`], additionally omitting entries that are already stale
+    /// at Unix timestamp `now` and carry no `ETag` / `Last-Modified` validator.
+    pub fn save_to_file_at(&self, path: impl AsRef<Path>, now: u64) -> Result<(), PersistError> {
+        self.save_to_file_internal(path.as_ref(), Some(now))
+    }
+
+    /// Serializes persistable entries into Feather's binary cache format.
+    pub fn save_to_bytes(&self) -> Result<Vec<u8>, PersistError> {
+        let mut out = Vec::new();
+        self.write_to_writer(&mut out, None)?;
+        Ok(out)
+    }
+
+    /// Loads an [`HttpCache`] from `path` using `max_bytes` as the total byte budget.
+    ///
+    /// Streams entries in LRU -> MRU order and enforces `max_bytes` eviction on the fly so
+    /// loading a larger cache file into a smaller budget cleanly trims the oldest entries
+    /// without OOM. Rejects corrupt, truncated, or oversized files with [`PersistError`].
+    pub fn load_from_file(path: impl AsRef<Path>, max_bytes: usize) -> Result<Self, PersistError> {
+        let max_entry_bytes = DEFAULT_MAX_ENTRY_BYTES.min(max_bytes);
+        Self::load_from_file_with_limits(path, max_bytes, max_entry_bytes)
+    }
+
+    /// Loads an [`HttpCache`] from `path` with explicit total and per-entry byte budgets.
+    pub fn load_from_file_with_limits(
+        path: impl AsRef<Path>,
+        max_bytes: usize,
+        max_entry_bytes: usize,
+    ) -> Result<Self, PersistError> {
+        let max_file_bytes = cache_file_cap(max_bytes);
+        let (file, size) = open_bounded_file(path.as_ref(), max_file_bytes)?;
+        let reader = BufReader::new(file);
+        Self::read_from_reader(
+            reader,
+            max_file_bytes,
+            Some(size),
+            max_bytes,
+            max_entry_bytes,
+        )
+    }
+
+    /// Deserializes an [`HttpCache`] from bytes produced by [`Self::save_to_bytes`]
+    /// or [`Self::save_to_file`].
+    pub fn load_from_bytes(
+        bytes: &[u8],
+        max_bytes: usize,
+        max_entry_bytes: usize,
+    ) -> Result<Self, PersistError> {
+        let max_file_bytes = cache_file_cap(max_bytes);
+        let size = bytes.len() as u64;
+        if size > max_file_bytes {
+            return Err(PersistError::FileTooLarge {
+                size,
+                max: max_file_bytes,
+            });
+        }
+        Self::read_from_reader(bytes, max_file_bytes, Some(size), max_bytes, max_entry_bytes)
+    }
+
+    fn save_to_file_internal(&self, path: &Path, now: Option<u64>) -> Result<(), PersistError> {
+        atomic_write_with(path, |file| {
+            let writer = BufWriter::new(file);
+            self.write_to_writer(writer, now)
+        })
+    }
+
+    fn write_to_writer<W: Write>(&self, inner: W, now: Option<u64>) -> Result<(), PersistError> {
+        // Walk tail -> head (LRU -> MRU) so reloading in stream order preserves exact LRU priority
+        // and naturally evicts the oldest entries if loaded under a smaller `max_bytes` budget.
+        let mut ordered: Vec<&CachedResponse> = Vec::new();
+        ordered
+            .try_reserve(self.live_count)
+            .map_err(|_| PersistError::AllocationFailed)?;
+
+        let mut cur = self.tail;
+        let mut visited = 0usize;
+        while let Some(idx) = cur {
+            if visited > self.slots.len() {
+                break;
+            }
+            visited += 1;
+            let Some(node) = self.slots.get(idx).and_then(|s| s.node.as_ref()) else {
+                break;
+            };
+            if is_persistable_entry(&node.entry, now) {
+                ordered.push(&node.entry);
+            }
+            cur = node.prev;
+        }
+
+        let entry_count = u32::try_from(ordered.len())
+            .map_err(|_| PersistError::CorruptData("cache entry count exceeds u32"))?;
+
+        let mut writer = HashingWriter::new(inner);
+        writer.write_bytes(CACHE_FILE_MAGIC)?;
+        writer.write_u8(CACHE_FILE_VERSION)?;
+        writer.write_bytes(&[0, 0, 0])?;
+        writer.write_u32(entry_count)?;
+
+        for entry in ordered {
+            let method_tag = match entry.method {
+                CachedMethod::Get => 0u8,
+                CachedMethod::Head => 1u8,
+            };
+            writer.write_u8(method_tag)?;
+            writer.write_u16(entry.status)?;
+            writer.write_len_str(&entry.url_key)?;
+            writer.write_len_str(&entry.final_url)?;
+
+            let header_count = u32::try_from(entry.headers.len())
+                .map_err(|_| PersistError::CorruptData("header count exceeds u32"))?;
+            writer.write_u32(header_count)?;
+            for (k, v) in &entry.headers {
+                writer.write_len_str(k)?;
+                writer.write_len_str(v)?;
+            }
+
+            let vary_count = u32::try_from(entry.vary_headers.len())
+                .map_err(|_| PersistError::CorruptData("vary count exceeds u32"))?;
+            writer.write_u32(vary_count)?;
+            for (k, v) in &entry.vary_headers {
+                writer.write_len_str(k)?;
+                writer.write_opt_str(v.as_deref())?;
+            }
+
+            writer.write_opt_str(entry.etag.as_deref())?;
+            writer.write_opt_str(entry.last_modified.as_deref())?;
+            write_cache_control(&mut writer, &entry.cache_control)?;
+            writer.write_u64(entry.freshness_lifetime)?;
+            writer.write_u64(entry.initial_age)?;
+            writer.write_u64(entry.request_time)?;
+            writer.write_u64(entry.response_time)?;
+            writer.write_len_bytes(&entry.body)?;
+        }
+
+        let _ = writer.finish_with_crc()?;
+        Ok(())
+    }
+
+    fn read_from_reader<R: Read>(
+        inner: R,
+        max_file_bytes: u64,
+        known_len: Option<u64>,
+        max_bytes: usize,
+        max_entry_bytes: usize,
+    ) -> Result<Self, PersistError> {
+        let mut reader = HashingReader::new(inner, max_file_bytes, known_len);
+        reader.read_header(CACHE_FILE_MAGIC, CACHE_FILE_VERSION)?;
+
+        let entry_count_u32 = reader.read_u32()?;
+        let entry_count = usize::try_from(entry_count_u32)
+            .map_err(|_| PersistError::CorruptData("cache entry count overflow"))?;
+        if entry_count > MAX_PERSISTED_CACHE_ENTRIES {
+            return Err(PersistError::CorruptData("cache entry count exceeds cap"));
+        }
+
+        let mut cache = Self::with_limits(max_bytes, max_entry_bytes);
+
+        for _ in 0..entry_count {
+            let method = match reader.read_u8()? {
+                0 => CachedMethod::Get,
+                1 => CachedMethod::Head,
+                _ => return Err(PersistError::CorruptData("invalid cached HTTP method tag")),
+            };
+            let status = reader.read_u16()?;
+            if !(100..=599).contains(&status) {
+                return Err(PersistError::CorruptData("invalid HTTP status code"));
+            }
+            let url_key = reader.read_str_capped(MAX_PERSISTED_URL_LEN, "url_key too long")?;
+            let final_url = reader.read_str_capped(MAX_PERSISTED_URL_LEN, "final_url too long")?;
+            if url_key.is_empty() || final_url.is_empty() {
+                return Err(PersistError::CorruptData("empty cached URL"));
+            }
+
+            let header_count_u32 = reader.read_u32()?;
+            let header_count = usize::try_from(header_count_u32)
+                .map_err(|_| PersistError::CorruptData("header count overflow"))?;
+            if header_count > MAX_PERSISTED_HEADERS_PER_ENTRY {
+                return Err(PersistError::CorruptData("header count exceeds cap"));
+            }
+            let mut headers = Vec::new();
+            headers
+                .try_reserve(header_count.min(64))
+                .map_err(|_| PersistError::AllocationFailed)?;
+            for _ in 0..header_count {
+                let k =
+                    reader.read_str_capped(MAX_PERSISTED_HEADER_NAME_LEN, "header name too long")?;
+                let v = reader
+                    .read_str_capped(MAX_PERSISTED_HEADER_VALUE_LEN, "header value too long")?;
+                headers
+                    .try_reserve(1)
+                    .map_err(|_| PersistError::AllocationFailed)?;
+                headers.push((k, v));
+            }
+
+            let vary_count_u32 = reader.read_u32()?;
+            let vary_count = usize::try_from(vary_count_u32)
+                .map_err(|_| PersistError::CorruptData("vary count overflow"))?;
+            if vary_count > MAX_PERSISTED_VARY_HEADERS {
+                return Err(PersistError::CorruptData("vary count exceeds cap"));
+            }
+            let mut vary_headers = Vec::new();
+            vary_headers
+                .try_reserve(vary_count)
+                .map_err(|_| PersistError::AllocationFailed)?;
+            for _ in 0..vary_count {
+                let k =
+                    reader.read_str_capped(MAX_PERSISTED_HEADER_NAME_LEN, "vary name too long")?;
+                let v = reader
+                    .read_opt_str_capped(MAX_PERSISTED_HEADER_VALUE_LEN, "vary value too long")?;
+                vary_headers.push((k, v));
+            }
+
+            let etag = reader.read_opt_str_capped(MAX_PERSISTED_HEADER_VALUE_LEN, "etag too long")?;
+            let last_modified = reader
+                .read_opt_str_capped(MAX_PERSISTED_HEADER_VALUE_LEN, "last-modified too long")?;
+            let cache_control = read_cache_control(&mut reader)?;
+            let freshness_lifetime = reader.read_u64()?;
+            let initial_age = reader.read_u64()?;
+            let request_time = reader.read_u64()?;
+            let response_time = reader.read_u64()?;
+
+            let body_len_u32 = reader.read_u32()?;
+            let body_len = usize::try_from(body_len_u32)
+                .map_err(|_| PersistError::CorruptData("body length overflow"))?;
+            if body_len > MAX_PERSISTED_BODY_BYTES {
+                return Err(PersistError::CorruptData("body length exceeds cap"));
+            }
+
+            let parsed_cc = CacheControl::from_headers(&headers);
+            let estimated_size = estimate_entry_size(
+                &url_key,
+                &final_url,
+                &headers,
+                body_len,
+                &vary_headers,
+                etag.as_deref(),
+                last_modified.as_deref(),
+            );
+
+            // Skip non-cacheable entries or entries exceeding this cache's budget
+            // without ever allocating their body bytes!
+            let skip = cache_control.no_store
+                || parsed_cc.no_store
+                || status == 206
+                || status == 416
+                || parse_vary_headers(&headers).is_none()
+                || estimated_size > cache.max_entry_bytes
+                || estimated_size > cache.max_bytes;
+            if skip {
+                reader.skip_raw_bytes(body_len)?;
+                continue;
+            }
+
+            let body = reader.read_raw_bytes_exact(body_len)?;
+            let entry = CachedResponse {
+                method,
+                url_key,
+                final_url,
+                status,
+                headers,
+                body,
+                cache_control,
+                vary_headers,
+                etag,
+                last_modified,
+                freshness_lifetime,
+                initial_age,
+                request_time,
+                response_time,
+            };
+            let _ = cache.insert_entry(entry);
+        }
+
+        reader.verify_trailing_crc_and_eof()?;
+        Ok(cache)
+    }
+}
+
+fn cache_file_cap(max_bytes: usize) -> u64 {
+    (max_bytes as u64)
+        .max(DEFAULT_MAX_CACHE_BYTES as u64)
+        .saturating_add(CACHE_FILE_OVERHEAD_CAP)
+}
+
+fn is_persistable_entry(entry: &CachedResponse, now: Option<u64>) -> bool {
+    if entry.cache_control.no_store
+        || entry.status == 206
+        || entry.status == 416
+        || CacheControl::from_headers(&entry.headers).no_store
+        || parse_vary_headers(&entry.headers).is_none()
+    {
+        return false;
+    }
+    match now {
+        Some(ts) => entry.is_fresh(ts) || entry.has_validator(),
+        None => (entry.freshness_lifetime > 0 && !entry.cache_control.no_cache) || entry.has_validator(),
+    }
+}
+
+fn write_cache_control<W: Write>(
+    writer: &mut HashingWriter<W>,
+    cc: &CacheControl,
+) -> Result<(), PersistError> {
+    let mut flags = 0u8;
+    if cc.no_store {
+        flags |= 0x01;
+    }
+    if cc.no_cache {
+        flags |= 0x02;
+    }
+    if cc.must_revalidate {
+        flags |= 0x04;
+    }
+    if cc.immutable {
+        flags |= 0x08;
+    }
+    if cc.private {
+        flags |= 0x10;
+    }
+    if cc.public {
+        flags |= 0x20;
+    }
+    writer.write_u8(flags)?;
+    match cc.max_age {
+        Some(v) => {
+            writer.write_u8(1)?;
+            writer.write_u64(v)?;
+        }
+        None => writer.write_u8(0)?,
+    }
+    match cc.s_maxage {
+        Some(v) => {
+            writer.write_u8(1)?;
+            writer.write_u64(v)?;
+        }
+        None => writer.write_u8(0)?,
+    }
+    Ok(())
+}
+
+fn read_cache_control<R: Read>(reader: &mut HashingReader<R>) -> Result<CacheControl, PersistError> {
+    let flags = reader.read_u8()?;
+    if (flags & 0xC0) != 0 {
+        return Err(PersistError::CorruptData(
+            "reserved Cache-Control flag bits set",
+        ));
+    }
+    let max_age = if reader.read_bool_byte()? {
+        Some(reader.read_u64()?)
+    } else {
+        None
+    };
+    let s_maxage = if reader.read_bool_byte()? {
+        Some(reader.read_u64()?)
+    } else {
+        None
+    };
+    Ok(CacheControl {
+        no_store: (flags & 0x01) != 0,
+        no_cache: (flags & 0x02) != 0,
+        must_revalidate: (flags & 0x04) != 0,
+        immutable: (flags & 0x08) != 0,
+        private: (flags & 0x10) != 0,
+        public: (flags & 0x20) != 0,
+        max_age,
+        s_maxage,
+    })
+}
+
+fn synthesize_range_response(entry: &CachedResponse, spec: ByteRangeSpec) -> RangeLookup {
+    let total_len = entry.body.len() as u64;
+    match spec.resolve(total_len) {
+        Some((first, last)) => {
+            let (Ok(start), Ok(end)) = (usize::try_from(first), usize::try_from(last)) else {
+                return RangeLookup::Miss;
+            };
+            let Some(slice) = entry.body.get(start..=end) else {
+                return RangeLookup::Miss;
+            };
+            let mut body = Vec::new();
+            if body.try_reserve_exact(slice.len()).is_err() {
+                return RangeLookup::Miss;
+            }
+            body.extend_from_slice(slice);
+
+            let content_range = ContentRange::Range {
+                first,
+                last,
+                complete_length: Some(total_len),
+            };
+            let mut headers = Vec::new();
+            if headers
+                .try_reserve(entry.headers.len().saturating_add(3))
+                .is_err()
+            {
+                return RangeLookup::Miss;
+            }
+            for (k, v) in &entry.headers {
+                if k.eq_ignore_ascii_case("content-length")
+                    || k.eq_ignore_ascii_case("content-range")
+                    || k.eq_ignore_ascii_case("accept-ranges")
+                {
+                    continue;
+                }
+                headers.push((k.clone(), v.clone()));
+            }
+            headers.push(("Content-Range".to_owned(), content_range.to_header_value()));
+            headers.push(("Content-Length".to_owned(), body.len().to_string()));
+            headers.push(("Accept-Ranges".to_owned(), "bytes".to_owned()));
+
+            RangeLookup::Partial {
+                final_url: entry.final_url.clone(),
+                headers,
+                body,
+                content_range,
+            }
+        }
+        None => {
+            let content_range = ContentRange::Unsatisfied {
+                complete_length: total_len,
+            };
+            let mut headers = Vec::new();
+            if headers
+                .try_reserve(entry.headers.len().saturating_add(3))
+                .is_err()
+            {
+                return RangeLookup::Miss;
+            }
+            for (k, v) in &entry.headers {
+                if k.eq_ignore_ascii_case("content-length")
+                    || k.eq_ignore_ascii_case("content-range")
+                    || k.eq_ignore_ascii_case("accept-ranges")
+                    || k.eq_ignore_ascii_case("content-type")
+                {
+                    continue;
+                }
+                headers.push((k.clone(), v.clone()));
+            }
+            headers.push(("Content-Range".to_owned(), content_range.to_header_value()));
+            headers.push(("Content-Length".to_owned(), "0".to_owned()));
+            headers.push(("Accept-Ranges".to_owned(), "bytes".to_owned()));
+
+            RangeLookup::Unsatisfiable {
+                final_url: entry.final_url.clone(),
+                headers,
+                content_range,
+            }
+        }
     }
 }
 
@@ -1484,5 +2150,302 @@ mod tests {
         // Adversarial / malformed Cache-Control values never panic.
         let _ = CacheControl::parse("\"unterminated\\");
         let _ = CacheControl::parse("max-age=999999999999999999999999999999999, 🦀=\"héllo\"");
+    }
+
+    #[test]
+    fn persistence_roundtrip_smaller_budget_eviction_and_corrupt_rejection() {
+        let mut cache = HttpCache::new();
+        let t0 = 1_700_000_000u64;
+
+        let u1 = url("https://example.com/oldest");
+        let u2 = url("https://example.com/vary-doc");
+        let u3 = url("https://example.com/newest");
+
+        // Store u1 (oldest), u2 (with Vary + ETag + Last-Modified), u3 (newest).
+        assert!(cache.store(
+            "GET",
+            &u1,
+            &u1,
+            &[] as &[(&str, &str)],
+            200,
+            &[
+                ("Cache-Control".into(), "max-age=120".into()),
+                ("Content-Type".into(), "text/plain".into()),
+            ],
+            &[b'A'; 400],
+            t0,
+            t0,
+        ));
+        assert!(cache.store(
+            "GET",
+            &u2,
+            &u2,
+            &[("Accept-Language", "en-US")],
+            200,
+            &[
+                ("Cache-Control".into(), "max-age=60, public".into()),
+                ("Vary".into(), "Accept-Language".into()),
+                ("ETag".into(), "\"v-en\"".into()),
+                ("Last-Modified".into(), "Wed, 21 Oct 2015 07:28:00 GMT".into()),
+            ],
+            b"english-body",
+            t0,
+            t0,
+        ));
+        assert!(cache.store(
+            "GET",
+            &u2,
+            &u2,
+            &[("Accept-Language", "fr-FR")],
+            200,
+            &[
+                ("Cache-Control".into(), "max-age=60".into()),
+                ("Vary".into(), "Accept-Language".into()),
+                ("ETag".into(), "\"v-fr\"".into()),
+            ],
+            b"french-body",
+            t0,
+            t0,
+        ));
+        assert!(cache.store(
+            "GET",
+            &u3,
+            &u3,
+            &[] as &[(&str, &str)],
+            200,
+            &[
+                ("Cache-Control".into(), "no-cache".into()),
+                ("ETag".into(), "\"reval-me\"".into()),
+            ],
+            b"revalidatable-body",
+            t0,
+            t0,
+        ));
+        // `no-store` is never stored.
+        assert!(!cache.store(
+            "GET",
+            &url("https://example.com/secret"),
+            &url("https://example.com/secret"),
+            &[] as &[(&str, &str)],
+            200,
+            &[("Cache-Control".into(), "no-store, max-age=600".into())],
+            b"secret",
+            t0,
+            t0,
+        ));
+        assert_eq!(cache.len(), 4);
+
+        let dir = std::env::temp_dir().join(format!(
+            "feather_fetch_cache_persist_{}",
+            std::process::id()
+        ));
+        let path = dir.join("http_cache.bin");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        cache.save_to_file(&path).unwrap();
+
+        // Full round-trip reload preserves all 4 entries, Vary, ETag, Last-Modified, and freshness.
+        let mut loaded = HttpCache::load_from_file(&path, DEFAULT_MAX_CACHE_BYTES).unwrap();
+        assert_eq!(loaded.len(), 4);
+        assert_eq!(loaded.bytes_used(), cache.bytes_used());
+
+        match loaded.lookup("GET", &u2, &[("Accept-Language", "en-US")], t0 + 10) {
+            CacheLookup::Fresh { entry, .. } => {
+                assert_eq!(entry.body, b"english-body");
+                assert_eq!(entry.etag.as_deref(), Some("\"v-en\""));
+                assert_eq!(
+                    entry.last_modified.as_deref(),
+                    Some("Wed, 21 Oct 2015 07:28:00 GMT")
+                );
+                assert!(entry.cache_control.public);
+            }
+            other => panic!("expected Fresh en-US, got {other:?}"),
+        }
+        match loaded.lookup("GET", &u2, &[("Accept-Language", "fr-FR")], t0 + 10) {
+            CacheLookup::Fresh { entry, .. } => assert_eq!(entry.body, b"french-body"),
+            other => panic!("expected Fresh fr-FR, got {other:?}"),
+        }
+        match loaded.lookup("GET", &u3, &[] as &[(&str, &str)], t0 + 10) {
+            CacheLookup::Revalidate { if_none_match, .. } => {
+                assert_eq!(if_none_match, Some("\"reval-me\""));
+            }
+            other => panic!("expected Revalidate for u3, got {other:?}"),
+        }
+
+        // Reloading the SAME file into a smaller `max_bytes` budget cleanly trims oldest entries
+        // (`u1`, 400+ bytes) while keeping the newer entries (`u2`, `u3`) without error!
+        let mut smaller = HttpCache::load_from_file(&path, 500).unwrap();
+        assert!(smaller.bytes_used() <= 500);
+        assert!(matches!(
+            smaller.lookup("GET", &u1, &[] as &[(&str, &str)], t0 + 10),
+            CacheLookup::Miss
+        ));
+        assert!(matches!(
+            smaller.lookup("GET", &u3, &[] as &[(&str, &str)], t0 + 10),
+            CacheLookup::Revalidate { .. }
+        ));
+
+        // Atomic overwrite of existing destination file on Windows leaves no `.tmp` files.
+        smaller.save_to_file(&path).unwrap();
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file_name(), "http_cache.bin");
+
+        // Corrupt / truncated / bad-magic / bad-version / bit-flipped / trailing bytes rejected.
+        let valid_bytes = cache.save_to_bytes().unwrap();
+        assert!(matches!(
+            HttpCache::load_from_bytes(b"NOPE", DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_ENTRY_BYTES),
+            Err(PersistError::InvalidMagic)
+        ));
+
+        let mut bad_ver = valid_bytes.clone();
+        bad_ver[4] = 42;
+        assert!(matches!(
+            HttpCache::load_from_bytes(&bad_ver, DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_ENTRY_BYTES),
+            Err(PersistError::UnsupportedVersion(42))
+        ));
+
+        for cut in [0, 3, 7, 11, valid_bytes.len() / 2, valid_bytes.len() - 1] {
+            assert!(
+                HttpCache::load_from_bytes(
+                    &valid_bytes[..cut],
+                    DEFAULT_MAX_CACHE_BYTES,
+                    DEFAULT_MAX_ENTRY_BYTES,
+                )
+                .is_err(),
+                "expected error for truncation at {cut}"
+            );
+        }
+
+        let mut flipped = valid_bytes.clone();
+        let mid = flipped.len() / 2;
+        flipped[mid] ^= 0x80;
+        assert!(
+            HttpCache::load_from_bytes(&flipped, DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_ENTRY_BYTES)
+                .is_err()
+        );
+
+        let mut trailing = valid_bytes.clone();
+        trailing.push(0xFF);
+        assert!(matches!(
+            HttpCache::load_from_bytes(
+                &trailing,
+                DEFAULT_MAX_CACHE_BYTES,
+                DEFAULT_MAX_ENTRY_BYTES
+            ),
+            Err(PersistError::CorruptData(_))
+        ));
+
+        std::fs::write(&path, &valid_bytes[..valid_bytes.len() / 2]).unwrap();
+        assert!(HttpCache::load_from_file(&path, DEFAULT_MAX_CACHE_BYTES).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn range_synthesis_from_cached_200_and_206_never_overwrites_cache() {
+        let mut cache = HttpCache::new();
+        let t0 = 1_700_000_000u64;
+        let u = url("https://example.com/video.bin");
+
+        let full_headers = vec![
+            ("Content-Type".into(), "application/octet-stream".into()),
+            ("Cache-Control".into(), "max-age=60".into()),
+            ("Content-Length".into(), "10".into()),
+            ("ETag".into(), "\"full\"".into()),
+        ];
+        assert!(cache.store(
+            "GET",
+            &u,
+            &u,
+            &[] as &[(&str, &str)],
+            200,
+            &full_headers,
+            b"0123456789",
+            t0,
+            t0,
+        ));
+
+        // 206 Partial Content must NEVER be stored or overwrite the full 200 entry.
+        assert!(!cache.store(
+            "GET",
+            &u,
+            &u,
+            &[] as &[(&str, &str)],
+            206,
+            &[
+                ("Cache-Control".into(), "max-age=60".into()),
+                ("Content-Range".into(), "bytes 0-3/10".into()),
+            ],
+            b"0123",
+            t0,
+            t0,
+        ));
+
+        // Closed range: bytes=2-5 -> "2345", Content-Range: bytes 2-5/10.
+        match cache.lookup_range(&u, &[] as &[(&str, &str)], "bytes=2-5", t0 + 10) {
+            RangeLookup::Partial {
+                headers,
+                body,
+                content_range,
+                ..
+            } => {
+                assert_eq!(body, b"2345");
+                assert_eq!(content_range.to_header_value(), "bytes 2-5/10");
+                assert_eq!(first_header(&headers, "content-range"), Some("bytes 2-5/10"));
+                assert_eq!(first_header(&headers, "content-length"), Some("4"));
+                assert_eq!(first_header(&headers, "accept-ranges"), Some("bytes"));
+                assert_eq!(
+                    first_header(&headers, "content-type"),
+                    Some("application/octet-stream")
+                );
+            }
+            other => panic!("expected Partial, got {other:?}"),
+        }
+
+        // Suffix range: bytes=-3 -> "789".
+        match cache.lookup_range(&u, &[] as &[(&str, &str)], "bytes=-3", t0 + 10) {
+            RangeLookup::Partial { body, content_range, .. } => {
+                assert_eq!(body, b"789");
+                assert_eq!(content_range.to_header_value(), "bytes 7-9/10");
+            }
+            other => panic!("expected Partial suffix, got {other:?}"),
+        }
+
+        // Clamped open/closed range: bytes=8-999 -> "89".
+        match cache.lookup_range(&u, &[] as &[(&str, &str)], "bytes=8-999", t0 + 10) {
+            RangeLookup::Partial { body, content_range, .. } => {
+                assert_eq!(body, b"89");
+                assert_eq!(content_range.to_header_value(), "bytes 8-9/10");
+            }
+            other => panic!("expected clamped Partial, got {other:?}"),
+        }
+
+        // Unsatisfiable range: bytes=10-20 -> 416 with Content-Range: bytes */10.
+        match cache.lookup_range(&u, &[] as &[(&str, &str)], "bytes=10-20", t0 + 10) {
+            RangeLookup::Unsatisfiable {
+                headers,
+                content_range,
+                ..
+            } => {
+                assert_eq!(content_range.to_header_value(), "bytes */10");
+                assert_eq!(first_header(&headers, "content-range"), Some("bytes */10"));
+                assert_eq!(first_header(&headers, "content-length"), Some("0"));
+            }
+            other => panic!("expected Unsatisfiable, got {other:?}"),
+        }
+
+        // Multi-range or stale entry -> Miss (forward to origin).
+        assert_eq!(
+            cache.lookup_range(&u, &[] as &[(&str, &str)], "bytes=0-1, 4-5", t0 + 10),
+            RangeLookup::Miss
+        );
+        assert_eq!(
+            cache.lookup_range(&u, &[] as &[(&str, &str)], "bytes=0-1", t0 + 120),
+            RangeLookup::Miss
+        );
     }
 }

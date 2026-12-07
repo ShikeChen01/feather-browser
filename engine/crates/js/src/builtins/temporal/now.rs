@@ -55,7 +55,7 @@ fn time_zone_id(cx: &mut Cx<'_>, _this: Value, _args: Args) -> JsResult<Value> {
 fn zoned_date_time_iso(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     let tz = zone_arg(cx, args.get(cx, 0))?;
     let ns = now_ns(cx);
-    create_zoned(cx, ns, &tz, None)
+    create_zoned(cx, ns, &tz, Calendar::Iso8601, None)
 }
 
 fn date_time_now(cx: &mut Cx<'_>, args: &Args) -> JsResult<iso::IsoDateTime> {
@@ -66,12 +66,12 @@ fn date_time_now(cx: &mut Cx<'_>, args: &Args) -> JsResult<iso::IsoDateTime> {
 
 fn plain_date_time_iso(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     let dt = date_time_now(cx, &args)?;
-    create_date_time(cx, dt, None)
+    create_date_time(cx, dt, Calendar::Iso8601, None)
 }
 
 fn plain_date_iso(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     let dt = date_time_now(cx, &args)?;
-    create_date(cx, dt.date, None)
+    create_date(cx, dt.date, Calendar::Iso8601, None)
 }
 
 fn plain_time_iso(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {

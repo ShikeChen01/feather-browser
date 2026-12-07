@@ -737,13 +737,25 @@ fn trap_delete(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
             let name = key_string(cx, key).unwrap_or_default();
             match kind {
                 CollectionKind::Dataset => {
-                    if let Some(attr) = data_from_camel(&name) {
+                    let removed = if let Some(attr) = data_from_camel(&name) {
                         let h = host!(cx);
                         if let Some(atom) = h.doc.lookup_atom(&attr) {
-                            h.observers.remove_attribute(&mut h.doc, root, atom);
+                            let old = h.doc.attribute(root, atom).map(str::to_string);
+                            if h.observers.remove_attribute(&mut h.doc, root, atom) {
+                                Some((attr, old))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
                         }
-                    }
+                    } else {
+                        None
+                    };
                     crate::misc::schedule_mutation_observers(cx);
+                    if let Some((attr, old)) = removed {
+                        crate::custom_elements::notify_attribute_changed(cx, root, &attr, old.as_deref(), None)?;
+                    }
                     return Ok(Value::TRUE);
                 }
                 CollectionKind::Storage(local) => {
@@ -1062,15 +1074,22 @@ fn check_token(cx: &mut Cx<'_>, token: &str) -> JsResult<()> {
 
 /// The update steps: writes the token set back to the attribute.
 fn write_tokens(cx: &mut Cx<'_>, element: NodeId, attr: &str, list: &[String]) {
-    if let Some(h) = host_opt(cx) {
+    let change = if let Some(h) = host_opt(cx) {
         let atom = h.doc.intern(attr);
         if !h.doc.has_attribute(element, atom) && list.is_empty() {
             return;
         }
+        let old = h.doc.attribute(element, atom).map(str::to_string);
         let text = list.join(" ");
         h.observers.set_attribute(&mut h.doc, element, atom, &text);
-    }
+        Some((old, text))
+    } else {
+        None
+    };
     crate::misc::schedule_mutation_observers(cx);
+    if let Some((old, text)) = change {
+        let _ = crate::custom_elements::notify_attribute_changed(cx, element, attr, old.as_deref(), Some(&text));
+    }
 }
 
 fn tl_contains(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
@@ -1202,12 +1221,15 @@ fn tl_value(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 fn tl_set_value(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let (element, attr) = this_tokens(cx, this)?;
     let v = arg_string(cx, &args, 0)?;
-    {
+    let old = {
         let h = host!(cx);
         let atom = h.doc.intern(&attr);
+        let old = h.doc.attribute(element, atom).map(str::to_string);
         h.observers.set_attribute(&mut h.doc, element, atom, &v);
-    }
+        old
+    };
     crate::misc::schedule_mutation_observers(cx);
+    crate::custom_elements::notify_attribute_changed(cx, element, &attr, old.as_deref(), Some(&v))?;
     Ok(Value::UNDEFINED)
 }
 
@@ -1371,7 +1393,7 @@ pub(crate) fn attr_value_get(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<
 
 pub(crate) fn attr_set_value(cx: &mut Cx<'_>, this: Value, value: &str) -> JsResult<Value> {
     let slot = attr_slot(cx, this)?;
-    {
+    let change = {
         let h = host!(cx);
         let Some(Some(state)) = h.attrs.get_mut(slot as usize) else {
             return Ok(Value::UNDEFINED);
@@ -1381,12 +1403,23 @@ pub(crate) fn attr_set_value(cx: &mut Cx<'_>, this: Value, value: &str) -> JsRes
             let local = state.local.clone();
             let null_ns = state.namespace.is_none();
             if null_ns {
+                let slot_snap = crate::dom::snapshot_slots_for_attr_change(&h.doc, element, &local);
                 let atom = h.doc.intern(&local);
+                let old = h.doc.attribute(element, atom).map(str::to_string);
                 h.observers.set_attribute(&mut h.doc, element, atom, value);
+                Some((element, local, old, slot_snap))
+            } else {
+                None
             }
+        } else {
+            None
         }
+    };
+    if let Some((element, local, old, slot_snap)) = change {
+        crate::dom::after_attribute_change(cx, element, &local, old.as_deref(), Some(value), slot_snap)?;
+    } else {
+        crate::misc::schedule_mutation_observers(cx);
     }
-    crate::misc::schedule_mutation_observers(cx);
     Ok(Value::UNDEFINED)
 }
 
@@ -1450,12 +1483,15 @@ pub(crate) fn set_attribute_node(cx: &mut Cx<'_>, element: NodeId, attr: Value) 
         }
         None => Value::NULL,
     };
-    {
+    let change = {
         let h = host!(cx);
-        match namespace.as_deref() {
+        let change = match namespace.as_deref() {
             None => {
+                let slot_snap = crate::dom::snapshot_slots_for_attr_change(&h.doc, element, &local);
                 let atom = h.doc.intern(&local);
+                let old_val = h.doc.attribute(element, atom).map(str::to_string);
                 h.observers.set_attribute(&mut h.doc, element, atom, &value);
+                Some((old_val, slot_snap))
             }
             Some(ns) => {
                 let atom = h.doc.intern(&local);
@@ -1469,16 +1505,22 @@ pub(crate) fn set_attribute_node(cx: &mut Cx<'_>, element: NodeId, attr: Value) 
                     h.doc.push_attribute_ns(element, ns, &prefix, atom, &value);
                     h.observers.queue_attribute(&h.doc, element, &local, Some(ns), None);
                 }
+                None
             }
-        }
+        };
         if let Some(Some(s)) = h.attrs.get_mut(slot as usize) {
             s.element = Some(element);
         }
         if let Some(o) = attr.as_object() {
             h.attr_wrappers.insert((element.get(), qualified), o);
         }
+        change
+    };
+    if let Some((old_val, slot_snap)) = change {
+        crate::dom::after_attribute_change(cx, element, &local, old_val.as_deref(), Some(&value), slot_snap)?;
+    } else {
+        crate::misc::schedule_mutation_observers(cx);
     }
-    crate::misc::schedule_mutation_observers(cx);
     Ok(old)
 }
 
@@ -1490,7 +1532,7 @@ pub(crate) fn remove_attribute_node(cx: &mut Cx<'_>, element: NodeId, attr: Valu
     if owner != Some(element) {
         return Err(dom_error(cx, "NotFoundError", "The attribute is not an attribute of this element."));
     }
-    {
+    let change = {
         let h = host!(cx);
         let current = attr_current(h, slot);
         if let Some(Some(s)) = h.attrs.get_mut(slot as usize) {
@@ -1503,11 +1545,25 @@ pub(crate) fn remove_attribute_node(cx: &mut Cx<'_>, element: NodeId, attr: Valu
             let null_ns = s.namespace.is_none();
             h.attr_wrappers.remove(&key);
             if null_ns && let Some(atom) = h.doc.lookup_atom(&local) {
-                h.observers.remove_attribute(&mut h.doc, element, atom);
+                let slot_snap = crate::dom::snapshot_slots_for_attr_change(&h.doc, element, &local);
+                let old_val = h.doc.attribute(element, atom).map(str::to_string);
+                if h.observers.remove_attribute(&mut h.doc, element, atom) {
+                    Some((local, old_val, slot_snap))
+                } else {
+                    None
+                }
+            } else {
+                None
             }
+        } else {
+            None
         }
+    };
+    if let Some((local, old_val, slot_snap)) = change {
+        crate::dom::after_attribute_change(cx, element, &local, old_val.as_deref(), None, slot_snap)?;
+    } else {
+        crate::misc::schedule_mutation_observers(cx);
     }
-    crate::misc::schedule_mutation_observers(cx);
     Ok(attr)
 }
 
@@ -1640,12 +1696,15 @@ fn dataset_set(cx: &mut Cx<'_>, element: NodeId, name: &str, value: &str) -> JsR
     if !crate::util::is_valid_attribute_name(&attr) {
         return Err(dom_error(cx, "InvalidCharacterError", "The name is not a valid attribute name."));
     }
-    {
+    let old = {
         let h = host!(cx);
         let atom = h.doc.intern(&attr);
+        let old = h.doc.attribute(element, atom).map(str::to_string);
         h.observers.set_attribute(&mut h.doc, element, atom, value);
-    }
+        old
+    };
     crate::misc::schedule_mutation_observers(cx);
+    crate::custom_elements::notify_attribute_changed(cx, element, &attr, old.as_deref(), Some(value))?;
     Ok(())
 }
 

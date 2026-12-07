@@ -71,8 +71,8 @@ struct PageScriptLoader {
     client: Option<Client>,
 }
 
-impl ScriptLoader for PageScriptLoader {
-    fn fetch(&mut self, address: &str) -> Result<String, String> {
+impl PageScriptLoader {
+    fn fetch_raw(&mut self, address: &str) -> Result<Vec<u8>, String> {
         let url = Url::parse(address, None).map_err(|_| format!("not a valid address: {address}"))?;
         if self.client.is_none() {
             self.client = Some(Client::new(&self.user_agent).map_err(|e| e.to_string())?);
@@ -81,8 +81,19 @@ impl ScriptLoader for PageScriptLoader {
             return Err("no network".into());
         };
         let resource = crate::resource::fetch_from(client, &self.page, &url)?;
-        let body = resource.body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&resource.body);
+        Ok(resource.body)
+    }
+}
+
+impl ScriptLoader for PageScriptLoader {
+    fn fetch(&mut self, address: &str) -> Result<String, String> {
+        let bytes = self.fetch_raw(address)?;
+        let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
         Ok(String::from_utf8_lossy(body).into_owned())
+    }
+
+    fn fetch_bytes(&mut self, address: &str) -> Option<Result<Vec<u8>, String>> {
+        Some(self.fetch_raw(address))
     }
 }
 
@@ -106,6 +117,33 @@ impl PageScript {
         settle: Duration,
         network: feather_runtime::Network,
     ) -> Option<(Document, PageScript)> {
+        let loader = PageScriptLoader {
+            user_agent: user_agent.to_string(),
+            page: url.clone(),
+            client: None,
+        };
+        Self::parse_with_loader(
+            html,
+            url,
+            user_agent,
+            viewport,
+            settle,
+            network,
+            Box::new(loader),
+        )
+    }
+
+    /// Like [`parse`](Self::parse), using a caller-supplied [`ScriptLoader`]
+    /// (for example the sandboxed worker's broker IPC script loader).
+    pub(crate) fn parse_with_loader(
+        html: &str,
+        url: &Url,
+        user_agent: &str,
+        viewport: (u32, u32),
+        settle: Duration,
+        network: feather_runtime::Network,
+        loader: Box<dyn ScriptLoader>,
+    ) -> Option<(Document, PageScript)> {
         let options = RuntimeOptions {
             url: url.href().to_string(),
             user_agent: user_agent.to_string(),
@@ -113,12 +151,7 @@ impl PageScript {
             task_time: SCRIPT_TIME,
             ..RuntimeOptions::default()
         };
-        let loader = PageScriptLoader {
-            user_agent: user_agent.to_string(),
-            page: url.clone(),
-            client: None,
-        };
-        let mut runtime = Runtime::new(options, Some(Box::new(loader))).ok()?;
+        let mut runtime = Runtime::new(options, Some(loader)).ok()?;
         runtime.set_layout(Box::new(ScriptLayout::new()));
         // The window runs the animations it draws and gives their events.
         runtime.set_host_animations();
@@ -134,11 +167,31 @@ impl PageScript {
     }
 
     /// A runtime for a page parsed without one ([`needs_runtime`] said no):
-    /// for DevTools' `Runtime.evaluate`, which runs script in any page.
-    pub(crate) fn attach(
+    /// for DevTools' `Runtime.evaluate`, which runs script in any page,
+    /// optionally wired to a [`feather_runtime::Network`] so scripts share
+    /// the session's cookies, HTTP cache, and `localStorage`.
+    pub(crate) fn attach_with_network(
         url: &Url,
         scripting: &crate::Scripting,
         forms: FormState,
+        network: Option<feather_runtime::Network>,
+    ) -> Option<PageScript> {
+        let loader = PageScriptLoader {
+            user_agent: scripting.user_agent.clone(),
+            page: url.clone(),
+            client: None,
+        };
+        Self::attach_with_loader(url, scripting, forms, Box::new(loader), network)
+    }
+
+    /// Like [`attach_with_network`](Self::attach_with_network), supplying a
+    /// custom [`ScriptLoader`] and optional [`feather_runtime::Network`].
+    pub(crate) fn attach_with_loader(
+        url: &Url,
+        scripting: &crate::Scripting,
+        forms: FormState,
+        loader: Box<dyn ScriptLoader>,
+        network: Option<feather_runtime::Network>,
     ) -> Option<PageScript> {
         let options = RuntimeOptions {
             url: url.href().to_string(),
@@ -147,15 +200,13 @@ impl PageScript {
             task_time: SCRIPT_TIME,
             ..RuntimeOptions::default()
         };
-        let loader = PageScriptLoader {
-            user_agent: scripting.user_agent.clone(),
-            page: url.clone(),
-            client: None,
-        };
-        let mut runtime = Runtime::attach(options, Some(Box::new(loader)), forms).ok()?;
+        let mut runtime = Runtime::attach(options, Some(loader), forms).ok()?;
         runtime.set_layout(Box::new(ScriptLayout::new()));
         // The window runs the animations it draws and gives their events.
         runtime.set_host_animations();
+        if let Some(net) = network {
+            runtime.set_network(net);
+        }
         Some(PageScript {
             runtime,
             drawn: (0, 0, 0),
@@ -352,6 +403,11 @@ impl PageScript {
 
     pub fn stats(&self) -> feather_runtime::RuntimeStats {
         self.runtime.stats()
+    }
+
+    /// Runs a full garbage collection pass on the page's JavaScript heap.
+    pub fn collect_garbage(&mut self, document: &mut Document) {
+        self.runtime.collect_garbage(document);
     }
 
     /// Drops the compiled scripts' re-parse state, for a page gone idle.

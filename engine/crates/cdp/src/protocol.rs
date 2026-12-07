@@ -6,6 +6,37 @@ use std::sync::Mutex;
 
 use crate::json::JsonValue;
 
+/// Generates a cryptographically random 32-character uppercase hexadecimal
+/// CDP target ID (128 bits of entropy from Windows CNG via
+/// `feather_wincrypto::random_bytes`), matching Chromium's target ID format.
+pub fn random_target_id() -> Result<String, CdpError> {
+    let mut bytes = [0u8; 16];
+    feather_wincrypto::random_bytes(&mut bytes).map_err(|err| {
+        CdpError::internal_error(format!("failed to generate random target id: {err}"))
+    })?;
+    Ok(encode_upper_hex(&bytes))
+}
+
+/// Generates a cryptographically random 32-character uppercase hexadecimal
+/// flattened CDP session ID (128 bits of entropy from Windows CNG).
+pub fn random_session_id() -> Result<String, CdpError> {
+    let mut bytes = [0u8; 16];
+    feather_wincrypto::random_bytes(&mut bytes).map_err(|err| {
+        CdpError::internal_error(format!("failed to generate random session id: {err}"))
+    })?;
+    Ok(encode_upper_hex(&bytes))
+}
+
+pub(crate) fn encode_upper_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
 /// Standard JSON-RPC 2.0 / CDP error codes.
 pub mod error_code {
     pub const PARSE_ERROR: i64 = -32700;
@@ -254,6 +285,14 @@ pub trait CdpBackend: Send + Sync + 'static {
     /// Closes the target with `target_id`, returning `Ok(true)` if it existed.
     fn close_target(&self, target_id: &str) -> Result<bool, CdpError>;
 
+    /// Activates (brings to front) the target with `target_id`.
+    ///
+    /// Default implementation is a no-op so backends without tab focus state
+    /// remain source-compatible.
+    fn activate_target(&self, _target_id: &str) -> Result<(), CdpError> {
+        Ok(())
+    }
+
     /// Dispatches a CDP command (`Page.navigate`, `Runtime.evaluate`, etc.)
     /// either to a specific target (`Some(target_id)`) or at browser scope (`None`).
     fn dispatch_command(
@@ -418,11 +457,16 @@ pub fn protocol_descriptor_json() -> JsonValue {
         (
             "domains",
             JsonValue::Array(vec![
-                domain("Browser", &["getVersion", "close"]),
+                domain("Browser", &["getVersion", "close", "setDownloadBehavior"]),
                 domain(
                     "Target",
                     &[
                         "getTargets",
+                        "getTargetInfo",
+                        "getBrowserContexts",
+                        "setDiscoverTargets",
+                        "setAutoAttach",
+                        "activateTarget",
                         "createTarget",
                         "closeTarget",
                         "attachToTarget",
@@ -452,8 +496,8 @@ pub struct RecordedCommand {
 struct MockState {
     version: BrowserVersion,
     targets: Vec<TargetInfo>,
-    next_id: u64,
     commands: Vec<RecordedCommand>,
+    active_target: Option<String>,
     browser_closed: bool,
 }
 
@@ -482,13 +526,12 @@ impl MockBackend {
 
     /// Creates a mock backend with the exact initial target list.
     pub fn with_targets(targets: Vec<TargetInfo>) -> Self {
-        let next_id = (targets.len() as u64).saturating_add(1);
         Self {
             state: Mutex::new(MockState {
                 version: BrowserVersion::default(),
                 targets,
-                next_id,
                 commands: Vec::new(),
+                active_target: None,
                 browser_closed: false,
             }),
         }
@@ -514,6 +557,14 @@ impl MockBackend {
             .lock()
             .map(|g| g.commands.clone())
             .unwrap_or_default()
+    }
+
+    /// Returns the most recently activated target id (via `Target.activateTarget`).
+    pub fn active_target(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.active_target.clone())
     }
 
     /// Returns `true` if `Browser.close` has been invoked.
@@ -545,8 +596,10 @@ impl CdpBackend for MockBackend {
             .state
             .lock()
             .map_err(|_| CdpError::internal_error("mock backend lock poisoned"))?;
-        let id = format!("page-{}", guard.next_id);
-        guard.next_id = guard.next_id.saturating_add(1);
+        let mut id = random_target_id()?;
+        while guard.targets.iter().any(|t| t.target_id == id) {
+            id = random_target_id()?;
+        }
         let target = TargetInfo::page(id, "", url);
         guard.targets.push(target.clone());
         Ok(target)
@@ -560,6 +613,15 @@ impl CdpBackend for MockBackend {
         let before = guard.targets.len();
         guard.targets.retain(|t| t.target_id != target_id);
         Ok(guard.targets.len() != before)
+    }
+
+    fn activate_target(&self, target_id: &str) -> Result<(), CdpError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| CdpError::internal_error("mock backend lock poisoned"))?;
+        guard.active_target = Some(target_id.to_owned());
+        Ok(())
     }
 
     fn dispatch_command(
@@ -694,5 +756,24 @@ mod tests {
 
         let err = parse_request("{bad json").unwrap_err();
         assert_eq!(err.error.code, error_code::PARSE_ERROR);
+    }
+
+    #[test]
+    fn random_target_and_session_ids_are_32_upper_hex_and_unique() {
+        let t1 = random_target_id().unwrap();
+        let t2 = random_target_id().unwrap();
+        let s1 = random_session_id().unwrap();
+        let s2 = random_session_id().unwrap();
+
+        for id in [&t1, &t2, &s1, &s2] {
+            assert_eq!(id.len(), 32, "expected 32 hex chars, got {id:?}");
+            assert!(
+                id.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b)),
+                "expected uppercase hex, got {id:?}"
+            );
+        }
+        assert_ne!(t1, t2);
+        assert_ne!(s1, s2);
     }
 }

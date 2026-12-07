@@ -16,6 +16,7 @@
     --accent: #0f766e;
     --accent-soft: rgba(15, 118, 110, 0.14);
     --warn: #b45309;
+    --warn-soft: rgba(180, 83, 9, 0.12);
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -29,6 +30,7 @@
       --accent: #2dd4bf;
       --accent-soft: rgba(45, 212, 191, 0.14);
       --warn: #fbbf24;
+      --warn-soft: rgba(251, 191, 36, 0.14);
     }
   }
   * { box-sizing: border-box; }
@@ -82,6 +84,7 @@
   .tool { width: 32px; height: 30px; border-radius: 8px; display: grid; place-items: center; flex: none; }
   .tool:hover:not(:disabled) { background: var(--hover); }
   .tool:disabled { opacity: 0.32; }
+  .tool.active { background: var(--accent-soft); color: var(--accent); }
   #address-wrap {
     flex: 1; min-width: 80px; height: 30px; margin: 0 6px; padding: 0 12px;
     display: flex; align-items: center; gap: 8px;
@@ -97,50 +100,204 @@
   #shield { width: auto; min-width: 32px; padding: 0 8px; display: flex; gap: 5px; align-items: center; }
   #shield.on { color: var(--accent); }
   #shield-count { font-size: 11px; font-variant-numeric: tabular-nums; }
+  #engine-badge {
+    display: flex; flex: none; height: 24px; padding: 0 9px; margin-left: 4px; border-radius: 12px;
+    border: 1px solid var(--border); color: var(--muted); background: transparent;
+    font-size: 11px; font-weight: 500; letter-spacing: 0.02em; align-items: center; cursor: pointer;
+  }
+  #engine-badge:hover { background: var(--hover); color: var(--text); }
+  #engine-badge.feather { color: var(--accent); border-color: var(--accent-soft); background: var(--accent-soft); }
+  #engine-badge.feather:hover { filter: brightness(1.08); }
   #memory {
     flex: none; height: 26px; padding: 0 10px; margin-left: 4px; border-radius: 13px;
     background: var(--accent-soft); color: var(--accent);
     font-size: 12px; font-variant-numeric: tabular-nums; display: flex; align-items: center; gap: 6px;
+    cursor: pointer;
   }
   #memory:hover { filter: brightness(1.1); }
+  #settings-btn { margin-left: 2px; color: var(--muted); cursor: pointer; }
+  #settings-btn:hover { color: var(--text); }
+  #settings-btn.active { color: var(--accent); }
 
   /* ---- start page, shown when the tab has nothing loaded ---- */
-  #start { height: calc(100% - 80px); display: none; flex-direction: column; align-items: center; padding-top: 14vh; gap: 26px; }
-  body.blank #start { display: flex; }
+  #start {
+    height: calc(100% - 80px); display: none; flex-direction: column; align-items: center;
+    padding: 11vh 20px 28px; gap: 22px; overflow-y: auto;
+  }
+  body.blank:not(.settings-open) #start { display: flex; }
   #start h1 { margin: 0; font: 600 34px/1 "Segoe UI Variable Display", "Segoe UI", sans-serif; letter-spacing: -0.02em; }
   #start h1 span { color: var(--accent); }
   #start-wrap {
-    width: min(560px, 80vw); height: 46px; padding: 0 20px; display: flex; align-items: center; gap: 10px;
-    background: var(--bar); border: 1px solid var(--border); border-radius: 23px; font-size: 15px;
+    width: min(560px, 86vw); height: 46px; padding: 0 20px; display: flex; align-items: center; gap: 10px;
+    background: var(--bar); border: 1px solid var(--border); border-radius: 23px; font-size: 15px; flex: none;
   }
   #start-wrap:focus-within { border-color: var(--accent); }
+  #quick-links {
+    display: flex; flex-wrap: wrap; justify-content: center; align-items: center;
+    gap: 8px; width: min(640px, 90vw);
+  }
+  .quick-pill {
+    height: 30px; padding: 0 13px; border-radius: 15px;
+    background: var(--bar); border: 1px solid var(--border); color: var(--text);
+    font-size: 12.5px; display: inline-flex; align-items: center; gap: 6px;
+    cursor: pointer; transition: border-color 0.12s, background 0.12s, color 0.12s;
+  }
+  .quick-pill:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+  .quick-pill.quick-settings { color: var(--muted); background: transparent; border-style: dashed; }
+  .quick-pill.quick-settings:hover { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); border-style: solid; }
   #stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; width: min(680px, 90vw); }
   .stat { background: var(--bar); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
   .stat b { display: block; font: 600 22px/1.1 "Segoe UI Variable Display", "Segoe UI", sans-serif; font-variant-numeric: tabular-nums; }
   .stat small { display: block; margin-top: 6px; color: var(--muted); font-size: 12px; }
   #notice { display: none; color: var(--warn); font-size: 13px; }
   body.unloaded #notice { display: block; }
-  body.unloaded #stats, body.unloaded #hint { display: none; }
+  body.unloaded #quick-links, body.unloaded #stats, body.unloaded #hint { display: none; }
   #hint { color: var(--muted); font-size: 12px; text-align: center; line-height: 1.7; }
   kbd { font: 11px "Cascadia Mono", Consolas, monospace; background: var(--hover); border-radius: 4px; padding: 1px 5px; }
+
+  /* ---- built-in settings panel ---- */
+  #settings {
+    display: none; height: calc(100% - 80px); overflow-y: auto;
+    padding: 24px 20px 36px; background: var(--bg);
+  }
+  body.settings-open #settings { display: block; }
+  .settings-inner { width: min(720px, 100%); margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+  .settings-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 2px; }
+  .settings-head h2 { margin: 0; font: 600 22px/1.2 "Segoe UI Variable Display", "Segoe UI", sans-serif; letter-spacing: -0.01em; }
+  .settings-head-right { display: flex; align-items: center; gap: 10px; }
+  #settings-status {
+    font-size: 12px; font-weight: 500; color: var(--accent); background: var(--accent-soft);
+    padding: 3px 10px; border-radius: 12px; opacity: 0; transition: opacity 0.18s;
+  }
+  #settings-status.show { opacity: 1; }
+  #settings-close {
+    width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center;
+    color: var(--muted); cursor: pointer;
+  }
+  #settings-close:hover { background: var(--hover); color: var(--text); }
+
+  .card {
+    background: var(--bar); border: 1px solid var(--border); border-radius: 14px;
+    padding: 16px 18px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .card-title { margin: 0; font-size: 14px; font-weight: 600; color: var(--text); }
+  .card-desc { margin: -6px 0 0; font-size: 12px; color: var(--muted); line-height: 1.45; }
+
+  .field-select, .field-input {
+    width: 100%; height: 36px; padding: 0 12px; border-radius: 9px;
+    background: var(--field); color: var(--text); border: 1px solid var(--border);
+    font: inherit; outline: none;
+  }
+  .field-select { cursor: pointer; }
+  .field-input { user-select: text; cursor: text; }
+  .field-select:focus, .field-input:focus { border-color: var(--accent); background: var(--bar); }
+
+  .custom-url-row { display: none; flex-direction: column; gap: 6px; }
+  .custom-url-row.open { display: flex; }
+  .custom-url-controls { display: flex; gap: 8px; align-items: center; }
+  .custom-url-controls .field-input { flex: 1; }
+  .field-hint { font-size: 11.5px; color: var(--muted); }
+  .field-hint.error { color: var(--warn); font-weight: 500; }
+
+  /* engine selector cards */
+  .engine-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .engine-card {
+    text-align: left; padding: 13px 14px; border-radius: 11px;
+    background: var(--field); border: 1.5px solid var(--border);
+    display: flex; flex-direction: column; gap: 5px; cursor: pointer;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .engine-card:hover { border-color: var(--accent); }
+  .engine-card.selected { border-color: var(--accent); background: var(--accent-soft); }
+  .engine-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .engine-card-name { font-weight: 600; font-size: 13.5px; color: var(--text); }
+  .pill-rec {
+    font-size: 10.5px; font-weight: 600; color: var(--accent);
+    background: var(--accent-soft); border: 1px solid var(--accent-soft);
+    padding: 1px 7px; border-radius: 10px; white-space: nowrap;
+  }
+  .engine-card.selected .pill-rec { background: var(--bar); }
+  .engine-card-desc { font-size: 12px; color: var(--muted); line-height: 1.4; }
+  #engine-restart-banner {
+    display: none; padding: 10px 12px; border-radius: 10px;
+    background: var(--warn-soft); color: var(--warn); border: 1px solid var(--warn-soft);
+    font-size: 12.5px; font-weight: 500; align-items: center; gap: 8px;
+  }
+  #engine-restart-banner.show { display: flex; }
+
+  /* toggle switch rows */
+  .toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  .toggle-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .toggle-label { font-size: 13.5px; font-weight: 500; color: var(--text); }
+  .toggle-sub { font-size: 12px; color: var(--muted); }
+  .switch { position: relative; display: inline-block; width: 42px; height: 24px; flex: none; cursor: pointer; }
+  .switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+  .slider {
+    position: absolute; inset: 0; border-radius: 12px;
+    background: var(--border); transition: background 0.15s;
+  }
+  .slider::before {
+    content: ""; position: absolute; width: 18px; height: 18px; left: 3px; top: 3px;
+    border-radius: 50%; background: var(--bar); transition: transform 0.15s;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  }
+  .switch input:checked + .slider { background: var(--accent); }
+  .switch input:checked + .slider::before { transform: translateX(18px); }
+  .switch input:focus-visible + .slider { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* memory saver presets & numeric inputs */
+  .preset-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .preset-btn {
+    text-align: left; padding: 10px 12px; border-radius: 10px;
+    background: var(--field); border: 1.5px solid var(--border);
+    display: flex; flex-direction: column; gap: 3px; cursor: pointer;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .preset-btn:hover { border-color: var(--accent); }
+  .preset-btn.active { border-color: var(--accent); background: var(--accent-soft); }
+  .preset-btn b { font-size: 12.5px; font-weight: 600; color: var(--text); }
+  .preset-btn span { font-size: 11px; color: var(--muted); line-height: 1.35; }
+  .num-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding-top: 4px; }
+  .num-field { display: flex; flex-direction: column; gap: 5px; }
+  .num-field label { font-size: 11.5px; color: var(--muted); }
+  .num-field input { height: 34px; font-variant-numeric: tabular-nums; }
+
+  /* footer buttons */
+  .settings-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 4px; }
+  .btn-primary, .btn-secondary {
+    height: 36px; padding: 0 18px; border-radius: 10px; font-weight: 600; font-size: 13px;
+    cursor: pointer; transition: filter 0.12s, background 0.12s, border-color 0.12s;
+  }
+  .btn-primary { background: var(--accent); color: #ffffff; }
+  @media (prefers-color-scheme: dark) {
+    .btn-primary { color: #0c1716; }
+  }
+  .btn-primary:hover { filter: brightness(1.08); }
+  .btn-secondary { background: var(--bar); color: var(--text); border: 1px solid var(--border); font-weight: 500; }
+  .btn-secondary:hover { background: var(--hover); border-color: var(--accent); }
+
+  @media (max-width: 600px) {
+    .engine-grid, .preset-grid, .num-grid { grid-template-columns: 1fr; }
+    #stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
 </style>
 </head>
 <body>
   <div id="strip">
     <div id="tabs"></div>
-    <button id="new-tab" title="New tab (Ctrl+T)" aria-label="New tab">
+    <button id="new-tab" type="button" title="New tab (Ctrl+T)" aria-label="New tab">
       <svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></svg>
     </button>
   </div>
 
   <div id="bar">
-    <button class="tool" id="back" title="Back (Alt+Left)" aria-label="Back" disabled>
+    <button class="tool" id="back" type="button" title="Back (Alt+Left)" aria-label="Back" disabled>
       <svg viewBox="0 0 16 16"><path d="M9.5 3.5 5 8l4.5 4.5"/></svg>
     </button>
-    <button class="tool" id="forward" title="Forward (Alt+Right)" aria-label="Forward" disabled>
+    <button class="tool" id="forward" type="button" title="Forward (Alt+Right)" aria-label="Forward" disabled>
       <svg viewBox="0 0 16 16"><path d="M6.5 3.5 11 8l-4.5 4.5"/></svg>
     </button>
-    <button class="tool" id="reload" title="Reload (F5)" aria-label="Reload">
+    <button class="tool" id="reload" type="button" title="Reload (F5)" aria-label="Reload">
       <svg viewBox="0 0 16 16" id="reload-icon"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.5v3h-3"/></svg>
       <svg viewBox="0 0 16 16" id="stop-icon" style="display:none"><path d="M4 4l8 8M12 4l-8 8"/></svg>
     </button>
@@ -150,11 +307,18 @@
       <input id="address" type="text" spellcheck="false" placeholder="Search or enter address" aria-label="Address">
     </form>
 
-    <button class="tool" id="shield" aria-label="Tracker blocking">
+    <button class="tool" id="shield" type="button" aria-label="Tracker blocking">
       <svg viewBox="0 0 16 16"><path d="M8 2 3 4v4c0 3 2.2 5 5 6 2.8-1 5-3 5-6V4L8 2z"/></svg>
       <span id="shield-count"></span>
     </button>
-    <button id="memory" title="Unload all background tabs now"></button>
+    <button id="engine-badge" type="button" title="Sandboxed Feather Rust Engine (AppContainer + Low-IL + ACG) – Click for Settings">Rust</button>
+    <button id="memory" type="button" title="Unload all background tabs now"></button>
+    <button class="tool" id="settings-btn" type="button" title="Settings" aria-label="Settings" aria-expanded="false">
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <circle cx="8" cy="8" r="2.2"/>
+        <path d="M8 2.2v1.4M8 12.4v1.4M2.2 8h1.4M12.4 8h1.4M3.9 3.9l1 1M11.1 11.1l1 1M12.1 3.9l-1 1M4.9 11.1l-1 1"/>
+      </svg>
+    </button>
   </div>
 
   <div id="start">
@@ -163,6 +327,14 @@
       <svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.2"/><path d="m10.2 10.2 3.3 3.3"/></svg>
       <input id="start-search" type="text" spellcheck="false" placeholder="Search or enter address" aria-label="Search">
     </form>
+    <div id="quick-links">
+      <button class="quick-pill" type="button" data-url="https://html.duckduckgo.com/html/">DuckDuckGo</button>
+      <button class="quick-pill" type="button" data-url="https://en.wikipedia.org/">Wikipedia</button>
+      <button class="quick-pill" type="button" data-url="https://github.com/">GitHub</button>
+      <button class="quick-pill" type="button" data-url="https://news.ycombinator.com/">Hacker News</button>
+      <button class="quick-pill" type="button" data-url="https://developer.mozilla.org/">MDN Docs</button>
+      <button class="quick-pill quick-settings" type="button" id="start-settings-btn">⚙ Settings</button>
+    </div>
     <div id="notice">This page stopped unexpectedly. Press <kbd>F5</kbd> or the reload button to load it again.</div>
     <div id="stats">
       <div class="stat"><b id="stat-memory">–</b><small>memory in use</small></div>
@@ -177,6 +349,134 @@
     </div>
   </div>
 
+  <div id="settings" role="region" aria-label="Settings">
+    <div class="settings-inner">
+      <div class="settings-head">
+        <h2>Settings</h2>
+        <div class="settings-head-right">
+          <span id="settings-status" aria-live="polite">Saved</span>
+          <button id="settings-close" type="button" title="Close settings (Esc)" aria-label="Close settings">
+            <svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <section class="card">
+        <h3 class="card-title">Search Engine</h3>
+        <p class="card-desc">Used when you type search terms in the address bar or start page.</p>
+        <select id="setting-search-preset" class="field-select" aria-label="Search engine">
+          <option value="https://html.duckduckgo.com/html/?q={}">DuckDuckGo (Fast &amp; Private — Recommended)</option>
+          <option value="https://lite.duckduckgo.com/lite/?q={}">DuckDuckGo Lite (Ultra-Fast)</option>
+          <option value="https://www.bing.com/search?q={}">Bing</option>
+          <option value="https://www.google.com/search?q={}">Google</option>
+          <option value="https://search.brave.com/search?q={}">Brave Search</option>
+          <option value="https://en.wikipedia.org/w/index.php?search={}">Wikipedia</option>
+          <option value="custom">Custom...</option>
+        </select>
+        <div id="setting-search-custom-wrap" class="custom-url-row">
+          <div class="custom-url-controls">
+            <input id="setting-search-custom" class="field-input" type="text" spellcheck="false"
+              placeholder="https://example.com/search?q={}" aria-label="Custom search URL">
+            <button id="setting-search-custom-save" type="button" class="btn-secondary">Save</button>
+          </div>
+          <div id="setting-search-error" class="field-hint">
+            Enter an http:// or https:// URL template containing <code>{}</code> for your search query.
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h3 class="card-title">Browser Engine</h3>
+        <p class="card-desc">Choose which rendering engine Feather launches for your web tabs.</p>
+        <div class="engine-grid" role="radiogroup" aria-label="Browser engine">
+          <button id="engine-card-feather" class="engine-card" type="button" role="radio" aria-checked="true" data-engine="feather">
+            <div class="engine-card-top">
+              <span class="engine-card-name">Feather Rust Engine</span>
+              <span class="pill-rec">Recommended</span>
+            </div>
+            <span class="engine-card-desc">Our clean-room Rust engine with AppContainer sandboxing (~15 MB/tab).</span>
+          </button>
+          <button id="engine-card-webview2" class="engine-card" type="button" role="radio" aria-checked="false" data-engine="webview2">
+            <div class="engine-card-top">
+              <span class="engine-card-name">WebView2 Compatibility Mode</span>
+            </div>
+            <span class="engine-card-desc">Uses Windows WebView2 for sites that require full Chromium.</span>
+          </button>
+        </div>
+        <div id="engine-restart-banner" role="status">
+          Saved! Restart Feather to switch engine.
+        </div>
+      </section>
+
+      <section class="card">
+        <h3 class="card-title">Privacy &amp; Protection</h3>
+        <div class="toggle-row">
+          <div class="toggle-text">
+            <span class="toggle-label">Block ads &amp; trackers</span>
+            <span class="toggle-sub" id="setting-blocker-detail">0 requests blocked this session</span>
+          </div>
+          <label class="switch">
+            <input id="setting-block-trackers" type="checkbox" aria-label="Block ads and trackers">
+            <span class="slider"></span>
+          </label>
+        </div>
+      </section>
+
+      <section class="card">
+        <h3 class="card-title">Memory Saver</h3>
+        <p class="card-desc">Automatically freeze and unload idle background tabs to keep memory low.</p>
+        <div class="preset-grid">
+          <button class="preset-btn" type="button" data-preset="balanced">
+            <b>Balanced (Default)</b>
+            <span>Freeze 30s · Unload 10 min · 1200 MB</span>
+          </button>
+          <button class="preset-btn" type="button" data-preset="max">
+            <b>Maximum Savings</b>
+            <span>Freeze 10s · Unload 2 min · 512 MB</span>
+          </button>
+          <button class="preset-btn" type="button" data-preset="relaxed">
+            <b>Relaxed</b>
+            <span>Freeze 2 min · Unload 30 min · 2400 MB</span>
+          </button>
+        </div>
+        <div class="num-grid">
+          <div class="num-field">
+            <label for="setting-suspend-secs">Freeze after (sec)</label>
+            <input id="setting-suspend-secs" class="field-input" type="number" min="0" max="86400" step="5">
+          </div>
+          <div class="num-field">
+            <label for="setting-discard-mins">Unload after (min)</label>
+            <input id="setting-discard-mins" class="field-input" type="number" min="0" max="10080" step="1">
+          </div>
+          <div class="num-field">
+            <label for="setting-budget-mb">Memory budget (MB)</label>
+            <input id="setting-budget-mb" class="field-input" type="number" min="0" max="65536" step="64">
+          </div>
+        </div>
+        <div class="field-hint">Set any limit to 0 to turn it off.</div>
+      </section>
+
+      <section class="card">
+        <h3 class="card-title">Startup</h3>
+        <div class="toggle-row">
+          <div class="toggle-text">
+            <span class="toggle-label">Restore previous tabs when opening Feather</span>
+            <span class="toggle-sub">Background tabs reopen unloaded so startup stays fast.</span>
+          </div>
+          <label class="switch">
+            <input id="setting-restore-session" type="checkbox" aria-label="Restore previous tabs when opening Feather">
+            <span class="slider"></span>
+          </label>
+        </div>
+      </section>
+
+      <div class="settings-footer">
+        <button id="settings-reset" type="button" class="btn-secondary">Reset to Defaults</button>
+        <button id="settings-done" type="button" class="btn-primary">Done</button>
+      </div>
+    </div>
+  </div>
+
 <script>
 (() => {
   const $ = (id) => document.getElementById(id);
@@ -185,19 +485,66 @@
   const tabsEl = $("tabs");
   const address = $("address");
   const startSearch = $("start-search");
+  const searchPreset = $("setting-search-preset");
+  const searchCustomWrap = $("setting-search-custom-wrap");
+  const searchCustomInput = $("setting-search-custom");
+  const searchError = $("setting-search-error");
+  const suspendInput = $("setting-suspend-secs");
+  const discardMinsInput = $("setting-discard-mins");
+  const budgetInput = $("setting-budget-mb");
+
+  const SEARCH_PRESETS = new Set([
+    "https://html.duckduckgo.com/html/?q={}",
+    "https://lite.duckduckgo.com/lite/?q={}",
+    "https://www.bing.com/search?q={}",
+    "https://www.google.com/search?q={}",
+    "https://search.brave.com/search?q={}",
+    "https://en.wikipedia.org/w/index.php?search={}",
+  ]);
+
+  const MEMORY_PRESETS = {
+    balanced: { suspendSecs: 30, discardSecs: 600, budgetMb: 1200 },
+    max: { suspendSecs: 10, discardSecs: 120, budgetMb: 512 },
+    relaxed: { suspendSecs: 120, discardSecs: 1800, budgetMb: 2400 },
+  };
+
   const tabNodes = new Map();   // tab id -> element
   let state = null;
   let shownTab = null;          // id of the tab whose URL is in the address bar
   let shownUrl = null;
+  let lastSavedSearchUrl = null;
+  let customSearchMode = false;
+  let statusTimer = null;
 
   const CLOSE_ICON = '<svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg>';
+
+  function flashStatus(label) {
+    const el = $("settings-status");
+    el.textContent = label || "Saved";
+    el.classList.add("show");
+    clearTimeout(statusTimer);
+    statusTimer = setTimeout(() => el.classList.remove("show"), 1800);
+  }
+
+  function setSearchHint(message, isError) {
+    searchError.classList.toggle("error", !!isError);
+    searchError.textContent = message || "Enter an http:// or https:// URL template containing {} for your search query.";
+  }
+
+  function isValidSearchUrl(raw) {
+    const url = raw.trim();
+    if (!url || url.length > 2048 || !url.includes("{}")) return false;
+    if (/[\x00-\x1f\x7f]/.test(url)) return false;
+    const match = /^https?:\/\/([^/?#]+)/i.exec(url);
+    return !!(match && match[1] && !/[\s{}]/.test(match[1]));
+  }
 
   function makeTab(id) {
     const el = document.createElement("div");
     el.className = "tab";
     el.innerHTML =
       '<span class="icon"></span><span class="title"></span><span class="badge"></span>' +
-      '<button class="close" aria-label="Close tab">' + CLOSE_ICON + "</button>";
+      '<button class="close" type="button" aria-label="Close tab">' + CLOSE_ICON + "</button>";
     el.addEventListener("mousedown", (event) => {
       if (event.button === 0 && !event.target.closest(".close")) post({ cmd: "activate", id });
       if (event.button === 1) event.preventDefault();
@@ -281,6 +628,72 @@
     return Math.round(secs / 60) + " min";
   }
 
+  function renderSettings() {
+    const cfg = state.settings;
+    if (!cfg) return;
+
+    const open = !!cfg.settingsOpen;
+    document.body.classList.toggle("settings-open", open);
+    $("settings-btn").classList.toggle("active", open);
+    $("settings-btn").setAttribute("aria-expanded", String(open));
+
+    // Sync search engine selector only when backend value actually changes so
+    // background 2-second memory ticks never interrupt typing a custom URL.
+    if (cfg.searchUrl !== lastSavedSearchUrl) {
+      lastSavedSearchUrl = cfg.searchUrl;
+      if (SEARCH_PRESETS.has(cfg.searchUrl)) {
+        customSearchMode = false;
+        searchPreset.value = cfg.searchUrl;
+      } else {
+        customSearchMode = true;
+        searchPreset.value = "custom";
+        searchCustomInput.value = cfg.searchUrl;
+      }
+      setSearchHint(null, false);
+    }
+    searchCustomWrap.classList.toggle("open", customSearchMode);
+
+    // Sync Browser Engine cards and restart notice.
+    const isFeatherCfg = cfg.engine === "feather";
+    const cardFeather = $("engine-card-feather");
+    const cardWv2 = $("engine-card-webview2");
+    cardFeather.classList.toggle("selected", isFeatherCfg);
+    cardFeather.setAttribute("aria-checked", String(isFeatherCfg));
+    cardWv2.classList.toggle("selected", !isFeatherCfg);
+    cardWv2.setAttribute("aria-checked", String(!isFeatherCfg));
+    $("engine-restart-banner").classList.toggle("show", cfg.engine !== state.engine);
+
+    // Sync Privacy & Protection.
+    $("setting-block-trackers").checked = !!cfg.blockTrackers;
+    const blockedText = state.blocker.total + " blocked this session · " +
+      state.blocker.domains.toLocaleString() + " domains listed";
+    $("setting-blocker-detail").textContent = cfg.blockTrackers
+      ? blockedText
+      : "Protection is off · " + state.blocker.total + " blocked earlier";
+
+    // Sync Memory Saver presets & numeric fields.
+    document.querySelectorAll(".preset-btn").forEach((btn) => {
+      const p = MEMORY_PRESETS[btn.dataset.preset];
+      const matches = !!p &&
+        cfg.suspendSecs === p.suspendSecs &&
+        cfg.discardSecs === p.discardSecs &&
+        cfg.budgetMb === p.budgetMb;
+      btn.classList.toggle("active", matches);
+    });
+    if (document.activeElement !== suspendInput) {
+      suspendInput.value = String(cfg.suspendSecs);
+    }
+    if (document.activeElement !== discardMinsInput) {
+      discardMinsInput.value = String(Math.round(cfg.discardSecs / 60));
+    }
+    if (document.activeElement !== budgetInput) {
+      budgetInput.value = String(cfg.budgetMb);
+    }
+
+    // Sync Startup.
+    $("setting-restore-session").checked = !!cfg.restoreSession;
+  }
+
   function render() {
     renderTabs();
     const active = state.tabs.find((tab) => tab.id === state.active);
@@ -315,6 +728,14 @@
       ? "Tracker blocking is on – " + state.blocker.tab + " blocked on this page (" + state.blocker.domains + " domains listed). Click to turn off."
       : "Tracker blocking is off. Click to turn on.";
 
+    const badge = $("engine-badge");
+    const isFeather = state.engine === "feather";
+    badge.classList.toggle("feather", isFeather);
+    badge.textContent = isFeather ? "Rust" : "Compat";
+    badge.title = isFeather
+      ? "Sandboxed Feather Rust Engine (AppContainer + Low-IL + ACG) – Click for Settings"
+      : "WebView2 Compatibility Mode – Click for Settings";
+
     const mem = state.memory;
     $("memory").textContent = formatMb(mem.mb);
     $("memory").title = formatMb(mem.mb) + " in use across " + mem.processes + " processes (" +
@@ -330,12 +751,52 @@
     $("hint-suspend").textContent = formatDuration(state.policy.suspendSecs);
     $("hint-discard").textContent = formatDuration(state.policy.discardSecs) +
       (state.policy.budgetMb ? ", or sooner once the browser passes " + formatMb(state.policy.budgetMb) : "");
+
+    renderSettings();
   }
 
   function submit(input) {
     const text = input.value.trim();
     if (text) post({ cmd: "navigate", text });
     input.blur();
+  }
+
+  function toggleSettings() {
+    const isOpen = !!(state && state.settings && state.settings.settingsOpen);
+    post({ cmd: "set_settings_open", open: !isOpen });
+  }
+
+  function saveCustomSearchUrl() {
+    const val = searchCustomInput.value.trim();
+    if (!isValidSearchUrl(val)) {
+      setSearchHint("Please enter an http:// or https:// URL containing {} for your search query.", true);
+      searchCustomInput.focus();
+      return;
+    }
+    setSearchHint(null, false);
+    post({ cmd: "save_settings", searchUrl: val });
+    flashStatus("Saved");
+  }
+
+  function saveMemoryNumbers() {
+    const clampInt = (el, max) => {
+      const n = Number(el.value);
+      if (!Number.isFinite(n) || n < 0) return 0;
+      return Math.min(max, Math.round(n));
+    };
+    const suspendSecs = clampInt(suspendInput, 86400);
+    const discardMins = clampInt(discardMinsInput, 10080);
+    const budgetMb = clampInt(budgetInput, 65536);
+    suspendInput.value = String(suspendSecs);
+    discardMinsInput.value = String(discardMins);
+    budgetInput.value = String(budgetMb);
+    post({
+      cmd: "save_settings",
+      suspendSecs,
+      discardSecs: discardMins * 60,
+      budgetMb,
+    });
+    flashStatus("Saved");
   }
 
   $("address-wrap").addEventListener("submit", (event) => { event.preventDefault(); submit(address); });
@@ -361,6 +822,97 @@
   });
   $("shield").addEventListener("click", () => post({ cmd: "toggle_blocker" }));
   $("memory").addEventListener("click", () => post({ cmd: "free_memory" }));
+  $("settings-btn").addEventListener("click", toggleSettings);
+  $("engine-badge").addEventListener("click", toggleSettings);
+
+  // Start page quick-launch tiles & Settings link.
+  document.querySelectorAll(".quick-pill[data-url]").forEach((btn) => {
+    btn.addEventListener("click", () => post({ cmd: "navigate", text: btn.dataset.url }));
+  });
+  $("start-settings-btn").addEventListener("click", () => post({ cmd: "set_settings_open", open: true }));
+
+  // Settings panel controls.
+  $("settings-close").addEventListener("click", () => post({ cmd: "set_settings_open", open: false }));
+  $("settings-done").addEventListener("click", () => post({ cmd: "set_settings_open", open: false }));
+  $("settings-reset").addEventListener("click", () => {
+    customSearchMode = false;
+    lastSavedSearchUrl = null;
+    setSearchHint(null, false);
+    post({ cmd: "reset_settings" });
+    flashStatus("Defaults restored");
+  });
+
+  searchPreset.addEventListener("change", () => {
+    if (searchPreset.value === "custom") {
+      customSearchMode = true;
+      searchCustomWrap.classList.add("open");
+      if (!searchCustomInput.value && state && state.settings) {
+        searchCustomInput.value = state.settings.searchUrl;
+      }
+      setSearchHint(null, false);
+      searchCustomInput.focus();
+      searchCustomInput.select();
+    } else {
+      customSearchMode = false;
+      searchCustomWrap.classList.remove("open");
+      setSearchHint(null, false);
+      post({ cmd: "save_settings", searchUrl: searchPreset.value });
+      flashStatus("Saved");
+    }
+  });
+
+  $("setting-search-custom-save").addEventListener("click", saveCustomSearchUrl);
+  searchCustomInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      saveCustomSearchUrl();
+    }
+  });
+
+  document.querySelectorAll(".engine-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      post({ cmd: "save_settings", engine: card.dataset.engine });
+      flashStatus("Saved");
+    });
+  });
+
+  $("setting-block-trackers").addEventListener("change", (event) => {
+    post({ cmd: "save_settings", blockTrackers: event.target.checked });
+    flashStatus("Saved");
+  });
+
+  $("setting-restore-session").addEventListener("change", (event) => {
+    post({ cmd: "save_settings", restoreSession: event.target.checked });
+    flashStatus("Saved");
+  });
+
+  document.querySelectorAll(".preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const preset = MEMORY_PRESETS[btn.dataset.preset];
+      if (!preset) return;
+      post({ cmd: "save_settings", ...preset });
+      flashStatus("Saved");
+    });
+  });
+
+  for (const input of [suspendInput, discardMinsInput, budgetInput]) {
+    input.addEventListener("change", saveMemoryNumbers);
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        saveMemoryNumbers();
+        input.blur();
+      }
+    });
+  }
+
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && state && state.settings && state.settings.settingsOpen) {
+      if (document.activeElement === address) return;
+      event.preventDefault();
+      post({ cmd: "set_settings_open", open: false });
+    }
+  });
 
   // Dropping a link or file here must not replace the toolbar with it.
   for (const type of ["dragover", "drop"]) {
@@ -380,7 +932,8 @@
     // `blank` comes from the shell: this can run before the matching setState.
     focusAddress(blank) {
       document.body.classList.toggle("blank", blank);
-      const input = blank ? startSearch : address;
+      const settingsOpen = document.body.classList.contains("settings-open");
+      const input = blank && !settingsOpen ? startSearch : address;
       input.focus();
       input.select();
     },

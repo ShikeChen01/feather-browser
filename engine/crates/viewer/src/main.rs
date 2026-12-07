@@ -1,25 +1,49 @@
-//! `feather-viewer [--size 1024x768] [--scale 1] [--png picture.png] [--no-script] <address>...`
+//! `feather-viewer [--size 1024x768] [--scale 1] [--png picture.png] [--no-script]
+//! [--profile-dir <dir>] [--block-trackers <file>] <address>...`
 //! loads each page, runs its scripts (unless `--no-script`), prints what
 //! was found, draws it, and with `--png` saves the picture (of the last
 //! page, if there are several).
 //!
-//! `feather-viewer --window [--size 1024x768] [--no-script] <address>` shows the page in a
-//! window instead: the wheel, the arrow keys, Page Up, Page Down, Home, End
-//! and the space bar scroll, F5 loads the page again, Escape closes.
+//! `feather-viewer --window [--size 1024x768] [--no-script] [--profile-dir <dir>]
+//! [--block-trackers <file>] <address>` shows the page in a window instead:
+//! the wheel, the arrow keys, Page Up, Page Down, Home, End and the space bar
+//! scroll, F5 loads the page again, Escape closes.
+//!
+//! `feather-viewer --remote-debugging-port <port> [--remote-allow-origins <origins>]
+//! [--profile-dir <dir>] [--block-trackers <file>] [address]` runs the Chrome
+//! DevTools Protocol loopback server.
+//!
+//! `feather-viewer --content-worker` runs the AppContainer-sandboxed content
+//! process attached to a broker-supplied IPC pipe and shared frame slot.
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use feather_cdp::CdpServerConfig;
 use feather_dom::NodeKind;
+use feather_fetch::DomainBlocklist;
 use feather_viewer::{
-    RenderOptions, Scripting, SheetSource, WindowOptions, descendants, load, load_scripted, render,
-    show, start_cdp_server, title,
+    BrowserSession, CdpViewerOptions, RenderOptions, Scripting, SheetSource, WindowOptions,
+    descendants, run_content_worker, show_session, start_cdp_server_with_options, title,
 };
 
 fn usage() -> ! {
     eprintln!(
-        "usage: feather-viewer [--size 1024x768] [--scale 1] [--png picture.png] [--no-script] <address>...
-                feather-viewer --window [--size 1024x768] [--no-script] <address>
-                feather-viewer --remote-debugging-port <port> [address]"
+        "usage: feather-viewer [--size 1024x768] [--scale 1] [--png picture.png] [--no-script] [--profile-dir <dir>] [--block-trackers <file>] <address>...
+                feather-viewer --window [--size 1024x768] [--no-script] [--profile-dir <dir>] [--block-trackers <file>] <address>
+                feather-viewer --remote-debugging-port <port> [--remote-allow-origins <origins>] [--profile-dir <dir>] [--block-trackers <file>] [address]
+                feather-viewer --content-worker"
     );
     std::process::exit(2);
+}
+
+fn push_origins(out: &mut Vec<String>, raw: &str) {
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
+        }
+    }
 }
 
 fn main() {
@@ -27,15 +51,50 @@ fn main() {
     let mut options = RenderOptions::default();
     let mut png: Option<String> = None;
     let mut window = false;
+    let mut content_worker = false;
     let mut close_after = None;
     let mut remote_debugging_port: Option<u16> = None;
+    let mut remote_allow_origins: Vec<String> = Vec::new();
+    let mut profile_dir: Option<PathBuf> = None;
+    let mut block_trackers: Option<PathBuf> = None;
     let mut scripting = true;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
+            "--content-worker" => content_worker = true,
             "--png" => png = Some(arguments.next().unwrap_or_else(|| usage())),
             "--window" => window = true,
             "--no-script" => scripting = false,
+            "--profile-dir" => {
+                profile_dir = Some(PathBuf::from(arguments.next().unwrap_or_else(|| usage())));
+            }
+            arg if arg.starts_with("--profile-dir=") => {
+                let value = &arg["--profile-dir=".len()..];
+                if value.is_empty() {
+                    usage();
+                }
+                profile_dir = Some(PathBuf::from(value));
+            }
+            "--block-trackers" => {
+                block_trackers = Some(PathBuf::from(arguments.next().unwrap_or_else(|| usage())));
+            }
+            arg if arg.starts_with("--block-trackers=") => {
+                let value = &arg["--block-trackers=".len()..];
+                if value.is_empty() {
+                    usage();
+                }
+                block_trackers = Some(PathBuf::from(value));
+            }
+            "--remote-allow-origins" => {
+                let value = arguments.next().unwrap_or_else(|| usage());
+                push_origins(&mut remote_allow_origins, &value);
+            }
+            arg if arg.starts_with("--remote-allow-origins=") => {
+                push_origins(
+                    &mut remote_allow_origins,
+                    &arg["--remote-allow-origins=".len()..],
+                );
+            }
             "--remote-debugging-port" => match arguments.next().and_then(|p| p.parse().ok()) {
                 Some(port) => remote_debugging_port = Some(port),
                 None => usage(),
@@ -77,12 +136,41 @@ fn main() {
             },
         }
     }
+    if content_worker {
+        if let Err(error) = run_content_worker() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let blocklist = match block_trackers {
+        Some(path) => match DomainBlocklist::load_from_file(&path) {
+            Ok(list) => Some(Arc::new(list)),
+            Err(error) => {
+                eprintln!(
+                    "failed to load tracker blocklist '{}': {error}",
+                    path.display()
+                );
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
     if let Some(port) = remote_debugging_port {
         if addresses.len() > 1 {
             usage();
         }
         let initial_url = addresses.first().map(String::as_str);
-        let handle = match start_cdp_server(port, initial_url) {
+        let cdp_options = CdpViewerOptions {
+            server: CdpServerConfig {
+                port,
+                allowed_origins: remote_allow_origins,
+                ..CdpServerConfig::default()
+            },
+            profile_dir,
+            blocklist,
+        };
+        let handle = match start_cdp_server_with_options(cdp_options, initial_url) {
             Ok(handle) => handle,
             Err(error) => {
                 eprintln!("{error}");
@@ -106,14 +194,23 @@ fn main() {
     if addresses.is_empty() {
         usage();
     }
-    let client =
-        match feather_net::Client::new("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Feather/0.1") {
+    let client = match feather_net::Client::new(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Feather/0.1",
+    ) {
             Ok(client) => client,
             Err(error) => {
                 eprintln!("{error}");
                 std::process::exit(1);
             }
         };
+    let mut session = BrowserSession::from_client(client);
+    if let Some(dir) = profile_dir.as_deref()
+        && let Err(error) = session.load_profile(dir)
+    {
+        eprintln!("failed to load profile '{}': {error}", dir.display());
+        std::process::exit(1);
+    }
+    session.set_blocklist(blocklist);
     if window {
         let [address] = addresses.as_slice() else {
             usage();
@@ -124,30 +221,35 @@ fn main() {
             let (x, y) = place.split_once(',')?;
             Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
         });
-        let options = WindowOptions {
+        let window_options = WindowOptions {
             width: options.width,
             height: options.height,
             position,
             close_after,
             scripting,
         };
-        if let Err(error) = show(&client, address, &options) {
+        session.set_scripting(scripting.then(|| Scripting {
+            viewport: (options.width, options.height),
+            ..Scripting::default()
+        }));
+        let result = show_session(&mut session, address, &window_options);
+        if let Some(dir) = profile_dir.as_deref()
+            && let Err(error) = session.save_profile(dir)
+        {
+            eprintln!("failed to save profile '{}': {error}", dir.display());
+        }
+        if let Err(error) = result {
             eprintln!("{error}");
             std::process::exit(1);
         }
         return;
     }
+    session.set_scripting(scripting.then(|| Scripting {
+        viewport: (options.width, options.height),
+        ..Scripting::default()
+    }));
     for address in addresses {
-        let loaded = if scripting {
-            let settings = Scripting {
-                viewport: (options.width, options.height),
-                ..Scripting::default()
-            };
-            load_scripted(&client, &address, &settings)
-        } else {
-            load(&client, &address)
-        };
-        let mut page = match loaded {
+        let mut page = match session.load(&address) {
             Ok(page) => page,
             Err(error) => {
                 println!("{address}\n  FAILED: {error}");
@@ -238,7 +340,7 @@ fn main() {
             );
         }
 
-        let drawn = match render(&page, &client, &options) {
+        let drawn = match session.render(&page, &options) {
             Ok(drawn) => drawn,
             Err(error) => {
                 println!("  NOT DRAWN: {error}");
@@ -291,5 +393,10 @@ fn main() {
                 Err(error) => println!("  picture NOT saved to {path}: {error}"),
             }
         }
+    }
+    if let Some(dir) = profile_dir.as_deref()
+        && let Err(error) = session.save_profile(dir)
+    {
+        eprintln!("failed to save profile '{}': {error}", dir.display());
     }
 }

@@ -1,5 +1,8 @@
 //! `Intl.PluralRules` (ECMA-402 17).
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use super::number_format::{DigitOptions, number_decimal, set_digit_options};
 use super::{
     OptValue, canonicalize_locale_list, coerce_options_to_object, get_string_option, icu_error,
@@ -9,7 +12,7 @@ use super::{
 use crate::value::{ObjRef, Value};
 use crate::vm::native::{Args, NativeSpec};
 use crate::vm::{Cx, Intrinsic, JsResult};
-use feather_icu::intl::PluralSelector;
+use feather_icu::intl::{PluralSelector, resource_pairs};
 
 struct PluralRulesState {
     locale: String,
@@ -175,6 +178,78 @@ fn select(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     Ok(cx.string(&c))
 }
 
+struct PluralRangeData {
+    /// ICU locale key (`"en"`, `"pt_PT"`, ...) -> rule set name (`"set04"`).
+    locales: HashMap<String, String>,
+    /// Rule set name -> `(start_category, end_category) -> result_category`.
+    rules: HashMap<String, HashMap<(String, String), String>>,
+}
+
+fn plural_range_data() -> &'static PluralRangeData {
+    static DATA: OnceLock<PluralRangeData> = OnceLock::new();
+    DATA.get_or_init(|| {
+        let mut locales = HashMap::new();
+        let mut rules: HashMap<String, HashMap<(String, String), String>> = HashMap::new();
+        if let Ok(pairs) = resource_pairs("pluralRanges", "locales") {
+            for pair in pairs.chunks_exact(2) {
+                let loc = pair[0].clone();
+                let set = pair[1].clone();
+                if !rules.contains_key(&set) {
+                    let mut map = HashMap::new();
+                    if let Ok(entries) = resource_pairs("pluralRanges", &format!("rules/{set}")) {
+                        for entry in entries.chunks_exact(2) {
+                            let mut parts = entry[1].split_ascii_whitespace();
+                            if let (Some(a), Some(b), Some(res)) = (parts.next(), parts.next(), parts.next()) {
+                                map.insert((a.to_string(), b.to_string()), res.to_string());
+                            }
+                        }
+                    }
+                    rules.insert(set.clone(), map);
+                }
+                locales.insert(loc, set);
+            }
+        }
+        PluralRangeData { locales, rules }
+    })
+}
+
+fn resolve_plural_range_category(locale: &str, start_cat: &str, end_cat: &str) -> String {
+    let data = plural_range_data();
+    let mut key = locale.replace('-', "_");
+    loop {
+        if let Some(set) = data.locales.get(&key) {
+            if let Some(res) = data
+                .rules
+                .get(set)
+                .and_then(|m| m.get(&(start_cat.to_string(), end_cat.to_string())))
+            {
+                return res.clone();
+            }
+            return end_cat.to_string();
+        }
+        match key.rfind('_') {
+            Some(pos) => key.truncate(pos),
+            None => return end_cat.to_string(),
+        }
+    }
+}
+
+fn category_and_formatted(cx: &mut Cx<'_>, this: Value, n: f64) -> JsResult<(String, Vec<u16>)> {
+    if !n.is_finite() {
+        let tag: Vec<u16> = if n.is_sign_negative() {
+            "-Infinity".encode_utf16().collect()
+        } else {
+            "Infinity".encode_utf16().collect()
+        };
+        return Ok(("other".to_string(), tag));
+    }
+    let result = match state::<PluralRulesState>(cx, this) {
+        Some(s) => s.icu.select_with_formatted(&number_decimal(n)),
+        None => return Err(incompatible(cx, "Intl.PluralRules.prototype.selectRange")),
+    };
+    result.map_err(|e| icu_error(cx, e))
+}
+
 fn select_range(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     this_rules(cx, this, "Intl.PluralRules.prototype.selectRange")?;
     let start = args.get(cx, 0);
@@ -187,7 +262,16 @@ fn select_range(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     if x.is_nan() || y.is_nan() {
         return Err(cx.range_error("Invalid number range"));
     }
-    // CLDR's plural ranges mostly take the category of the end.
-    let c = category(cx, this, y)?;
+    let (cat_x, fmt_x) = category_and_formatted(cx, this, x)?;
+    let (cat_y, fmt_y) = category_and_formatted(cx, this, y)?;
+    // ECMA-402 ResolvePluralRange step 5: identical formatted values keep x's category.
+    if fmt_x == fmt_y {
+        return Ok(cx.string(&cat_x));
+    }
+    let locale = match state::<PluralRulesState>(cx, this) {
+        Some(s) => s.locale.clone(),
+        None => return Err(incompatible(cx, "Intl.PluralRules.prototype.selectRange")),
+    };
+    let c = resolve_plural_range_category(&locale, &cat_x, &cat_y);
     Ok(cx.string(&c))
 }

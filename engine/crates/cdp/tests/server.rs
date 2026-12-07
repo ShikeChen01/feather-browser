@@ -9,7 +9,7 @@ use feather_cdp::ws::{
     Opcode, WsFrame, WsMessage, compute_accept_key, read_frame, read_message, write_frame,
 };
 use feather_cdp::{
-    CdpServer, CdpServerConfig, JsonValue, MockBackend, TargetInfo, error_code,
+    CdpServer, CdpServerConfig, JsonValue, MockBackend, TargetInfo, error_code, random_target_id,
 };
 
 struct RawHttpReply {
@@ -80,6 +80,7 @@ struct TestWsClient {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
     next_id: i64,
+    events: Vec<JsonValue>,
 }
 
 impl TestWsClient {
@@ -138,6 +139,7 @@ impl TestWsClient {
             reader,
             writer,
             next_id: 1,
+            events: Vec::new(),
         }
     }
 
@@ -170,8 +172,17 @@ impl TestWsClient {
             msg.set("sessionId", JsonValue::from(sid));
         }
         self.send_raw_text(&msg.to_json_string());
-        let reply = self.recv_json();
-        (id, reply)
+        loop {
+            let incoming = self.recv_json();
+            if incoming.get("id").and_then(JsonValue::as_i64) == Some(id) {
+                return (id, incoming);
+            }
+            self.events.push(incoming);
+        }
+    }
+
+    fn drain_events(&mut self) -> Vec<JsonValue> {
+        std::mem::take(&mut self.events)
     }
 
     fn recv_json(&mut self) -> JsonValue {
@@ -981,6 +992,1010 @@ fn malformed_json_rpc_returns_standard_errors_without_closing_socket() {
     let (id, ok) = ws.send_command("Page.enable", JsonValue::empty_object(), None);
     assert_eq!(ok.get("id").and_then(JsonValue::as_i64), Some(id));
     assert!(ok.get("result").is_some());
+
+    server.shutdown();
+}
+
+fn assert_is_32_upper_hex(id: &str) {
+    assert_eq!(id.len(), 32, "expected 32 hex chars, got {id:?}");
+    assert!(
+        id.bytes()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b)),
+        "expected uppercase hex, got {id:?}"
+    );
+}
+
+#[test]
+fn random_target_ids_are_32_upper_hex_and_unique() {
+    let a = random_target_id().expect("random_target_id 1");
+    let b = random_target_id().expect("random_target_id 2");
+    assert_is_32_upper_hex(&a);
+    assert_is_32_upper_hex(&b);
+    assert_ne!(a, b);
+}
+
+#[test]
+fn playwright_connect_over_cdp_handshake_and_target_lifecycle() {
+    let backend = Arc::new(MockBackend::with_targets(vec![
+        TargetInfo::page("page-a", "Page A", "https://a.example/"),
+        TargetInfo::internal_ui("ui-toolbar", "Feather Toolbar", "feather://toolbar"),
+        TargetInfo::page("page-b", "Page B", "https://b.example/"),
+        TargetInfo::page("ui-shell", "Feather Shell", "feather-ui://shell"),
+    ]));
+    let server = CdpServer::start(Arc::clone(&backend) as Arc<_>, CdpServerConfig::default())
+        .expect("start server");
+    let addr = server.addr();
+    let host = format!("127.0.0.1:{}", server.port());
+    let browser_path = format!("/devtools/browser/{}", server.browser_id());
+
+    let mut ws = TestWsClient::connect(addr, &browser_path);
+
+    // 1. Browser.getVersion
+    let (_, version) = ws.send_command("Browser.getVersion", JsonValue::empty_object(), None);
+    assert_eq!(
+        version
+            .get("result")
+            .and_then(|r| r.get("protocolVersion"))
+            .and_then(JsonValue::as_str),
+        Some("1.3")
+    );
+    assert!(ws.drain_events().is_empty());
+
+    // 2. Target.getBrowserContexts -> empty default-context list
+    let (_, ctxs) = ws.send_command("Target.getBrowserContexts", JsonValue::empty_object(), None);
+    assert_eq!(
+        ctxs.get("result")
+            .and_then(|r| r.get("browserContextIds"))
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::len),
+        Some(0)
+    );
+
+    // 3. Target.setDiscoverTargets { discover: true } -> emits Target.targetCreated
+    //    ONLY for exposed pages (never internal UI targets).
+    let (_, disc_ok) = ws.send_command(
+        "Target.setDiscoverTargets",
+        JsonValue::obj([("discover", JsonValue::Bool(true))]),
+        None,
+    );
+    assert!(disc_ok.get("result").is_some());
+    let disc_events = ws.drain_events();
+    assert_eq!(disc_events.len(), 2, "expected 2 exposed targets: {disc_events:?}");
+    let created_ids: Vec<&str> = disc_events
+        .iter()
+        .map(|ev| {
+            assert_eq!(
+                ev.get("method").and_then(JsonValue::as_str),
+                Some("Target.targetCreated")
+            );
+            assert!(ev.get("sessionId").is_none());
+            ev.get("params")
+                .and_then(|p| p.get("targetInfo"))
+                .and_then(|ti| ti.get("targetId"))
+                .and_then(JsonValue::as_str)
+                .expect("targetId")
+        })
+        .collect();
+    assert_eq!(created_ids, vec!["page-a", "page-b"]);
+
+    // Repeating setDiscoverTargets { discover: true } does not duplicate events.
+    let (_, disc_again) = ws.send_command(
+        "Target.setDiscoverTargets",
+        JsonValue::obj([("discover", JsonValue::Bool(true))]),
+        None,
+    );
+    assert!(disc_again.get("result").is_some());
+    assert!(ws.drain_events().is_empty());
+
+    // 4. Target.setAutoAttach rejects explicit flatten: false with -32602.
+    let (_, bad_auto) = ws.send_command(
+        "Target.setAutoAttach",
+        JsonValue::obj([
+            ("autoAttach", JsonValue::Bool(true)),
+            ("waitForDebuggerOnStart", JsonValue::Bool(false)),
+            ("flatten", JsonValue::Bool(false)),
+        ]),
+        None,
+    );
+    assert_eq!(
+        bad_auto
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(error_code::INVALID_PARAMS)
+    );
+
+    // 5. Target.setAutoAttach { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }
+    //    emits Target.attachedToTarget for every exposed target (never internal UI).
+    let (_, auto_ok) = ws.send_command(
+        "Target.setAutoAttach",
+        JsonValue::obj([
+            ("autoAttach", JsonValue::Bool(true)),
+            ("waitForDebuggerOnStart", JsonValue::Bool(false)),
+            ("flatten", JsonValue::Bool(true)),
+        ]),
+        None,
+    );
+    assert!(auto_ok.get("result").is_some());
+    let attach_events = ws.drain_events();
+    assert_eq!(
+        attach_events.len(),
+        2,
+        "expected 2 attachedToTarget events: {attach_events:?}"
+    );
+    let mut sess_a = String::new();
+    let mut sess_b = String::new();
+    for ev in &attach_events {
+        assert_eq!(
+            ev.get("method").and_then(JsonValue::as_str),
+            Some("Target.attachedToTarget")
+        );
+        assert!(ev.get("sessionId").is_none());
+        let params = ev.get("params").expect("params");
+        assert_eq!(
+            params.get("waitingForDebugger").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        let sid = params
+            .get("sessionId")
+            .and_then(JsonValue::as_str)
+            .expect("sessionId");
+        assert_is_32_upper_hex(sid);
+        let info = params.get("targetInfo").expect("targetInfo");
+        assert_eq!(info.get("attached").and_then(JsonValue::as_bool), Some(true));
+        match info.get("targetId").and_then(JsonValue::as_str) {
+            Some("page-a") => sess_a = sid.to_owned(),
+            Some("page-b") => sess_b = sid.to_owned(),
+            other => panic!("unexpected targetId in attachedToTarget: {other:?}"),
+        }
+    }
+    assert!(!sess_a.is_empty() && !sess_b.is_empty() && sess_a != sess_b);
+
+    // 6. Commands over the auto-attached flattened session work immediately,
+    //    including Playwright's per-page Target.setAutoAttach and Target.getTargetInfo.
+    let (_, page_auto) = ws.send_command(
+        "Target.setAutoAttach",
+        JsonValue::obj([
+            ("autoAttach", JsonValue::Bool(true)),
+            ("waitForDebuggerOnStart", JsonValue::Bool(true)),
+            ("flatten", JsonValue::Bool(true)),
+        ]),
+        Some(&sess_a),
+    );
+    assert!(page_auto.get("result").is_some());
+    assert_eq!(
+        page_auto.get("sessionId").and_then(JsonValue::as_str),
+        Some(sess_a.as_str())
+    );
+
+    let (_, eval_a) = ws.send_command(
+        "Runtime.evaluate",
+        JsonValue::obj([("expression", JsonValue::from("location.href"))]),
+        Some(&sess_a),
+    );
+    assert_eq!(
+        eval_a
+            .get("result")
+            .and_then(|r| r.get("result"))
+            .and_then(|r| r.get("value"))
+            .and_then(JsonValue::as_str),
+        Some("https://a.example/")
+    );
+
+    // Target.getTargetInfo on session with omitted targetId returns page-a.
+    let (_, info_a) = ws.send_command("Target.getTargetInfo", JsonValue::empty_object(), Some(&sess_a));
+    assert_eq!(
+        info_a
+            .get("result")
+            .and_then(|r| r.get("targetInfo"))
+            .and_then(|t| t.get("targetId"))
+            .and_then(JsonValue::as_str),
+        Some("page-a")
+    );
+    assert_eq!(
+        info_a
+            .get("result")
+            .and_then(|r| r.get("targetInfo"))
+            .and_then(|t| t.get("attached"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    // Target.getTargetInfo & Target.activateTarget hide internal UI targets.
+    for hidden_id in ["ui-toolbar", "ui-shell"] {
+        let (_, hidden_info) = ws.send_command(
+            "Target.getTargetInfo",
+            JsonValue::obj([("targetId", JsonValue::from(hidden_id))]),
+            None,
+        );
+        assert_eq!(
+            hidden_info
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(error_code::SERVER_ERROR)
+        );
+        let (_, hidden_act) = ws.send_command(
+            "Target.activateTarget",
+            JsonValue::obj([("targetId", JsonValue::from(hidden_id))]),
+            None,
+        );
+        assert_eq!(
+            hidden_act
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(error_code::SERVER_ERROR)
+        );
+    }
+    assert_eq!(backend.active_target(), None);
+
+    // Target.getTargetInfo & Target.activateTarget succeed for exposed targets.
+    let (_, info_b) = ws.send_command(
+        "Target.getTargetInfo",
+        JsonValue::obj([("targetId", JsonValue::from("page-b"))]),
+        None,
+    );
+    assert_eq!(
+        info_b
+            .get("result")
+            .and_then(|r| r.get("targetInfo"))
+            .and_then(|t| t.get("title"))
+            .and_then(JsonValue::as_str),
+        Some("Page B")
+    );
+    let (_, act_b) = ws.send_command(
+        "Target.activateTarget",
+        JsonValue::obj([("targetId", JsonValue::from("page-b"))]),
+        None,
+    );
+    assert!(act_b.get("result").is_some());
+    assert_eq!(backend.active_target().as_deref(), Some("page-b"));
+
+    // Direct page socket also supports Target.getTargetInfo / setAutoAttach / activateTarget.
+    let mut direct_page = TestWsClient::connect(addr, "/devtools/page/page-a");
+    let (_, dp_info) =
+        direct_page.send_command("Target.getTargetInfo", JsonValue::empty_object(), None);
+    assert_eq!(
+        dp_info
+            .get("result")
+            .and_then(|r| r.get("targetInfo"))
+            .and_then(|t| t.get("targetId"))
+            .and_then(JsonValue::as_str),
+        Some("page-a")
+    );
+    let (_, dp_auto) = direct_page.send_command(
+        "Target.setAutoAttach",
+        JsonValue::obj([
+            ("autoAttach", JsonValue::Bool(true)),
+            ("waitForDebuggerOnStart", JsonValue::Bool(false)),
+            ("flatten", JsonValue::Bool(true)),
+        ]),
+        None,
+    );
+    assert!(dp_auto.get("result").is_some());
+    drop(direct_page);
+
+    // 7. Target.createTarget auto-emits BOTH Target.targetCreated AND Target.attachedToTarget,
+    //    using a cryptographic 32-hex targetId and 32-hex sessionId.
+    let (_, created) = ws.send_command(
+        "Target.createTarget",
+        JsonValue::obj([("url", JsonValue::from("https://created.example/"))]),
+        None,
+    );
+    let new_tid = created
+        .get("result")
+        .and_then(|r| r.get("targetId"))
+        .and_then(JsonValue::as_str)
+        .expect("targetId")
+        .to_owned();
+    assert_is_32_upper_hex(&new_tid);
+
+    let create_events = ws.drain_events();
+    assert_eq!(
+        create_events.len(),
+        2,
+        "expected targetCreated + attachedToTarget: {create_events:?}"
+    );
+    assert_eq!(
+        create_events[0].get("method").and_then(JsonValue::as_str),
+        Some("Target.targetCreated")
+    );
+    assert_eq!(
+        create_events[0]
+            .get("params")
+            .and_then(|p| p.get("targetInfo"))
+            .and_then(|t| t.get("targetId"))
+            .and_then(JsonValue::as_str),
+        Some(new_tid.as_str())
+    );
+    assert_eq!(
+        create_events[1].get("method").and_then(JsonValue::as_str),
+        Some("Target.attachedToTarget")
+    );
+    let new_sid = create_events[1]
+        .get("params")
+        .and_then(|p| p.get("sessionId"))
+        .and_then(JsonValue::as_str)
+        .expect("new sessionId")
+        .to_owned();
+    assert_is_32_upper_hex(&new_sid);
+
+    // Use the auto-attached session for the newly created target immediately.
+    let (_, eval_new) = ws.send_command(
+        "Runtime.evaluate",
+        JsonValue::obj([("expression", JsonValue::from("location.href"))]),
+        Some(&new_sid),
+    );
+    assert_eq!(
+        eval_new
+            .get("result")
+            .and_then(|r| r.get("result"))
+            .and_then(|r| r.get("value"))
+            .and_then(JsonValue::as_str),
+        Some("https://created.example/")
+    );
+
+    // 8. Target.closeTarget emits Target.detachedFromTarget + Target.targetDestroyed.
+    let (_, closed) = ws.send_command(
+        "Target.closeTarget",
+        JsonValue::obj([("targetId", JsonValue::from(new_tid.as_str()))]),
+        None,
+    );
+    assert_eq!(
+        closed
+            .get("result")
+            .and_then(|r| r.get("success"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let close_events = ws.drain_events();
+    assert_eq!(
+        close_events.len(),
+        2,
+        "expected detachedFromTarget + targetDestroyed: {close_events:?}"
+    );
+    assert_eq!(
+        close_events[0].get("method").and_then(JsonValue::as_str),
+        Some("Target.detachedFromTarget")
+    );
+    assert_eq!(
+        close_events[0]
+            .get("params")
+            .and_then(|p| p.get("sessionId"))
+            .and_then(JsonValue::as_str),
+        Some(new_sid.as_str())
+    );
+    assert_eq!(
+        close_events[0]
+            .get("params")
+            .and_then(|p| p.get("targetId"))
+            .and_then(JsonValue::as_str),
+        Some(new_tid.as_str())
+    );
+    assert_eq!(
+        close_events[1].get("method").and_then(JsonValue::as_str),
+        Some("Target.targetDestroyed")
+    );
+    assert_eq!(
+        close_events[1]
+            .get("params")
+            .and_then(|p| p.get("targetId"))
+            .and_then(JsonValue::as_str),
+        Some(new_tid.as_str())
+    );
+
+    // 9. Explicit Target.attachToTarget emits Target.attachedToTarget, and
+    //    Target.detachFromTarget emits Target.detachedFromTarget (both browser-scoped and session-scoped).
+    let (_, manual_att) = ws.send_command(
+        "Target.attachToTarget",
+        JsonValue::obj([
+            ("targetId", JsonValue::from("page-a")),
+            ("flatten", JsonValue::Bool(true)),
+        ]),
+        None,
+    );
+    let manual_sid = manual_att
+        .get("result")
+        .and_then(|r| r.get("sessionId"))
+        .and_then(JsonValue::as_str)
+        .expect("manual_sid")
+        .to_owned();
+    assert_is_32_upper_hex(&manual_sid);
+    let manual_att_events = ws.drain_events();
+    assert_eq!(manual_att_events.len(), 1);
+    assert_eq!(
+        manual_att_events[0].get("method").and_then(JsonValue::as_str),
+        Some("Target.attachedToTarget")
+    );
+    assert_eq!(
+        manual_att_events[0]
+            .get("params")
+            .and_then(|p| p.get("sessionId"))
+            .and_then(JsonValue::as_str),
+        Some(manual_sid.as_str())
+    );
+
+    let (_, manual_det) = ws.send_command(
+        "Target.detachFromTarget",
+        JsonValue::empty_object(),
+        Some(&manual_sid),
+    );
+    assert!(manual_det.get("result").is_some());
+    let manual_det_events = ws.drain_events();
+    assert_eq!(manual_det_events.len(), 1);
+    assert_eq!(
+        manual_det_events[0].get("method").and_then(JsonValue::as_str),
+        Some("Target.detachedFromTarget")
+    );
+    assert_eq!(
+        manual_det_events[0]
+            .get("params")
+            .and_then(|p| p.get("sessionId"))
+            .and_then(JsonValue::as_str),
+        Some(manual_sid.as_str())
+    );
+    assert_eq!(
+        manual_det_events[0]
+            .get("params")
+            .and_then(|p| p.get("targetId"))
+            .and_then(JsonValue::as_str),
+        Some("page-a")
+    );
+
+    // 10. HTTP PUT /json/new and GET /json/close/<id> also emit lifecycle events!
+    let http_new = http_request(addr, "PUT", "/json/new?https://via-http.example/", &host);
+    assert_eq!(http_new.status, 200);
+    let http_new_json = JsonValue::parse(&http_new.body).expect("http new json");
+    let http_tid = http_new_json
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .expect("http tid")
+        .to_owned();
+    assert_is_32_upper_hex(&http_tid);
+
+    let ev_http_created = ws.recv_json();
+    let ev_http_attached = ws.recv_json();
+    assert_eq!(
+        ev_http_created.get("method").and_then(JsonValue::as_str),
+        Some("Target.targetCreated")
+    );
+    assert_eq!(
+        ev_http_attached.get("method").and_then(JsonValue::as_str),
+        Some("Target.attachedToTarget")
+    );
+    let http_sid = ev_http_attached
+        .get("params")
+        .and_then(|p| p.get("sessionId"))
+        .and_then(JsonValue::as_str)
+        .expect("http_sid")
+        .to_owned();
+
+    let http_close = http_request(addr, "GET", &format!("/json/close/{http_tid}"), &host);
+    assert_eq!(http_close.status, 200);
+    let ev_http_detached = ws.recv_json();
+    let ev_http_destroyed = ws.recv_json();
+    assert_eq!(
+        ev_http_detached.get("method").and_then(JsonValue::as_str),
+        Some("Target.detachedFromTarget")
+    );
+    assert_eq!(
+        ev_http_detached
+            .get("params")
+            .and_then(|p| p.get("sessionId"))
+            .and_then(JsonValue::as_str),
+        Some(http_sid.as_str())
+    );
+    assert_eq!(
+        ev_http_destroyed.get("method").and_then(JsonValue::as_str),
+        Some("Target.targetDestroyed")
+    );
+    assert_eq!(
+        ev_http_destroyed
+            .get("params")
+            .and_then(|p| p.get("targetId"))
+            .and_then(JsonValue::as_str),
+        Some(http_tid.as_str())
+    );
+
+    server.shutdown();
+}
+
+#[test]
+fn event_sink_target_lifecycle_fanout_and_internal_ui_isolation() {
+    let backend = Arc::new(MockBackend::with_targets(vec![
+        TargetInfo::page("page-1", "Initial", "https://initial.example/"),
+        TargetInfo::internal_ui("ui-1", "Toolbar", "feather://toolbar"),
+    ]));
+    let server = CdpServer::start(Arc::clone(&backend) as Arc<_>, CdpServerConfig::default())
+        .expect("start server");
+    let sink = server.event_sink();
+    let browser_path = format!("/devtools/browser/{}", server.browser_id());
+
+    // Connection 1: discover_targets only (no auto_attach).
+    let mut ws_discover = TestWsClient::connect(server.addr(), &browser_path);
+    let _ = ws_discover.send_command(
+        "Target.setDiscoverTargets",
+        JsonValue::obj([("discover", JsonValue::Bool(true))]),
+        None,
+    );
+    assert_eq!(ws_discover.drain_events().len(), 1);
+
+    // Connection 2: both discover_targets and auto_attach.
+    let mut ws_both = TestWsClient::connect(server.addr(), &browser_path);
+    let _ = ws_both.send_command(
+        "Target.setDiscoverTargets",
+        JsonValue::obj([("discover", JsonValue::Bool(true))]),
+        None,
+    );
+    assert_eq!(ws_both.drain_events().len(), 1);
+    let _ = ws_both.send_command(
+        "Target.setAutoAttach",
+        JsonValue::obj([
+            ("autoAttach", JsonValue::Bool(true)),
+            ("waitForDebuggerOnStart", JsonValue::Bool(false)),
+            ("flatten", JsonValue::Bool(true)),
+        ]),
+        None,
+    );
+    assert_eq!(ws_both.drain_events().len(), 1);
+
+    // Connection 3: neither discover_targets nor auto_attach.
+    let mut ws_idle = TestWsClient::connect(server.addr(), &browser_path);
+
+    // Internal UI notifications must NEVER be emitted to any connection.
+    let hidden = TargetInfo::internal_ui("ui-2", "Sidebar", "feather://sidebar");
+    assert_eq!(sink.notify_target_created(&hidden), 0);
+    assert_eq!(sink.notify_target_info_changed(&hidden), 0);
+    assert_eq!(sink.notify_target_destroyed("ui-1"), 0);
+    assert_eq!(sink.notify_target_destroyed("ui-2"), 0);
+
+    // Exposed target created via backend -> EventSink::notify_target_created.
+    let popup_id = random_target_id().expect("popup id");
+    let popup = TargetInfo::page(&popup_id, "Popup", "https://popup.example/");
+    backend.add_target(popup.clone());
+    assert_eq!(sink.notify_target_created(&popup), 3);
+
+    // ws_discover gets ONLY Target.targetCreated.
+    let d_created = ws_discover.recv_json();
+    assert_eq!(
+        d_created.get("method").and_then(JsonValue::as_str),
+        Some("Target.targetCreated")
+    );
+    assert_eq!(
+        d_created
+            .get("params")
+            .and_then(|p| p.get("targetInfo"))
+            .and_then(|t| t.get("targetId"))
+            .and_then(JsonValue::as_str),
+        Some(popup_id.as_str())
+    );
+
+    // ws_both gets Target.targetCreated AND Target.attachedToTarget with a working sessionId.
+    let b_created = ws_both.recv_json();
+    let b_attached = ws_both.recv_json();
+    assert_eq!(
+        b_created.get("method").and_then(JsonValue::as_str),
+        Some("Target.targetCreated")
+    );
+    assert_eq!(
+        b_attached.get("method").and_then(JsonValue::as_str),
+        Some("Target.attachedToTarget")
+    );
+    let popup_sid = b_attached
+        .get("params")
+        .and_then(|p| p.get("sessionId"))
+        .and_then(JsonValue::as_str)
+        .expect("popup_sid")
+        .to_owned();
+    assert_is_32_upper_hex(&popup_sid);
+
+    let (_, eval_popup) = ws_both.send_command(
+        "Runtime.evaluate",
+        JsonValue::obj([("expression", JsonValue::from("location.href"))]),
+        Some(&popup_sid),
+    );
+    assert_eq!(
+        eval_popup
+            .get("result")
+            .and_then(|r| r.get("result"))
+            .and_then(|r| r.get("value"))
+            .and_then(JsonValue::as_str),
+        Some("https://popup.example/")
+    );
+
+    // EventSink::notify_target_info_changed fans out to both discovering connections.
+    let updated = TargetInfo::page(&popup_id, "Popup Loaded", "https://popup.example/done");
+    assert_eq!(sink.notify_target_info_changed(&updated), 2);
+    for client in [&mut ws_discover, &mut ws_both] {
+        let ev = client.recv_json();
+        assert_eq!(
+            ev.get("method").and_then(JsonValue::as_str),
+            Some("Target.targetInfoChanged")
+        );
+        let ti = ev
+            .get("params")
+            .and_then(|p| p.get("targetInfo"))
+            .expect("targetInfo");
+        assert_eq!(ti.get("targetId").and_then(JsonValue::as_str), Some(popup_id.as_str()));
+        assert_eq!(ti.get("title").and_then(JsonValue::as_str), Some("Popup Loaded"));
+        assert_eq!(
+            ti.get("url").and_then(JsonValue::as_str),
+            Some("https://popup.example/done")
+        );
+        assert_eq!(ti.get("attached").and_then(JsonValue::as_bool), Some(true));
+    }
+
+    // EventSink::notify_target_destroyed detaches ws_both's session and notifies both discoverers.
+    assert_eq!(sink.notify_target_destroyed(&popup_id), 3);
+
+    let d_destroyed = ws_discover.recv_json();
+    assert_eq!(
+        d_destroyed.get("method").and_then(JsonValue::as_str),
+        Some("Target.targetDestroyed")
+    );
+    assert_eq!(
+        d_destroyed
+            .get("params")
+            .and_then(|p| p.get("targetId"))
+            .and_then(JsonValue::as_str),
+        Some(popup_id.as_str())
+    );
+
+    let b_detached = ws_both.recv_json();
+    let b_destroyed = ws_both.recv_json();
+    assert_eq!(
+        b_detached.get("method").and_then(JsonValue::as_str),
+        Some("Target.detachedFromTarget")
+    );
+    assert_eq!(
+        b_detached
+            .get("params")
+            .and_then(|p| p.get("sessionId"))
+            .and_then(JsonValue::as_str),
+        Some(popup_sid.as_str())
+    );
+    assert_eq!(
+        b_detached
+            .get("params")
+            .and_then(|p| p.get("targetId"))
+            .and_then(JsonValue::as_str),
+        Some(popup_id.as_str())
+    );
+    assert_eq!(
+        b_destroyed.get("method").and_then(JsonValue::as_str),
+        Some("Target.targetDestroyed")
+    );
+
+    // ws_idle (neither discover nor auto-attach) received zero lifecycle events.
+    let (_, ver) = ws_idle.send_command("Browser.getVersion", JsonValue::empty_object(), None);
+    assert!(ver.get("result").is_some());
+    assert!(ws_idle.drain_events().is_empty());
+
+    server.shutdown();
+}
+
+#[test]
+fn target_discovery_and_auto_attach_toggle_and_dedup_semantics() {
+    let backend = Arc::new(MockBackend::with_targets(vec![
+        TargetInfo::page("page-1", "One", "https://one.example/"),
+        TargetInfo::page("page-2", "Two", "https://two.example/"),
+        TargetInfo::internal_ui("ui-1", "Chrome", "feather://chrome"),
+    ]));
+    let server = CdpServer::start(Arc::clone(&backend) as Arc<_>, CdpServerConfig::default())
+        .expect("start server");
+    let browser_path = format!("/devtools/browser/{}", server.browser_id());
+    let mut ws = TestWsClient::connect(server.addr(), &browser_path);
+
+    // Manually attach to page-1 BEFORE enabling auto-attach.
+    let (_, att1) = ws.send_command(
+        "Target.attachToTarget",
+        JsonValue::obj([
+            ("targetId", JsonValue::from("page-1")),
+            ("flatten", JsonValue::Bool(true)),
+        ]),
+        None,
+    );
+    let sess1 = att1
+        .get("result")
+        .and_then(|r| r.get("sessionId"))
+        .and_then(JsonValue::as_str)
+        .expect("sess1")
+        .to_owned();
+    assert_eq!(ws.drain_events().len(), 1);
+
+    // Enable auto-attach with Playwright's typical filter payload:
+    // ONLY page-2 (unattached exposed target) should be auto-attached; page-1 must NOT double-attach.
+    let pw_filter = JsonValue::Array(vec![
+        JsonValue::obj([
+            ("type", JsonValue::from("browser")),
+            ("exclude", JsonValue::Bool(true)),
+        ]),
+        JsonValue::obj([
+            ("type", JsonValue::from("tab")),
+            ("exclude", JsonValue::Bool(true)),
+        ]),
+        JsonValue::empty_object(),
+    ]);
+    let (_, auto_on) = ws.send_command(
+        "Target.setAutoAttach",
+        JsonValue::obj([
+            ("autoAttach", JsonValue::Bool(true)),
+            ("waitForDebuggerOnStart", JsonValue::Bool(false)),
+            ("flatten", JsonValue::Bool(true)),
+            ("filter", pw_filter.clone()),
+        ]),
+        None,
+    );
+    assert!(auto_on.get("result").is_some());
+    let auto_events = ws.drain_events();
+    assert_eq!(auto_events.len(), 1, "only page-2 should auto-attach: {auto_events:?}");
+    assert_eq!(
+        auto_events[0]
+            .get("params")
+            .and_then(|p| p.get("targetInfo"))
+            .and_then(|t| t.get("targetId"))
+            .and_then(JsonValue::as_str),
+        Some("page-2")
+    );
+
+    // Turn auto-attach OFF: existing sess1 stays valid, new targets do not auto-attach.
+    let (_, auto_off) = ws.send_command(
+        "Target.setAutoAttach",
+        JsonValue::obj([
+            ("autoAttach", JsonValue::Bool(false)),
+            ("waitForDebuggerOnStart", JsonValue::Bool(false)),
+        ]),
+        None,
+    );
+    assert!(auto_off.get("result").is_some());
+    assert!(ws.drain_events().is_empty());
+
+    let (_, eval1) = ws.send_command(
+        "Runtime.evaluate",
+        JsonValue::obj([("expression", JsonValue::from("location.href"))]),
+        Some(&sess1),
+    );
+    assert_eq!(
+        eval1
+            .get("result")
+            .and_then(|r| r.get("result"))
+            .and_then(|r| r.get("value"))
+            .and_then(JsonValue::as_str),
+        Some("https://one.example/")
+    );
+
+    // Enable discovery with filter, then disable it, create a target (0 events), then re-enable it.
+    let (_, d_on) = ws.send_command(
+        "Target.setDiscoverTargets",
+        JsonValue::obj([("discover", JsonValue::Bool(true)), ("filter", pw_filter)]),
+        None,
+    );
+    assert!(d_on.get("result").is_some());
+    assert_eq!(ws.drain_events().len(), 2);
+
+    let (_, d_off) = ws.send_command(
+        "Target.setDiscoverTargets",
+        JsonValue::obj([("discover", JsonValue::Bool(false))]),
+        None,
+    );
+    assert!(d_off.get("result").is_some());
+    assert!(ws.drain_events().is_empty());
+
+    // Creating a target while both discover=false and autoAttach=false emits zero events.
+    let (_, created) = ws.send_command(
+        "Target.createTarget",
+        JsonValue::obj([("url", JsonValue::from("https://three.example/"))]),
+        None,
+    );
+    assert!(created.get("result").is_some());
+    assert!(ws.drain_events().is_empty());
+
+    // Re-enabling discover (false -> true) reports all 3 exposed targets (never ui-1).
+    let (_, d_on_again) = ws.send_command(
+        "Target.setDiscoverTargets",
+        JsonValue::obj([("discover", JsonValue::Bool(true))]),
+        None,
+    );
+    assert!(d_on_again.get("result").is_some());
+    assert_eq!(ws.drain_events().len(), 3);
+
+    server.shutdown();
+}
+
+#[test]
+fn playwright_trailing_slash_download_behavior_and_browser_target_info() {
+    let backend = Arc::new(MockBackend::with_targets(vec![
+        TargetInfo::page("page-1", "Home", "https://example.test/"),
+        TargetInfo::internal_ui("ui-toolbar", "Feather Toolbar", "feather://toolbar"),
+    ]));
+    let server = CdpServer::start(Arc::clone(&backend) as Arc<_>, CdpServerConfig::default())
+        .expect("start server");
+    let addr = server.addr();
+    let host = format!("127.0.0.1:{}", server.port());
+
+    // 1. Trailing-slash HTTP discovery endpoints: GET /json/version/ and GET /json/list/
+    let ver_resp = http_request(addr, "GET", "/json/version/", &host);
+    assert_eq!(ver_resp.status, 200);
+    let ver = JsonValue::parse(&ver_resp.body).expect("version json");
+    assert_eq!(
+        ver.get("Protocol-Version").and_then(JsonValue::as_str),
+        Some("1.3")
+    );
+    assert_eq!(
+        ver.get("webSocketDebuggerUrl").and_then(JsonValue::as_str),
+        Some(server.ws_browser_url().as_str())
+    );
+
+    for endpoint in ["/json/", "/json/list/"] {
+        let list_resp = http_request(addr, "GET", endpoint, &host);
+        assert_eq!(list_resp.status, 200, "{endpoint}");
+        let list = JsonValue::parse(&list_resp.body).expect("list json");
+        let items = list.as_array().expect("targets array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].get("id").and_then(JsonValue::as_str),
+            Some("page-1")
+        );
+    }
+
+    let proto_resp = http_request(addr, "GET", "/json/protocol/", &host);
+    assert_eq!(proto_resp.status, 200);
+    let proto = JsonValue::parse(&proto_resp.body).expect("protocol json");
+    let browser_cmds = proto
+        .get("domains")
+        .and_then(JsonValue::as_array)
+        .expect("domains")
+        .iter()
+        .find(|d| d.get("domain").and_then(JsonValue::as_str) == Some("Browser"))
+        .and_then(|d| d.get("commands"))
+        .and_then(JsonValue::as_array)
+        .expect("Browser commands");
+    assert!(
+        browser_cmds.iter().any(|c| {
+            c.get("name").and_then(JsonValue::as_str) == Some("setDownloadBehavior")
+        }),
+        "Browser.setDownloadBehavior missing from /json/protocol/"
+    );
+
+    // PUT /json/new/ + GET /json/close/<id> round-trip
+    let new_resp = http_request(addr, "PUT", "/json/new/?https://trailing.example/", &host);
+    assert_eq!(new_resp.status, 200);
+    let created_id = JsonValue::parse(&new_resp.body)
+        .expect("new target json")
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .expect("id")
+        .to_owned();
+    let close_resp = http_request(addr, "GET", &format!("/json/close/{created_id}"), &host);
+    assert_eq!(close_resp.status, 200);
+
+    // 2. Browser-level WebSocket: Browser.setDownloadBehavior and parameterless Target.getTargetInfo
+    let browser_path = format!("/devtools/browser/{}", server.browser_id());
+    let mut browser_ws = TestWsClient::connect(addr, &browser_path);
+
+    let (_, dl_deny) = browser_ws.send_command(
+        "Browser.setDownloadBehavior",
+        JsonValue::obj([
+            ("behavior", JsonValue::from("deny")),
+            ("eventsEnabled", JsonValue::Bool(true)),
+        ]),
+        None,
+    );
+    assert_eq!(
+        dl_deny.get("result").and_then(JsonValue::as_object).map(|o| o.len()),
+        Some(0),
+        "expected empty object result for Browser.setDownloadBehavior: {dl_deny:?}"
+    );
+
+    let (_, dl_empty) =
+        browser_ws.send_command("Browser.setDownloadBehavior", JsonValue::empty_object(), None);
+    assert_eq!(
+        dl_empty.get("result").and_then(JsonValue::as_object).map(|o| o.len()),
+        Some(0)
+    );
+
+    // Parameterless Target.getTargetInfo on browser WS -> standard Chrome browser target info
+    let (_, browser_info) =
+        browser_ws.send_command("Target.getTargetInfo", JsonValue::empty_object(), None);
+    let ti = browser_info
+        .get("result")
+        .and_then(|r| r.get("targetInfo"))
+        .expect("browser targetInfo");
+    assert_eq!(
+        ti.get("targetId").and_then(JsonValue::as_str),
+        Some(server.browser_id())
+    );
+    assert_eq!(ti.get("type").and_then(JsonValue::as_str), Some("browser"));
+    assert_eq!(ti.get("title").and_then(JsonValue::as_str), Some(""));
+    assert_eq!(ti.get("url").and_then(JsonValue::as_str), Some(""));
+    assert_eq!(ti.get("attached").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        ti.get("canAccessOpener").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    // Explicit targetId still resolves exposed targets and hides internal UI targets with -32000
+    let (_, page_info) = browser_ws.send_command(
+        "Target.getTargetInfo",
+        JsonValue::obj([("targetId", JsonValue::from("page-1"))]),
+        None,
+    );
+    assert_eq!(
+        page_info
+            .get("result")
+            .and_then(|r| r.get("targetInfo"))
+            .and_then(|t| t.get("type"))
+            .and_then(JsonValue::as_str),
+        Some("page")
+    );
+    let (_, hidden_info) = browser_ws.send_command(
+        "Target.getTargetInfo",
+        JsonValue::obj([("targetId", JsonValue::from("ui-toolbar"))]),
+        None,
+    );
+    assert_eq!(
+        hidden_info
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(error_code::SERVER_ERROR)
+    );
+
+    // Parameterless Target.getTargetInfo on a flattened session and direct page socket
+    // still returns the page target (not the browser target).
+    let (_, attached) = browser_ws.send_command(
+        "Target.attachToTarget",
+        JsonValue::obj([
+            ("targetId", JsonValue::from("page-1")),
+            ("flatten", JsonValue::Bool(true)),
+        ]),
+        None,
+    );
+    let sid = attached
+        .get("result")
+        .and_then(|r| r.get("sessionId"))
+        .and_then(JsonValue::as_str)
+        .expect("sessionId")
+        .to_owned();
+    let (_, sess_info) =
+        browser_ws.send_command("Target.getTargetInfo", JsonValue::empty_object(), Some(&sid));
+    assert_eq!(
+        sess_info
+            .get("result")
+            .and_then(|r| r.get("targetInfo"))
+            .and_then(|t| t.get("targetId"))
+            .and_then(JsonValue::as_str),
+        Some("page-1")
+    );
+    assert_eq!(
+        sess_info
+            .get("result")
+            .and_then(|r| r.get("targetInfo"))
+            .and_then(|t| t.get("type"))
+            .and_then(JsonValue::as_str),
+        Some("page")
+    );
+
+    let mut page_ws = TestWsClient::connect(addr, "/devtools/page/page-1");
+    let (_, direct_info) =
+        page_ws.send_command("Target.getTargetInfo", JsonValue::empty_object(), None);
+    assert_eq!(
+        direct_info
+            .get("result")
+            .and_then(|r| r.get("targetInfo"))
+            .and_then(|t| t.get("targetId"))
+            .and_then(JsonValue::as_str),
+        Some("page-1")
+    );
+    assert_eq!(
+        direct_info
+            .get("result")
+            .and_then(|r| r.get("targetInfo"))
+            .and_then(|t| t.get("type"))
+            .and_then(JsonValue::as_str),
+        Some("page")
+    );
 
     server.shutdown();
 }

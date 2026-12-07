@@ -128,7 +128,7 @@ pub(crate) fn element_iface(doc: &Document, element: NodeId) -> Iface {
         other => {
             // Valid custom element names are HTMLElement; anything else
             // is unknown.
-            if other.contains('-') && other.starts_with(|c: char| c.is_ascii_lowercase()) {
+            if crate::custom_elements::is_valid_custom_element_name(other) {
                 Iface::HTMLElement
             } else {
                 Iface::HTMLUnknownElement
@@ -151,16 +151,21 @@ fn attr<'d>(doc: &'d Document, e: NodeId, name: &str) -> Option<&'d str> {
 }
 
 fn set_attr(cx: &mut Cx<'_>, e: NodeId, name: &str, value: Option<&str>) {
-    if let Some(h) = host_opt(cx) {
+    let old_val = if let Some(h) = host_opt(cx) {
         let a = h.doc.intern(name);
+        let old = h.doc.attribute(e, a).map(str::to_string);
         match value {
             Some(v) => h.observers.set_attribute(&mut h.doc, e, a, v),
             None => {
                 h.observers.remove_attribute(&mut h.doc, e, a);
             }
         }
-    }
+        old
+    } else {
+        None
+    };
     crate::misc::schedule_mutation_observers(cx);
+    let _ = crate::custom_elements::notify_attribute_changed(cx, e, name, old_val.as_deref(), value);
 }
 
 // ----- HTMLElement -----
@@ -242,17 +247,17 @@ fn he_noop(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     Ok(Value::UNDEFINED)
 }
 
-fn he_empty_array(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_element(cx, this)?;
-    Ok(Value::object(cx.new_array(0)))
-}
-
 fn he_empty_string(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     this_element(cx, this)?;
     Ok(cx.string(""))
 }
 
 pub(crate) static HTML_ELEMENT: Interface = Interface {
+    ctor: Some(feather_js::NativeSpec::constructor(
+        "HTMLElement",
+        0,
+        crate::custom_elements::html_element_ctor,
+    )),
     attrs: &[
         rw("innerText", he_inner_text, he_set_inner_text),
         rw("outerText", he_inner_text, he_set_inner_text),
@@ -555,6 +560,61 @@ fn img_complete(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     Ok(Value::boolean(crate::images::complete(host!(cx), e)))
 }
 
+fn img_dimension(cx: &mut Cx<'_>, this: Value, is_height: bool) -> JsResult<Value> {
+    let e = this_element(cx, this)?;
+    let h = host!(cx);
+    let attr_name = if is_height { atom::HEIGHT } else { atom::WIDTH };
+    let attr_val = h
+        .doc
+        .attribute(e, attr_name)
+        .and_then(|v| {
+            let t = v.trim_start_matches(['\t', '\n', '\x0C', '\r', ' ']);
+            if t.starts_with('-') {
+                return None;
+            }
+            crate::util::parse_integer(t)
+        })
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n <= i32::MAX as u32);
+    if let Some((rw, rh)) = crate::cssom::image_rendered_size(h, e) {
+        let rendered = if is_height { rh } else { rw };
+        if rendered > 0 {
+            return Ok(Value::number(f64::from(rendered)));
+        }
+    }
+    if let Some(n) = attr_val {
+        return Ok(Value::number(f64::from(n)));
+    }
+    let (nw, nh) = crate::images::natural_size(h, e);
+    let n = if is_height { nh } else { nw };
+    Ok(Value::number(f64::from(n)))
+}
+
+fn img_width(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
+    img_dimension(cx, this, false)
+}
+
+fn img_height(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
+    img_dimension(cx, this, true)
+}
+
+fn img_set_dimension(cx: &mut Cx<'_>, this: Value, args: Args, is_height: bool) -> JsResult<Value> {
+    let e = this_element(cx, this)?;
+    let n = cx.to_uint32(args.get(cx, 0))?;
+    let n = if n > i32::MAX as u32 { 0 } else { n };
+    let name = if is_height { "height" } else { "width" };
+    set_attr(cx, e, name, Some(&n.to_string()));
+    Ok(Value::UNDEFINED)
+}
+
+fn img_set_width(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    img_set_dimension(cx, this, args, false)
+}
+
+fn img_set_height(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    img_set_dimension(cx, this, args, true)
+}
+
 /// `decode()`: a promise resolved with undefined.
 fn img_decode(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     this_element(cx, this)?;
@@ -567,6 +627,8 @@ pub(crate) static HTML_IMAGE: Interface = Interface {
     attrs: &[
         ro("naturalWidth", img_natural_width),
         ro("naturalHeight", img_natural_height),
+        rw("width", img_width, img_set_width),
+        rw("height", img_height, img_set_height),
         ro("complete", img_complete),
         ro("currentSrc", img_current_src),
         ro("x", crate::cssom::image_x),
@@ -580,8 +642,6 @@ pub(crate) static HTML_IMAGE: Interface = Interface {
         reflect("crossOrigin", "crossorigin", NullableStr),
         s("useMap", "usemap"),
         b("isMap", "ismap"),
-        reflect("width", "width", ULong(0)),
-        reflect("height", "height", ULong(0)),
         s("referrerPolicy", "referrerpolicy"),
         s("decoding", "decoding"),
         s("loading", "loading"),
@@ -701,8 +761,22 @@ pub(crate) static HTML_VIDEO: Interface = Interface {
 };
 pub(crate) static HTML_AUDIO: Interface = Interface::new("HTMLAudioElement", Some(Iface::HTMLMediaElement));
 pub(crate) static HTML_TRACK: Interface = Interface {
-    attrs: &[ro("readyState", he_zero)],
-    reflects: &[s("kind", "kind"), u("src", "src"), s("srclang", "srclang"), s("label", "label"), b("default", "default")],
+    attrs: &[ro("readyState", media::t_ready_state)],
+    reflects: &[
+        reflect(
+            "kind",
+            "kind",
+            ReflectKind::Enum(
+                &["subtitles", "captions", "descriptions", "chapters", "metadata"],
+                "subtitles",
+                "metadata",
+            ),
+        ),
+        u("src", "src"),
+        s("srclang", "srclang"),
+        s("label", "label"),
+        b("default", "default"),
+    ],
     consts: &[("NONE", 0.0), ("LOADING", 1.0), ("LOADED", 2.0), ("ERROR", 3.0)],
     ..Interface::new("HTMLTrackElement", Some(Iface::HTMLElement))
 };
@@ -1940,13 +2014,109 @@ fn template_content(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 
 pub(crate) static HTML_TEMPLATE: Interface = Interface {
     attrs: &[ro("content", template_content)],
-    reflects: &[s("shadowRootMode", "shadowrootmode")],
+    reflects: &[
+        s("shadowRootMode", "shadowrootmode"),
+        b("shadowRootDelegatesFocus", "shadowrootdelegatesfocus"),
+        b("shadowRootClonable", "shadowrootclonable"),
+        b("shadowRootSerializable", "shadowrootserializable"),
+    ],
     ..Interface::new("HTMLTemplateElement", Some(Iface::HTMLElement))
 };
 
+fn slot_flatten_opt(cx: &mut Cx<'_>, args: &Args) -> JsResult<bool> {
+    let opt = args.get(cx, 0);
+    if opt.is_undefined() || opt.is_null() {
+        return Ok(false);
+    }
+    let Some(obj) = opt.as_object() else {
+        return Err(cx.type_error(
+            "Failed to execute on 'HTMLSlotElement': The provided value is not of type 'AssignedNodesOptions'.",
+        ));
+    };
+    let v = cx.get_named(obj, "flatten")?;
+    Ok(cx.to_boolean(v))
+}
+
+fn slot_assigned_nodes(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let slot = this_element(cx, this)?;
+    if !host!(cx).doc.is_slot(slot) {
+        return Err(cx.type_error("Illegal invocation"));
+    }
+    let flatten = slot_flatten_opt(cx, &args)?;
+    let nodes = host!(cx).doc.assigned_nodes(slot, flatten);
+    let mark = cx.roots_mark();
+    let mut values = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        let v = wrap(cx, n);
+        cx.root(v);
+        values.push(v);
+    }
+    let arr = cx.array_from(&values);
+    cx.reset_roots(mark);
+    Ok(Value::object(arr))
+}
+
+fn slot_assigned_elements(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let slot = this_element(cx, this)?;
+    if !host!(cx).doc.is_slot(slot) {
+        return Err(cx.type_error("Illegal invocation"));
+    }
+    let flatten = slot_flatten_opt(cx, &args)?;
+    let nodes = host!(cx).doc.assigned_elements(slot, flatten);
+    let mark = cx.roots_mark();
+    let mut values = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        let v = wrap(cx, n);
+        cx.root(v);
+        values.push(v);
+    }
+    let arr = cx.array_from(&values);
+    cx.reset_roots(mark);
+    Ok(Value::object(arr))
+}
+
+fn slot_assign(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let slot = this_element(cx, this)?;
+    if !host!(cx).doc.is_slot(slot) {
+        return Err(cx.type_error("Illegal invocation"));
+    }
+    let mut nodes = Vec::with_capacity(args.len());
+    for i in 0..args.len() {
+        let v = args.get(cx, i);
+        let Some(n) = crate::binding::node_of(cx, v) else {
+            return Err(cx.type_error(
+                "Failed to execute 'assign' on 'HTMLSlotElement': arguments must be Element or Text nodes.",
+            ));
+        };
+        let ok = matches!(host!(cx).doc.kind(n), NodeKind::Element | NodeKind::Text);
+        if !ok {
+            return Err(cx.type_error(
+                "Failed to execute 'assign' on 'HTMLSlotElement': arguments must be Element or Text nodes.",
+            ));
+        }
+        nodes.push(n);
+    }
+    let snaps = {
+        let h = host!(cx);
+        let mut snaps = Vec::new();
+        let sr = h.doc.root_node(slot);
+        if h.doc.is_shadow_root(sr) {
+            snaps.push(crate::dom::snapshot_slots_for_shadow_root(&h.doc, sr));
+        }
+        h.doc.assign_slot_manual(slot, &nodes);
+        snaps
+    };
+    crate::dom::finish_slot_snapshots(cx, snaps);
+    Ok(Value::UNDEFINED)
+}
+
 pub(crate) static HTML_SLOT: Interface = Interface {
     reflects: &[s("name", "name")],
-    methods: &[op!("assignedNodes", 0, he_empty_array), op!("assignedElements", 0, he_empty_array), op!("assign", 0, he_noop)],
+    methods: &[
+        op!("assignedNodes", 0, slot_assigned_nodes),
+        op!("assignedElements", 0, slot_assigned_elements),
+        op!("assign", 0, slot_assign),
+    ],
     ..Interface::new("HTMLSlotElement", Some(Iface::HTMLElement))
 };
 

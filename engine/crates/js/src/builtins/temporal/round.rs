@@ -1,8 +1,9 @@
-//! Duration records and the calendar arithmetic of the ISO 8601 calendar:
-//! adding durations to dates, differences between dates and date-times,
-//! and the rounding of relative durations (RoundRelativeDuration and its
-//! nudges). `Err(())` is a `RangeError`.
+//! Duration records and calendar arithmetic: adding durations to dates,
+//! differences between dates and date-times, and the rounding of relative
+//! durations (RoundRelativeDuration and its nudges). `Err(())` is a
+//! `RangeError`.
 
+use super::calendar::{self, Calendar};
 use super::iso::{
     self, IsoDate, IsoDateTime, MAX_TIME_DURATION, NS_PER_DAY, RoundingMode, UNITS, Unit,
 };
@@ -279,7 +280,7 @@ pub(crate) fn regulate_date(year: i64, month: i64, day: i64, constrain: bool) ->
 }
 
 /// CalendarDateAdd (ISO 8601).
-pub(crate) fn date_add(date: IsoDate, d: DateDur, constrain: bool) -> Result<IsoDate, ()> {
+pub(crate) fn iso_date_add(date: IsoDate, d: DateDur, constrain: bool) -> Result<IsoDate, ()> {
     let y = date.year.checked_add(d.y).ok_or(())?;
     let m = i64::from(date.month).checked_add(d.m).ok_or(())?;
     let (y, m) = iso::balance_year_month(y, m);
@@ -300,6 +301,11 @@ pub(crate) fn date_add(date: IsoDate, d: DateDur, constrain: bool) -> Result<Iso
     Ok(result)
 }
 
+/// CalendarDateAdd.
+pub(crate) fn date_add(cal: Calendar, date: IsoDate, d: DateDur, constrain: bool) -> Result<IsoDate, ()> {
+    calendar::date_add(cal, date, d, constrain)
+}
+
 fn surpasses(sign: i64, y1: i64, m1: i64, d1: i64, two: IsoDate) -> bool {
     if y1 != two.year {
         return sign * (y1 - two.year) > 0;
@@ -314,7 +320,7 @@ fn surpasses(sign: i64, y1: i64, m1: i64, d1: i64, two: IsoDate) -> bool {
 }
 
 /// CalendarDateUntil (ISO 8601).
-pub(crate) fn date_until(one: IsoDate, two: IsoDate, largest: Unit) -> DateDur {
+pub(crate) fn iso_date_until(one: IsoDate, two: IsoDate, largest: Unit) -> DateDur {
     let sign = -i64::from(iso::compare_date(one, two));
     if sign == 0 {
         return DateDur::default();
@@ -371,13 +377,18 @@ pub(crate) fn date_until(one: IsoDate, two: IsoDate, largest: Unit) -> DateDur {
     }
 }
 
+/// CalendarDateUntil.
+pub(crate) fn date_until(cal: Calendar, one: IsoDate, two: IsoDate, largest: Unit) -> DateDur {
+    calendar::date_until(cal, one, two, largest)
+}
+
 /// DifferenceTime: `t2 - t1` in nanoseconds.
 pub(crate) fn difference_time(t1: iso::Time, t2: iso::Time) -> i128 {
     iso::time_ns(t2) - iso::time_ns(t1)
 }
 
 /// DifferenceISODateTime.
-pub(crate) fn difference_date_time(a: IsoDateTime, b: IsoDateTime, largest: Unit) -> Result<Internal, ()> {
+pub(crate) fn difference_date_time(cal: Calendar, a: IsoDateTime, b: IsoDateTime, largest: Unit) -> Result<Internal, ()> {
     let mut time = difference_time(a.time, b.time);
     let time_sign = iso::sign(time);
     let date_sign = iso::compare_date(a.date, b.date);
@@ -392,7 +403,7 @@ pub(crate) fn difference_date_time(a: IsoDateTime, b: IsoDateTime, largest: Unit
         time -= i128::from(time_sign) * NS_PER_DAY;
     }
     let date_largest = Unit::Day.larger(largest);
-    let mut diff = date_until(a.date, adjusted, date_largest);
+    let mut diff = date_until(cal, a.date, adjusted, date_largest);
     if largest != date_largest {
         time += i128::from(diff.d) * NS_PER_DAY;
         diff.d = 0;
@@ -401,7 +412,7 @@ pub(crate) fn difference_date_time(a: IsoDateTime, b: IsoDateTime, largest: Unit
 }
 
 /// DifferenceZonedDateTime.
-pub(crate) fn difference_zoned(ns1: i128, ns2: i128, tz: &str, largest: Unit) -> Result<Internal, ()> {
+pub(crate) fn difference_zoned(cal: Calendar, ns1: i128, ns2: i128, tz: &str, largest: Unit) -> Result<Internal, ()> {
     if ns1 == ns2 {
         return Ok(Internal::default());
     }
@@ -439,7 +450,7 @@ pub(crate) fn difference_zoned(ns1: i128, ns2: i128, tz: &str, largest: Unit) ->
     }
     let (dt, remaining) = found.ok_or(())?;
     let date_largest = largest.larger(Unit::Day);
-    let diff = date_until(start.date, dt.date, date_largest);
+    let diff = date_until(cal, start.date, dt.date, date_largest);
     combine(date_dur(diff.y, diff.m, diff.w, diff.d)?, remaining)
 }
 
@@ -529,6 +540,7 @@ struct Nudge {
 
 #[allow(clippy::too_many_arguments)]
 fn nudge_to_calendar_unit(
+    cal: Calendar,
     sign: i64,
     d: &Internal,
     dest: i128,
@@ -546,14 +558,14 @@ fn nudge_to_calendar_unit(
         Unit::Month => trunc(d.date.m),
         Unit::Week => {
             let ym = date_dur(d.date.y, d.date.m, 0, 0)?;
-            let weeks_start = date_add(dt.date, ym, true)?;
+            let weeks_start = date_add(cal, dt.date, ym, true)?;
             let weeks_end = iso::balance_date(
                 weeks_start.year,
                 i64::from(weeks_start.month),
                 i64::from(weeks_start.day) + d.date.d,
             )
             .ok_or(())?;
-            let until = date_until(weeks_start, weeks_end, Unit::Week);
+            let until = date_until(cal, weeks_start, weeks_end, Unit::Week);
             trunc(d.date.w + until.w)
         }
         _ => trunc(d.date.d),
@@ -574,7 +586,7 @@ fn nudge_to_calendar_unit(
         {
             return Ok(origin);
         }
-        let date = date_add(dt.date, dd, true)?;
+        let date = date_add(cal, dt.date, dd, true)?;
         epoch_of(tz, IsoDateTime { date, time: dt.time })
     };
     let mut r1 = r1;
@@ -630,6 +642,7 @@ fn nudge_to_calendar_unit(
 
 #[allow(clippy::too_many_arguments)]
 fn nudge_to_zoned_time(
+    cal: Calendar,
     sign: i64,
     d: &Internal,
     dt: IsoDateTime,
@@ -638,7 +651,7 @@ fn nudge_to_zoned_time(
     unit: Unit,
     mode: RoundingMode,
 ) -> Result<Nudge, ()> {
-    let start = date_add(dt.date, d.date, true)?;
+    let start = date_add(cal, dt.date, d.date, true)?;
     let end_date = iso::balance_date(start.year, i64::from(start.month), i64::from(start.day) + sign).ok_or(())?;
     let start_ns = zone::epoch_ns_for(tz, IsoDateTime { date: start, time: dt.time }, Disambiguation::Compatible)?;
     let end_ns = zone::epoch_ns_for(tz, IsoDateTime { date: end_date, time: dt.time }, Disambiguation::Compatible)?;
@@ -697,6 +710,7 @@ fn nudge_to_day_or_time(
 
 #[allow(clippy::too_many_arguments)]
 fn bubble(
+    cal: Calendar,
     sign: i64,
     mut d: Internal,
     nudged: i128,
@@ -722,7 +736,7 @@ fn bubble(
             Unit::Week => date_dur(d.date.y, d.date.m, d.date.w + sign, 0)?,
             _ => continue,
         };
-        let end = date_add(dt.date, end_d, true)?;
+        let end = date_add(cal, dt.date, end_d, true)?;
         let end_ns = epoch_of(tz, IsoDateTime { date: end, time: dt.time })?;
         let beyond = nudged - end_ns;
         if iso::sign(beyond) != -(sign as i32) {
@@ -737,6 +751,7 @@ fn bubble(
 /// RoundRelativeDuration.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn round_relative(
+    cal: Calendar,
     d: Internal,
     dest: i128,
     dt: IsoDateTime,
@@ -750,22 +765,23 @@ pub(crate) fn round_relative(
     let irregular = smallest.is_calendar() || tz.is_some() && smallest == Unit::Day;
     let sign: i64 = if internal_sign(&d) < 0 { -1 } else { 1 };
     let nudge = if irregular {
-        nudge_to_calendar_unit(sign, &d, dest, dt, zoned, increment, smallest, mode)?.0
+        nudge_to_calendar_unit(cal, sign, &d, dest, dt, zoned, increment, smallest, mode)?.0
     } else if let Some(id) = tz {
-        nudge_to_zoned_time(sign, &d, dt, id, increment, smallest, mode)?
+        nudge_to_zoned_time(cal, sign, &d, dt, id, increment, smallest, mode)?
     } else {
         nudge_to_day_or_time(&d, dest, largest, increment, smallest, mode)?
     };
     let mut result = nudge.duration;
     if nudge.expanded && smallest != Unit::Week {
         let start_unit = smallest.larger(Unit::Day);
-        result = bubble(sign, result, nudge.epoch_ns, dt, tz, largest, start_unit)?;
+        result = bubble(cal, sign, result, nudge.epoch_ns, dt, tz, largest, start_unit)?;
     }
     Ok(result)
 }
 
 /// TotalRelativeDuration.
 pub(crate) fn total_relative(
+    cal: Calendar,
     d: Internal,
     dest: i128,
     dt: IsoDateTime,
@@ -775,7 +791,7 @@ pub(crate) fn total_relative(
     let tz = zoned.map(|z| z.0);
     if unit.is_calendar() || tz.is_some() && unit == Unit::Day {
         let sign = if internal_sign(&d) < 0 { -1 } else { 1 };
-        let (_, total) = nudge_to_calendar_unit(sign, &d, dest, dt, zoned, 1, unit, RoundingMode::Trunc)?;
+        let (_, total) = nudge_to_calendar_unit(cal, sign, &d, dest, dt, zoned, 1, unit, RoundingMode::Trunc)?;
         return Ok(total);
     }
     let time = d.time + i128::from(d.date.d) * NS_PER_DAY;
@@ -785,6 +801,7 @@ pub(crate) fn total_relative(
 /// DifferencePlainDateTimeWithRounding.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn difference_plain_with_rounding(
+    cal: Calendar,
     a: IsoDateTime,
     b: IsoDateTime,
     largest: Unit,
@@ -798,28 +815,28 @@ pub(crate) fn difference_plain_with_rounding(
     if !iso::date_time_within_limits(a) || !iso::date_time_within_limits(b) {
         return Err(());
     }
-    let diff = difference_date_time(a, b, largest)?;
+    let diff = difference_date_time(cal, a, b, largest)?;
     if smallest == Unit::Nanosecond && increment == 1 {
         return Ok(diff);
     }
     let dest = iso::utc_epoch_ns(b);
-    round_relative(diff, dest, a, None, largest, increment, smallest, mode)
+    round_relative(cal, diff, dest, a, None, largest, increment, smallest, mode)
 }
 
 /// DifferencePlainDateTimeWithTotal.
-pub(crate) fn difference_plain_with_total(a: IsoDateTime, b: IsoDateTime, unit: Unit) -> Result<f64, ()> {
+pub(crate) fn difference_plain_with_total(cal: Calendar, a: IsoDateTime, b: IsoDateTime, unit: Unit) -> Result<f64, ()> {
     if iso::compare_date_time(a, b) == 0 {
         return Ok(0.0);
     }
     if !iso::date_time_within_limits(a) || !iso::date_time_within_limits(b) {
         return Err(());
     }
-    let diff = difference_date_time(a, b, unit)?;
+    let diff = difference_date_time(cal, a, b, unit)?;
     if unit == Unit::Nanosecond {
         return Ok(diff.time as f64);
     }
     let dest = iso::utc_epoch_ns(b);
-    total_relative(diff, dest, a, None, unit)
+    total_relative(cal, diff, dest, a, None, unit)
 }
 
 /// DifferenceInstant.
@@ -837,6 +854,7 @@ pub(crate) fn difference_instant(
 /// DifferenceZonedDateTimeWithRounding.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn difference_zoned_with_rounding(
+    cal: Calendar,
     ns1: i128,
     ns2: i128,
     tz: &str,
@@ -848,22 +866,28 @@ pub(crate) fn difference_zoned_with_rounding(
     if !largest.is_date() {
         return difference_instant(ns1, ns2, increment, smallest, mode);
     }
-    let diff = difference_zoned(ns1, ns2, tz, largest)?;
+    let diff = difference_zoned(cal, ns1, ns2, tz, largest)?;
     if smallest == Unit::Nanosecond && increment == 1 {
         return Ok(diff);
     }
     let dt = zone::date_time_for(tz, ns1);
-    round_relative(diff, ns2, dt, Some((tz, ns1)), largest, increment, smallest, mode)
+    round_relative(cal, diff, ns2, dt, Some((tz, ns1)), largest, increment, smallest, mode)
 }
 
 /// DifferenceZonedDateTimeWithTotal.
-pub(crate) fn difference_zoned_with_total(ns1: i128, ns2: i128, tz: &str, unit: Unit) -> Result<f64, ()> {
+pub(crate) fn difference_zoned_with_total(
+    cal: Calendar,
+    ns1: i128,
+    ns2: i128,
+    tz: &str,
+    unit: Unit,
+) -> Result<f64, ()> {
     if !unit.is_date() {
         return Ok(total_time(ns2 - ns1, unit));
     }
-    let diff = difference_zoned(ns1, ns2, tz, unit)?;
+    let diff = difference_zoned(cal, ns1, ns2, tz, unit)?;
     let dt = zone::date_time_for(tz, ns1);
-    total_relative(diff, ns2, dt, Some((tz, ns1)), unit)
+    total_relative(cal, diff, ns2, dt, Some((tz, ns1)), unit)
 }
 
 /// AddInstant.
@@ -873,12 +897,12 @@ pub(crate) fn add_instant(ns: i128, t: i128) -> Result<i128, ()> {
 }
 
 /// AddZonedDateTime.
-pub(crate) fn add_zoned(ns: i128, tz: &str, d: &Internal, constrain: bool) -> Result<i128, ()> {
+pub(crate) fn add_zoned(cal: Calendar, ns: i128, tz: &str, d: &Internal, constrain: bool) -> Result<i128, ()> {
     if date_dur_sign(d.date) == 0 {
         return add_instant(ns, d.time);
     }
     let dt = zone::date_time_for(tz, ns);
-    let added = date_add(dt.date, d.date, constrain)?;
+    let added = date_add(cal, dt.date, d.date, constrain)?;
     let inter = IsoDateTime {
         date: added,
         time: dt.time,
@@ -891,12 +915,12 @@ pub(crate) fn add_zoned(ns: i128, tz: &str, d: &Internal, constrain: bool) -> Re
 }
 
 /// DateDurationDays: the days of a date duration relative to a date.
-pub(crate) fn date_duration_days(d: DateDur, relative: IsoDate) -> Result<i64, ()> {
+pub(crate) fn date_duration_days(cal: Calendar, d: DateDur, relative: IsoDate) -> Result<i64, ()> {
     let ymw = DateDur { d: 0, ..d };
     if date_dur_sign(ymw) == 0 {
         return Ok(d.d);
     }
-    let later = date_add(relative, ymw, true)?;
+    let later = date_add(cal, relative, ymw, true)?;
     Ok(d.d + iso::date_epoch_days(later) - iso::date_epoch_days(relative))
 }
 

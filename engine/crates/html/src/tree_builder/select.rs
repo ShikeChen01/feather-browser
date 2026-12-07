@@ -77,12 +77,12 @@ impl TreeBuilder<'_> {
 
     /// "Stop parsing" pops every node off the stack of open elements.
     pub(super) fn finish_open_elements(&mut self) {
-        if self.selects.is_empty() {
-            return;
+        if !self.selects.is_empty() {
+            for index in (0..self.open.len()).rev() {
+                self.children_parsed(self.open[index]);
+            }
         }
-        for index in (0..self.open.len()).rev() {
-            self.children_parsed(self.open[index]);
-        }
+        self.cleanup_all_declarative_shadows();
     }
 
     fn selectedcontent_inserted(&mut self, element: NodeId) {
@@ -407,14 +407,11 @@ impl TreeBuilder<'_> {
         }
     }
 
-    /// Connected: in the document, or (fragment case) in the fragment that
-    /// stands in for the temporary document's `html` element. The contents
-    /// of a `template` are not.
+    /// Connected: in the document (including connected shadow trees), or
+    /// (fragment case) in the fragment that stands in for the temporary
+    /// document's `html` element. The contents of an inert `template` are not.
     fn is_connected(&self, node: NodeId) -> bool {
-        let mut top = node;
-        while let Some(parent) = self.doc.parent(top) {
-            top = parent;
-        }
+        let top = self.doc.composed_root(node);
         top == self.doc.root() || self.redirect.is_some_and(|(_, fragment)| top == fragment)
     }
 }

@@ -32,6 +32,7 @@ fn main() {
         "dwrite",
         "windowscodecs",
         "ole32",
+        "shlwapi",
         "user32",
         "gdi32",
         "bcrypt",

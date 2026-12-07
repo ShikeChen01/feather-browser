@@ -51,15 +51,21 @@ No node owns a heap allocation in the common case, and there is no
   `feather_dom::atom` so code can `match` on them. Any other name is interned
   per document: stored once in a buffer, found through an open-addressing
   table keyed with a random seed.
-* **Template contents**: a side map from the `template` element to its
-  contents fragment, so the other elements do not pay for the field.
+* **Template contents & Shadow DOM**: template contents live in a side map,
+  and Shadow DOM trees (`ShadowRoot` links, metadata, and manual `<slot>`
+  assignments) live in a lazily allocated `Option<Box<ShadowStore>>` (8 bytes
+  total per `Document`, 0 B/node on documents without shadow roots). A
+  `ShadowRoot` is stored as a `NodeKind::DocumentFragment` node (matching
+  WHATWG DOM `nodeType == 11`) so `NodeKind` stays unchanged and `Node` stays
+  32 bytes.
 * **Reclaimable arenas**: dead bytes in the shared string buffer, shared
   attribute vector, and side tables (`owned_text`, `owned_attrs`, `doctypes`,
   `pis`) are tracked accurately across node destruction and in-place mutations
   (`dead_bytes()`). `compact()` compacts all arenas in place while preserving
-  every live `NodeId`, tree order, and `mutation_epoch()`; `maybe_compact()`
-  runs automatically in amortized O(1) when dead bytes cross the threshold
-  (default 64 KiB, >= 50% dead, and amortized against `node_count()`).
+  every live `NodeId`, shadow root, tree order, and `mutation_epoch()`;
+  `maybe_compact()` runs automatically in amortized O(1) when dead bytes cross
+  the threshold (default 64 KiB, >= 50% dead, and amortized against
+  `node_count()`).
 * **Trimmed after parsing**: the arenas grow by doubling, so a freshly
   parsed document is about half unused capacity. `shrink_to_fit()` (what
   `compact()` does: reclaim dead bytes, then give back the unused capacity of
@@ -80,9 +86,11 @@ No node owns a heap allocation in the common case, and there is no
 * **Incremental invalidation & lookups**: a monotonic `mutation_epoch()`, an
   out-of-line 1-bit-per-node dirty bitset (`take_dirty_nodes()`,
   `clear_dirty()`, toggleable via `enable_dirty_tracking(bool)`), an
-  out-of-line connectivity bitset (`is_connected()`), and a live `id` index
-  for O(1) `element_by_id()` with DOM tree-order tie-breaking for duplicate
-  IDs. All kept outside `Node` so `Node` stays 32 bytes and `Document` stays
+  out-of-line connectivity bitset (`is_connected()`, shadow-including per
+  WHATWG DOM §4.2.2), and a live `id` index for O(1) `element_by_id()` scoped
+  strictly to the document light tree (shadow-tree IDs never leak into
+  `element_by_id()`; use `shadow_root_element_by_id()` for scoped lookups).
+  All kept outside `Node` so `Node` stays 32 bytes and `Document` stays
   `Send + Sync`.
 
 Limits: 2^32 - 1 nodes, and 4 GiB for the shared string buffer (text beyond
@@ -131,6 +139,18 @@ doc.enable_dirty_tracking(bool) / is_dirty_tracking_enabled()
 doc.has_dirty_nodes() / is_dirty(id) / take_dirty_nodes() -> Vec<NodeId> / clear_dirty()
 doc.dead_bytes() -> usize / compact() / shrink_to_fit() / maybe_compact() -> bool
 doc.auto_compact_threshold() / set_auto_compact_threshold(min_dead_bytes)
+
+// Shadow DOM & Slotting (WHATWG DOM §4.2.2, §4.8, §2.9)
+feather_dom::is_valid_shadow_host_name(local) -> bool
+doc.attach_shadow(host, ShadowRootInit) -> Result<NodeId, ShadowError>
+doc.shadow_root(host) / open_shadow_root(host) / shadow_host(root) / shadow_root_data(root)
+doc.is_shadow_root(node) / is_in_shadow_tree(node) / root_node(node) / composed_root(node)
+doc.shadow_root_element_by_id(shadow_root, id) -> Option<NodeId>
+doc.is_shadow_including_inclusive_ancestor(ancestor, node) -> bool
+doc.retarget(a, b) -> NodeId
+doc.is_slot(node) / assign_slot_manual(slot, &[NodeId]) / find_slot(slottable, open_only)
+doc.assigned_nodes(slot, flatten) / assigned_elements(slot, flatten)
+doc.flat_tree_children(node) / flat_tree_parent(node)
 
 // Names
 doc.intern(&str) -> Atom / lookup_atom(&str) -> Option<Atom> / atom_str(atom) -> &str
@@ -195,6 +215,7 @@ name and has no namespace.
 
 ```text
 src/lib.rs          Document, nodes, tree operations
+src/shadow.rs       Shadow DOM trees, retargeting, slotting, flat-tree traversal
 src/atom.rs         Atom and the per-document interner
 src/atom_table.rs   the static names (generated)
 src/serialize.rs    test format and HTML serialization

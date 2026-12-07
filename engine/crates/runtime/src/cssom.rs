@@ -1525,6 +1525,23 @@ pub(crate) fn scroll_into_view(cx: &mut Cx<'_>, this: Value, args: Args) -> JsRe
     Ok(Value::UNDEFINED)
 }
 
+/// The rendered content-box size of an `<img>` element in CSS pixels,
+/// if layout is available and produced a box for it.
+pub(crate) fn image_rendered_size(h: &mut HostState, node: NodeId) -> Option<(u32, u32)> {
+    let [_, _, w, hh] = content_box(h, node)?;
+    let w = if w.is_finite() && w > 0.0 {
+        w.round().min(i32::MAX as f32) as u32
+    } else {
+        0
+    };
+    let hh = if hh.is_finite() && hh > 0.0 {
+        hh.round().min(i32::MAX as f32) as u32
+    } else {
+        0
+    };
+    Some((w, hh))
+}
+
 /// `HTMLImageElement.x` / `.y`: where its border box is on the page.
 fn image_pos(cx: &mut Cx<'_>, this: Value, y: bool) -> JsResult<Value> {
     let e = this_element(cx, this)?;

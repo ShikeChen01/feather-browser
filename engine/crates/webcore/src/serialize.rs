@@ -13,7 +13,10 @@
 
 use std::fmt;
 
-use feather_dom::{AttrNamespace, Attribute, Document, Namespace, NodeId, NodeKind};
+use feather_dom::{
+    AttrNamespace, Attribute, Document, Namespace, NodeId, NodeKind, ShadowRootMode,
+    SlotAssignmentMode,
+};
 
 /// Default cap on serialized output: 32 MiB.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
@@ -87,21 +90,88 @@ pub fn serialize_children_with(
     node: NodeId,
     options: SerializeOptions,
 ) -> Result<String, SerializeError> {
+    serialize_children_with_shadow_options(doc, node, options, false, &[])
+}
+
+/// HTML `Element.prototype.getHTML({ serializableShadowRoots })` /
+/// `ShadowRoot.prototype.getHTML({ serializableShadowRoots })`:
+/// serializes the children of `node`, emitting declarative
+/// `<template shadowrootmode="open|closed" ...>...</template>` elements for
+/// any shadow host whose shadow root has `serializable == true` when
+/// `serializable_shadow_roots` is `true`.
+pub fn serialize_children_with_shadow(
+    doc: &Document,
+    node: NodeId,
+    serializable_shadow_roots: bool,
+) -> Result<String, SerializeError> {
+    serialize_children_with_shadow_options(
+        doc,
+        node,
+        SerializeOptions::default(),
+        serializable_shadow_roots,
+        &[],
+    )
+}
+
+/// Full `getHTML({ serializableShadowRoots, shadowRoots })` serializer with
+/// explicit [`SerializeOptions`] and an explicit list of shadow roots to
+/// include even if their `serializable` flag is `false`.
+pub fn serialize_children_with_shadow_options(
+    doc: &Document,
+    node: NodeId,
+    options: SerializeOptions,
+    serializable_shadow_roots: bool,
+    explicit_shadow_roots: &[NodeId],
+) -> Result<String, SerializeError> {
     let mut out = Output::new(options.max_output_bytes);
     if serializes_as_void(doc, node) {
         return Ok(out.buf);
     }
+    let shadow = ShadowSerializeConfig {
+        serializable_shadow_roots,
+        explicit_shadow_roots,
+    };
     let container = doc.template_contents(node).unwrap_or(node);
     let raw = is_raw_text_parent(doc, node, options.scripting_enabled);
-    run(
-        doc,
+    let mut initial = Vec::new();
+    push_work(
+        &mut initial,
         Work::Siblings {
             next: doc.first_child(container),
             raw,
         },
-        options,
-        &mut out,
     )?;
+    if let Some(sr) = doc.shadow_root(node)
+        && shadow.should_serialize(doc, sr)
+    {
+        push_work(&mut initial, Work::ShadowTemplate(sr))?;
+    }
+    run_stack(doc, initial, options, shadow, &mut out)?;
+    Ok(out.buf)
+}
+
+/// Serializes `shadow_root` itself as a declarative shadow DOM
+/// `<template shadowrootmode="open|closed" ...>...</template>` element.
+/// Nested serializable shadow roots inside `shadow_root` are included when
+/// `serializable_shadow_roots` is `true`. Returns an empty string if
+/// `shadow_root` is not a shadow root.
+pub fn serialize_shadow_root(
+    doc: &Document,
+    shadow_root: NodeId,
+    serializable_shadow_roots: bool,
+) -> Result<String, SerializeError> {
+    if !doc.is_shadow_root(shadow_root) {
+        return Ok(String::new());
+    }
+    let options = SerializeOptions::default();
+    let shadow = ShadowSerializeConfig {
+        serializable_shadow_roots,
+        explicit_shadow_roots: &[],
+    };
+    let mut out = Output::new(options.max_output_bytes);
+    let mut initial = Vec::new();
+    push_work(&mut initial, Work::ShadowTemplate(shadow_root))?;
+    run_stack(doc, initial, options, shadow, &mut out)?;
     Ok(out.buf)
 }
 
@@ -117,7 +187,9 @@ pub fn serialize_node_with(
         }
         _ => {
             let mut out = Output::new(options.max_output_bytes);
-            run(doc, Work::Single { node, raw: false }, options, &mut out)?;
+            let mut initial = Vec::new();
+            push_work(&mut initial, Work::Single { node, raw: false })?;
+            run_stack(doc, initial, options, ShadowSerializeConfig::NONE, &mut out)?;
             Ok(out.buf)
         }
     }
@@ -171,6 +243,34 @@ fn is_raw_text_parent(doc: &Document, node: NodeId, scripting_enabled: bool) -> 
     }
 }
 
+#[derive(Clone, Copy)]
+struct ShadowSerializeConfig<'a> {
+    serializable_shadow_roots: bool,
+    explicit_shadow_roots: &'a [NodeId],
+}
+
+impl ShadowSerializeConfig<'_> {
+    const NONE: ShadowSerializeConfig<'static> = ShadowSerializeConfig {
+        serializable_shadow_roots: false,
+        explicit_shadow_roots: &[],
+    };
+
+    fn is_active(self) -> bool {
+        self.serializable_shadow_roots || !self.explicit_shadow_roots.is_empty()
+    }
+
+    fn should_serialize(self, doc: &Document, sr: NodeId) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        let Some(data) = doc.shadow_root_data(sr) else {
+            return false;
+        };
+        (self.serializable_shadow_roots && data.serializable)
+            || self.explicit_shadow_roots.contains(&sr)
+    }
+}
+
 enum Work {
     /// Serialize `next` and every following sibling.
     Siblings { next: Option<NodeId>, raw: bool },
@@ -178,6 +278,10 @@ enum Work {
     Single { node: NodeId, raw: bool },
     /// Emit the end tag of an element.
     EndTag(NodeId),
+    /// Emit a declarative shadow root `<template shadowrootmode="...">...</template>`.
+    ShadowTemplate(NodeId),
+    /// Emit a static literal closing tag (e.g. `</template>`).
+    Literal(&'static str),
 }
 
 struct Output {
@@ -246,15 +350,14 @@ fn push_work(stack: &mut Vec<Work>, work: Work) -> Result<(), SerializeError> {
     Ok(())
 }
 
-fn run(
+fn run_stack(
     doc: &Document,
-    initial: Work,
+    mut stack: Vec<Work>,
     options: SerializeOptions,
+    shadow: ShadowSerializeConfig<'_>,
     out: &mut Output,
 ) -> Result<(), SerializeError> {
-    let mut stack: Vec<Work> = Vec::new();
-    push_work(&mut stack, initial)?;
-    // Every node is entered at most once in a well-formed tree.
+    // Every node (including shadow roots) is entered at most once in a well-formed tree.
     let budget = doc.node_count().saturating_add(1);
     let mut visited = 0usize;
     while let Some(work) = stack.pop() {
@@ -263,6 +366,47 @@ fn run(
                 out.push_str("</")?;
                 write_tag_name(doc, element, out)?;
                 out.push_str(">")?;
+                continue;
+            }
+            Work::Literal(lit) => {
+                out.push_str(lit)?;
+                continue;
+            }
+            Work::ShadowTemplate(sr) => {
+                visited += 1;
+                if visited > budget {
+                    return Err(SerializeError::MalformedTree);
+                }
+                let Some(data) = doc.shadow_root_data(sr) else {
+                    continue;
+                };
+                out.push_str("<template shadowrootmode=\"")?;
+                out.push_str(match data.mode {
+                    ShadowRootMode::Open => "open",
+                    ShadowRootMode::Closed => "closed",
+                })?;
+                out.push_str("\"")?;
+                if data.delegates_focus {
+                    out.push_str(" shadowrootdelegatesfocus=\"\"")?;
+                }
+                if data.serializable {
+                    out.push_str(" shadowrootserializable=\"\"")?;
+                }
+                if data.clonable {
+                    out.push_str(" shadowrootclonable=\"\"")?;
+                }
+                if data.slot_assignment == SlotAssignmentMode::Manual {
+                    out.push_str(" shadowrootslotassignment=\"manual\"")?;
+                }
+                out.push_str(">")?;
+                push_work(&mut stack, Work::Literal("</template>"))?;
+                push_work(
+                    &mut stack,
+                    Work::Siblings {
+                        next: doc.first_child(sr),
+                        raw: false,
+                    },
+                )?;
                 continue;
             }
             Work::Siblings { next: None, .. } => continue,
@@ -309,6 +453,12 @@ fn run(
                         raw: is_raw_text_parent(doc, node, options.scripting_enabled),
                     },
                 )?;
+                if shadow.is_active()
+                    && let Some(sr) = doc.shadow_root(node)
+                    && shadow.should_serialize(doc, sr)
+                {
+                    push_work(&mut stack, Work::ShadowTemplate(sr))?;
+                }
             }
             NodeKind::Text => {
                 let data = doc.text(node).unwrap_or("");
@@ -568,5 +718,136 @@ mod tests {
         doc.set_template_contents(t, frag);
         doc.append_child(frag, t);
         assert_eq!(serialize_node(&doc, t), Err(SerializeError::MalformedTree));
+    }
+
+    #[test]
+    fn declarative_shadow_root_get_html_serialization() {
+        use feather_dom::ShadowRootInit;
+
+        let mut doc = Document::new();
+        let container = el(&mut doc, "div");
+        let host_open = el(&mut doc, "div");
+        let host_closed = el(&mut doc, "section");
+        let host_non_ser = el(&mut doc, "span");
+        doc.append_child(doc.root(), container);
+        doc.append_child(container, host_open);
+        doc.append_child(container, host_closed);
+        doc.append_child(container, host_non_ser);
+
+        // Open, serializable, delegatesFocus, clonable shadow root with nested shadow host + light child.
+        let sr_open = doc
+            .attach_shadow(
+                host_open,
+                ShadowRootInit {
+                    mode: ShadowRootMode::Open,
+                    delegates_focus: true,
+                    slot_assignment: SlotAssignmentMode::Named,
+                    clonable: true,
+                    serializable: true,
+                },
+            )
+            .unwrap();
+        let nested_host = el(&mut doc, "div");
+        let nested_sr = doc
+            .attach_shadow(
+                nested_host,
+                ShadowRootInit {
+                    mode: ShadowRootMode::Closed,
+                    delegates_focus: false,
+                    slot_assignment: SlotAssignmentMode::Manual,
+                    clonable: false,
+                    serializable: true,
+                },
+            )
+            .unwrap();
+        let nested_p = el(&mut doc, "p");
+        doc.insert_text(nested_p, None, "deep");
+        doc.append_child(nested_sr, nested_p);
+        doc.append_child(sr_open, nested_host);
+        let slot = doc.create_element(Namespace::Html, atom::SLOT);
+        doc.append_child(sr_open, slot);
+        let light_child = el(&mut doc, "em");
+        doc.insert_text(light_child, None, "light");
+        doc.append_child(host_open, light_child);
+
+        // Closed, serializable shadow root.
+        let sr_closed = doc
+            .attach_shadow(
+                host_closed,
+                ShadowRootInit {
+                    mode: ShadowRootMode::Closed,
+                    delegates_focus: false,
+                    slot_assignment: SlotAssignmentMode::Named,
+                    clonable: false,
+                    serializable: true,
+                },
+            )
+            .unwrap();
+        doc.insert_text(sr_closed, None, "secret");
+
+        // Open, NON-serializable shadow root.
+        let sr_non_ser = doc
+            .attach_shadow(host_non_ser, ShadowRootInit::open())
+            .unwrap();
+        doc.insert_text(sr_non_ser, None, "hidden");
+        doc.insert_text(host_non_ser, None, "visible");
+
+        // serializable_shadow_roots = false omits ALL shadow roots.
+        assert_eq!(
+            serialize_children_with_shadow(&doc, container, false).ok().as_deref(),
+            Some("<div><em>light</em></div><section></section><span>visible</span>")
+        );
+
+        // serializable_shadow_roots = true emits serializable shadow roots (including nested!),
+        // omits non-serializable shadow root.
+        let got = serialize_children_with_shadow(&doc, container, true).unwrap();
+        assert_eq!(
+            got,
+            concat!(
+                "<div>",
+                "<template shadowrootmode=\"open\" shadowrootdelegatesfocus=\"\" shadowrootserializable=\"\" shadowrootclonable=\"\">",
+                "<div>",
+                "<template shadowrootmode=\"closed\" shadowrootserializable=\"\" shadowrootslotassignment=\"manual\">",
+                "<p>deep</p>",
+                "</template>",
+                "</div>",
+                "<slot></slot>",
+                "</template>",
+                "<em>light</em>",
+                "</div>",
+                "<section><template shadowrootmode=\"closed\" shadowrootserializable=\"\">secret</template></section>",
+                "<span>visible</span>",
+            )
+        );
+
+        // Calling getHTML directly on a shadow host includes its own shadow root before light children.
+        assert_eq!(
+            serialize_children_with_shadow(&doc, host_closed, true).ok().as_deref(),
+            Some("<template shadowrootmode=\"closed\" shadowrootserializable=\"\">secret</template>")
+        );
+
+        // Explicit shadowRoots list includes a non-serializable shadow root!
+        assert_eq!(
+            serialize_children_with_shadow_options(
+                &doc,
+                host_non_ser,
+                SerializeOptions::default(),
+                false,
+                &[sr_non_ser],
+            )
+            .ok()
+            .as_deref(),
+            Some("<template shadowrootmode=\"open\">hidden</template>visible")
+        );
+
+        // serialize_shadow_root helper serializes the shadow root wrapper directly.
+        assert_eq!(
+            serialize_shadow_root(&doc, sr_closed, true).ok().as_deref(),
+            Some("<template shadowrootmode=\"closed\" shadowrootserializable=\"\">secret</template>")
+        );
+        assert_eq!(
+            serialize_shadow_root(&doc, host_closed, true).ok().as_deref(),
+            Some("")
+        );
     }
 }

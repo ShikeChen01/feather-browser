@@ -61,7 +61,7 @@ pub(super) fn create(cx: &mut Cx<'_>) -> ObjRef {
     constructor
 }
 
-fn this_zdt(cx: &mut Cx<'_>, this: Value, method: &str) -> JsResult<(i128, String)> {
+fn this_zdt(cx: &mut Cx<'_>, this: Value, method: &str) -> JsResult<(i128, String, Calendar)> {
     let o = this_of(cx, this, T_ZONED, &format!("Temporal.ZonedDateTime.prototype.{method}"))?;
     Ok(read_zoned(cx, o))
 }
@@ -84,8 +84,8 @@ fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
         return Err(cx.range_error(&format!("invalid time zone {tz}")));
     };
     let tz = tz_from_parsed(cx, parsed)?;
-    constructor_calendar(cx, args.get(cx, 2))?;
-    create_zoned(cx, ns, &tz, Some(args.new_target))
+    let cal = constructor_calendar(cx, args.get(cx, 2))?;
+    create_zoned(cx, ns, &tz, cal, Some(args.new_target))
 }
 
 /// The hours in the day of `dt` in `tz`.
@@ -108,7 +108,7 @@ fn getter(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     } else {
         EXTRA_GETTERS.get(index - nd - nt).copied().unwrap_or("")
     };
-    let (ns, tz) = this_zdt(cx, this, name)?;
+    let (ns, tz, cal) = this_zdt(cx, this, name)?;
     if index >= nd + nt {
         return match index - nd - nt {
             0 => Ok(cx.string(&tz)),
@@ -128,33 +128,33 @@ fn getter(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     }
     let dt = zone::date_time_for(&tz, ns);
     Ok(if index < nd {
-        date_field(cx, dt.date, index)
+        date_field(cx, dt.date, cal, index)
     } else {
         time_field(dt.time, index - nd)
     })
 }
 
 fn from(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
-    let (ns, tz) = to_zoned(cx, args.get(cx, 0), args.get(cx, 1))?;
-    create_zoned(cx, ns, &tz, None)
+    let (ns, tz, cal) = to_zoned(cx, args.get(cx, 0), args.get(cx, 1))?;
+    create_zoned(cx, ns, &tz, cal, None)
 }
 
 fn compare(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
-    let (a, _) = to_zoned(cx, args.get(cx, 0), Value::UNDEFINED)?;
-    let (b, _) = to_zoned(cx, args.get(cx, 1), Value::UNDEFINED)?;
+    let (a, _, _) = to_zoned(cx, args.get(cx, 0), Value::UNDEFINED)?;
+    let (b, _, _) = to_zoned(cx, args.get(cx, 1), Value::UNDEFINED)?;
     Ok(Value::int(iso::sign(a - b)))
 }
 
 fn add_or_subtract(cx: &mut Cx<'_>, this: Value, args: Args, subtract: bool) -> JsResult<Value> {
-    let (ns, tz) = this_zdt(cx, this, if subtract { "subtract" } else { "add" })?;
+    let (ns, tz, cal) = this_zdt(cx, this, if subtract { "subtract" } else { "add" })?;
     let mut f = to_duration(cx, args.get(cx, 0))?;
     if subtract {
         negate_fields(&mut f);
     }
     let constrain = read_overflow(cx, args.get(cx, 1))?;
     let internal = round::to_internal(&f);
-    let r = round::add_zoned(ns, &tz, &internal, constrain).or_range(cx, "date-time out of range")?;
-    create_zoned(cx, r, &tz, None)
+    let r = round::add_zoned(cal, ns, &tz, &internal, constrain).or_range(cx, "date-time out of range")?;
+    create_zoned(cx, r, &tz, cal, None)
 }
 
 fn add(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
@@ -166,8 +166,11 @@ fn subtract(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 }
 
 fn difference(cx: &mut Cx<'_>, this: Value, args: Args, since: bool) -> JsResult<Value> {
-    let (ns, tz) = this_zdt(cx, this, if since { "since" } else { "until" })?;
-    let (other, other_tz) = to_zoned(cx, args.get(cx, 0), Value::UNDEFINED)?;
+    let (ns, tz, cal) = this_zdt(cx, this, if since { "since" } else { "until" })?;
+    let (other, other_tz, other_cal) = to_zoned(cx, args.get(cx, 0), Value::UNDEFINED)?;
+    if cal != other_cal {
+        return Err(cx.range_error("calendars do not match"));
+    }
     let o = options_object(cx, args.get(cx, 1))?;
     let s = difference_settings(cx, since, o, UnitGroup::DateTime, &[], Unit::Nanosecond, Unit::Hour)?;
     let mut f = if !s.largest.is_date() {
@@ -180,7 +183,7 @@ fn difference(cx: &mut Cx<'_>, this: Value, args: Args, since: bool) -> JsResult
         if ns == other {
             return create_duration(cx, &[0.0; 10], None);
         }
-        let d = round::difference_zoned_with_rounding(ns, other, &tz, s.largest, s.increment, s.smallest, s.mode)
+        let d = round::difference_zoned_with_rounding(cal, ns, other, &tz, s.largest, s.increment, s.smallest, s.mode)
             .or_range(cx, "out of range")?;
         round::from_internal(&d, Unit::Hour).or_range(cx, "duration out of range")?
     };
@@ -199,7 +202,7 @@ fn since(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
 }
 
 fn round_method(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let (ns, tz) = this_zdt(cx, this, "round")?;
+    let (ns, tz, cal) = this_zdt(cx, this, "round")?;
     let (increment, mode, smallest) = instant::round_options(cx, args.get(cx, 0))?;
     validate_unit(cx, smallest, UnitGroup::Time, &[UnitOpt::Unit(Unit::Day)])?;
     let UnitOpt::Unit(unit) = smallest else {
@@ -208,7 +211,7 @@ fn round_method(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let (max, inclusive) = if unit == Unit::Day { (1, true) } else { (unit.max_increment().unwrap_or(1), false) };
     validate_increment(cx, increment, max as i64, inclusive)?;
     if unit == Unit::Nanosecond && increment == 1 {
-        return create_zoned(cx, ns, &tz, None);
+        return create_zoned(cx, ns, &tz, cal, None);
     }
     let dt = zone::date_time_for(&tz, ns);
     let r = if unit == Unit::Day {
@@ -241,17 +244,17 @@ fn round_method(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
             false,
         )?
     };
-    create_zoned(cx, r, &tz, None)
+    create_zoned(cx, r, &tz, cal, None)
 }
 
 fn equals(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let (ns, tz) = this_zdt(cx, this, "equals")?;
-    let (other, other_tz) = to_zoned(cx, args.get(cx, 0), Value::UNDEFINED)?;
-    Ok(Value::boolean(ns == other && tz_equals(&tz, &other_tz)))
+    let (ns, tz, cal) = this_zdt(cx, this, "equals")?;
+    let (other, other_tz, other_cal) = to_zoned(cx, args.get(cx, 0), Value::UNDEFINED)?;
+    Ok(Value::boolean(ns == other && tz_equals(&tz, &other_tz) && cal == other_cal))
 }
 
 fn with(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let (ns, tz) = this_zdt(cx, this, "with")?;
+    let (ns, tz, cal) = this_zdt(cx, this, "with")?;
     let like = args.get(cx, 0);
     let Some(o) = like.as_object() else {
         return Err(cx.type_error("argument must be an object"));
@@ -259,16 +262,16 @@ fn with(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     reject_temporal_like(cx, o)?;
     let offset = zone::offset_ns(&tz, ns);
     let dt = zone::date_time_for(&tz, ns);
-    let mut fields = date_to_fields(dt.date, FieldsType::Date);
+    let mut fields = date_to_fields(cal, dt.date, FieldsType::Date);
     fields.time = time_as_fields(dt.time);
     fields.offset = Some(iso::offset_string(offset));
-    let partial = prepare_fields(cx, o, F_DATE | F_TIME | F_OFFSET, Required::Partial)?;
-    let mut merged = merge_fields(&fields, &partial);
+    let partial = prepare_fields(cx, cal, o, F_DATE | F_TIME | F_OFFSET, Required::Partial)?;
+    let mut merged = merge_fields(cal, &fields, &partial);
     let opts = options_object(cx, args.get(cx, 1))?;
     let disambiguation = disambiguation_option(cx, opts)?;
     let offset_opt = offset_option(cx, opts, OffsetOption::Prefer)?;
     let constrain = overflow_option(cx, opts)?;
-    let r = interpret_date_time_fields(cx, &mut merged, constrain)?;
+    let r = interpret_date_time_fields(cx, cal, &mut merged, constrain)?;
     let new_offset = merged.offset.as_deref().and_then(parse::parse_offset).unwrap_or(0);
     let ns = interpret_offset(
         cx,
@@ -281,27 +284,27 @@ fn with(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
         offset_opt,
         false,
     )?;
-    create_zoned(cx, ns, &tz, None)
+    create_zoned(cx, ns, &tz, cal, None)
 }
 
 fn with_calendar(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let (ns, tz) = this_zdt(cx, this, "withCalendar")?;
+    let (ns, tz, _) = this_zdt(cx, this, "withCalendar")?;
     let c = args.get(cx, 0);
     if c.is_undefined() {
         return Err(cx.type_error("calendar is required"));
     }
-    to_calendar_identifier(cx, c)?;
-    create_zoned(cx, ns, &tz, None)
+    let new_cal = to_calendar_identifier(cx, c)?;
+    create_zoned(cx, ns, &tz, new_cal, None)
 }
 
 fn with_time_zone(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let (ns, _) = this_zdt(cx, this, "withTimeZone")?;
+    let (ns, _, cal) = this_zdt(cx, this, "withTimeZone")?;
     let tz = to_tz_identifier(cx, args.get(cx, 0))?;
-    create_zoned(cx, ns, &tz, None)
+    create_zoned(cx, ns, &tz, cal, None)
 }
 
 fn with_plain_time(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let (ns, tz) = this_zdt(cx, this, "withPlainTime")?;
+    let (ns, tz, cal) = this_zdt(cx, this, "withPlainTime")?;
     let dt = zone::date_time_for(&tz, ns);
     let t = args.get(cx, 0);
     let r = if t.is_undefined() {
@@ -311,18 +314,18 @@ fn with_plain_time(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> 
         let ndt = IsoDateTime { date: dt.date, time };
         zone::epoch_ns_for(&tz, ndt, zone::Disambiguation::Compatible).or_range(cx, "date-time out of range")?
     };
-    create_zoned(cx, r, &tz, None)
+    create_zoned(cx, r, &tz, cal, None)
 }
 
 fn start_of_day(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
-    let (ns, tz) = this_zdt(cx, this, "startOfDay")?;
+    let (ns, tz, cal) = this_zdt(cx, this, "startOfDay")?;
     let dt = zone::date_time_for(&tz, ns);
     let r = zone::start_of_day(&tz, dt.date).or_range(cx, "date out of range")?;
-    create_zoned(cx, r, &tz, None)
+    create_zoned(cx, r, &tz, cal, None)
 }
 
 fn get_time_zone_transition(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let (ns, tz) = this_zdt(cx, this, "getTimeZoneTransition")?;
+    let (ns, tz, cal) = this_zdt(cx, this, "getTimeZoneTransition")?;
     let param = args.get(cx, 0);
     if param.is_undefined() {
         return Err(cx.type_error("getTimeZoneTransition requires a direction"));
@@ -345,29 +348,29 @@ fn get_time_zone_transition(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResul
         return Ok(Value::NULL);
     }
     match zone::transition(&tz, ns, next) {
-        Some(t) => create_zoned(cx, t, &tz, None),
+        Some(t) => create_zoned(cx, t, &tz, cal, None),
         None => Ok(Value::NULL),
     }
 }
 
 fn to_instant_method(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
-    let (ns, _) = this_zdt(cx, this, "toInstant")?;
+    let (ns, _, _) = this_zdt(cx, this, "toInstant")?;
     create_instant(cx, ns, None)
 }
 
 fn to_plain_date(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
-    let (ns, tz) = this_zdt(cx, this, "toPlainDate")?;
-    create_date(cx, zone::date_time_for(&tz, ns).date, None)
+    let (ns, tz, cal) = this_zdt(cx, this, "toPlainDate")?;
+    create_date(cx, zone::date_time_for(&tz, ns).date, cal, None)
 }
 
 fn to_plain_time(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
-    let (ns, tz) = this_zdt(cx, this, "toPlainTime")?;
+    let (ns, tz, _) = this_zdt(cx, this, "toPlainTime")?;
     create_time(cx, zone::date_time_for(&tz, ns).time, None)
 }
 
 fn to_plain_date_time(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
-    let (ns, tz) = this_zdt(cx, this, "toPlainDateTime")?;
-    create_date_time(cx, zone::date_time_for(&tz, ns), None)
+    let (ns, tz, cal) = this_zdt(cx, this, "toPlainDateTime")?;
+    create_date_time(cx, zone::date_time_for(&tz, ns), cal, None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -381,6 +384,7 @@ enum ShowZone {
 fn zoned_string(
     ns: i128,
     tz: &str,
+    cal: Calendar,
     precision: iso::Precision,
     show_calendar: ShowCalendar,
     show_zone: ShowZone,
@@ -397,12 +401,12 @@ fn zoned_string(
         ShowZone::Auto => out.push_str(&format!("[{tz}]")),
         ShowZone::Critical => out.push_str(&format!("[!{tz}]")),
     }
-    out.push_str(calendar_annotation(show_calendar));
+    out.push_str(&calendar_annotation(cal, show_calendar));
     out
 }
 
 fn to_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    let (ns, tz) = this_zdt(cx, this, "toString")?;
+    let (ns, tz, cal) = this_zdt(cx, this, "toString")?;
     let o = options_object(cx, args.get(cx, 0))?;
     let show_calendar = show_calendar_option(cx, o)?;
     let mut show_offset = true;
@@ -427,13 +431,13 @@ fn to_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     if !iso::is_valid_epoch_ns(rounded) {
         return Err(cx.range_error("date-time out of range"));
     }
-    let text = zoned_string(rounded, &tz, p.precision, show_calendar, show_zone, show_offset);
+    let text = zoned_string(rounded, &tz, cal, p.precision, show_calendar, show_zone, show_offset);
     Ok(cx.string(&text))
 }
 
 fn to_json(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
-    let (ns, tz) = this_zdt(cx, this, "toJSON")?;
-    let text = zoned_string(ns, &tz, None, ShowCalendar::Auto, ShowZone::Auto, true);
+    let (ns, tz, cal) = this_zdt(cx, this, "toJSON")?;
+    let text = zoned_string(ns, &tz, cal, None, ShowCalendar::Auto, ShowZone::Auto, true);
     Ok(cx.string(&text))
 }
 

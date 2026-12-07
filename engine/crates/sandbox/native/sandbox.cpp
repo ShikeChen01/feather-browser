@@ -32,6 +32,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifndef ERROR_DYNAMIC_CODE_BLOCKED
@@ -599,11 +600,42 @@ bool env_entry_less(const std::wstring& a, const std::wstring& b) {
   return a < b;
 }
 
+bool env_name_equals(const std::wstring& a, const wchar_t* b) {
+  if (!b) return false;
+  const size_t b_len = std::wcslen(b);
+  if (a.size() != b_len) return false;
+  return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b,
+                              static_cast<int>(b_len), TRUE) == CSTR_EQUAL;
+}
+
+bool is_valid_extra_env_key(const wchar_t* key) {
+  if (!key || key[0] == L'\0') return false;
+  for (const wchar_t* p = key; *p != L'\0'; ++p) {
+    if (*p == L'=') return false;
+  }
+  const std::wstring key_str(key);
+  if (env_name_equals(key_str, kEnvIpcRead) || env_name_equals(key_str, kEnvIpcWrite)) {
+    return false;
+  }
+  return true;
+}
+
+bool has_duplicate_env_key(const std::vector<std::pair<std::wstring, std::wstring>>& pairs,
+                           const wchar_t* key) {
+  for (const auto& kv : pairs) {
+    if (env_name_equals(kv.first, key)) return true;
+  }
+  return false;
+}
+
 // Clones the current process environment and injects the two child IPC pipe
-// handles as FEATHER_SANDBOX_IPC_READ and FEATHER_SANDBOX_IPC_WRITE.
-bool build_child_environment(HANDLE child_read,
-                             HANDLE child_write,
-                             std::vector<wchar_t>& out_block) {
+// handles (FEATHER_SANDBOX_IPC_READ / FEATHER_SANDBOX_IPC_WRITE) plus any
+// extra shared-memory or caller-specified environment pairs.
+bool build_child_environment(
+    HANDLE child_read,
+    HANDLE child_write,
+    const std::vector<std::pair<std::wstring, std::wstring>>& extra_env,
+    std::vector<wchar_t>& out_block) {
   EnvStringsGuard env_guard(GetEnvironmentStringsW());
   if (!env_guard.block) return false;
 
@@ -612,7 +644,16 @@ bool build_child_environment(HANDLE child_read,
   while (*cursor != L'\0') {
     const size_t len = std::wcslen(cursor);
     std::wstring entry(cursor, len);
-    if (!env_key_equals(entry, kEnvIpcRead) && !env_key_equals(entry, kEnvIpcWrite)) {
+    bool skip = env_key_equals(entry, kEnvIpcRead) || env_key_equals(entry, kEnvIpcWrite);
+    if (!skip) {
+      for (const auto& kv : extra_env) {
+        if (env_key_equals(entry, kv.first.c_str())) {
+          skip = true;
+          break;
+        }
+      }
+    }
+    if (!skip) {
       entries.push_back(std::move(entry));
     }
     cursor += len + 1;
@@ -622,6 +663,9 @@ bool build_child_environment(HANDLE child_read,
                     std::to_wstring(reinterpret_cast<uintptr_t>(child_read)));
   entries.push_back(std::wstring(kEnvIpcWrite) + L"=" +
                     std::to_wstring(reinterpret_cast<uintptr_t>(child_write)));
+  for (const auto& kv : extra_env) {
+    entries.push_back(kv.first + L"=" + kv.second);
+  }
 
   std::sort(entries.begin(), entries.end(), env_entry_less);
 
@@ -635,6 +679,72 @@ bool build_child_environment(HANDLE child_read,
   }
   out_block.push_back(L'\0');
   return true;
+}
+
+// Maps `size` bytes of section handle `h` (read-only or read-write) and
+// validates the resulting VAD entry with VirtualQuery so a corrupt/oversized
+// `size` can never produce an out-of-bounds view.
+int map_and_validate_shm(HANDLE h,
+                         size_t size,
+                         bool read_only,
+                         void** out_view,
+                         uint32_t* out_error) {
+  if (out_view) *out_view = nullptr;
+  if (out_error) *out_error = 0;
+  if (!out_view || size == 0 || size > FEATHER_SANDBOX_MAX_SHM_BYTES) {
+    if (out_error) *out_error = ERROR_INVALID_PARAMETER;
+    return FEATHER_SHM_INVALID_ARG;
+  }
+  if (!is_valid_handle(h)) {
+    if (out_error) *out_error = ERROR_INVALID_HANDLE;
+    return FEATHER_SHM_INVALID_HANDLE;
+  }
+
+  const DWORD access = read_only ? FILE_MAP_READ : (FILE_MAP_READ | FILE_MAP_WRITE);
+  SetLastError(0);
+  void* view = MapViewOfFile(h, access, 0, 0, size);
+  if (!view) {
+    const DWORD err = GetLastError();
+    if (err == ERROR_INVALID_HANDLE) {
+      if (out_error) *out_error = err;
+      return FEATHER_SHM_INVALID_HANDLE;
+    }
+    if (err == ERROR_ACCESS_DENIED || err == ERROR_NOT_ENOUGH_MEMORY ||
+        err == ERROR_INVALID_PARAMETER) {
+      // Distinguish "requested size exceeds section size" from "access denied":
+      // a 1-byte map with the exact same access succeeds iff rights are valid.
+      void* probe = MapViewOfFile(h, access, 0, 0, 1);
+      if (probe != nullptr) {
+        UnmapViewOfFile(probe);
+        if (out_error) *out_error = err;
+        return FEATHER_SHM_SIZE_MISMATCH;
+      }
+    }
+    if (out_error) *out_error = err;
+    return FEATHER_SHM_MAP_FAILED;
+  }
+
+  MEMORY_BASIC_INFORMATION mbi = {};
+  if (VirtualQuery(view, &mbi, sizeof(mbi)) < sizeof(mbi)) {
+    const DWORD err = GetLastError();
+    UnmapViewOfFile(view);
+    if (out_error) *out_error = err;
+    return FEATHER_SHM_MAP_FAILED;
+  }
+
+  const DWORD base_protect = mbi.Protect & 0xFFu;
+  const bool protect_ok = read_only
+                              ? (base_protect == PAGE_READONLY || base_protect == PAGE_READWRITE)
+                              : (base_protect == PAGE_READWRITE);
+  if (mbi.BaseAddress != view || mbi.State != MEM_COMMIT || mbi.Type != MEM_MAPPED ||
+      mbi.RegionSize < size || !protect_ok) {
+    UnmapViewOfFile(view);
+    if (out_error) *out_error = ERROR_INVALID_PARAMETER;
+    return FEATHER_SHM_SIZE_MISMATCH;
+  }
+
+  *out_view = view;
+  return FEATHER_SHM_OK;
 }
 
 bool create_low_integrity_restricted_token(Handle& out_token) {
@@ -703,12 +813,23 @@ uint32_t query_current_integrity_rid() {
 int spawn_impl(const wchar_t* exe_path,
                const wchar_t* command_line,
                const FeatherSandboxPolicy* policy,
+               const FeatherSandboxSpawnOptions* options,
                FeatherSandboxSpawnResult* out) {
   if (!exe_path || exe_path[0] == L'\0' || !policy) {
     return fail_with(out, FEATHER_SANDBOX_INVALID_ARG, ERROR_INVALID_PARAMETER);
   }
   if (policy->has_job_memory_limit && policy->job_memory_limit_bytes == 0) {
     return fail_with(out, FEATHER_SANDBOX_INVALID_ARG, ERROR_INVALID_PARAMETER);
+  }
+  if (options) {
+    if (options->extra_handle_count > FEATHER_SANDBOX_MAX_EXTRA_HANDLES ||
+        (options->extra_handle_count > 0 && !options->extra_handles)) {
+      return fail_with(out, FEATHER_SANDBOX_INVALID_ARG, ERROR_INVALID_PARAMETER);
+    }
+    if (options->extra_env_count > FEATHER_SANDBOX_MAX_EXTRA_ENV ||
+        (options->extra_env_count > 0 && !options->extra_env)) {
+      return fail_with(out, FEATHER_SANDBOX_INVALID_ARG, ERROR_INVALID_PARAMETER);
+    }
   }
 
   // 1. Create bidirectional anonymous IPC pipes (non-inheritable initially).
@@ -725,6 +846,66 @@ int spawn_impl(const wchar_t* exe_path,
   if (!SetHandleInformation(p2c_read.get(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) ||
       !SetHandleInformation(c2p_write.get(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
     return fail(out, FEATHER_SANDBOX_PIPE);
+  }
+
+  // 1b. Duplicate any explicitly shared section handles with least-privilege
+  //     access and bInheritHandle = TRUE. Temporary duplicates are owned by
+  //     `dup_extra_handles` and closed automatically when spawn_impl exits.
+  std::vector<Handle> dup_extra_handles;
+  std::vector<HANDLE> inherit_handles;
+  inherit_handles.push_back(p2c_read.get());
+  inherit_handles.push_back(c2p_write.get());
+  std::vector<std::pair<std::wstring, std::wstring>> extra_env_entries;
+  std::vector<uint64_t> inherited_handle_values;
+
+  if (options) {
+    dup_extra_handles.reserve(options->extra_handle_count);
+    inherit_handles.reserve(2 + options->extra_handle_count);
+    inherited_handle_values.reserve(options->extra_handle_count);
+
+    for (size_t i = 0; i < options->extra_handle_count; ++i) {
+      const FeatherExtraHandle& eh = options->extra_handles[i];
+      HANDLE src = static_cast<HANDLE>(eh.source_handle);
+      if (!is_valid_handle(src) || eh.byte_size == 0 ||
+          eh.byte_size > FEATHER_SANDBOX_MAX_SHM_BYTES) {
+        return fail_with(out, FEATHER_SANDBOX_INVALID_ARG, ERROR_INVALID_PARAMETER);
+      }
+      const DWORD access = eh.read_only ? FILE_MAP_READ : (FILE_MAP_READ | FILE_MAP_WRITE);
+      Handle dup;
+      if (!DuplicateHandle(GetCurrentProcess(), src, GetCurrentProcess(), dup.put(), access,
+                           TRUE, 0)) {
+        return fail(out, FEATHER_SANDBOX_SHM);
+      }
+      const uint64_t handle_val =
+          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dup.get()));
+      inherit_handles.push_back(dup.get());
+      inherited_handle_values.push_back(handle_val);
+      dup_extra_handles.push_back(std::move(dup));
+
+      if (eh.handle_env && eh.handle_env[0] != L'\0') {
+        if (!is_valid_extra_env_key(eh.handle_env) ||
+            has_duplicate_env_key(extra_env_entries, eh.handle_env)) {
+          return fail_with(out, FEATHER_SANDBOX_INVALID_ARG, ERROR_INVALID_PARAMETER);
+        }
+        extra_env_entries.emplace_back(eh.handle_env, std::to_wstring(handle_val));
+      }
+      if (eh.size_env && eh.size_env[0] != L'\0') {
+        if (!is_valid_extra_env_key(eh.size_env) ||
+            has_duplicate_env_key(extra_env_entries, eh.size_env)) {
+          return fail_with(out, FEATHER_SANDBOX_INVALID_ARG, ERROR_INVALID_PARAMETER);
+        }
+        extra_env_entries.emplace_back(eh.size_env, std::to_wstring(eh.byte_size));
+      }
+    }
+
+    for (size_t i = 0; i < options->extra_env_count; ++i) {
+      const FeatherEnvPair& ep = options->extra_env[i];
+      if (!is_valid_extra_env_key(ep.key) || !ep.value ||
+          has_duplicate_env_key(extra_env_entries, ep.key)) {
+        return fail_with(out, FEATHER_SANDBOX_INVALID_ARG, ERROR_INVALID_PARAMETER);
+      }
+      extra_env_entries.emplace_back(ep.key, ep.value);
+    }
   }
 
   // 2. Build restricted low-integrity token when requested.
@@ -865,7 +1046,6 @@ int spawn_impl(const wchar_t* exe_path,
 
   DWORD child_process_policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
   DWORD all_app_packages_policy = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
-  HANDLE inherit_handles[2] = {p2c_read.get(), c2p_write.get()};
   SECURITY_CAPABILITIES capabilities = {};
   capabilities.AppContainerSid = package_sid.sid;
   capabilities.Capabilities = nullptr;
@@ -884,7 +1064,8 @@ int spawn_impl(const wchar_t* exe_path,
   }
 
   if (!UpdateProcThreadAttribute(attrs.list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                 inherit_handles, sizeof(inherit_handles), nullptr,
+                                 inherit_handles.data(),
+                                 inherit_handles.size() * sizeof(HANDLE), nullptr,
                                  nullptr)) {
     return fail(out, FEATHER_SANDBOX_ATTRIBUTES);
   }
@@ -921,9 +1102,9 @@ int spawn_impl(const wchar_t* exe_path,
     }
   }
 
-  // 7. Build child environment block with the exact inherited pipe handle values.
+  // 7. Build child environment block with the exact inherited pipe and extra handle values.
   std::vector<wchar_t> env_block;
-  if (!build_child_environment(p2c_read.get(), c2p_write.get(), env_block)) {
+  if (!build_child_environment(p2c_read.get(), c2p_write.get(), extra_env_entries, env_block)) {
     return fail(out, FEATHER_SANDBOX_SPAWN);
   }
 
@@ -1004,6 +1185,10 @@ int spawn_impl(const wchar_t* exe_path,
   out->process = boxed;
   out->ipc_read = c2p_read.release();
   out->ipc_write = p2c_write.release();
+  out->inherited_handle_count = static_cast<uint32_t>(inherited_handle_values.size());
+  for (size_t i = 0; i < inherited_handle_values.size(); ++i) {
+    out->inherited_handles[i] = inherited_handle_values[i];
+  }
   return 1;
 }
 
@@ -1056,19 +1241,27 @@ void probe_token(FeatherSecurityProbe* out) {
 
 }  // namespace
 
-extern "C" int feather_sandbox_spawn(const wchar_t* exe_path,
-                                     const wchar_t* command_line,
-                                     const FeatherSandboxPolicy* policy,
-                                     FeatherSandboxSpawnResult* out) {
+extern "C" int feather_sandbox_spawn_ex(const wchar_t* exe_path,
+                                        const wchar_t* command_line,
+                                        const FeatherSandboxPolicy* policy,
+                                        const FeatherSandboxSpawnOptions* options,
+                                        FeatherSandboxSpawnResult* out) {
   if (!out) return 0;
   *out = {};
   try {
-    return spawn_impl(exe_path, command_line, policy, out);
+    return spawn_impl(exe_path, command_line, policy, options, out);
   } catch (const std::bad_alloc&) {
     return fail_with(out, FEATHER_SANDBOX_MEMORY, ERROR_NOT_ENOUGH_MEMORY);
   } catch (...) {
     return fail_with(out, FEATHER_SANDBOX_MEMORY, ERROR_UNHANDLED_EXCEPTION);
   }
+}
+
+extern "C" int feather_sandbox_spawn(const wchar_t* exe_path,
+                                     const wchar_t* command_line,
+                                     const FeatherSandboxPolicy* policy,
+                                     FeatherSandboxSpawnResult* out) {
+  return feather_sandbox_spawn_ex(exe_path, command_line, policy, nullptr, out);
 }
 
 extern "C" void feather_sandbox_process_destroy(void* raw) {
@@ -1705,4 +1898,169 @@ extern "C" void feather_sandbox_handle_close(void* raw_handle) {
   if (is_valid_handle(h)) {
     CloseHandle(h);
   }
+}
+
+extern "C" int feather_sandbox_shm_create(size_t size,
+                                          FeatherShmMapping* out,
+                                          uint32_t* out_error) {
+  if (out_error) *out_error = 0;
+  if (!out) {
+    if (out_error) *out_error = ERROR_INVALID_PARAMETER;
+    return FEATHER_SHM_INVALID_ARG;
+  }
+  *out = {};
+  if (size == 0 || size > FEATHER_SANDBOX_MAX_SHM_BYTES) {
+    if (out_error) *out_error = ERROR_INVALID_PARAMETER;
+    return FEATHER_SHM_INVALID_ARG;
+  }
+
+  SECURITY_ATTRIBUTES sa = {};
+  sa.nLength = sizeof(sa);
+  sa.lpSecurityDescriptor = nullptr;
+  sa.bInheritHandle = FALSE;
+
+  const uint64_t size64 = static_cast<uint64_t>(size);
+  const DWORD hi = static_cast<DWORD>(size64 >> 32);
+  const DWORD lo = static_cast<DWORD>(size64 & 0xFFFFFFFFu);
+
+  SetLastError(0);
+  Handle section(CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, hi, lo, nullptr));
+  if (!section) {
+    if (out_error) *out_error = GetLastError();
+    return FEATHER_SHM_CREATE_FAILED;
+  }
+
+  void* view = nullptr;
+  const int rc = map_and_validate_shm(section.get(), size, false, &view, out_error);
+  if (rc != FEATHER_SHM_OK) {
+    return rc;  // RAII closes `section` cleanly.
+  }
+
+  out->handle = section.release();
+  out->view = view;
+  out->size = size;
+  out->read_only = 0;
+  return FEATHER_SHM_OK;
+}
+
+extern "C" int feather_sandbox_shm_open_inherited(void* raw_handle,
+                                                  size_t size,
+                                                  uint8_t read_only,
+                                                  FeatherShmMapping* out,
+                                                  uint32_t* out_error) {
+  if (out_error) *out_error = 0;
+  if (!out) {
+    if (out_error) *out_error = ERROR_INVALID_PARAMETER;
+    return FEATHER_SHM_INVALID_ARG;
+  }
+  *out = {};
+  if (size == 0 || size > FEATHER_SANDBOX_MAX_SHM_BYTES) {
+    if (out_error) *out_error = ERROR_INVALID_PARAMETER;
+    return FEATHER_SHM_INVALID_ARG;
+  }
+  HANDLE h = static_cast<HANDLE>(raw_handle);
+  if (!is_valid_handle(h)) {
+    if (out_error) *out_error = ERROR_INVALID_HANDLE;
+    return FEATHER_SHM_INVALID_HANDLE;
+  }
+
+  void* view = nullptr;
+  const int rc = map_and_validate_shm(h, size, read_only != 0, &view, out_error);
+  if (rc != FEATHER_SHM_OK) {
+    return rc;  // Do NOT close `h` on failure.
+  }
+
+  // Clear inherit flag now that this process owns the handle.
+  SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+  out->handle = h;
+  out->view = view;
+  out->size = size;
+  out->read_only = read_only ? 1 : 0;
+  return FEATHER_SHM_OK;
+}
+
+extern "C" int feather_sandbox_shm_duplicate_raw(void* source_handle,
+                                                 uint8_t read_only,
+                                                 void** out_handle,
+                                                 uint32_t* out_error) {
+  if (out_error) *out_error = 0;
+  if (!out_handle) {
+    if (out_error) *out_error = ERROR_INVALID_PARAMETER;
+    return FEATHER_SHM_INVALID_ARG;
+  }
+  *out_handle = nullptr;
+  HANDLE src = static_cast<HANDLE>(source_handle);
+  if (!is_valid_handle(src)) {
+    if (out_error) *out_error = ERROR_INVALID_HANDLE;
+    return FEATHER_SHM_INVALID_HANDLE;
+  }
+
+  const DWORD access = read_only ? FILE_MAP_READ : (FILE_MAP_READ | FILE_MAP_WRITE);
+  Handle dup;
+  SetLastError(0);
+  if (!DuplicateHandle(GetCurrentProcess(), src, GetCurrentProcess(), dup.put(), access, FALSE,
+                       0)) {
+    if (out_error) *out_error = GetLastError();
+    return FEATHER_SHM_DUPLICATE_FAILED;
+  }
+  *out_handle = dup.release();
+  return FEATHER_SHM_OK;
+}
+
+extern "C" int feather_sandbox_shm_duplicate(void* source_handle,
+                                             size_t size,
+                                             uint8_t read_only,
+                                             FeatherShmMapping* out,
+                                             uint32_t* out_error) {
+  if (out_error) *out_error = 0;
+  if (!out) {
+    if (out_error) *out_error = ERROR_INVALID_PARAMETER;
+    return FEATHER_SHM_INVALID_ARG;
+  }
+  *out = {};
+  if (size == 0 || size > FEATHER_SANDBOX_MAX_SHM_BYTES) {
+    if (out_error) *out_error = ERROR_INVALID_PARAMETER;
+    return FEATHER_SHM_INVALID_ARG;
+  }
+
+  void* raw_dup = nullptr;
+  const int dup_rc =
+      feather_sandbox_shm_duplicate_raw(source_handle, read_only, &raw_dup, out_error);
+  if (dup_rc != FEATHER_SHM_OK) {
+    return dup_rc;
+  }
+  Handle dup(static_cast<HANDLE>(raw_dup));
+
+  void* view = nullptr;
+  const int map_rc = map_and_validate_shm(dup.get(), size, read_only != 0, &view, out_error);
+  if (map_rc != FEATHER_SHM_OK) {
+    return map_rc;  // RAII closes `dup` cleanly.
+  }
+
+  out->handle = dup.release();
+  out->view = view;
+  out->size = size;
+  out->read_only = read_only ? 1 : 0;
+  return FEATHER_SHM_OK;
+}
+
+extern "C" void feather_sandbox_shm_close(void* view, void* raw_handle) {
+  if (view != nullptr) {
+    UnmapViewOfFile(view);
+  }
+  HANDLE h = static_cast<HANDLE>(raw_handle);
+  if (is_valid_handle(h)) {
+    CloseHandle(h);
+  }
+}
+
+extern "C" int feather_sandbox_current_handle_count(uint32_t* out_count) {
+  if (!out_count) return 0;
+  DWORD count = 0;
+  if (!GetProcessHandleCount(GetCurrentProcess(), &count)) {
+    *out_count = 0;
+    return 0;
+  }
+  *out_count = static_cast<uint32_t>(count);
+  return 1;
 }

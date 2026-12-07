@@ -1116,32 +1116,78 @@ fn snapshot(cx: &mut Cx<'_>, v: Value) -> JsResult<Option<(u32, u32, Vec<u8>)>> 
     Ok(None)
 }
 
-/// `encode(context | canvas element, type)`: the PNG bytes as a
-/// `Uint8Array`, or null for a canvas with no pixels.
+/// Encodes straight RGBA pixels to the requested image format (JPEG when
+/// `mime` is ASCII case-insensitively `"image/jpeg"`, falling back to PNG).
+fn encode_image(
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    mime: Option<&str>,
+    quality: Value,
+) -> Option<(Vec<u8>, &'static str)> {
+    if mime.is_some_and(|m| m.eq_ignore_ascii_case("image/jpeg")) {
+        let q = quality
+            .as_number()
+            .filter(|q| q.is_finite() && (0.0..=1.0).contains(q))
+            .map_or(0.92f32, |q| q as f32);
+        if let Ok(jpeg) = feather_gfx::encode_rgba_jpeg(w, h, rgba, q) {
+            return Some((jpeg, "image/jpeg"));
+        }
+    }
+    feather_canvas::encode_png(w, h, rgba)
+        .ok()
+        .map(|png| (png, "image/png"))
+}
+
+/// `encode(context | canvas element, type, quality)`: `[Uint8Array, mime]`,
+/// or null for a canvas with no pixels.
 fn n_encode(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     let v = args.get(cx, 0);
+    let mime_arg = args.get(cx, 1);
+    let mime = if mime_arg.is_undefined() || mime_arg.is_null() {
+        None
+    } else {
+        Some(cx.to_rust_string(mime_arg)?)
+    };
+    let quality = args.get(cx, 2);
     let Some((w, h, rgba)) = snapshot(cx, v)? else {
         return Ok(Value::NULL);
     };
-    match feather_canvas::encode_png(w, h, &rgba) {
-        Ok(png) => Ok(Value::object(cx.new_uint8_array_from(png)?)),
-        Err(_) => Ok(Value::NULL),
-    }
+    let Some((bytes, actual_mime)) = encode_image(w, h, &rgba, mime.as_deref(), quality) else {
+        return Ok(Value::NULL);
+    };
+    let mark = cx.roots_mark();
+    let arr = Value::object(cx.new_uint8_array_from(bytes)?);
+    cx.root(arr);
+    let mime_val = cx.string(actual_mime);
+    cx.root(mime_val);
+    let out = Value::object(cx.array_from(&[arr, mime_val]));
+    cx.reset_roots(mark);
+    Ok(out)
 }
 
-/// `dataURL(context | canvas element, type)`.
+/// `dataURL(context | canvas element, type, quality)`.
 fn n_data_url(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     let v = args.get(cx, 0);
+    let mime_arg = args.get(cx, 1);
+    let mime = if mime_arg.is_undefined() || mime_arg.is_null() {
+        None
+    } else {
+        Some(cx.to_rust_string(mime_arg)?)
+    };
+    let quality = args.get(cx, 2);
     let Some((w, h, rgba)) = snapshot(cx, v)? else {
         return Ok(cx.string("data:,"));
     };
-    match feather_canvas::encode_png(w, h, &rgba) {
-        Ok(png) => {
-            let mut s = String::from("data:image/png;base64,");
-            base64(&png, &mut s);
+    match encode_image(w, h, &rgba, mime.as_deref(), quality) {
+        Some((bytes, actual_mime)) => {
+            let mut s = String::from("data:");
+            s.push_str(actual_mime);
+            s.push_str(";base64,");
+            base64(&bytes, &mut s);
             Ok(cx.string(&s))
         }
-        Err(_) => Ok(cx.string("data:,")),
+        None => Ok(cx.string("data:,")),
     }
 }
 
@@ -1308,8 +1354,8 @@ static NATIVES: &[NativeSpec] = &[
     NativeSpec::function("putImageData", 10, n_put_image_data),
     NativeSpec::function("sourceSize", 1, n_source_size),
     NativeSpec::function("drawImage", 10, n_draw_image),
-    NativeSpec::function("encode", 2, n_encode),
-    NativeSpec::function("dataURL", 2, n_data_url),
+    NativeSpec::function("encode", 3, n_encode),
+    NativeSpec::function("dataURL", 3, n_data_url),
     NativeSpec::function("bitmap", 5, n_bitmap),
     NativeSpec::function("bitmapFromData", 7, n_bitmap_from_data),
     NativeSpec::function("bitmapInfo", 1, n_bitmap_info),

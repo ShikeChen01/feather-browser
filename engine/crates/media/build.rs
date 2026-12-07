@@ -14,6 +14,7 @@ fn main() {
         .cpp(true)
         .std("c++20")
         .file("native/wmf.cpp")
+        .file("native/wasapi.cpp")
         .include("native")
         .define("UNICODE", None)
         .define("_UNICODE", None)

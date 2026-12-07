@@ -3,10 +3,13 @@
 //! `feather-webcore`'s recording wrappers so that mutation observers, live
 //! ranges and node iterators see it.
 
-use feather_dom::{Document, Namespace, NodeId, NodeKind, atom};
-use feather_html::{ParseOptions};
+use feather_dom::{
+    Document, Namespace, NodeId, NodeKind, ShadowError, ShadowRootInit, ShadowRootMode,
+    SlotAssignmentMode, atom,
+};
+use feather_html::ParseOptions;
 use feather_js::{Args, Cx, JsResult, NativeSpec, Thrown, Value};
-use feather_webcore::{CharacterDataError, MutationObservers, TreeHooks};
+use feather_webcore::{CharacterDataError, MutationObservers, SerializeOptions, TreeHooks};
 
 use crate::binding::{op, 
     Attr, Iface, Interface, host, host_opt, node_of, proto_for_new, ro, rw, this_element,
@@ -16,7 +19,7 @@ use crate::collections::{self, Collection, CollectionKind};
 use crate::host::HostState;
 use crate::util::{
     HTML_NS, MATHML_NS, SVG_NS, XMLNS_NS, XML_NS, arg_string, descendant_text, dom_error,
-    is_inclusive_ancestor, next_in_tree, nullable_string, root_of, string_or_null, tree_error,
+    is_inclusive_ancestor, next_in_tree, nullable_string, string_or_null, tree_error,
     utf16_len,
 };
 
@@ -49,20 +52,240 @@ fn inserted_nodes(doc: &Document, node: NodeId) -> Vec<NodeId> {
     }
 }
 
+// ----- slotchange tracking & attribute hooks -----
+
+/// Pre-mutation snapshot of all `<slot>` elements and their assigned nodes
+/// inside one shadow root.
+pub(crate) struct SlotSnapshot {
+    pub shadow_root: NodeId,
+    pub slots: Vec<(NodeId, Vec<NodeId>)>,
+}
+
+fn collect_slots_in_shadow_root(doc: &Document, sr: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut at = doc.first_child(sr);
+    let limit = doc.node_count().saturating_add(1);
+    let mut steps = 0usize;
+    while let Some(n) = at {
+        steps += 1;
+        if steps > limit {
+            break;
+        }
+        if doc.is_slot(n) {
+            out.push(n);
+        }
+        at = next_in_tree(doc, sr, n);
+    }
+    out
+}
+
+pub(crate) fn snapshot_slots_for_shadow_root(doc: &Document, sr: NodeId) -> SlotSnapshot {
+    let slots = collect_slots_in_shadow_root(doc, sr)
+        .into_iter()
+        .map(|s| (s, doc.assigned_nodes(s, false)))
+        .collect();
+    SlotSnapshot {
+        shadow_root: sr,
+        slots,
+    }
+}
+
+fn push_unique_sr(doc: &Document, srs: &mut Vec<NodeId>, sr: NodeId) {
+    if doc.is_shadow_root(sr) && !srs.contains(&sr) {
+        srs.push(sr);
+    }
+}
+
+fn snapshot_slots_for_tree_op(
+    doc: &Document,
+    parent: NodeId,
+    extra_parents: &[NodeId],
+) -> Vec<SlotSnapshot> {
+    let mut srs = Vec::new();
+    if let Some(sr) = doc.shadow_root(parent) {
+        push_unique_sr(doc, &mut srs, sr);
+    }
+    let parent_root = doc.root_node(parent);
+    if doc.is_shadow_root(parent_root) {
+        push_unique_sr(doc, &mut srs, parent_root);
+    }
+    for &p in extra_parents {
+        if let Some(sr) = doc.shadow_root(p) {
+            push_unique_sr(doc, &mut srs, sr);
+        }
+        let r = doc.root_node(p);
+        if doc.is_shadow_root(r) {
+            push_unique_sr(doc, &mut srs, r);
+        }
+    }
+    srs.into_iter()
+        .map(|sr| snapshot_slots_for_shadow_root(doc, sr))
+        .collect()
+}
+
+pub(crate) fn snapshot_slots_for_attr_change(
+    doc: &Document,
+    element: NodeId,
+    attr_name: &str,
+) -> Vec<SlotSnapshot> {
+    let mut srs = Vec::new();
+    if attr_name == "slot"
+        && let Some(parent) = doc.parent(element)
+        && let Some(sr) = doc.shadow_root(parent)
+    {
+        push_unique_sr(doc, &mut srs, sr);
+    }
+    if attr_name == "name" && doc.is_slot(element) {
+        let r = doc.root_node(element);
+        if doc.is_shadow_root(r) {
+            push_unique_sr(doc, &mut srs, r);
+        }
+    }
+    srs.into_iter()
+        .map(|sr| snapshot_slots_for_shadow_root(doc, sr))
+        .collect()
+}
+
+pub(crate) fn queue_slotchange(cx: &mut Cx<'_>, slot: NodeId) {
+    let (schedule, helper) = {
+        let Some(h) = host_opt(cx) else {
+            return;
+        };
+        if !h.pending_slotchange.contains(&slot) {
+            h.pending_slotchange.push(slot);
+        }
+        if h.slotchange_queued {
+            (false, Value::UNDEFINED)
+        } else {
+            h.slotchange_queued = true;
+            (true, h.realm.slotchange_helper)
+        }
+    };
+    if schedule && cx.is_callable(helper) {
+        let _ = cx.enqueue_microtask(helper, &[]);
+    }
+}
+
+pub(crate) fn finish_slot_snapshots(cx: &mut Cx<'_>, snaps: Vec<SlotSnapshot>) {
+    if snaps.is_empty() {
+        return;
+    }
+    let changed: Vec<NodeId> = {
+        let Some(h) = host_opt(cx) else {
+            return;
+        };
+        let mut out = Vec::new();
+        for snap in snaps {
+            let mut seen = Vec::new();
+            for (slot, before) in snap.slots {
+                seen.push(slot);
+                let after = if h.doc.root_node(slot) == snap.shadow_root {
+                    h.doc.assigned_nodes(slot, false)
+                } else {
+                    Vec::new()
+                };
+                if after != before && !out.contains(&slot) {
+                    out.push(slot);
+                }
+            }
+            for slot in collect_slots_in_shadow_root(&h.doc, snap.shadow_root) {
+                if !seen.contains(&slot)
+                    && !h.doc.assigned_nodes(slot, false).is_empty()
+                    && !out.contains(&slot)
+                {
+                    out.push(slot);
+                }
+            }
+        }
+        out
+    };
+    for slot in changed {
+        queue_slotchange(cx, slot);
+    }
+}
+
+static NOTIFY_SLOTCHANGE: NativeSpec = NativeSpec::function("notifySlotChange", 0, notify_slotchange);
+
+pub(crate) fn make_slotchange_helper(cx: &mut Cx<'_>) -> Value {
+    Value::object(cx.native_function_with(&NOTIFY_SLOTCHANGE, "notifySlotChange", &[]))
+}
+
+fn notify_slotchange(cx: &mut Cx<'_>, _this: Value, _args: Args) -> JsResult<Value> {
+    let slots = {
+        let Some(h) = host_opt(cx) else {
+            return Ok(Value::UNDEFINED);
+        };
+        h.slotchange_queued = false;
+        std::mem::take(&mut h.pending_slotchange)
+    };
+    for slot in slots {
+        crate::event::fire(cx, crate::event::TargetKey::Node(slot), "slotchange", true, false)?;
+    }
+    Ok(Value::UNDEFINED)
+}
+
+/// Runs post-mutation reactions after a null-namespace attribute changes on `element`.
+pub(crate) fn after_attribute_change(
+    cx: &mut Cx<'_>,
+    element: NodeId,
+    attr_name: &str,
+    old_value: Option<&str>,
+    new_value: Option<&str>,
+    slot_snap: Vec<SlotSnapshot>,
+) -> JsResult<()> {
+    crate::misc::schedule_mutation_observers(cx);
+    finish_slot_snapshots(cx, slot_snap);
+    crate::script::attribute_changed(cx, element, attr_name)?;
+    crate::custom_elements::notify_attribute_changed(cx, element, attr_name, old_value, new_value)?;
+    Ok(())
+}
+
 /// Pre-insert `node` into `parent` before `child`, then the insertion
-/// steps (scripts that became connected run).
+/// steps (scripts that became connected run, custom elements upgrade /
+/// receive lifecycle callbacks, and affected slots signal `slotchange`).
 pub(crate) fn insert(
     cx: &mut Cx<'_>,
     parent: NodeId,
     node: NodeId,
     child: Option<NodeId>,
 ) -> JsResult<()> {
-    let nodes = host_opt(cx).map_or_else(Vec::new, |h| inserted_nodes(&h.doc, node));
+    let (nodes, was_connected, slot_snap) = match host_opt(cx) {
+        Some(h) => {
+            let nodes = inserted_nodes(&h.doc, node);
+            let mut old_parents = Vec::new();
+            let mut was_connected = Vec::new();
+            for &n in &nodes {
+                if let Some(p) = h.doc.parent(n) {
+                    old_parents.push(p);
+                }
+                if h.in_a_document(n) {
+                    was_connected.push(n);
+                }
+            }
+            let snap = snapshot_slots_for_tree_op(&h.doc, parent, &old_parents);
+            (nodes, was_connected, snap)
+        }
+        None => (Vec::new(), Vec::new(), Vec::new()),
+    };
     let result = mutate(cx, |obs, doc, hooks| {
         obs.insert_before_hooked(doc, parent, node, child, hooks)
     });
     match result {
         Some(Ok(())) => {
+            finish_slot_snapshots(cx, slot_snap);
+            if !was_connected.is_empty() {
+                crate::custom_elements::notify_disconnected(cx, &was_connected)?;
+            }
+            let now_connected: Vec<NodeId> = host_opt(cx).map_or_else(Vec::new, |h| {
+                nodes
+                    .iter()
+                    .copied()
+                    .filter(|&n| h.in_a_document(n))
+                    .collect()
+            });
+            if !now_connected.is_empty() {
+                crate::custom_elements::notify_connected(cx, &now_connected)?;
+            }
             crate::script::after_insert(cx, &nodes)?;
             Ok(())
         }
@@ -72,20 +295,80 @@ pub(crate) fn insert(
 }
 
 pub(crate) fn remove(cx: &mut Cx<'_>, parent: NodeId, child: NodeId) -> JsResult<()> {
+    let (was_connected, slot_snap) = match host_opt(cx) {
+        Some(h) => {
+            let connected = h.in_a_document(child);
+            let snap = snapshot_slots_for_tree_op(&h.doc, parent, &[]);
+            (connected, snap)
+        }
+        None => (false, Vec::new()),
+    };
     match mutate(cx, |obs, doc, hooks| obs.remove_child_hooked(doc, parent, child, hooks)) {
         Some(Err(e)) => Err(tree_error(cx, e)),
-        _ => Ok(()),
+        Some(Ok(())) => {
+            finish_slot_snapshots(cx, slot_snap);
+            if was_connected {
+                crate::custom_elements::notify_disconnected(cx, &[child])?;
+            }
+            Ok(())
+        }
+        None => Ok(()),
     }
 }
 
 /// Replaces all children of `parent` with `node` (or nothing).
 pub(crate) fn replace_all(cx: &mut Cx<'_>, parent: NodeId, node: Option<NodeId>) -> JsResult<()> {
-    let nodes = match (node, host_opt(cx)) {
-        (Some(n), Some(h)) => inserted_nodes(&h.doc, n),
-        _ => Vec::new(),
+    let (nodes, removed_connected, moved_connected, slot_snap) = match host_opt(cx) {
+        Some(h) => {
+            let nodes = match node {
+                Some(n) => inserted_nodes(&h.doc, n),
+                None => Vec::new(),
+            };
+            let mut old_parents = Vec::new();
+            let mut moved_connected = Vec::new();
+            for &n in &nodes {
+                if let Some(p) = h.doc.parent(n) {
+                    old_parents.push(p);
+                }
+                if h.in_a_document(n) {
+                    moved_connected.push(n);
+                }
+            }
+            let removed_connected: Vec<NodeId> = if h.in_a_document(parent) {
+                h.doc.children(parent).collect()
+            } else {
+                Vec::new()
+            };
+            let snap = snapshot_slots_for_tree_op(&h.doc, parent, &old_parents);
+            (nodes, removed_connected, moved_connected, snap)
+        }
+        None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
     };
     match mutate(cx, |obs, doc, hooks| obs.replace_all_hooked(doc, parent, node, hooks)) {
         Some(Ok(())) => {
+            finish_slot_snapshots(cx, slot_snap);
+            if !removed_connected.is_empty() {
+                crate::custom_elements::notify_disconnected(cx, &removed_connected)?;
+            }
+            if !moved_connected.is_empty() {
+                let extra: Vec<NodeId> = moved_connected
+                    .into_iter()
+                    .filter(|n| !removed_connected.contains(n))
+                    .collect();
+                if !extra.is_empty() {
+                    crate::custom_elements::notify_disconnected(cx, &extra)?;
+                }
+            }
+            let now_connected: Vec<NodeId> = host_opt(cx).map_or_else(Vec::new, |h| {
+                nodes
+                    .iter()
+                    .copied()
+                    .filter(|&n| h.in_a_document(n))
+                    .collect()
+            });
+            if !now_connected.is_empty() {
+                crate::custom_elements::notify_connected(cx, &now_connected)?;
+            }
             crate::script::after_insert(cx, &nodes)?;
             Ok(())
         }
@@ -378,9 +661,23 @@ fn n_set_text_content(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Valu
     Ok(Value::UNDEFINED)
 }
 
-fn n_get_root_node(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
+fn n_get_root_node(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let node = this_node(cx, this)?;
-    let root = root_of(&host!(cx).doc, node);
+    let composed = match args.get(cx, 0).as_object() {
+        Some(o) => {
+            let v = cx.get_named(o, "composed")?;
+            cx.to_boolean(v)
+        }
+        None => false,
+    };
+    let root = {
+        let doc = &host!(cx).doc;
+        if composed {
+            doc.composed_root(node)
+        } else {
+            doc.root_node(node)
+        }
+    };
     Ok(wrap(cx, root))
 }
 
@@ -489,6 +786,29 @@ pub(crate) fn clone_node(h: &mut HostState, node: NodeId, deep: bool) -> Option<
     // A cloned script keeps its "already started" flag.
     if h.started.contains(&node) {
         h.started.insert(copy);
+    }
+    // DOM §4.5 "clone a node" step 5: clone clonable shadow roots.
+    if h.doc.kind(node) == NodeKind::Element
+        && h.doc.shadow_root(copy).is_none()
+        && let Some(src_sr) = h.doc.shadow_root(node)
+        && let Some(sr_data) = h.doc.shadow_root_data(src_sr)
+        && sr_data.clonable
+    {
+        let init = ShadowRootInit {
+            mode: sr_data.mode,
+            delegates_focus: sr_data.delegates_focus,
+            slot_assignment: sr_data.slot_assignment,
+            clonable: sr_data.clonable,
+            serializable: sr_data.serializable,
+        };
+        if let Ok(dst_sr) = h.doc.attach_shadow(copy, init) {
+            let kids: Vec<NodeId> = h.doc.children(src_sr).collect();
+            for k in kids {
+                if let Some(c) = clone_node(h, k, true) {
+                    h.doc.append_child(dst_sr, c);
+                }
+            }
+        }
     }
     let owner = h.node_document(node);
     crate::docs::adopt(h, copy, owner);
@@ -768,18 +1088,71 @@ fn n_append_child(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     Ok(value)
 }
 
+fn replace_child_and_notify(
+    cx: &mut Cx<'_>,
+    parent: NodeId,
+    node: NodeId,
+    child: NodeId,
+) -> JsResult<()> {
+    let (nodes, child_connected, moved_connected, slot_snap) = match host_opt(cx) {
+        Some(h) => {
+            let nodes = inserted_nodes(&h.doc, node);
+            let mut old_parents = Vec::new();
+            let mut moved_connected = Vec::new();
+            for &n in &nodes {
+                if let Some(p) = h.doc.parent(n) {
+                    old_parents.push(p);
+                }
+                if h.in_a_document(n) {
+                    moved_connected.push(n);
+                }
+            }
+            let child_connected = h.in_a_document(child);
+            let snap = snapshot_slots_for_tree_op(&h.doc, parent, &old_parents);
+            (nodes, child_connected, moved_connected, snap)
+        }
+        None => (Vec::new(), false, Vec::new(), Vec::new()),
+    };
+    match mutate(cx, |obs, doc, hooks| {
+        obs.replace_child_hooked(doc, parent, node, child, hooks)
+    }) {
+        Some(Err(e)) => Err(tree_error(cx, e)),
+        Some(Ok(())) => {
+            finish_slot_snapshots(cx, slot_snap);
+            if child_connected {
+                crate::custom_elements::notify_disconnected(cx, &[child])?;
+            }
+            if !moved_connected.is_empty() {
+                let extra: Vec<NodeId> = moved_connected
+                    .into_iter()
+                    .filter(|&n| n != child)
+                    .collect();
+                if !extra.is_empty() {
+                    crate::custom_elements::notify_disconnected(cx, &extra)?;
+                }
+            }
+            let now_connected: Vec<NodeId> = host_opt(cx).map_or_else(Vec::new, |h| {
+                nodes
+                    .iter()
+                    .copied()
+                    .filter(|&n| h.in_a_document(n))
+                    .collect()
+            });
+            if !now_connected.is_empty() {
+                crate::custom_elements::notify_connected(cx, &now_connected)?;
+            }
+            crate::script::after_insert(cx, &nodes)?;
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
 fn n_replace_child(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let parent = this_node(cx, this)?;
     let node = arg_node(cx, &args, 0, "replaceChild")?;
     let child = arg_node(cx, &args, 1, "replaceChild")?;
-    let nodes = host_opt(cx).map_or_else(Vec::new, |h| inserted_nodes(&h.doc, node));
-    match mutate(cx, |obs, doc, hooks| {
-        obs.replace_child_hooked(doc, parent, node, child, hooks)
-    }) {
-        Some(Err(e)) => return Err(tree_error(cx, e)),
-        Some(Ok(())) => crate::script::after_insert(cx, &nodes)?,
-        None => {}
-    }
+    replace_child_and_notify(cx, parent, node, child)?;
     Ok(args.get(cx, 1))
 }
 
@@ -1044,12 +1417,7 @@ fn c_replace_with(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let still_child = host!(cx).doc.parent(node) == Some(parent);
     match n {
         Some(n) if still_child => {
-            let nodes = host_opt(cx).map_or_else(Vec::new, |h| inserted_nodes(&h.doc, n));
-            match mutate(cx, |obs, doc, hooks| obs.replace_child_hooked(doc, parent, n, node, hooks)) {
-                Some(Err(e)) => return Err(tree_error(cx, e)),
-                Some(Ok(())) => crate::script::after_insert(cx, &nodes)?,
-                None => {}
-            }
+            replace_child_and_notify(cx, parent, n, node)?;
         }
         Some(n) => insert(cx, parent, n, next)?,
         None => {
@@ -1526,7 +1894,11 @@ fn d_active_element(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     let n = {
         let h = host!(cx);
         if d == h.doc.root() {
-            crate::forms::focused(h).or_else(|| body_element(&h.doc)).or_else(|| document_element(&h.doc))
+            crate::forms::focused(h)
+                .map(|f| h.doc.retarget(f, d))
+                .filter(|&n| h.doc.kind(n) == NodeKind::Element)
+                .or_else(|| body_element(&h.doc))
+                .or_else(|| document_element(&h.doc))
         } else {
             body_element_of(&h.doc, d).or_else(|| document_element_of(&h.doc, d))
         }
@@ -1607,6 +1979,17 @@ fn d_create_element(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value>
     if !crate::util::is_valid_element_name(&name) {
         return Err(dom_error(cx, "InvalidCharacterError", &format!("'{name}' is not a valid name.")));
     }
+    let (is_html, local) = {
+        let h = host!(cx);
+        let html_doc = h.is_html_document(d);
+        let local = if html_doc { name.to_ascii_lowercase() } else { name.clone() };
+        (html_doc || h.content_type(d) == "application/xhtml+xml", local)
+    };
+    if is_html
+        && let Some(val) = crate::custom_elements::try_create_element(cx, d, &local)?
+    {
+        return Ok(val);
+    }
     let node = create_element_in(host!(cx), d, &name);
     Ok(wrap(cx, node))
 }
@@ -1636,6 +2019,13 @@ fn d_create_element_ns(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Val
     let d = this_document(cx, this)?;
     let ns = nullable_string(cx, args.get(cx, 0), true)?;
     let qualified = arg_string(cx, &args, 1)?;
+    if let Ok((Some(ref uri), None, ref local)) =
+        crate::util::validate_and_extract(ns.clone(), &qualified, true)
+        && uri == HTML_NS
+        && let Some(val) = crate::custom_elements::try_create_element(cx, d, local)?
+    {
+        return Ok(val);
+    }
     let node = create_element_ns(cx, ns, &qualified)?;
     owned_by(host!(cx), node, d);
     Ok(wrap(cx, node))
@@ -1731,10 +2121,12 @@ fn d_adopt_node(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     if host!(cx).doc.kind(node) == NodeKind::Document {
         return Err(dom_error(cx, "NotSupportedError", "Documents cannot be adopted."));
     }
+    let old_doc = host!(cx).node_document(node);
     if let Some(parent) = host!(cx).doc.parent(node) {
         remove(cx, parent, node)?;
     }
     crate::docs::adopt(host!(cx), node, d);
+    crate::custom_elements::notify_adopted(cx, node, old_doc, d)?;
     Ok(args.get(cx, 0))
 }
 
@@ -1968,6 +2360,24 @@ fn d_get_selection(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 }
 
 
+fn d_parse_html_unsafe(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    let text = arg_string(cx, &args, 0)?;
+    let doc = {
+        let h = host!(cx);
+        let url = h.url.clone();
+        let doc = crate::docs::parse_html_document_with_dsd(h, &text, url, false, true);
+        let mut at = h.doc.first_child(doc);
+        while let Some(n) = at {
+            if h.doc.is_html_element(n, atom::SCRIPT) {
+                h.started.insert(n);
+            }
+            at = next_in_tree(&h.doc, doc, n);
+        }
+        doc
+    };
+    Ok(wrap(cx, doc))
+}
+
 static WRITE: NativeSpec = NativeSpec::function("write", 1, d_write);
 static WRITELN: NativeSpec = NativeSpec::function("writeln", 1, d_write);
 
@@ -2038,6 +2448,7 @@ pub(crate) static DOCUMENT: Interface = Interface {
         op!("elementFromPoint", 2, crate::cssom::element_from_point),
         op!("elementsFromPoint", 2, crate::cssom::elements_from_point),
     ],
+    statics: &[op!("parseHTMLUnsafe", 1, d_parse_html_unsafe)],
     ..Interface::new("Document", Some(Iface::Node))
 };
 
@@ -2102,6 +2513,136 @@ pub(crate) static DOCUMENT_FRAGMENT: Interface = Interface {
         op!("replaceChildren", 0, p_replace_children),
     ],
     ..Interface::new("DocumentFragment", Some(Iface::Node))
+};
+
+// ----- ShadowRoot -----
+
+fn this_shadow_root(cx: &mut Cx<'_>, this: Value) -> JsResult<NodeId> {
+    let node = this_node(cx, this)?;
+    if host!(cx).doc.is_shadow_root(node) {
+        Ok(node)
+    } else {
+        Err(cx.type_error("Illegal invocation"))
+    }
+}
+
+fn sr_mode(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
+    let sr = this_shadow_root(cx, this)?;
+    let mode = match host!(cx).doc.shadow_root_data(sr).map(|d| d.mode) {
+        Some(ShadowRootMode::Closed) => "closed",
+        _ => "open",
+    };
+    Ok(cx.string(mode))
+}
+
+fn sr_host(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
+    let sr = this_shadow_root(cx, this)?;
+    let host_el = host!(cx).doc.shadow_host(sr);
+    Ok(wrap_opt(cx, host_el))
+}
+
+fn sr_delegates_focus(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
+    let sr = this_shadow_root(cx, this)?;
+    Ok(Value::boolean(
+        host!(cx).doc.shadow_root_data(sr).is_some_and(|d| d.delegates_focus),
+    ))
+}
+
+fn sr_slot_assignment(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
+    let sr = this_shadow_root(cx, this)?;
+    let s = match host!(cx).doc.shadow_root_data(sr).map(|d| d.slot_assignment) {
+        Some(SlotAssignmentMode::Manual) => "manual",
+        _ => "named",
+    };
+    Ok(cx.string(s))
+}
+
+fn sr_clonable(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
+    let sr = this_shadow_root(cx, this)?;
+    Ok(Value::boolean(
+        host!(cx).doc.shadow_root_data(sr).is_some_and(|d| d.clonable),
+    ))
+}
+
+fn sr_serializable(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
+    let sr = this_shadow_root(cx, this)?;
+    Ok(Value::boolean(
+        host!(cx).doc.shadow_root_data(sr).is_some_and(|d| d.serializable),
+    ))
+}
+
+fn sr_active_element(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
+    let sr = this_shadow_root(cx, this)?;
+    let found = {
+        let h = host!(cx);
+        crate::forms::focused(h).and_then(|f| {
+            if !h.doc.is_shadow_including_inclusive_ancestor(sr, f) {
+                return None;
+            }
+            let retargeted = h.doc.retarget(f, sr);
+            (retargeted != sr && h.doc.kind(retargeted) == NodeKind::Element).then_some(retargeted)
+        })
+    };
+    Ok(wrap_opt(cx, found))
+}
+
+fn sr_get_element_by_id(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let sr = this_shadow_root(cx, this)?;
+    let id = arg_string(cx, &args, 0)?;
+    let found = host!(cx).doc.shadow_root_element_by_id(sr, &id);
+    Ok(wrap_opt(cx, found))
+}
+
+fn sr_set_inner_html(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let sr = this_shadow_root(cx, this)?;
+    let markup = nullable_string(cx, args.get(cx, 0), false)?.unwrap_or_default();
+    let context = {
+        let h = host!(cx);
+        h.doc
+            .shadow_host(sr)
+            .unwrap_or_else(|| h.doc.create_element(Namespace::Html, atom::BODY))
+    };
+    let fragment = parse_fragment_with_dsd(cx, context, &markup, false)?;
+    replace_all(cx, sr, Some(fragment))?;
+    Ok(Value::UNDEFINED)
+}
+
+fn sr_get_html(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let sr = this_shadow_root(cx, this)?;
+    get_html_impl(cx, sr, &args)
+}
+
+fn sr_set_html_unsafe(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let sr = this_shadow_root(cx, this)?;
+    let markup = nullable_string(cx, args.get(cx, 0), false)?.unwrap_or_default();
+    let context = {
+        let h = host!(cx);
+        h.doc
+            .shadow_host(sr)
+            .unwrap_or_else(|| h.doc.create_element(Namespace::Html, atom::BODY))
+    };
+    let fragment = parse_fragment_with_dsd(cx, context, &markup, true)?;
+    replace_all(cx, sr, Some(fragment))?;
+    Ok(Value::UNDEFINED)
+}
+
+pub(crate) static SHADOW_ROOT: Interface = Interface {
+    attrs: &[
+        ro("mode", sr_mode),
+        ro("host", sr_host),
+        ro("delegatesFocus", sr_delegates_focus),
+        ro("slotAssignment", sr_slot_assignment),
+        ro("clonable", sr_clonable),
+        ro("serializable", sr_serializable),
+        ro("activeElement", sr_active_element),
+        rw("innerHTML", e_inner_html, sr_set_inner_html),
+    ],
+    methods: &[
+        op!("getElementById", 1, sr_get_element_by_id),
+        op!("getHTML", 0, sr_get_html),
+        op!("setHTMLUnsafe", 1, sr_set_html_unsafe),
+    ],
+    ..Interface::new("ShadowRoot", Some(Iface::DocumentFragment))
 };
 
 fn dt_part(cx: &mut Cx<'_>, this: Value, which: u8) -> JsResult<Value> {
@@ -2308,8 +2849,9 @@ fn t_whole_text(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 }
 
 fn t_assigned_slot(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_node(cx, this)?;
-    Ok(Value::NULL)
+    let node = this_node(cx, this)?;
+    let slot = host!(cx).doc.find_slot(node, true);
+    Ok(wrap_opt(cx, slot))
 }
 
 pub(crate) static TEXT: Interface = Interface {
@@ -2441,13 +2983,23 @@ fn e_set_attribute(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> 
     if !crate::util::is_valid_attribute_name(&name) {
         return Err(dom_error(cx, "InvalidCharacterError", &format!("'{name}' is not a valid attribute name.")));
     }
-    {
+    let (lookup_name, old_val, slot_snap) = {
         let h = host!(cx);
-        let name = attr_lookup_name(h, element, &name);
-        set_attribute(h, element, &name, &value);
-    }
-    crate::misc::schedule_mutation_observers(cx);
-    crate::script::attribute_changed(cx, element, &name)?;
+        let lookup_name = attr_lookup_name(h, element, &name);
+        let slot_snap = snapshot_slots_for_attr_change(&h.doc, element, &lookup_name);
+        let old_val = find_attribute(&h.doc, element, &lookup_name)
+            .map(|i| h.doc.attr_value(&h.doc.attributes(element)[i]).to_string());
+        set_attribute(h, element, &lookup_name, &value);
+        (lookup_name, old_val, slot_snap)
+    };
+    after_attribute_change(
+        cx,
+        element,
+        &lookup_name,
+        old_val.as_deref(),
+        Some(&value),
+        slot_snap,
+    )?;
     Ok(Value::UNDEFINED)
 }
 
@@ -2460,10 +3012,16 @@ fn e_set_attribute_ns(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Valu
         Ok(p) => p,
         Err(name) => return Err(dom_error(cx, name, "The qualified name is not valid.")),
     };
-    {
+    let null_ns_change = {
         let h = host!(cx);
         match ns {
-            None => set_attribute(h, element, &local, &value),
+            None => {
+                let slot_snap = snapshot_slots_for_attr_change(&h.doc, element, &local);
+                let old_val = find_attribute(&h.doc, element, &local)
+                    .map(|i| h.doc.attr_value(&h.doc.attributes(element)[i]).to_string());
+                set_attribute(h, element, &local, &value);
+                Some((old_val, slot_snap))
+            }
             Some(ns) => {
                 let atom = h.doc.intern(&local);
                 // Replace an existing attribute of the same namespace and
@@ -2477,10 +3035,15 @@ fn e_set_attribute_ns(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Valu
                 } else {
                     h.log(crate::ConsoleLevel::Warn, "setAttributeNS cannot change an existing namespaced attribute yet".into());
                 }
+                None
             }
         }
+    };
+    if let Some((old_val, slot_snap)) = null_ns_change {
+        after_attribute_change(cx, element, &local, old_val.as_deref(), Some(&value), slot_snap)?;
+    } else {
+        crate::misc::schedule_mutation_observers(cx);
     }
-    crate::misc::schedule_mutation_observers(cx);
     Ok(Value::UNDEFINED)
 }
 
@@ -2499,12 +3062,20 @@ pub(crate) fn remove_attribute_named(h: &mut HostState, element: NodeId, name: &
 fn e_remove_attribute(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let element = this_element(cx, this)?;
     let name = arg_string(cx, &args, 0)?;
-    {
+    let (lookup_name, old_val, removed, slot_snap) = {
         let h = host!(cx);
-        let name = attr_lookup_name(h, element, &name);
-        remove_attribute_named(h, element, &name);
+        let lookup_name = attr_lookup_name(h, element, &name);
+        let slot_snap = snapshot_slots_for_attr_change(&h.doc, element, &lookup_name);
+        let old_val = find_attribute(&h.doc, element, &lookup_name)
+            .map(|i| h.doc.attr_value(&h.doc.attributes(element)[i]).to_string());
+        let removed = remove_attribute_named(h, element, &lookup_name);
+        (lookup_name, old_val, removed, slot_snap)
+    };
+    if removed {
+        after_attribute_change(cx, element, &lookup_name, old_val.as_deref(), None, slot_snap)?;
+    } else {
+        crate::misc::schedule_mutation_observers(cx);
     }
-    crate::misc::schedule_mutation_observers(cx);
     Ok(Value::UNDEFINED)
 }
 
@@ -2512,14 +3083,23 @@ fn e_remove_attribute_ns(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<V
     let element = this_element(cx, this)?;
     let ns = nullable_string(cx, args.get(cx, 0), true)?.filter(|n| !n.is_empty());
     let local = arg_string(cx, &args, 1)?;
-    {
+    let removed = {
         let h = host!(cx);
         if ns.is_none() {
+            let slot_snap = snapshot_slots_for_attr_change(&h.doc, element, &local);
             let atom = h.doc.intern(&local);
-            h.observers.remove_attribute(&mut h.doc, element, atom);
+            let old_val = h.doc.attribute(element, atom).map(str::to_string);
+            let did = h.observers.remove_attribute(&mut h.doc, element, atom);
+            did.then_some((old_val, slot_snap))
+        } else {
+            None
         }
+    };
+    if let Some((old_val, slot_snap)) = removed {
+        after_attribute_change(cx, element, &local, old_val.as_deref(), None, slot_snap)?;
+    } else {
+        crate::misc::schedule_mutation_observers(cx);
     }
-    crate::misc::schedule_mutation_observers(cx);
     Ok(Value::UNDEFINED)
 }
 
@@ -2531,23 +3111,37 @@ fn e_toggle_attribute(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Valu
     }
     let force = args.get(cx, 1);
     let force = if force.is_undefined() { None } else { Some(cx.to_boolean(force)) };
-    let result = {
+    let (lookup_name, result, change) = {
         let h = host!(cx);
-        let name = attr_lookup_name(h, element, &name);
-        let present = find_attribute(&h.doc, element, &name).is_some();
+        let lookup_name = attr_lookup_name(h, element, &name);
+        let slot_snap = snapshot_slots_for_attr_change(&h.doc, element, &lookup_name);
+        let existing = find_attribute(&h.doc, element, &lookup_name)
+            .map(|i| h.doc.attr_value(&h.doc.attributes(element)[i]).to_string());
+        let present = existing.is_some();
         match (present, force) {
             (false, None | Some(true)) => {
-                set_attribute(h, element, &name, "");
-                true
+                set_attribute(h, element, &lookup_name, "");
+                (lookup_name, true, Some((None, Some(String::new()), slot_snap)))
             }
             (true, None | Some(false)) => {
-                remove_attribute_named(h, element, &name);
-                false
+                remove_attribute_named(h, element, &lookup_name);
+                (lookup_name, false, Some((existing, None, slot_snap)))
             }
-            (p, _) => p,
+            (p, _) => (lookup_name, p, None),
         }
     };
-    crate::misc::schedule_mutation_observers(cx);
+    if let Some((old_val, new_val, slot_snap)) = change {
+        after_attribute_change(
+            cx,
+            element,
+            &lookup_name,
+            old_val.as_deref(),
+            new_val.as_deref(),
+            slot_snap,
+        )?;
+    } else {
+        crate::misc::schedule_mutation_observers(cx);
+    }
     Ok(Value::boolean(result))
 }
 
@@ -2604,11 +3198,13 @@ fn e_id(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 fn e_set_id(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let element = this_element(cx, this)?;
     let value = arg_string(cx, &args, 0)?;
-    {
+    let old_val = {
         let h = host!(cx);
+        let old = h.doc.attribute(element, atom::ID).map(str::to_string);
         h.observers.set_attribute(&mut h.doc, element, atom::ID, &value);
-    }
-    crate::misc::schedule_mutation_observers(cx);
+        old
+    };
+    after_attribute_change(cx, element, "id", old_val.as_deref(), Some(&value), Vec::new())?;
     Ok(Value::UNDEFINED)
 }
 
@@ -2621,11 +3217,13 @@ fn e_class_name(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 fn e_set_class_name(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let element = this_element(cx, this)?;
     let value = arg_string(cx, &args, 0)?;
-    {
+    let old_val = {
         let h = host!(cx);
+        let old = h.doc.attribute(element, atom::CLASS).map(str::to_string);
         h.observers.set_attribute(&mut h.doc, element, atom::CLASS, &value);
-    }
-    crate::misc::schedule_mutation_observers(cx);
+        old
+    };
+    after_attribute_change(cx, element, "class", old_val.as_deref(), Some(&value), Vec::new())?;
     Ok(Value::UNDEFINED)
 }
 
@@ -2699,9 +3297,14 @@ fn e_inner_html(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     Ok(cx.string(&text))
 }
 
-/// The fragment parsing algorithm for `context`, with scripts marked as
-/// already started so they never run.
-pub(crate) fn parse_fragment(cx: &mut Cx<'_>, context: NodeId, markup: &str) -> JsResult<NodeId> {
+/// The fragment parsing algorithm for `context`, with explicit control over
+/// declarative shadow roots and scripts marked as already started.
+pub(crate) fn parse_fragment_with_dsd(
+    cx: &mut Cx<'_>,
+    context: NodeId,
+    markup: &str,
+    declarative_shadow_roots: bool,
+) -> JsResult<NodeId> {
     let h = host!(cx);
     let owner = h.node_document(context);
     let fragment = if !h.is_html_document(owner) {
@@ -2716,7 +3319,8 @@ pub(crate) fn parse_fragment(cx: &mut Cx<'_>, context: NodeId, markup: &str) -> 
         let options = ParseOptions {
             scripting: true,
             ..ParseOptions::default()
-        };
+        }
+        .with_declarative_shadow_roots(declarative_shadow_roots);
         let fragment = feather_html::parse_fragment_into(&mut h.doc, context, markup, &options).0;
         crate::docs::adopt(h, fragment, owner);
         fragment
@@ -2729,6 +3333,12 @@ pub(crate) fn parse_fragment(cx: &mut Cx<'_>, context: NodeId, markup: &str) -> 
         at = next_in_tree(&h.doc, fragment, n);
     }
     Ok(fragment)
+}
+
+/// The fragment parsing algorithm for `context`, with scripts marked as
+/// already started so they never run and declarative shadow roots disabled.
+pub(crate) fn parse_fragment(cx: &mut Cx<'_>, context: NodeId, markup: &str) -> JsResult<NodeId> {
+    parse_fragment_with_dsd(cx, context, markup, false)
 }
 
 fn e_set_inner_html(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
@@ -2780,12 +3390,7 @@ fn e_set_outer_html(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value>
         }
     };
     let fragment = parse_fragment(cx, context, &markup)?;
-    let nodes = host_opt(cx).map_or_else(Vec::new, |h| inserted_nodes(&h.doc, fragment));
-    match mutate(cx, |obs, doc, hooks| obs.replace_child_hooked(doc, parent, fragment, node, hooks)) {
-        Some(Err(e)) => return Err(tree_error(cx, e)),
-        Some(Ok(())) => crate::script::after_insert(cx, &nodes)?,
-        None => {}
-    }
+    replace_child_and_notify(cx, parent, fragment, node)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -2862,14 +3467,165 @@ fn e_insert_adjacent_html(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<
 
 
 
-fn e_shadow_root(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_element(cx, this)?;
-    Ok(Value::NULL)
+fn get_html_impl(cx: &mut Cx<'_>, node: NodeId, args: &Args) -> JsResult<Value> {
+    let mut serializable = false;
+    let mut explicit_roots: Vec<NodeId> = Vec::new();
+    let opts = args.get(cx, 0);
+    if !opts.is_undefined() && !opts.is_null() {
+        let Some(obj) = opts.as_object() else {
+            return Err(cx.type_error(
+                "Failed to execute 'getHTML': The provided value is not of type 'GetHTMLOptions'.",
+            ));
+        };
+        let ser = cx.get_named(obj, "serializableShadowRoots")?;
+        serializable = cx.to_boolean(ser);
+        let roots_val = cx.get_named(obj, "shadowRoots")?;
+        if !roots_val.is_undefined() {
+            let mark = cx.roots_mark();
+            cx.root(roots_val);
+            let array_ctor = cx.intrinsic(feather_js::Intrinsic::Array);
+            let from_fn = cx.get_named(array_ctor, "from")?;
+            let arr = cx.call(from_fn, Value::object(array_ctor), &[roots_val])?;
+            cx.root(arr);
+            let items = cx.list_from_array_like(arr)?;
+            for item in items {
+                let Some(sr) = node_of(cx, item) else {
+                    cx.reset_roots(mark);
+                    return Err(cx.type_error(
+                        "Failed to execute 'getHTML': shadowRoots must contain only ShadowRoot objects.",
+                    ));
+                };
+                if !host!(cx).doc.is_shadow_root(sr) {
+                    cx.reset_roots(mark);
+                    return Err(cx.type_error(
+                        "Failed to execute 'getHTML': shadowRoots must contain only ShadowRoot objects.",
+                    ));
+                }
+                explicit_roots.push(sr);
+            }
+            cx.reset_roots(mark);
+        }
+    }
+    let text = {
+        let h = host!(cx);
+        let target = h.doc.template_contents(node).unwrap_or(node);
+        feather_webcore::serialize_children_with_shadow_options(
+            &h.doc,
+            target,
+            SerializeOptions::default(),
+            serializable,
+            &explicit_roots,
+        )
+        .unwrap_or_default()
+    };
+    Ok(cx.string(&text))
 }
 
-fn e_attach_shadow(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
-    this_element(cx, this)?;
-    Err(dom_error(cx, "NotSupportedError", "Shadow DOM is not supported yet."))
+fn e_get_html(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let element = this_element(cx, this)?;
+    get_html_impl(cx, element, &args)
+}
+
+fn e_set_html_unsafe(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let element = this_element(cx, this)?;
+    let markup = nullable_string(cx, args.get(cx, 0), false)?.unwrap_or_default();
+    let target = host!(cx).doc.template_contents(element).unwrap_or(element);
+    let fragment = parse_fragment_with_dsd(cx, element, &markup, true)?;
+    replace_all(cx, target, Some(fragment))?;
+    Ok(Value::UNDEFINED)
+}
+
+fn e_shadow_root(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
+    let element = this_element(cx, this)?;
+    let sr = host!(cx).doc.open_shadow_root(element);
+    Ok(wrap_opt(cx, sr))
+}
+
+fn e_attach_shadow(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let element = this_element(cx, this)?;
+    let init_val = args.get(cx, 0);
+    let Some(init_obj) = init_val.as_object() else {
+        return Err(cx.type_error(
+            "Failed to execute 'attachShadow' on 'Element': parameter 1 is not of type 'ShadowRootInit'.",
+        ));
+    };
+    let mode_val = cx.get_named(init_obj, "mode")?;
+    if mode_val.is_undefined() {
+        return Err(cx.type_error(
+            "Failed to execute 'attachShadow' on 'Element': Failed to read the 'mode' property from 'ShadowRootInit': Required member is undefined.",
+        ));
+    }
+    let mode_str = cx.to_rust_string(mode_val)?;
+    let mode = match mode_str.as_str() {
+        "open" => ShadowRootMode::Open,
+        "closed" => ShadowRootMode::Closed,
+        _ => {
+            return Err(cx.type_error(&format!(
+                "Failed to execute 'attachShadow' on 'Element': The provided value '{mode_str}' is not a valid enum value of type ShadowRootMode."
+            )));
+        }
+    };
+    let df_val = cx.get_named(init_obj, "delegatesFocus")?;
+    let delegates_focus = cx.to_boolean(df_val);
+    let sa_val = cx.get_named(init_obj, "slotAssignment")?;
+    let slot_assignment = if sa_val.is_undefined() {
+        SlotAssignmentMode::Named
+    } else {
+        let sa_str = cx.to_rust_string(sa_val)?;
+        match sa_str.as_str() {
+            "named" => SlotAssignmentMode::Named,
+            "manual" => SlotAssignmentMode::Manual,
+            _ => {
+                return Err(cx.type_error(&format!(
+                    "Failed to execute 'attachShadow' on 'Element': The provided value '{sa_str}' is not a valid enum value of type SlotAssignmentMode."
+                )));
+            }
+        }
+    };
+    let clonable_v = cx.get_named(init_obj, "clonable")?;
+    let clonable = cx.to_boolean(clonable_v);
+    let serializable_v = cx.get_named(init_obj, "serializable")?;
+    let serializable = cx.to_boolean(serializable_v);
+    let init = ShadowRootInit {
+        mode,
+        delegates_focus,
+        slot_assignment,
+        clonable,
+        serializable,
+    };
+    let result = {
+        let h = host!(cx);
+        let owner = h.node_document(element);
+        let res = h.doc.attach_shadow(element, init);
+        if let Ok(sr) = res {
+            owned_by(h, sr, owner);
+        }
+        res
+    };
+    match result {
+        Ok(sr) => Ok(wrap(cx, sr)),
+        Err(ShadowError::InvalidHostName) => Err(dom_error(
+            cx,
+            "NotSupportedError",
+            "Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow.",
+        )),
+        Err(ShadowError::AlreadyHasShadowRoot) => Err(dom_error(
+            cx,
+            "NotSupportedError",
+            "Failed to execute 'attachShadow' on 'Element': Shadow root cannot be created on a host which already hosts a shadow tree.",
+        )),
+        Err(ShadowError::NotElement) => Err(dom_error(
+            cx,
+            "NotSupportedError",
+            "Failed to execute 'attachShadow' on 'Element': Target is not an element.",
+        )),
+    }
+}
+
+fn e_assigned_slot(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
+    let element = this_element(cx, this)?;
+    let slot = host!(cx).doc.find_slot(element, true);
+    Ok(wrap_opt(cx, slot))
 }
 
 fn e_slot(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
@@ -2885,8 +3641,15 @@ fn e_slot(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
 fn e_set_slot(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let element = this_element(cx, this)?;
     let value = arg_string(cx, &args, 0)?;
-    let h = host!(cx);
-    set_attribute(h, element, "slot", &value);
+    let (old_val, slot_snap) = {
+        let h = host!(cx);
+        let slot_snap = snapshot_slots_for_attr_change(&h.doc, element, "slot");
+        let a = h.doc.intern("slot");
+        let old = h.doc.attribute(element, a).map(str::to_string);
+        set_attribute(h, element, "slot", &value);
+        (old, slot_snap)
+    };
+    after_attribute_change(cx, element, "slot", old_val.as_deref(), Some(&value), slot_snap)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -2900,6 +3663,7 @@ pub(crate) static ELEMENT: Interface = Interface {
         rw("className", e_class_name, e_set_class_name),
         rw("classList", e_class_list, e_set_class_list),
         rw("slot", e_slot, e_set_slot),
+        ro("assignedSlot", e_assigned_slot),
         ro("attributes", e_attributes),
         ro("shadowRoot", e_shadow_root),
         rw("innerHTML", e_inner_html, e_set_inner_html),
@@ -2938,6 +3702,8 @@ pub(crate) static ELEMENT: Interface = Interface {
         op!("setAttributeNodeNS", 1, e_set_attribute_node),
         op!("removeAttributeNode", 1, e_remove_attribute_node),
         op!("attachShadow", 1, e_attach_shadow),
+        op!("getHTML", 0, e_get_html),
+        op!("setHTMLUnsafe", 1, e_set_html_unsafe),
         op!("closest", 1, e_closest),
         op!("matches", 1, e_matches),
         op!("webkitMatchesSelector", 1, e_matches),

@@ -689,14 +689,14 @@ pub fn watch_keys(
 }
 
 #[derive(Clone, Copy, Default)]
-struct Modifiers {
-    ctrl: bool,
-    shift: bool,
-    alt: bool,
+pub(crate) struct Modifiers {
+    pub(crate) ctrl: bool,
+    pub(crate) shift: bool,
+    pub(crate) alt: bool,
 }
 
 /// Maps a Windows virtual-key code plus modifiers to a browser shortcut.
-fn shortcut(virtual_key: u32, modifiers: Modifiers, in_ui: bool) -> Option<Key> {
+pub(crate) fn shortcut(virtual_key: u32, modifiers: Modifiers, in_ui: bool) -> Option<Key> {
     const TAB: u32 = 0x09;
     const PAGE_UP: u32 = 0x21;
     const PAGE_DOWN: u32 = 0x22;

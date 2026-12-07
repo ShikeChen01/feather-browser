@@ -34,8 +34,8 @@ pub use event_loop::{
 };
 pub use event_source::{EventStreamError, EventStreamLimits, EventStreamParser, StreamEvent};
 pub use events::{
-    DispatchError, Event, EventPhase, EventRegistry, EventTargetId, ListenerId, ListenerOptions,
-    MAX_DISPATCH_DEPTH, MAX_PROPAGATION_PATH_LEN,
+    DispatchError, Event, EventPathEntry, EventPhase, EventRegistry, EventTargetId, ListenerId,
+    ListenerOptions, MAX_DISPATCH_DEPTH, MAX_PROPAGATION_PATH_LEN, build_event_path, composed_path,
 };
 pub use mutation::{
     CharacterDataError, MutationDelivery, MutationObserverError, MutationObserverId,
@@ -43,10 +43,13 @@ pub use mutation::{
     MutationRecordType, NotifyRound, TreeHooks, TreeMutationError,
 };
 pub use range::{BoundaryPoint, LiveRanges, Range, RangeError, RangeId};
-pub use serialize::{SerializeError, SerializeOptions, serialize_children, serialize_node};
+pub use serialize::{
+    SerializeError, SerializeOptions, serialize_children, serialize_children_with_shadow,
+    serialize_children_with_shadow_options, serialize_node, serialize_shadow_root,
+};
 pub use storage::{
     DEFAULT_GLOBAL_BUDGET_BYTES, DEFAULT_QUOTA_BYTES, StorageArea, StorageChange, StorageError,
-    StorageManager, utf16_byte_len, validate_origin,
+    StorageIoError, StorageManager, utf16_byte_len, validate_origin,
 };
 pub use token_list::{DomTokenList, TokenListError};
 pub use traversal::{

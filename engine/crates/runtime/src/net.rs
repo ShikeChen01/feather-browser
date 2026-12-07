@@ -18,7 +18,10 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use feather_fetch::{CacheMode, CredentialsMode, FetchRequest, FetchResponse, Fetcher, Origin, RedirectMode, RequestMode};
+use feather_fetch::{
+    CacheMode, CancelToken, CredentialsMode, FetchRequest, FetchResponse, Fetcher, Origin,
+    RedirectMode, RequestMode,
+};
 use feather_js::{Args, Cx, JsResult, NativeSpec, ObjRef, Value};
 use feather_security::csp::ResourceKind;
 use feather_url::Url;
@@ -32,8 +35,32 @@ use crate::{ConsoleLevel, Socket, SocketConnector, SocketEvent, SocketEvents};
 pub(crate) const MAX_PARALLEL: usize = 6;
 /// Open sockets per page.
 const MAX_SOCKETS: usize = 64;
+/// Buffer size per incremental streaming read from `feather-fetch`.
+const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 
 type Outcome = Result<FetchResponse, String>;
+
+/// Response metadata sent ahead of the body chunks for a streaming `fetch()`.
+struct StreamHead {
+    url: String,
+    status: u16,
+    status_text: String,
+    headers: Vec<(String, String)>,
+    internal_headers: Vec<(String, String)>,
+    url_list: Vec<String>,
+    opaque: bool,
+    cors: bool,
+    opaque_redirect: bool,
+}
+
+/// Network events produced on worker threads and delivered on the script thread.
+enum NetEvent {
+    Whole(Outcome),
+    Headers(StreamHead),
+    Chunk(Vec<u8>),
+    End,
+    Error(String),
+}
 
 /// A request or socket whose news script waits for.
 struct Pending {
@@ -46,15 +73,16 @@ struct Pending {
 pub(crate) struct NetState {
     pub fetcher: Option<Fetcher>,
     pub sockets_connector: Option<Arc<dyn SocketConnector>>,
-    /// Answers the worker threads finished, for the next turn.
-    done: Arc<Mutex<Vec<(u32, Outcome)>>>,
-    /// Answers moved into the event loop, waiting for their task.
-    ready: IdMap<u32, Outcome>,
+    /// Events the worker threads produced, for the next turn.
+    events: Arc<Mutex<Vec<(u32, NetEvent)>>>,
+    /// Events moved into the event loop, waiting for their task.
+    ready: IdMap<u32, VecDeque<NetEvent>>,
     pending: IdMap<u32, Pending>,
+    cancels: IdMap<u32, CancelToken>,
     next_id: u32,
     /// Threads on the network now.
     running: Arc<AtomicUsize>,
-    waiting: VecDeque<(u32, FetchRequest)>,
+    waiting: VecDeque<(u32, FetchRequest, CancelToken, bool)>,
     sockets: IdMap<u32, Box<dyn Socket>>,
     socket_events: Arc<Mutex<Vec<(u32, SocketEvent)>>>,
     socket_queue: VecDeque<(u32, SocketEvent)>,
@@ -78,30 +106,80 @@ impl NetState {
     }
 
     fn finish_now(&self, id: u32, outcome: Outcome) {
-        if let Ok(mut d) = self.done.lock() {
-            d.push((id, outcome));
+        if let Ok(mut d) = self.events.lock() {
+            d.push((id, NetEvent::Whole(outcome)));
         }
     }
 
-    fn launch(&mut self, id: u32, request: FetchRequest) {
+    fn launch(&mut self, id: u32, request: FetchRequest, cancel: CancelToken, streaming: bool) {
         let Some(fetcher) = self.fetcher.clone() else {
             self.finish_now(id, Err("no network".into()));
             return;
         };
         if self.running.load(Ordering::Acquire) >= MAX_PARALLEL {
-            self.waiting.push_back((id, request));
+            self.waiting.push_back((id, request, cancel, streaming));
             return;
         }
         self.running.fetch_add(1, Ordering::AcqRel);
-        let done = Arc::clone(&self.done);
+        let events = Arc::clone(&self.events);
         let running = Arc::clone(&self.running);
         let spawned = std::thread::Builder::new()
             .name("feather-fetch".into())
             .stack_size(1 << 20)
             .spawn(move || {
-                let outcome = fetcher.fetch(&request).map_err(|e| e.to_string());
-                if let Ok(mut d) = done.lock() {
-                    d.push((id, outcome));
+                let push = |ev: NetEvent| {
+                    if let Ok(mut q) = events.lock() {
+                        q.push((id, ev));
+                    }
+                };
+                if streaming {
+                    match fetcher.fetch_stream(&request, Some(&cancel)) {
+                        Err(e) => push(NetEvent::Error(e.to_string())),
+                        Ok(mut resp) => {
+                            let filtered = resp.opaque() || resp.opaque_redirect();
+                            let head = StreamHead {
+                                url: resp.url().to_string(),
+                                status: resp.status(),
+                                status_text: resp.status_text().to_string(),
+                                headers: resp.headers().to_vec(),
+                                internal_headers: resp.internal_headers().to_vec(),
+                                url_list: resp.url_list().to_vec(),
+                                opaque: resp.opaque(),
+                                cors: resp.cors(),
+                                opaque_redirect: resp.opaque_redirect(),
+                            };
+                            push(NetEvent::Headers(head));
+                            if filtered {
+                                push(NetEvent::End);
+                            } else {
+                                let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+                                loop {
+                                    if cancel.is_canceled() {
+                                        push(NetEvent::Error("fetch was canceled".into()));
+                                        break;
+                                    }
+                                    match resp.read_chunk(&mut buf) {
+                                        Ok(0) => {
+                                            push(NetEvent::End);
+                                            break;
+                                        }
+                                        Ok(n) => {
+                                            push(NetEvent::Chunk(buf[..n].to_vec()));
+                                        }
+                                        Err(e) => {
+                                            push(NetEvent::Error(e.to_string()));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let outcome = fetcher
+                        .fetch_cancellable(&request, &cancel)
+                        .map_err(|e| e.to_string());
+                    push(NetEvent::Whole(outcome));
                 }
                 running.fetch_sub(1, Ordering::AcqRel);
             });
@@ -114,22 +192,22 @@ impl NetState {
     /// Moves finished answers and socket news into the event loop and
     /// starts queued requests.
     pub(crate) fn poll(&mut self, event_loop: &feather_webcore::EventLoop<Task>) {
-        let finished: Vec<(u32, Outcome)> = match self.done.lock() {
+        let finished: Vec<(u32, NetEvent)> = match self.events.lock() {
             Ok(mut d) => std::mem::take(&mut *d),
             Err(_) => Vec::new(),
         };
-        for (id, outcome) in finished {
+        for (id, ev) in finished {
             if self.pending.contains_key(&id) {
-                self.ready.insert(id, outcome);
+                self.ready.entry(id).or_default().push_back(ev);
                 event_loop.post_task(TaskSource::Networking, Task::Net(id));
             }
         }
         while self.running.load(Ordering::Acquire) < MAX_PARALLEL {
-            let Some((id, request)) = self.waiting.pop_front() else {
+            let Some((id, request, cancel, streaming)) = self.waiting.pop_front() else {
                 break;
             };
-            if self.pending.contains_key(&id) {
-                self.launch(id, request);
+            if self.pending.contains_key(&id) && !cancel.is_canceled() {
+                self.launch(id, request, cancel, streaming);
             }
         }
         let events: Vec<(u32, SocketEvent)> = match self.socket_events.lock() {
@@ -151,7 +229,7 @@ impl NetState {
             || !self.waiting.is_empty()
             || !self.sockets.is_empty()
             // Answers in, not yet polled.
-            || self.done.lock().is_ok_and(|d| !d.is_empty())
+            || self.events.lock().is_ok_and(|d| !d.is_empty())
             || self.socket_events.lock().is_ok_and(|e| !e.is_empty())
     }
 }
@@ -404,18 +482,14 @@ pub(crate) fn csp_allows(cx: &mut Cx<'_>, kind: ResourceKind, url: &str) -> bool
     allowed
 }
 
-/// The answer object script gets: `{type, status, statusText, url,
-/// urlList, headers, body}`, or `{error}`.
-/// Whether a `Cross-Origin-Resource-Policy` header blocks a no-cors
-/// response for a page at `page` (Fetch §3.6).
-pub(crate) fn corp_blocks(page: &Url, r: &FetchResponse) -> bool {
-    if !r.opaque {
+fn corp_blocks_fields(page: &Url, url: &str, opaque: bool, policy: Option<&str>) -> bool {
+    if !opaque {
         return false;
     }
-    let Some(policy) = r.internal_header("cross-origin-resource-policy") else {
+    let Some(policy) = policy else {
         return false;
     };
-    let Ok(target) = Url::parse(&r.url, None) else {
+    let Ok(target) = Url::parse(url, None) else {
         return false;
     };
     match policy.trim() {
@@ -423,12 +497,126 @@ pub(crate) fn corp_blocks(page: &Url, r: &FetchResponse) -> bool {
         "same-site" => {
             let site = |u: &Url| {
                 let host = u.host().to_ascii_lowercase();
-                (u.scheme().to_string(), feather_fetch::psl::registrable_domain(&host).map_or(host.clone(), str::to_string))
+                (
+                    u.scheme().to_string(),
+                    feather_fetch::psl::registrable_domain(&host)
+                        .map_or(host.clone(), str::to_string),
+                )
             };
             site(&target) != site(page)
         }
         _ => false,
     }
+}
+
+/// Whether a `Cross-Origin-Resource-Policy` header blocks a no-cors
+/// response for a page at `page` (Fetch §3.6).
+pub(crate) fn corp_blocks(page: &Url, r: &FetchResponse) -> bool {
+    corp_blocks_fields(
+        page,
+        &r.url,
+        r.opaque,
+        r.internal_header("cross-origin-resource-policy"),
+    )
+}
+
+fn corp_blocks_head(page: &Url, head: &StreamHead) -> bool {
+    let policy = head
+        .headers
+        .iter()
+        .chain(head.internal_headers.iter())
+        .find(|(k, _)| k.eq_ignore_ascii_case("cross-origin-resource-policy"))
+        .map(|(_, v)| v.as_str());
+    corp_blocks_fields(page, &head.url, head.opaque, policy)
+}
+
+fn headers_event_value(cx: &mut Cx<'_>, head: StreamHead) -> JsResult<Value> {
+    let o = cx.new_object();
+    let mark = cx.roots_mark();
+    cx.root(Value::object(o));
+    let set = |cx: &mut Cx<'_>, name: &str, v: Value| -> JsResult<()> {
+        let key = cx.key(name);
+        cx.create_data_property_or_throw(o, key, v).map(|_| ())
+    };
+    let v = cx.string("headers");
+    set(cx, "kind", v)?;
+    let kind = if head.opaque_redirect {
+        "opaqueredirect"
+    } else if head.opaque {
+        "opaque"
+    } else if head.cors {
+        "cors"
+    } else {
+        "basic"
+    };
+    let filtered = head.opaque || head.opaque_redirect;
+    let v = cx.string(kind);
+    set(cx, "type", v)?;
+    set(cx, "status", Value::number(if filtered { 0.0 } else { f64::from(head.status) }))?;
+    let v = cx.string(if filtered { "" } else { &head.status_text });
+    set(cx, "statusText", v)?;
+    let v = cx.string(if filtered { "" } else { &head.url });
+    set(cx, "url", v)?;
+    let list: Vec<Value> = if filtered {
+        Vec::new()
+    } else {
+        head.url_list.iter().map(|u| cx.string(u)).collect()
+    };
+    let arr = cx.array_from(&list);
+    set(cx, "urlList", Value::object(arr))?;
+    let mut pairs = Vec::new();
+    if !filtered {
+        for (name, value) in &head.headers {
+            let n = cx.string(&name.to_ascii_lowercase());
+            let v = cx.string(value);
+            let p = cx.array_from(&[n, v]);
+            cx.root(Value::object(p));
+            pairs.push(Value::object(p));
+        }
+    }
+    let arr = cx.array_from(&pairs);
+    set(cx, "headers", Value::object(arr))?;
+    cx.reset_roots(mark);
+    Ok(Value::object(o))
+}
+
+fn chunk_event_value(cx: &mut Cx<'_>, bytes: Vec<u8>) -> JsResult<Value> {
+    let o = cx.new_object();
+    let mark = cx.roots_mark();
+    cx.root(Value::object(o));
+    let kind = cx.string("chunk");
+    let key = cx.key("kind");
+    cx.create_data_property_or_throw(o, key, kind)?;
+    let data = make_bytes(cx, bytes)?;
+    let key = cx.key("data");
+    cx.create_data_property_or_throw(o, key, data)?;
+    cx.reset_roots(mark);
+    Ok(Value::object(o))
+}
+
+fn end_event_value(cx: &mut Cx<'_>) -> JsResult<Value> {
+    let o = cx.new_object();
+    let mark = cx.roots_mark();
+    cx.root(Value::object(o));
+    let kind = cx.string("end");
+    let key = cx.key("kind");
+    cx.create_data_property_or_throw(o, key, kind)?;
+    cx.reset_roots(mark);
+    Ok(Value::object(o))
+}
+
+fn error_event_value(cx: &mut Cx<'_>, why: &str) -> JsResult<Value> {
+    let o = cx.new_object();
+    let mark = cx.roots_mark();
+    cx.root(Value::object(o));
+    let kind = cx.string("error");
+    let key = cx.key("kind");
+    cx.create_data_property_or_throw(o, key, kind)?;
+    let err = cx.string(why);
+    let key = cx.key("error");
+    cx.create_data_property_or_throw(o, key, err)?;
+    cx.reset_roots(mark);
+    Ok(Value::object(o))
 }
 
 fn outcome_value(cx: &mut Cx<'_>, outcome: Outcome, integrity: &str) -> JsResult<Value> {
@@ -505,10 +693,12 @@ fn n_fetch(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     };
     let callback = args.get(cx, 1);
     let (request, integrity) = request_from(cx, desc)?;
+    let stream_flag = cx.get_named(desc, "stream")?.as_boolean() == Some(true);
     let connect = get_str(cx, desc, "csp")?;
     let allowed = connect == "none" || csp_allows(cx, ResourceKind::Connect, &request.url);
     let h = host!(cx);
     let id = h.net.next_id();
+    let streaming = stream_flag && integrity.is_empty();
     h.net.pending.insert(id, Pending { callback, integrity });
     if !allowed {
         h.net.finish_now(id, Err("refused by the Content Security Policy".into()));
@@ -520,7 +710,9 @@ fn n_fetch(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
         };
         h.net.finish_now(id, outcome);
     } else {
-        h.net.launch(id, request);
+        let cancel = CancelToken::new();
+        h.net.cancels.insert(id, cancel.clone());
+        h.net.launch(id, request, cancel, streaming);
     }
     Ok(Value::number(f64::from(id)))
 }
@@ -547,33 +739,69 @@ fn n_fetch_sync(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
 fn n_abort(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     let id = cx.to_number(args.get(cx, 0))? as u32;
     let h = host!(cx);
+    if let Some(cancel) = h.net.cancels.remove(&id) {
+        cancel.cancel();
+    }
     h.net.pending.remove(&id);
     h.net.ready.remove(&id);
+    h.net.waiting.retain(|(wid, _, _, _)| *wid != id);
     if let Some(mut s) = h.net.sockets.remove(&id) {
         s.close(1000, "");
     }
     Ok(Value::UNDEFINED)
 }
 
-/// Runs the callback of request `id` with its answer.
+/// Runs the callback of request `id` with its next network event.
 pub(crate) fn deliver(cx: &mut Cx<'_>, id: u32) -> JsResult<()> {
-    let (outcome, pending) = {
+    let (event, callback, integrity) = {
         let Some(h) = host_opt(cx) else {
             return Ok(());
         };
-        let Some(outcome) = h.net.ready.remove(&id) else {
+        let Some(event) = h.net.ready.get_mut(&id).and_then(VecDeque::pop_front) else {
             return Ok(());
         };
-        let Some(pending) = h.net.pending.remove(&id) else {
+        if h.net.ready.get(&id).is_some_and(VecDeque::is_empty) {
+            h.net.ready.remove(&id);
+        }
+        let terminal = matches!(event, NetEvent::Whole(_) | NetEvent::End | NetEvent::Error(_));
+        let Some(pending) = (if terminal {
+            h.net.cancels.remove(&id);
+            h.net.pending.remove(&id)
+        } else {
+            h.net.pending.get(&id).map(|p| Pending {
+                callback: p.callback,
+                integrity: p.integrity.clone(),
+            })
+        }) else {
             return Ok(());
         };
-        (outcome, pending)
+        (event, pending.callback, pending.integrity)
     };
     let mark = cx.roots_mark();
-    cx.root(pending.callback);
-    let value = outcome_value(cx, outcome, &pending.integrity)?;
+    cx.root(callback);
+    let value = match event {
+        NetEvent::Whole(outcome) => outcome_value(cx, outcome, &integrity)?,
+        NetEvent::Headers(head) => {
+            let blocked = host_opt(cx).is_some_and(|h| corp_blocks_head(&document_url(h), &head));
+            if blocked {
+                if let Some(h) = host_opt(cx) {
+                    if let Some(tok) = h.net.cancels.remove(&id) {
+                        tok.cancel();
+                    }
+                    h.net.pending.remove(&id);
+                    h.net.ready.remove(&id);
+                }
+                error_event_value(cx, "blocked by Cross-Origin-Resource-Policy")?
+            } else {
+                headers_event_value(cx, head)?
+            }
+        }
+        NetEvent::Chunk(bytes) => chunk_event_value(cx, bytes)?,
+        NetEvent::End => end_event_value(cx)?,
+        NetEvent::Error(why) => error_event_value(cx, &why)?,
+    };
     cx.root(value);
-    let result = cx.call(pending.callback, Value::UNDEFINED, &[value]);
+    let result = cx.call(callback, Value::UNDEFINED, &[value]);
     cx.reset_roots(mark);
     result.map(|_| ())
 }

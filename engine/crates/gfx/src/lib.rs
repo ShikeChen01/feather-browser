@@ -90,6 +90,7 @@ mod cache;
 mod context;
 mod error;
 mod ffi;
+mod filter;
 mod image;
 mod library;
 mod outline;
@@ -102,14 +103,18 @@ pub use cache::{
 };
 pub use context::Context;
 pub use error::{Error, ErrorKind, Result};
-pub use image::Image;
+pub use filter::{
+    FilterOp, MAX_FILTER_OPS, MAX_FILTER_PIXELS, MAX_FILTER_SIGMA, apply_filters_rgba,
+};
+pub use image::{Image, MAX_ENCODE_SIDE, encode_rgba_jpeg, encode_rgba_png};
 pub use library::{FaceOverride, FontLibrary, FontSourceId, FontStyle, LoadedFace};
 pub use outline::{
     FontFeature, FontStretch, InkBounds, MAX_OUTLINE_COMMANDS, MAX_RUN_FEATURES, PathCommand,
     RunOptions, ShapedRun,
 };
 pub use surface::{
-    Color, DisplayItem, GradientStop, LayerStats, Rect, Sampling, Sides, Surface,
+    Color, DisplayItem, FillRule, GradientStop, ImageInterpolation, LayerStats, MAX_CLIP_CMDS,
+    PathCmd, Rect, Sampling, Sides, Surface,
 };
 pub use text::{Font, FontDesc, FontMetrics, TextMetrics};
 

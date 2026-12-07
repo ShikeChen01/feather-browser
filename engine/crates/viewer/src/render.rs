@@ -115,6 +115,16 @@ impl RenderCache {
         RenderCache::default()
     }
 
+    /// Drops cached font libraries, probed image files, and decoded bitmaps to
+    /// reclaim memory while keeping the animation timeline intact.
+    pub(crate) fn clear_cached_resources(&mut self) {
+        self.fonts = None;
+        self.images.clear();
+        self.images.shrink_to_fit();
+        self.decoded.clear();
+        self.decoded.shrink_to_fit();
+    }
+
     /// Makes the page's animations run on the wall clock from now.
     pub(crate) fn start_animation_clock(&mut self) {
         self.animation_clock.get_or_insert_with(Instant::now);
