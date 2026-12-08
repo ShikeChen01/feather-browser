@@ -164,7 +164,7 @@ fn build_payload(manifest_dir: &Path, out_dir: &Path) -> Result<(), String> {
 /// Generates a crisp multi-resolution Windows `.ico` matching Feather's teal-disc
 /// and diagonal quill window icon (`src/main.rs::window_icon`).
 fn generate_feather_ico() -> Vec<u8> {
-    const SIZES: [u32; 4] = [16, 32, 48, 64];
+    const SIZES: [u32; 5] = [16, 32, 48, 64, 128];
     let mut images: Vec<(u32, Vec<u8>)> = Vec::with_capacity(SIZES.len());
 
     for &size in &SIZES {
@@ -288,7 +288,22 @@ fn find_rc_exe(target: &str) -> PathBuf {
     PathBuf::from("rc.exe")
 }
 
+fn parse_win_version_quad(semver: &str) -> (u16, u16, u16, u16) {
+    let core = semver.split(['-', '+']).next().unwrap_or(semver);
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(1);
+    let patch = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    let build = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    (major, minor, patch, build)
+}
+
 fn build_resources(manifest_dir: &Path, out_dir: &Path, target: &str) -> Result<(), String> {
+    let pkg_version = env!("CARGO_PKG_VERSION");
+    let (v_maj, v_min, v_pat, v_bld) = parse_win_version_quad(pkg_version);
+    let quad_dot = format!("{v_maj}.{v_min}.{v_pat}.{v_bld}");
+    let quad_comma = format!("{v_maj},{v_min},{v_pat},{v_bld}");
+
     let repo_icon = manifest_dir.join("../assets/feather.ico");
     println!("cargo:rerun-if-changed={}", repo_icon.display());
 
@@ -301,10 +316,11 @@ fn build_resources(manifest_dir: &Path, out_dir: &Path, target: &str) -> Result<
             .map_err(|e| format!("failed to write {}: {e}", icon_dest.display()))?;
     }
 
-    let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    let manifest = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
-      version="0.1.0.0"
+      version="{quad_dot}"
       processorArchitecture="*"
       name="FeatherBrowser.Setup"
       type="win32"/>
@@ -329,7 +345,7 @@ fn build_resources(manifest_dir: &Path, out_dir: &Path, target: &str) -> Result<
   </trustInfo>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
     </application>
   </compatibility>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
@@ -339,17 +355,19 @@ fn build_resources(manifest_dir: &Path, out_dir: &Path, target: &str) -> Result<
     </windowsSettings>
   </application>
 </assembly>
-"#;
+"#
+    );
     let manifest_path = out_dir.join("FeatherSetup.manifest");
     fs::write(&manifest_path, manifest)
         .map_err(|e| format!("failed to write {}: {e}", manifest_path.display()))?;
 
-    let rc_content = r#"1 ICON "feather.ico"
+    let rc_content = format!(
+        r#"1 ICON "feather.ico"
 1 24 "FeatherSetup.manifest"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION {quad_comma}
+PRODUCTVERSION {quad_comma}
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -362,11 +380,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Feather Browser\0"
             VALUE "FileDescription", "Feather Browser Setup\0"
-            VALUE "FileVersion", "0.1.0.0\0"
+            VALUE "FileVersion", "{quad_dot}\0"
             VALUE "InternalName", "FeatherSetup\0"
             VALUE "OriginalFilename", "FeatherSetup.exe\0"
             VALUE "ProductName", "Feather Browser\0"
-            VALUE "ProductVersion", "0.1.0\0"
+            VALUE "ProductVersion", "{pkg_version}\0"
         END
     END
     BLOCK "VarFileInfo"
@@ -374,7 +392,8 @@ BEGIN
         VALUE "Translation", 0x0409, 1200
     END
 END
-"#;
+"#
+    );
     let rc_path = out_dir.join("installer.rc");
     fs::write(&rc_path, rc_content)
         .map_err(|e| format!("failed to write {}: {e}", rc_path.display()))?;

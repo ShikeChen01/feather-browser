@@ -1,9 +1,10 @@
-<#
+﻿<#
 .SYNOPSIS
     Packages Feather Browser release artifacts into `dist\`:
       - dist\Feather\                (portable folder with launchers + README.txt)
       - dist\Feather-win64.zip       (portable ZIP archive)
       - dist\FeatherSetup.exe        (native Windows LZMS self-extracting installer/uninstaller)
+      - dist\SHA256SUMS.txt          (GitHub Releases SHA-256 checksum manifest)
 
 .PARAMETER Build
     Rebuilds `feather-viewer.exe` and `feather.exe` in release mode before packaging.
@@ -126,21 +127,26 @@ Feather Browser (Windows x64 Portable Bundle)
 
 Quick Start
 -----------
-- Double-click "Feather (Rust Engine).cmd" to launch with Feather's own
+- Run "feather.exe" (or "Feather (Rust Engine).cmd") to launch with Feather's
   sandboxed pure-Rust browser engine (~15 MiB per tab, AppContainer + Low-IL
   + ACG + Job Object memory cap).
-- Double-click "Feather (WebView2).cmd" to launch with the Windows WebView2
-  engine fallback.
+- Click the gear icon (⚙) in the toolbar at any time to change your Search
+  Engine (DuckDuckGo, Bing, Google, Brave, Startpage), toggle Tracker Blocking,
+  tune Memory Management, or switch to Windows WebView2 Compatibility Mode.
+- Double-click "Feather (WebView2).cmd" to launch directly with WebView2.
 - Keep "feather.exe" and "feather-viewer.exe" in the same folder: Feather
   automatically discovers the sibling content worker executable.
+- Prefer a guided install with Start Menu / Desktop shortcuts, automatic
+  update & reinstall detection, and Windows Installed Apps uninstallation?
+  Run FeatherSetup.exe instead.
 
 Command-Line Options
 --------------------
   feather.exe --engine feather [URL ...]
-      Launch using Feather's sandboxed Rust engine.
+      Launch using Feather's sandboxed Rust engine (default).
 
   feather.exe --engine webview2 [URL ...]
-      Launch using Windows WebView2.
+      Launch using Windows WebView2 compatibility mode.
 
   feather.exe --remote-debugging-port <port>
       Expose the Chrome DevTools Protocol (CDP) endpoint on 127.0.0.1
@@ -170,8 +176,8 @@ Configuration & Memory Tips
 - Settings live in: %LOCALAPPDATA%\Feather\config.json
   (override with the FEATHER_DATA_DIR environment variable for a fully
   self-contained portable profile).
-- Set "engine": "feather" in config.json to make the Rust engine default
-  whenever feather.exe is launched directly.
+- Default search engine is DuckDuckGo HTML; change anytime from the toolbar
+  gear icon (⚙) or config.json.
 - Tune "suspend_after_secs", "discard_after_secs", and "memory_budget_mb"
   to control how aggressively background tabs are frozen or unloaded.
 "@
@@ -202,11 +208,22 @@ if (-not (Test-Path -LiteralPath $builtSetup -PathType Leaf)) {
 $setupOut = Join-Path $OutDir "FeatherSetup.exe"
 Copy-Item -LiteralPath $builtSetup -Destination $setupOut -Force
 
+Write-Host "== Writing SHA-256 release checksums to dist\SHA256SUMS.txt ==" -ForegroundColor Yellow
+$checksumFiles = @($setupOut, $zipPath)
+$checksumLines = foreach ($file in $checksumFiles) {
+    $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+    $name = [System.IO.Path]::GetFileName($file)
+    "$hash  $name"
+}
+$sumsPath = Join-Path $OutDir "SHA256SUMS.txt"
+[System.IO.File]::WriteAllText($sumsPath, (($checksumLines -join "`n") + "`n"), $utf8NoBom)
+
 Write-Host ""
 Write-Host "== Release Artifacts Summary ==" -ForegroundColor Green
 $artifacts = @(
     $setupOut,
     $zipPath,
+    $sumsPath,
     (Join-Path $portableDir "feather.exe"),
     (Join-Path $portableDir "feather-viewer.exe"),
     (Join-Path $portableDir "Feather (Rust Engine).cmd"),

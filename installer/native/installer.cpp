@@ -13,9 +13,11 @@
 #include <objbase.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <tlhelp32.h>
 
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -116,6 +118,106 @@ bool has_unsafe_cmd_chars(const wchar_t* s) {
 bool is_valid_std_handle(DWORD id) {
     HANDLE h = GetStdHandle(id);
     return h != nullptr && h != INVALID_HANDLE_VALUE;
+}
+
+LONG reg_read_string_optional(
+    HKEY key,
+    const wchar_t* name,
+    uint16_t* out_buf,
+    size_t out_cap,
+    size_t* out_len) {
+    if (!out_buf || out_cap == 0 || !out_len) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    out_buf[0] = 0;
+    *out_len = 0;
+
+    DWORD byte_len = static_cast<DWORD>(out_cap * sizeof(uint16_t));
+    const LONG rc = RegGetValueW(
+        key,
+        nullptr,
+        name,
+        RRF_RT_REG_SZ,
+        nullptr,
+        out_buf,
+        &byte_len);
+    if (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND) {
+        out_buf[0] = 0;
+        *out_len = 0;
+        return ERROR_SUCCESS;
+    }
+    if (rc != ERROR_SUCCESS) {
+        out_buf[0] = 0;
+        *out_len = 0;
+        return rc;
+    }
+    // `RegGetValueW` guarantees NUL termination for `RRF_RT_REG_SZ`.
+    *out_len = std::wcslen(as_wide(out_buf));
+    return ERROR_SUCCESS;
+}
+
+std::wstring normalize_win_path(const wchar_t* raw) {
+    if (!raw) {
+        return {};
+    }
+    std::wstring path(raw);
+    for (wchar_t& ch : path) {
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+    }
+    if (path.size() >= 4 && path.compare(0, 4, L"\\\\?\\") == 0) {
+        path.erase(0, 4);
+    }
+    while (path.size() > 3 && path.back() == L'\\') {
+        path.pop_back();
+    }
+    if (path.size() > 1 && path.back() == L'\\' && !(path.size() == 3 && path[1] == L':')) {
+        path.pop_back();
+    }
+    return path;
+}
+
+bool is_inside_directory(const std::wstring& exe_path, const std::wstring& norm_dir) {
+    if (norm_dir.empty()) {
+        return false;
+    }
+    const std::wstring norm_exe = normalize_win_path(exe_path.c_str());
+    if (norm_exe.size() <= norm_dir.size()) {
+        return false;
+    }
+    if (_wcsnicmp(norm_exe.c_str(), norm_dir.c_str(), norm_dir.size()) != 0) {
+        return false;
+    }
+    if (norm_dir.back() == L'\\') {
+        return true;
+    }
+    return norm_exe[norm_dir.size()] == L'\\';
+}
+
+bool is_feather_process_name(const wchar_t* exe_name) {
+    return _wcsicmp(exe_name, L"feather.exe") == 0 ||
+           _wcsicmp(exe_name, L"feather-viewer.exe") == 0;
+}
+
+struct CloseWindowContext {
+    const std::vector<DWORD>* pids;
+};
+
+BOOL CALLBACK close_matching_windows_proc(HWND hwnd, LPARAM lparam) {
+    const auto* ctx = reinterpret_cast<const CloseWindowContext*>(lparam);
+    if (!ctx || !ctx->pids) {
+        return FALSE;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    for (DWORD target_pid : *ctx->pids) {
+        if (pid == target_pid) {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            break;
+        }
+    }
+    return TRUE;
 }
 
 }  // namespace
@@ -265,6 +367,7 @@ extern "C" uint32_t feather_create_shortcut(
 extern "C" uint32_t feather_register_uninstall(
     const uint16_t* install_dir,
     const uint16_t* display_version,
+    const uint16_t* payload_sha256,
     uint32_t estimated_size_kb) {
     if (!install_dir || !display_version) {
         return ERROR_INVALID_PARAMETER;
@@ -298,9 +401,63 @@ extern "C" uint32_t feather_register_uninstall(
     if (rc == ERROR_SUCCESS) rc = reg_set_string(key, L"DisplayIcon", display_icon);
     if (rc == ERROR_SUCCESS) rc = reg_set_string(key, L"UninstallString", uninstall_cmd);
     if (rc == ERROR_SUCCESS) rc = reg_set_string(key, L"QuietUninstallString", quiet_uninstall_cmd);
+    if (rc == ERROR_SUCCESS && payload_sha256 && as_wide(payload_sha256)[0] != L'\0') {
+        rc = reg_set_string(key, L"PayloadSha256", std::wstring(as_wide(payload_sha256)));
+    }
     if (rc == ERROR_SUCCESS) rc = reg_set_dword(key, L"EstimatedSize", estimated_size_kb);
     if (rc == ERROR_SUCCESS) rc = reg_set_dword(key, L"NoModify", 1);
     if (rc == ERROR_SUCCESS) rc = reg_set_dword(key, L"NoRepair", 1);
+
+    RegCloseKey(key);
+    return static_cast<uint32_t>(rc);
+}
+
+extern "C" uint32_t feather_query_installed_app(
+    uint16_t* out_version_buf,
+    size_t out_version_cap,
+    size_t* out_version_len,
+    uint16_t* out_install_dir_buf,
+    size_t out_install_dir_cap,
+    size_t* out_install_dir_len,
+    uint16_t* out_payload_sha256_buf,
+    size_t out_payload_sha256_cap,
+    size_t* out_payload_sha256_len) {
+    if (!out_version_buf || out_version_cap == 0 || !out_version_len ||
+        !out_install_dir_buf || out_install_dir_cap == 0 || !out_install_dir_len ||
+        !out_payload_sha256_buf || out_payload_sha256_cap == 0 || !out_payload_sha256_len) {
+        return ERROR_INVALID_PARAMETER;
+    }
+
+    out_version_buf[0] = 0;
+    *out_version_len = 0;
+    out_install_dir_buf[0] = 0;
+    *out_install_dir_len = 0;
+    out_payload_sha256_buf[0] = 0;
+    *out_payload_sha256_len = 0;
+
+    HKEY key = nullptr;
+    LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, kUninstallSubkey, 0, KEY_READ, &key);
+    if (rc != ERROR_SUCCESS) {
+        return static_cast<uint32_t>(rc);
+    }
+
+    rc = reg_read_string_optional(key, L"DisplayVersion", out_version_buf, out_version_cap, out_version_len);
+    if (rc == ERROR_SUCCESS) {
+        rc = reg_read_string_optional(
+            key,
+            L"InstallLocation",
+            out_install_dir_buf,
+            out_install_dir_cap,
+            out_install_dir_len);
+    }
+    if (rc == ERROR_SUCCESS) {
+        rc = reg_read_string_optional(
+            key,
+            L"PayloadSha256",
+            out_payload_sha256_buf,
+            out_payload_sha256_cap,
+            out_payload_sha256_len);
+    }
 
     RegCloseKey(key);
     return static_cast<uint32_t>(rc);
@@ -314,32 +471,164 @@ extern "C" uint32_t feather_unregister_uninstall(void) {
     return static_cast<uint32_t>(rc);
 }
 
+extern "C" uint32_t feather_stop_running_processes(
+    const uint16_t* dir_path,
+    uint32_t timeout_ms,
+    uint32_t* out_stopped_count) {
+    if (out_stopped_count) {
+        *out_stopped_count = 0;
+    }
+    if (!dir_path) {
+        return ERROR_INVALID_PARAMETER;
+    }
+
+    const std::wstring norm_dir = normalize_win_path(as_wide(dir_path));
+    if (norm_dir.empty()) {
+        return ERROR_INVALID_PARAMETER;
+    }
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return static_cast<uint32_t>(GetLastError());
+    }
+
+    const DWORD self_pid = GetCurrentProcessId();
+    std::vector<DWORD> matched_pids;
+    std::vector<HANDLE> matched_handles;
+
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == 0 || pe.th32ProcessID == self_pid) {
+                continue;
+            }
+            if (!is_feather_process_name(pe.szExeFile)) {
+                continue;
+            }
+
+            HANDLE hproc = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                FALSE,
+                pe.th32ProcessID);
+            if (!hproc) {
+                continue;
+            }
+
+            std::wstring image_path(1024, L'\0');
+            DWORD len = static_cast<DWORD>(image_path.size());
+            if (QueryFullProcessImageNameW(hproc, 0, image_path.data(), &len)) {
+                image_path.resize(len);
+                if (is_inside_directory(image_path, norm_dir)) {
+                    matched_pids.push_back(pe.th32ProcessID);
+                    matched_handles.push_back(hproc);
+                    continue;
+                }
+            }
+            CloseHandle(hproc);
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+
+    if (matched_handles.empty()) {
+        return ERROR_SUCCESS;
+    }
+
+    // Phase 1: ask top-level Feather windows to close gracefully so session/config flushes.
+    CloseWindowContext ctx{&matched_pids};
+    EnumWindows(close_matching_windows_proc, reinterpret_cast<LPARAM>(&ctx));
+
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeout_ms);
+    for (HANDLE h : matched_handles) {
+        const ULONGLONG now = GetTickCount64();
+        const DWORD remaining = (now < deadline) ? static_cast<DWORD>(deadline - now) : 0;
+        WaitForSingleObject(h, remaining);
+    }
+
+    // Phase 2: terminate any remaining locked processes from this install folder and wait.
+    uint32_t stopped = 0;
+    for (HANDLE h : matched_handles) {
+        if (WaitForSingleObject(h, 0) == WAIT_TIMEOUT) {
+            TerminateProcess(h, 1);
+            WaitForSingleObject(h, 2000);
+        }
+        ++stopped;
+        CloseHandle(h);
+    }
+
+    if (out_stopped_count) {
+        *out_stopped_count = stopped;
+    }
+    return ERROR_SUCCESS;
+}
+
 extern "C" uint32_t feather_ui_show_install_dialog(
     const uint16_t* install_dir,
+    const uint16_t* app_version,
+    int32_t install_status,
+    const uint16_t* status_summary,
     int32_t* out_choice) {
-    if (!install_dir || !out_choice) {
+    if (!install_dir || !app_version || !status_summary || !out_choice) {
         return ERROR_INVALID_PARAMETER;
     }
     *out_choice = FEATHER_CHOICE_CANCEL;
     ensure_common_controls();
 
+    const std::wstring ver(as_wide(app_version));
     const std::wstring content =
-        std::wstring(
-            L"A lightweight, memory-efficient Windows browser with Feather's own sandboxed "
-            L"Rust engine (~15 MiB/tab) and WebView2 fallback.\n\nInstall location:\n") +
+        std::wstring(as_wide(status_summary)) +
+        L"\n\nInstall location:\n" +
         as_wide(install_dir);
 
+    std::wstring instruction;
+    std::wstring rust_btn_text;
+    std::wstring wv2_btn_text;
+    int default_button = kBtnInstallRust;
+
+    switch (install_status) {
+        case FEATHER_STATUS_OLDER:
+            instruction = L"Older version detected \u2014 update & reinstall Feather Browser v" + ver;
+            rust_btn_text =
+                L"Update & Reinstall (Rust Engine)\n"
+                L"Recommended \u2014 closes Feather, removes older files, and cleanly installs v" + ver;
+            wv2_btn_text =
+                L"Update & Reinstall (WebView2 Engine)\n"
+                L"Closes Feather, removes older files, and cleanly installs v" + ver + L" with WebView2";
+            break;
+        case FEATHER_STATUS_WRONG:
+            instruction = L"Wrong or incomplete installation detected \u2014 reinstall v" + ver;
+            rust_btn_text =
+                L"Clean Reinstall (Rust Engine)\n"
+                L"Recommended \u2014 closes Feather, replaces mismatched files, and installs v" + ver;
+            wv2_btn_text =
+                L"Clean Reinstall (WebView2 Engine)\n"
+                L"Closes Feather, replaces mismatched files, and installs v" + ver + L" with WebView2";
+            break;
+        case FEATHER_STATUS_UP_TO_DATE:
+            instruction = L"Feather Browser v" + ver + L" is already up to date";
+            rust_btn_text =
+                L"Reinstall / Switch to Rust Engine\n"
+                L"Cleanly reinstalls v" + ver + L" and sets Feather Rust Engine as default";
+            wv2_btn_text =
+                L"Reinstall / Switch to WebView2 Engine\n"
+                L"Cleanly reinstalls v" + ver + L" and sets Windows WebView2 as default";
+            default_button = IDCANCEL;
+            break;
+        case FEATHER_STATUS_FRESH:
+        default:
+            instruction = L"Choose your default engine to install Feather Browser v" + ver;
+            rust_btn_text =
+                L"Install Feather Browser (Rust Engine)\n"
+                L"Recommended \u2014 sandboxed pure-Rust engine (~15 MiB/tab) with Start Menu & Desktop shortcuts";
+            wv2_btn_text =
+                L"Install Feather Browser (WebView2 Engine)\n"
+                L"Uses Windows WebView2 runtime as default engine with Start Menu & Desktop shortcuts";
+            break;
+    }
+
     const TASKDIALOG_BUTTON buttons[] = {
-        {
-            kBtnInstallRust,
-            L"Install Feather Browser (Rust Engine)\n"
-            L"Recommended \u2014 sandboxed pure-Rust engine (~15 MiB/tab) with Start Menu & Desktop shortcuts",
-        },
-        {
-            kBtnInstallWebView2,
-            L"Install Feather Browser (WebView2 Engine)\n"
-            L"Uses Windows WebView2 runtime as default engine with Start Menu & Desktop shortcuts",
-        },
+        {kBtnInstallRust, rust_btn_text.c_str()},
+        {kBtnInstallWebView2, wv2_btn_text.c_str()},
     };
 
     TASKDIALOGCONFIG cfg{};
@@ -349,11 +638,11 @@ extern "C" uint32_t feather_ui_show_install_dialog(
     cfg.dwCommonButtons = TDCBF_CANCEL_BUTTON;
     cfg.pszWindowTitle = L"Feather Browser Setup";
     cfg.pszMainIcon = MAKEINTRESOURCEW(kFeatherIconId);
-    cfg.pszMainInstruction = L"Choose your default engine to install Feather Browser";
+    cfg.pszMainInstruction = instruction.c_str();
     cfg.pszContent = content.c_str();
     cfg.cButtons = static_cast<UINT>(sizeof(buttons) / sizeof(buttons[0]));
     cfg.pButtons = buttons;
-    cfg.nDefaultButton = kBtnInstallRust;
+    cfg.nDefaultButton = default_button;
     cfg.pszFooter = L"Per-user install \u2014 no administrator privileges required.";
 
     int selected = IDCANCEL;
@@ -374,16 +663,23 @@ extern "C" uint32_t feather_ui_show_install_dialog(
 
 extern "C" uint32_t feather_ui_show_install_complete_dialog(
     const uint16_t* install_dir,
+    const uint16_t* app_version,
     const uint16_t* engine_label,
+    int32_t was_reinstall,
     int32_t* out_launch) {
-    if (!install_dir || !engine_label || !out_launch) {
+    if (!install_dir || !app_version || !engine_label || !out_launch) {
         return ERROR_INVALID_PARAMETER;
     }
     *out_launch = 0;
     ensure_common_controls();
 
+    const std::wstring ver(as_wide(app_version));
+    const std::wstring summary = was_reinstall
+        ? (L"Feather Browser v" + ver + L" has been cleanly reinstalled.")
+        : (L"Feather Browser v" + ver + L" has been installed successfully.");
     const std::wstring content =
-        std::wstring(L"Feather Browser has been installed successfully.\n\nFolder: ") +
+        summary +
+        L"\n\nFolder: " +
         as_wide(install_dir) +
         L"\nDefault engine: " +
         as_wide(engine_label);
@@ -399,7 +695,7 @@ extern "C" uint32_t feather_ui_show_install_complete_dialog(
     cfg.dwCommonButtons = TDCBF_CLOSE_BUTTON;
     cfg.pszWindowTitle = L"Feather Browser Setup";
     cfg.pszMainIcon = MAKEINTRESOURCEW(kFeatherIconId);
-    cfg.pszMainInstruction = L"Installation complete";
+    cfg.pszMainInstruction = was_reinstall ? L"Reinstallation complete" : L"Installation complete";
     cfg.pszContent = content.c_str();
     cfg.cButtons = 1;
     cfg.pButtons = buttons;

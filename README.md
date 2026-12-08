@@ -1,46 +1,56 @@
-# Feather
+# Feather Browser
 
-A small tabbed web browser for Windows, written in Rust and C++, built around one goal: background tabs should not cost memory.
+A lightweight, memory-efficient tabbed web browser for Windows, built in Rust and C++ around one goal: fast browsing where tabs do not eat your RAM.
 
-Feather is **not** a copy of Chrome. Chrome's engine is tens of millions of lines; nobody rewrites that. Feather is a new browser shell (window, tabs, address bar, memory manager, tracker blocker) that renders pages with WebView2, the Chromium-based engine that ships with Windows 11. Pages look and behave as they do in Chrome or Edge. What differs is everything around the page, and that is where the memory goes.
+Feather ships with its own clean-room sandboxed Rust web engine by default (~15 MiB per tab, 98.25% ECMA-262 / ECMA-402 `test262`, AppContainer + Low-IL + ACG + Job Object isolation), plus 1-click **Windows WebView2 Compatibility Mode** right inside the toolbar **`⚙` Settings** drawer whenever you need full Chromium compatibility.
 
-## Run it
+## Download & Install (Windows x64)
 
-```
+1. Download **`FeatherSetup.exe`** (native per-user Windows installer, ~5.7 MiB, no admin privileges required) — or **`Feather-win64.zip`** for a portable folder — and verify against **`SHA256SUMS.txt`**.
+2. Double-click **`FeatherSetup.exe`**:
+   - Automatically detects any older, different, or incomplete installation (by both SemVer and on-disk SHA-256 checksums), closes running Feather windows cleanly, removes stale files, and performs a clean reinstall while preserving your settings.
+   - Creates Start Menu & Desktop shortcuts and registers cleanly in Windows **Installed Apps** for 1-click uninstall.
+   - Supports silent automation:
+     - `FeatherSetup.exe --check` — inspect installed version & integrity without modifying files
+     - `FeatherSetup.exe --silent` — install or auto-reinstall older/wrong builds silently
+     - `FeatherSetup.exe --silent --force` — force a clean reinstall even when already up to date
+     - `FeatherSetup.exe --uninstall --silent` — uninstall cleanly
+
+## Build & Package from Source
+
+Needs Rust 1.88+, the MSVC C++ build tools, and Windows 10/11 (WebView2 is preinstalled on Windows 11).
+
+```powershell
+# Build release feather-viewer.exe, feather.exe, portable ZIP, SHA256SUMS.txt, and dist\FeatherSetup.exe
+.\tools\pack-release.ps1 -Build
+
+# Or run directly from a source build
+cargo build --release -p feather-viewer --manifest-path engine\Cargo.toml --target-dir engine\target\viewer
 cargo build --release
-target\release\feather.exe                 # reopen last session (WebView2, default)
+target\release\feather.exe                 # opens with Feather Rust engine (default)
 target\release\feather.exe example.com     # open one or more addresses
 ```
 
-Needs Rust 1.88+, the MSVC C++ build tools, and the WebView2 runtime (preinstalled on Windows 11).
+### Sandboxed Rust engine (`--engine feather`, default)
 
-### Experimental sandboxed Rust engine (`--engine feather`)
-
-Feather can also render content tabs with its own clean-room Rust browser engine (`engine/`), running each live tab inside a Windows **AppContainer + Low-IL + Kernel ACG + private desktop + strict handles + Job Object** content worker (`feather-viewer.exe --content-worker`) with zero-copy shared-memory RGBA8888 frame presentation (`StretchDIBits`), shared brokered HTTP/cookie/cache profile (`feather-profile`), built-in tracker blocking (`assets/blocklist.txt`), background `CompactMemory` trimming, full tab unloading (0 MB), and a native `feather-cdp` DevTools server that never exposes the toolbar.
-
-Build the content worker binary first:
+Feather renders content tabs with its own clean-room Rust browser engine (`engine/`), running each live tab inside a Windows **AppContainer + Low-IL + Kernel ACG + private desktop + strict handles + Job Object** content worker (`feather-viewer.exe --content-worker`) with zero-copy shared-memory RGBA8888 frame presentation (`StretchDIBits`), shared brokered HTTP/cookie/cache profile (`feather-profile`), built-in tracker blocking (`assets/blocklist.txt`), background `CompactMemory` trimming, full tab unloading (0 MB), and a native `feather-cdp` DevTools server that never exposes the toolbar.
 
 ```powershell
-# Inside engine/
-cargo build --release -p feather-viewer --bin feather-viewer --target-dir target/viewer
-```
+# Windowed GUI with Feather's sandboxed Rust engine (default)
+target\release\feather.exe https://example.com
 
-Then run Feather with `--engine feather` (or set `"engine": "feather"` in `%LOCALAPPDATA%\Feather\config.json`):
-
-```powershell
-# Windowed GUI with Feather's sandboxed Rust engine
-target\release\feather.exe --engine feather https://example.com
+# Windowed GUI with Windows WebView2 Compatibility Mode
+target\release\feather.exe --engine webview2 https://example.com
 
 # Windowed GUI + live feather-cdp server (toolbar WebView2 stays isolated, never gets CDP)
-target\release\feather.exe --engine feather --remote-debugging-port 9222 https://example.com
+target\release\feather.exe --remote-debugging-port 9222 https://example.com
 
 # Headless broker + CDP server for automated / Playwright testing (port 0 = ephemeral OS port)
-target\release\feather.exe --engine feather --headless --remote-debugging-port 0
-target\release\feather.exe --engine feather --headless --remote-debugging-port 0 --close-after-ms 300
+target\release\feather.exe --headless --remote-debugging-port 0 --close-after-ms 300
 
 # Override worker binary path explicitly (otherwise auto-discovered next to feather.exe,
 # via FEATHER_WORKER_EXE, or under engine/target/{viewer/,}{release,debug}/feather-viewer.exe)
-target\release\feather.exe --engine feather --worker-exe path\to\feather-viewer.exe
+target\release\feather.exe --worker-exe path\to\feather-viewer.exe
 ```
 
 Supported CLI flags:
@@ -71,6 +81,21 @@ Tabs playing audio are never frozen or unloaded. Clicking the memory figure in t
 
 ## Measured
 
+### Feather Rust Engine vs Chrome 158 (apples-to-apples local workload)
+
+Identical 103-element HTML/CSS Grid/Flexbox/SVG/PNG/Canvas/JS pages measured with `tools/engine-parity-bench.mjs` (summed private working set and commit across the full browser process tree):
+
+| Scenario | Feather Rust Engine (WS / Commit) | Chrome 158 (WS / Commit) | Memory Savings |
+| --- | ---: | ---: | ---: |
+| 1 tab | 14.86 MiB / 18.87 MiB | 144.4 MiB / 296.3 MiB | **9.72x / 15.70x** |
+| 5 tabs | 34.35 MiB / 47.91 MiB | 197.2 MiB / 403.4 MiB | **5.74x / 8.42x** |
+| 10 tabs | 58.92 MiB / 82.13 MiB | 262.8 MiB / 527.3 MiB | **4.46x / 6.42x** |
+| Close 9 -> 1 tab | 7.01 MiB / 9.70 MiB | 167.1 MiB / 359.8 MiB | **23.84x / 37.09x** |
+
+Conformance highlights: **52,860 / 53,801 (98.25%)** `test262` (0 crashes; `intl402` 99.26%, `intl402/Temporal` 99.75%), **17/17** CDP feature parity, **18/18** `tools/cdp-probe.mjs`, and live `playwright-core` `chromium.connectOverCDP()`.
+
+### WebView2 Compatibility Mode on 10 live sites
+
 Ten sites (Wikipedia, GitHub, Stack Overflow, BBC News, CNN, The Verge, ESPN, YouTube, Amazon, Microsoft), each tab brought to the front for 8 seconds, measured about 20 seconds after the last one. The figure is the summed private working set of every process in the browser's tree, which is what Task Manager adds up. Chrome ran with a fresh profile and no extensions.
 
 | Browser and state | Memory | Processes |
@@ -91,12 +116,14 @@ How to read this:
 
 ## Settings
 
-`%LOCALAPPDATA%\Feather\config.json` is written on first run:
+Click the **`⚙` Settings** button in the toolbar to configure Search Engine, Rendering Engine (Feather Rust Engine or Windows WebView2 Compatibility Mode), Tracker Blocking, Session Restore, and Memory Saving presets — no file editing required.
+
+Settings are saved to `%LOCALAPPDATA%\Feather\config.json` on first run:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `engine` | `"webview2"` | Rendering engine for content tabs: `"webview2"` (default) or `"feather"` (sandboxed Rust engine). |
-| `search_url` | Google | Search engine; `{}` is replaced by the query. |
+| `engine` | `"feather"` | Rendering engine for content tabs: `"feather"` (sandboxed Rust engine, default) or `"webview2"` (Windows WebView2 compatibility mode). |
+| `search_url` | DuckDuckGo HTML | Search engine (`https://html.duckduckgo.com/html/?q={}`); `{}` is replaced by the query. |
 | `suspend_after_secs` | `30` | Background time before a tab is frozen. `0` turns it off. |
 | `discard_after_secs` | `600` | Background time before a tab is unloaded. `0` turns it off. |
 | `memory_budget_mb` | `1200` | Total budget that triggers unloading. `0` turns it off. |
@@ -162,7 +189,7 @@ Middle-click a tab to close it.
 
 ## What it does not have
 
-- Bookmarks, a history page, sync, profiles, private windows, a settings page, multiple windows, tab dragging, address suggestions.
+- Bookmarks, a history page, sync, multiple profiles, private windows, multiple windows, tab dragging, address suggestions.
 - An unloaded tab reloads from its URL: its back/forward history, scroll position and anything typed into a form are lost.
 - The blocker matches host names only. It is not a replacement for a full content blocker.
 - Starting a second copy works, but both write the same session file and the last one to close wins.
@@ -185,7 +212,8 @@ Middle-click a tab to close it.
 | `native/blocker.cpp` | C++ | Allocation-free host matcher run on every request. |
 | `native/surface_host.cpp` | C++ | Win32 child HWND RGBA8888->BGRA32 `StretchDIBits` presenter & input router. |
 | `ui/index.html` | HTML/JS | Tab strip, toolbar and start page (compiled into the binary). |
-| `tools/` | JS | Probe extension and DevTools Protocol checks. |
+| `installer/` | Rust / C++ | Native Windows LZMS installer/uninstaller (`FeatherSetup.exe`) with version/SHA-256 detection, auto-close reinstall, shortcuts, and Installed Apps registration. |
+| `tools/` | JS / PS1 | Release packager (`pack-release.ps1`), parity benchmarks, probe extension, and DevTools Protocol checks. |
 | `tests/playwright/` | TS/JS | Harness that runs Playwright's page tests against Feather. |
 | `assets/blocklist.txt` | text | Built-in blocklist (compiled into the binary). |
 

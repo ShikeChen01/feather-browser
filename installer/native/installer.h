@@ -21,6 +21,14 @@ enum FeatherInstallChoice : int32_t {
     FEATHER_CHOICE_WEBVIEW2_ENGINE = 2,
 };
 
+// Existing installation status passed to `feather_ui_show_install_dialog`.
+enum FeatherInstallStatus : int32_t {
+    FEATHER_STATUS_FRESH = 0,
+    FEATHER_STATUS_OLDER = 1,
+    FEATHER_STATUS_WRONG = 2,
+    FEATHER_STATUS_UP_TO_DATE = 3,
+};
+
 // Attaches to parent console only if standard output/error handles are not already valid.
 void feather_attach_parent_console_if_needed(void);
 
@@ -57,23 +65,52 @@ uint32_t feather_create_shortcut(
 uint32_t feather_register_uninstall(
     const uint16_t* install_dir,
     const uint16_t* display_version,
+    const uint16_t* payload_sha256,
     uint32_t estimated_size_kb);
+
+// Queries the HKCU Installed Apps registration for Feather Browser.
+// Returns 0 on success, ERROR_FILE_NOT_FOUND (2) if not registered, or a Win32 error code.
+// Missing individual registry values produce empty strings (`out_*_len = 0`).
+uint32_t feather_query_installed_app(
+    uint16_t* out_version_buf,
+    size_t out_version_cap,
+    size_t* out_version_len,
+    uint16_t* out_install_dir_buf,
+    size_t out_install_dir_cap,
+    size_t* out_install_dir_len,
+    uint16_t* out_payload_sha256_buf,
+    size_t out_payload_sha256_cap,
+    size_t* out_payload_sha256_len);
 
 // Removes the HKCU Installed Apps / Add or Remove Programs registration.
 // Succeeds (returns 0) even if the key does not exist.
 uint32_t feather_unregister_uninstall(void);
 
-// Shows the modern Windows TaskDialog install prompt.
+// Gracefully closes (`WM_CLOSE`) and, if still running after `timeout_ms`, terminates
+// any `feather.exe` or `feather-viewer.exe` processes whose executable resides inside
+// `dir_path`. Writes the number of stopped processes to `out_stopped_count` (if non-null).
+// Returns 0 on success, or a Win32 error code if process enumeration fails.
+uint32_t feather_stop_running_processes(
+    const uint16_t* dir_path,
+    uint32_t timeout_ms,
+    uint32_t* out_stopped_count);
+
+// Shows the modern Windows TaskDialog install/reinstall prompt.
 // Returns 0 on success; writes one of `FeatherInstallChoice` to `out_choice`.
 uint32_t feather_ui_show_install_dialog(
     const uint16_t* install_dir,
+    const uint16_t* app_version,
+    int32_t install_status,
+    const uint16_t* status_summary,
     int32_t* out_choice);
 
-// Shows the post-install TaskDialog with "Launch Feather Browser" and "Close".
+// Shows the post-install/reinstall TaskDialog with "Launch Feather Browser" and "Close".
 // Returns 0 on success; sets `*out_launch = 1` if Launch was clicked.
 uint32_t feather_ui_show_install_complete_dialog(
     const uint16_t* install_dir,
+    const uint16_t* app_version,
     const uint16_t* engine_label,
+    int32_t was_reinstall,
     int32_t* out_launch);
 
 // Shows the uninstall confirmation TaskDialog.

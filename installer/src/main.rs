@@ -29,6 +29,17 @@ const CHOICE_CANCEL: i32 = 0;
 const CHOICE_RUST_ENGINE: i32 = 1;
 const CHOICE_WEBVIEW2_ENGINE: i32 = 2;
 
+const STATUS_FRESH: i32 = 0;
+const STATUS_OLDER: i32 = 1;
+const STATUS_WRONG: i32 = 2;
+const STATUS_UP_TO_DATE: i32 = 3;
+
+const WIN32_ERROR_FILE_NOT_FOUND: u32 = 2;
+const WIN32_ERROR_PATH_NOT_FOUND: u32 = 3;
+const PROCESS_STOP_TIMEOUT_MS: u32 = 3_000;
+const FILE_RETRY_ATTEMPTS: usize = 10;
+const FILE_RETRY_DELAY_MS: u64 = 100;
+
 static EMBEDDED_PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.bin"));
 
 unsafe extern "C" {
@@ -58,13 +69,38 @@ unsafe extern "C" {
     fn feather_register_uninstall(
         install_dir: *const u16,
         display_version: *const u16,
+        payload_sha256: *const u16,
         estimated_size_kb: u32,
     ) -> u32;
+    fn feather_query_installed_app(
+        out_version_buf: *mut u16,
+        out_version_cap: usize,
+        out_version_len: *mut usize,
+        out_install_dir_buf: *mut u16,
+        out_install_dir_cap: usize,
+        out_install_dir_len: *mut usize,
+        out_payload_sha256_buf: *mut u16,
+        out_payload_sha256_cap: usize,
+        out_payload_sha256_len: *mut usize,
+    ) -> u32;
     fn feather_unregister_uninstall() -> u32;
-    fn feather_ui_show_install_dialog(install_dir: *const u16, out_choice: *mut i32) -> u32;
+    fn feather_stop_running_processes(
+        dir_path: *const u16,
+        timeout_ms: u32,
+        out_stopped_count: *mut u32,
+    ) -> u32;
+    fn feather_ui_show_install_dialog(
+        install_dir: *const u16,
+        app_version: *const u16,
+        install_status: i32,
+        status_summary: *const u16,
+        out_choice: *mut i32,
+    ) -> u32;
     fn feather_ui_show_install_complete_dialog(
         install_dir: *const u16,
+        app_version: *const u16,
         engine_label: *const u16,
+        was_reinstall: i32,
         out_launch: *mut i32,
     ) -> u32;
     fn feather_ui_show_uninstall_confirm_dialog(
@@ -122,6 +158,8 @@ impl EngineChoice {
 struct CliOptions {
     silent: bool,
     uninstall: bool,
+    force: bool,
+    check: bool,
     install_dir: Option<PathBuf>,
     engine: EngineChoice,
     no_shortcuts: bool,
@@ -135,6 +173,8 @@ impl Default for CliOptions {
         Self {
             silent: false,
             uninstall: false,
+            force: false,
+            check: false,
             install_dir: None,
             engine: EngineChoice::Feather,
             no_shortcuts: false,
@@ -157,6 +197,8 @@ where
         match arg {
             "--silent" | "/S" | "/silent" => opts.silent = true,
             "--uninstall" => opts.uninstall = true,
+            "--force" | "--reinstall" => opts.force = true,
+            "--check" => opts.check = true,
             "--no-shortcuts" => opts.no_shortcuts = true,
             "--no-registry" => opts.no_registry = true,
             "--no-config" => opts.no_config = true,
@@ -393,6 +435,13 @@ fn resolve_install_dir(opts: &CliOptions) -> Result<PathBuf, String> {
     normalize_install_dir(&default_install_dir()?)
 }
 
+fn is_retryable_lock_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
 fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let file_name = target
         .file_name()
@@ -405,12 +454,493 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
         return Err(format!("failed to write {}: {err}", tmp.display()));
     }
 
-    if let Err(err) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
+    let mut last_err = None;
+    for attempt in 0..FILE_RETRY_ATTEMPTS {
+        match fs::rename(&tmp, target) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_retryable_lock_error(&err) && attempt + 1 < FILE_RETRY_ATTEMPTS => {
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(FILE_RETRY_DELAY_MS));
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&tmp);
+    let err = last_err.expect("rename loop exits only after capturing error");
+    Err(format!(
+        "failed to install {} (is Feather Browser currently running?): {err}",
+        target.display()
+    ))
+}
+
+fn sha256_hex(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn payload_fingerprint(header: &PayloadHeader) -> String {
+    format!(
+        "{}:{}",
+        sha256_hex(&header.shell_sha256),
+        sha256_hex(&header.worker_sha256)
+    )
+}
+
+fn file_matches_sha256(path: &Path, expected: &[u8; 32]) -> bool {
+    match fs::read(path) {
+        Ok(bytes) => sha256::sha256(&bytes) == *expected,
+        Err(_) => false,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<String>,
+}
+
+impl SemVer {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let trimmed = trimmed.strip_prefix('v').or_else(|| trimmed.strip_prefix('V')).unwrap_or(trimmed);
+        // Strip optional SemVer build metadata (`+...`) which does not affect precedence.
+        let without_build = trimmed.split('+').next()?;
+        let (core, pre_opt) = match without_build.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (without_build, None),
+        };
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next()?.parse::<u64>().ok()?;
+        let patch = parts.next()?.parse::<u64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let mut prerelease = Vec::new();
+        if let Some(pre) = pre_opt {
+            if pre.is_empty() {
+                return None;
+            }
+            for ident in pre.split('.') {
+                if ident.is_empty() {
+                    return None;
+                }
+                prerelease.push(ident.to_owned());
+            }
+        }
+        Some(Self {
+            major,
+            minor,
+            patch,
+            prerelease,
+        })
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch)) {
+            Ordering::Equal => {}
+            ord => return ord,
+        }
+        match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => {
+                for (a, b) in self.prerelease.iter().zip(other.prerelease.iter()) {
+                    let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
+                        (Ok(an), Ok(bn)) => an.cmp(&bn),
+                        (Ok(_), Err(_)) => Ordering::Less,
+                        (Err(_), Ok(_)) => Ordering::Greater,
+                        (Err(_), Err(_)) => a.cmp(b),
+                    };
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                self.prerelease.len().cmp(&other.prerelease.len())
+            }
+        }
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstalledAppRegistry {
+    display_version: Option<String>,
+    install_location: Option<PathBuf>,
+    payload_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallStatus {
+    Fresh,
+    OlderVersion,
+    WrongOrCorrupted,
+    UpToDate,
+}
+
+impl InstallStatus {
+    fn as_ffi(self) -> i32 {
+        match self {
+            Self::Fresh => STATUS_FRESH,
+            Self::OlderVersion => STATUS_OLDER,
+            Self::WrongOrCorrupted => STATUS_WRONG,
+            Self::UpToDate => STATUS_UP_TO_DATE,
+        }
+    }
+
+    fn as_cli_name(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::OlderVersion => "older",
+            Self::WrongOrCorrupted => "wrong",
+            Self::UpToDate => "up-to-date",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExistingInstall {
+    status: InstallStatus,
+    installed_version: Option<String>,
+    previous_install_dir: Option<PathBuf>,
+    reason: String,
+}
+
+impl ExistingInstall {
+    fn dialog_summary(&self, app_version: &str) -> String {
+        match self.status {
+            InstallStatus::Fresh => {
+                "A lightweight, memory-efficient Windows browser with Feather's own sandboxed \
+                 Rust engine (~15 MiB/tab) and WebView2 fallback."
+                    .to_owned()
+            }
+            InstallStatus::OlderVersion => format!(
+                "{}.\nSetup will automatically close any running Feather windows, remove older \
+                 application files, and cleanly reinstall v{app_version}.\nYour settings and \
+                 profile data will be preserved.",
+                self.reason
+            ),
+            InstallStatus::WrongOrCorrupted => format!(
+                "{}.\nSetup will automatically close any running Feather windows, remove \
+                 mismatched files, and perform a clean reinstall of v{app_version}.\nYour settings \
+                 and profile data will be preserved.",
+                self.reason
+            ),
+            InstallStatus::UpToDate => format!(
+                "Feather Browser v{app_version} is already installed and all application files \
+                 match this build.\nChoose an engine below to reinstall or switch your default \
+                 engine, or click Cancel to exit."
+            ),
+        }
+    }
+}
+
+fn dirs_equal_ci(a: &Path, b: &Path) -> bool {
+    let norm_a = normalize_install_dir(a).unwrap_or_else(|_| a.to_path_buf());
+    let norm_b = normalize_install_dir(b).unwrap_or_else(|_| b.to_path_buf());
+    norm_a
+        .as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&norm_b.as_os_str().to_string_lossy())
+}
+
+fn detect_existing_install(
+    install_dir: &Path,
+    reg: Option<&InstalledAppRegistry>,
+    header: &PayloadHeader,
+    app_version: &str,
+    require_registry: bool,
+) -> ExistingInstall {
+    let shell_path = install_dir.join("feather.exe");
+    let worker_path = install_dir.join("feather-viewer.exe");
+    let uninstall_path = install_dir.join("uninstall.exe");
+
+    let has_shell = shell_path.is_file();
+    let has_worker = worker_path.is_file();
+    let has_uninstall = uninstall_path.is_file();
+    let target_has_any = has_shell || has_worker || has_uninstall;
+
+    let shell_ok = has_shell && file_matches_sha256(&shell_path, &header.shell_sha256);
+    let worker_ok = has_worker && file_matches_sha256(&worker_path, &header.worker_sha256);
+
+    let installed_version = reg.and_then(|r| r.display_version.clone());
+    let raw_reg_dir = reg.and_then(|r| r.install_location.as_deref());
+    let reg_dir_differs = raw_reg_dir.is_some_and(|dir| !dirs_equal_ci(dir, install_dir));
+    let previous_install_dir = if reg_dir_differs {
+        raw_reg_dir.and_then(|dir| normalize_install_dir(dir).ok())
+    } else {
+        None
+    };
+
+    if !target_has_any && reg.is_none() {
+        return ExistingInstall {
+            status: InstallStatus::Fresh,
+            installed_version: None,
+            previous_install_dir: None,
+            reason: "No existing Feather Browser installation detected".to_owned(),
+        };
+    }
+
+    if let Some(reg_info) = reg {
+        let target_ver = SemVer::parse(app_version);
+        let inst_ver = installed_version.as_deref().and_then(SemVer::parse);
+
+        match (inst_ver, target_ver) {
+            (Some(inst), Some(cur)) if inst < cur => {
+                let reason = format!(
+                    "Older version detected: Feather Browser v{} (this setup installs v{app_version})",
+                    installed_version.as_deref().unwrap_or("unknown")
+                );
+                return ExistingInstall {
+                    status: InstallStatus::OlderVersion,
+                    installed_version,
+                    previous_install_dir,
+                    reason,
+                };
+            }
+            (Some(inst), Some(cur)) if inst > cur => {
+                let reason = format!(
+                    "Different version detected: Feather Browser v{} (this setup installs v{app_version})",
+                    installed_version.as_deref().unwrap_or("unknown")
+                );
+                return ExistingInstall {
+                    status: InstallStatus::WrongOrCorrupted,
+                    installed_version,
+                    previous_install_dir,
+                    reason,
+                };
+            }
+            (None, _) => {
+                return if let Some(ref raw_ver) = installed_version {
+                    ExistingInstall {
+                        status: InstallStatus::WrongOrCorrupted,
+                        installed_version: installed_version.clone(),
+                        previous_install_dir,
+                        reason: format!(
+                            "Unrecognized installed version '{raw_ver}' (expected v{app_version})"
+                        ),
+                    }
+                } else {
+                    ExistingInstall {
+                        status: InstallStatus::OlderVersion,
+                        installed_version: None,
+                        previous_install_dir,
+                        reason: "Legacy Feather Browser installation detected without version metadata"
+                            .to_owned(),
+                    }
+                };
+            }
+            (Some(_), Some(_)) | (Some(_), None) => {}
+        }
+
+        if reg_dir_differs {
+            let prev_display = raw_reg_dir
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "another folder".to_owned());
+            return ExistingInstall {
+                status: InstallStatus::WrongOrCorrupted,
+                installed_version,
+                previous_install_dir,
+                reason: format!(
+                    "Existing Feather Browser installation found in a different folder ({prev_display})"
+                ),
+            };
+        }
+
+        let expected_fp = payload_fingerprint(header);
+        let reg_fp_mismatch = reg_info
+            .payload_sha256
+            .as_deref()
+            .is_some_and(|fp| !fp.eq_ignore_ascii_case(&expected_fp));
+
+        if !has_shell || !has_worker || !has_uninstall {
+            return ExistingInstall {
+                status: InstallStatus::WrongOrCorrupted,
+                installed_version,
+                previous_install_dir,
+                reason: "Installed Feather Browser files are missing or incomplete".to_owned(),
+            };
+        }
+
+        if !shell_ok || !worker_ok || reg_fp_mismatch {
+            return ExistingInstall {
+                status: InstallStatus::WrongOrCorrupted,
+                installed_version,
+                previous_install_dir,
+                reason: "Installed binaries do not match this release build (older or modified build detected)"
+                    .to_owned(),
+            };
+        }
+
+        return ExistingInstall {
+            status: InstallStatus::UpToDate,
+            installed_version,
+            previous_install_dir: None,
+            reason: format!("Feather Browser v{app_version} is already installed and up to date"),
+        };
+    }
+
+    // No registry entry found, but files already exist in `install_dir`.
+    if !has_shell || !has_worker {
+        return ExistingInstall {
+            status: InstallStatus::WrongOrCorrupted,
+            installed_version: None,
+            previous_install_dir: None,
+            reason: "Incomplete Feather Browser files found in the install folder".to_owned(),
+        };
+    }
+    if !shell_ok || !worker_ok {
+        return ExistingInstall {
+            status: InstallStatus::OlderVersion,
+            installed_version: None,
+            previous_install_dir: None,
+            reason: "Older or mismatched Feather Browser binaries found in the install folder"
+                .to_owned(),
+        };
+    }
+    if !has_uninstall {
+        return ExistingInstall {
+            status: InstallStatus::WrongOrCorrupted,
+            installed_version: None,
+            previous_install_dir: None,
+            reason: "Uninstaller (uninstall.exe) is missing from the install folder".to_owned(),
+        };
+    }
+    if require_registry {
+        return ExistingInstall {
+            status: InstallStatus::WrongOrCorrupted,
+            installed_version: None,
+            previous_install_dir: None,
+            reason: "Windows Installed Apps registration is missing for this installation"
+                .to_owned(),
+        };
+    }
+
+    ExistingInstall {
+        status: InstallStatus::UpToDate,
+        installed_version: None,
+        previous_install_dir: None,
+        reason: format!("Feather Browser v{app_version} binaries match this release build"),
+    }
+}
+
+fn query_installed_app() -> Result<Option<InstalledAppRegistry>, String> {
+    let mut ver_buf = vec![0u16; 128];
+    let mut ver_len: usize = 0;
+    let mut dir_buf = vec![0u16; 1024];
+    let mut dir_len: usize = 0;
+    let mut sha_buf = vec![0u16; 256];
+    let mut sha_len: usize = 0;
+
+    // SAFETY: All output buffers and length pointers are valid writable memory.
+    let rc = unsafe {
+        feather_query_installed_app(
+            ver_buf.as_mut_ptr(),
+            ver_buf.len(),
+            &mut ver_len,
+            dir_buf.as_mut_ptr(),
+            dir_buf.len(),
+            &mut dir_len,
+            sha_buf.as_mut_ptr(),
+            sha_buf.len(),
+            &mut sha_len,
+        )
+    };
+    if rc == WIN32_ERROR_FILE_NOT_FOUND || rc == WIN32_ERROR_PATH_NOT_FOUND {
+        return Ok(None);
+    }
+    if rc != 0 {
         return Err(format!(
-            "failed to install {} (is Feather Browser currently running?): {err}",
-            target.display()
+            "failed to query existing installation in registry (Win32 error {rc})"
         ));
+    }
+
+    let display_version = if ver_len > 0 {
+        Some(String::from_utf16_lossy(&ver_buf[..ver_len]))
+    } else {
+        None
+    };
+    let install_location = if dir_len > 0 {
+        Some(PathBuf::from(std::ffi::OsString::from_wide(
+            &dir_buf[..dir_len],
+        )))
+    } else {
+        None
+    };
+    let payload_sha256 = if sha_len > 0 {
+        Some(String::from_utf16_lossy(&sha_buf[..sha_len]))
+    } else {
+        None
+    };
+
+    Ok(Some(InstalledAppRegistry {
+        display_version,
+        install_location,
+        payload_sha256,
+    }))
+}
+
+fn stop_running_processes(dir: &Path) -> Result<u32, String> {
+    if !dir.is_dir() {
+        return Ok(0);
+    }
+    let dir_w = to_wide_null(dir.as_os_str());
+    let mut stopped: u32 = 0;
+    // SAFETY: `dir_w` is NUL-terminated UTF-16 and `stopped` is a valid out pointer.
+    let rc =
+        unsafe { feather_stop_running_processes(dir_w.as_ptr(), PROCESS_STOP_TIMEOUT_MS, &mut stopped) };
+    if rc != 0 {
+        return Err(format!(
+            "failed to close running Feather Browser processes in {} (Win32 error {rc})",
+            dir.display()
+        ));
+    }
+    Ok(stopped)
+}
+
+fn clean_install_dir_binaries(dir: &Path, current_exe: &Path, remove_dir_if_empty: bool) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    stop_running_processes(dir)?;
+
+    for name in [
+        "feather.exe",
+        "feather-viewer.exe",
+        "feather.exe.tmp",
+        "feather-viewer.exe.tmp",
+        "uninstall.exe.tmp",
+    ] {
+        remove_file_if_exists(&dir.join(name))?;
+    }
+
+    let uninstall_exe = dir.join("uninstall.exe");
+    if !paths_refer_to_same_file(current_exe, &uninstall_exe) {
+        remove_file_if_exists(&uninstall_exe)?;
+    }
+
+    if remove_dir_if_empty {
+        // Remove directory only if empty; leaves any unrelated user files untouched.
+        let _ = fs::remove_dir(dir);
     }
     Ok(())
 }
@@ -731,11 +1261,17 @@ fn create_user_shortcuts(
 }
 
 fn remove_file_if_exists(path: &Path) -> Result<(), String> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("failed to remove {}: {err}", path.display())),
+    for attempt in 0..FILE_RETRY_ATTEMPTS {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if is_retryable_lock_error(&err) && attempt + 1 < FILE_RETRY_ATTEMPTS => {
+                std::thread::sleep(std::time::Duration::from_millis(FILE_RETRY_DELAY_MS));
+            }
+            Err(err) => return Err(format!("failed to remove {}: {err}", path.display())),
+        }
     }
+    Ok(())
 }
 
 fn remove_user_shortcuts() -> Result<(), String> {
@@ -748,13 +1284,20 @@ fn remove_user_shortcuts() -> Result<(), String> {
     Ok(())
 }
 
-fn register_installed_app(install_dir: &Path, total_bytes: u64) -> Result<(), String> {
+fn register_installed_app(
+    install_dir: &Path,
+    fingerprint: &str,
+    total_bytes: u64,
+) -> Result<(), String> {
     let size_kb = u32::try_from(total_bytes.div_ceil(1024)).unwrap_or(u32::MAX);
     let dir_w = to_wide_null(install_dir.as_os_str());
     let ver_w = str_to_wide_null(APP_VERSION);
+    let fp_w = str_to_wide_null(fingerprint);
 
-    // SAFETY: `dir_w` and `ver_w` are NUL-terminated UTF-16 buffers.
-    let rc = unsafe { feather_register_uninstall(dir_w.as_ptr(), ver_w.as_ptr(), size_kb) };
+    // SAFETY: `dir_w`, `ver_w`, and `fp_w` are NUL-terminated UTF-16 buffers.
+    let rc = unsafe {
+        feather_register_uninstall(dir_w.as_ptr(), ver_w.as_ptr(), fp_w.as_ptr(), size_kb)
+    };
     if rc != 0 {
         return Err(format!(
             "failed to register Feather Browser in Installed Apps (Win32 error {rc})"
@@ -776,13 +1319,53 @@ fn unregister_installed_app() -> Result<(), String> {
 
 fn run_install(opts: &CliOptions) -> Result<(), String> {
     let install_dir = resolve_install_dir(opts)?;
+    let (header, _) = parse_payload_header(EMBEDDED_PAYLOAD)?;
+    let reg_info = if opts.no_registry {
+        None
+    } else {
+        query_installed_app()?
+    };
+    let existing = detect_existing_install(
+        &install_dir,
+        reg_info.as_ref(),
+        &header,
+        APP_VERSION,
+        !opts.no_registry,
+    );
+
+    if opts.check {
+        // SAFETY: Attaches parent console only when stdio handles are missing.
+        unsafe {
+            feather_attach_parent_console_if_needed();
+        }
+        println!("status={}", existing.status.as_cli_name());
+        println!("installer_version={APP_VERSION}");
+        println!(
+            "installed_version={}",
+            existing.installed_version.as_deref().unwrap_or("none")
+        );
+        println!("install_dir={}", install_dir.display());
+        println!("detail={}", existing.reason);
+        return Ok(());
+    }
+
     let mut engine = opts.engine;
 
     if !opts.silent {
         let dir_w = to_wide_null(install_dir.as_os_str());
+        let ver_w = str_to_wide_null(APP_VERSION);
+        let summary_w = str_to_wide_null(&existing.dialog_summary(APP_VERSION));
         let mut choice: i32 = CHOICE_CANCEL;
-        // SAFETY: `dir_w` is NUL-terminated UTF-16 and `choice` is a valid out pointer.
-        let rc = unsafe { feather_ui_show_install_dialog(dir_w.as_ptr(), &mut choice) };
+        // SAFETY: All wide strings are NUL-terminated UTF-16 and `choice` is a valid out pointer.
+        let rc = unsafe {
+            feather_ui_show_install_dialog(
+                dir_w.as_ptr(),
+                ver_w.as_ptr(),
+                existing.status.as_ffi(),
+                summary_w.as_ptr(),
+                &mut choice,
+            )
+        };
         if rc != 0 {
             return Err(format!(
                 "failed to display setup window (HRESULT 0x{rc:08X})"
@@ -795,39 +1378,55 @@ fn run_install(opts: &CliOptions) -> Result<(), String> {
         };
     }
 
-    let payload = extract_and_verify_payload(EMBEDDED_PAYLOAD)?;
-
-    fs::create_dir_all(&install_dir).map_err(|e| {
-        format!(
-            "failed to create install directory {}: {e}",
-            install_dir.display()
-        )
-    })?;
+    let was_reinstall = existing.status != InstallStatus::Fresh;
+    let should_install_binaries =
+        !opts.silent || opts.force || existing.status != InstallStatus::UpToDate;
 
     let shell_dst = install_dir.join("feather.exe");
     let worker_dst = install_dir.join("feather-viewer.exe");
     let uninstall_dst = install_dir.join("uninstall.exe");
-
-    write_file_atomic(&shell_dst, &payload.shell_bytes)?;
-    write_file_atomic(&worker_dst, &payload.worker_bytes)?;
-
     let current_exe =
         std::env::current_exe().map_err(|e| format!("failed to locate current executable: {e}"))?;
     let self_len = fs::metadata(&current_exe).map(|m| m.len()).unwrap_or(0);
-    if !paths_refer_to_same_file(&current_exe, &uninstall_dst) {
-        let uninstall_tmp = install_dir.join("uninstall.exe.tmp");
-        fs::copy(&current_exe, &uninstall_tmp).map_err(|e| {
-            let _ = fs::remove_file(&uninstall_tmp);
-            format!("failed to copy uninstaller to {}: {e}", uninstall_tmp.display())
-        })?;
-        fs::rename(&uninstall_tmp, &uninstall_dst).map_err(|e| {
-            let _ = fs::remove_file(&uninstall_tmp);
+
+    let total_bytes = if should_install_binaries {
+        let payload = extract_and_verify_payload(EMBEDDED_PAYLOAD)?;
+
+        if was_reinstall {
+            // Cleanly stop any running Feather instances and remove older/mismatched binaries.
+            if let Some(ref prev_dir) = existing.previous_install_dir {
+                clean_install_dir_binaries(prev_dir, &current_exe, true)?;
+            }
+            clean_install_dir_binaries(&install_dir, &current_exe, false)?;
+            if !opts.no_shortcuts {
+                let _ = remove_user_shortcuts();
+            }
+            if !opts.no_registry {
+                let _ = unregister_installed_app();
+            }
+        }
+
+        fs::create_dir_all(&install_dir).map_err(|e| {
             format!(
-                "failed to install {}: {e}",
-                uninstall_dst.display()
+                "failed to create install directory {}: {e}",
+                install_dir.display()
             )
         })?;
-    }
+
+        write_file_atomic(&shell_dst, &payload.shell_bytes)?;
+        write_file_atomic(&worker_dst, &payload.worker_bytes)?;
+
+        if !paths_refer_to_same_file(&current_exe, &uninstall_dst) {
+            let self_bytes = fs::read(&current_exe).map_err(|e| {
+                format!("failed to read current installer {}: {e}", current_exe.display())
+            })?;
+            write_file_atomic(&uninstall_dst, &self_bytes)?;
+        }
+
+        payload.shell_bytes.len() as u64 + payload.worker_bytes.len() as u64 + self_len
+    } else {
+        header.shell_size as u64 + header.worker_size as u64 + self_len
+    };
 
     if !opts.no_config {
         let config_dir = known_folder_path(FOLDER_LOCAL_APPDATA)?.join("Feather");
@@ -839,18 +1438,24 @@ fn run_install(opts: &CliOptions) -> Result<(), String> {
     }
 
     if !opts.no_registry {
-        let total_bytes =
-            payload.shell_bytes.len() as u64 + payload.worker_bytes.len() as u64 + self_len;
-        register_installed_app(&install_dir, total_bytes)?;
+        let fingerprint = payload_fingerprint(&header);
+        register_installed_app(&install_dir, &fingerprint, total_bytes)?;
     }
 
     if !opts.silent {
         let dir_w = to_wide_null(install_dir.as_os_str());
+        let ver_w = str_to_wide_null(APP_VERSION);
         let label_w = str_to_wide_null(engine.display_label());
         let mut launch: i32 = 0;
         // SAFETY: All pointers are valid NUL-terminated UTF-16 buffers / valid out pointer.
         let rc = unsafe {
-            feather_ui_show_install_complete_dialog(dir_w.as_ptr(), label_w.as_ptr(), &mut launch)
+            feather_ui_show_install_complete_dialog(
+                dir_w.as_ptr(),
+                ver_w.as_ptr(),
+                label_w.as_ptr(),
+                i32::from(was_reinstall),
+                &mut launch,
+            )
         };
         if rc != 0 {
             return Err(format!(
@@ -891,6 +1496,8 @@ fn run_uninstall(opts: &CliOptions) -> Result<(), String> {
             return Ok(());
         }
     }
+
+    stop_running_processes(&install_dir)?;
 
     for name in [
         "feather.exe",
@@ -954,12 +1561,14 @@ fn print_help() {
            FeatherSetup.exe [OPTIONS]\n\
          \n\
          Options:\n\
-           --silent                  Run without interactive GUI dialogs\n\
+           --silent                  Run without interactive GUI dialogs (auto-reinstalls if older/wrong)\n\
+           --check                   Detect installed version/integrity status and exit without changing files\n\
+           --force, --reinstall      Force clean reinstall even when installed files are already up to date\n\
            --install-dir <path>      Override install folder (default: %LOCALAPPDATA%\\Programs\\Feather)\n\
            --engine feather|webview2 Default engine written to config/shortcuts (default: feather)\n\
            --no-shortcuts            Skip Start Menu and Desktop shortcut creation/removal\n\
            --no-registry             Skip HKCU Installed Apps registry registration/removal\n\
-           --no-config               Skip creating %LOCALAPPDATA%\\Feather\\config.json\n\
+           --no-config               Skip creating/upgrading %LOCALAPPDATA%\\Feather\\config.json\n\
            --uninstall               Uninstall Feather Browser\n\
            --help, -h                Show this help text"
     );
@@ -1054,6 +1663,8 @@ mod tests {
     fn cli_parsing_supports_all_installer_flags() {
         let opts = parse_cli([
             "--silent",
+            "--force",
+            "--check",
             "--install-dir",
             r"C:\Temp\FeatherTest",
             "--engine",
@@ -1065,6 +1676,8 @@ mod tests {
         ])
         .expect("parse valid flags");
         assert!(opts.silent);
+        assert!(opts.force);
+        assert!(opts.check);
         assert!(opts.uninstall);
         assert_eq!(opts.install_dir, Some(PathBuf::from(r"C:\Temp\FeatherTest")));
         assert_eq!(opts.engine, EngineChoice::WebView2);
@@ -1072,8 +1685,13 @@ mod tests {
         assert!(opts.no_registry);
         assert!(opts.no_config);
 
-        let eq_opts = parse_cli(["--engine=feather", "--install-dir=D:\\Apps\\Feather"])
-            .expect("parse equals flags");
+        let eq_opts = parse_cli([
+            "--reinstall",
+            "--engine=feather",
+            "--install-dir=D:\\Apps\\Feather",
+        ])
+        .expect("parse equals flags");
+        assert!(eq_opts.force);
         assert_eq!(eq_opts.engine, EngineChoice::Feather);
         assert_eq!(eq_opts.install_dir, Some(PathBuf::from(r"D:\Apps\Feather")));
 
@@ -1183,5 +1801,155 @@ mod tests {
             ok,
             PathBuf::from(r"C:\Users\Test\AppData\Local\Programs\Feather")
         );
+    }
+
+    #[test]
+    fn semver_parsing_and_ordering() {
+        let v010 = SemVer::parse("0.1.0").expect("0.1.0");
+        let v011_rc1 = SemVer::parse("0.1.1-rc.1").expect("0.1.1-rc.1");
+        let v011_rc2 = SemVer::parse("0.1.1-rc.2").expect("0.1.1-rc.2");
+        let v011_rc10 = SemVer::parse("0.1.1-rc.10").expect("0.1.1-rc.10");
+        let v011 = SemVer::parse("0.1.1").expect("0.1.1");
+        let v011_prefixed = SemVer::parse("v0.1.1+build.42").expect("v0.1.1+build.42");
+        let v020 = SemVer::parse("0.2.0").expect("0.2.0");
+        let v100 = SemVer::parse("1.0.0").expect("1.0.0");
+
+        assert!(v010 < v011_rc1);
+        assert!(v011_rc1 < v011_rc2);
+        assert!(v011_rc2 < v011_rc10);
+        assert!(v011_rc10 < v011);
+        assert_eq!(v011, v011_prefixed);
+        assert!(v011 < v020);
+        assert!(v020 < v100);
+
+        assert!(SemVer::parse("").is_none());
+        assert!(SemVer::parse("0.1").is_none());
+        assert!(SemVer::parse("0.1.0.0").is_none());
+        assert!(SemVer::parse("0.1.0-").is_none());
+        assert!(SemVer::parse("broken").is_none());
+    }
+
+    #[test]
+    fn detect_existing_install_covers_fresh_older_wrong_and_up_to_date() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "feather-installer-detect-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_root);
+        let install_dir = tmp_root.join("Current");
+        let prev_dir = tmp_root.join("Previous");
+        fs::create_dir_all(&install_dir).expect("create install_dir");
+        fs::create_dir_all(&prev_dir).expect("create prev_dir");
+
+        let shell_bytes = b"MZ-feather-shell-v0.1.1-test";
+        let worker_bytes = b"MZ-feather-worker-v0.1.1-test";
+        let header = PayloadHeader {
+            shell_size: shell_bytes.len(),
+            worker_size: worker_bytes.len(),
+            compressed_size: 16,
+            shell_sha256: sha256::sha256(shell_bytes),
+            worker_sha256: sha256::sha256(worker_bytes),
+        };
+        let expected_fp = payload_fingerprint(&header);
+
+        // 1. Fresh install: empty dir + no registry.
+        let fresh = detect_existing_install(&install_dir, None, &header, "0.1.1", true);
+        assert_eq!(fresh.status, InstallStatus::Fresh);
+
+        // Write matching binaries into install_dir.
+        fs::write(install_dir.join("feather.exe"), shell_bytes).expect("write shell");
+        fs::write(install_dir.join("feather-viewer.exe"), worker_bytes).expect("write worker");
+        fs::write(install_dir.join("uninstall.exe"), b"MZ-uninstall").expect("write uninstall");
+
+        // 2. Up-to-date install: matching version, dir, fingerprint, and on-disk SHA-256.
+        let reg_ok = InstalledAppRegistry {
+            display_version: Some("0.1.1".to_owned()),
+            install_location: Some(install_dir.clone()),
+            payload_sha256: Some(expected_fp.clone()),
+        };
+        let up_to_date = detect_existing_install(&install_dir, Some(&reg_ok), &header, "0.1.1", true);
+        assert_eq!(up_to_date.status, InstallStatus::UpToDate);
+        assert!(up_to_date.previous_install_dir.is_none());
+
+        // 3. Older version detected via SemVer (0.1.0 < 0.1.1).
+        let reg_older = InstalledAppRegistry {
+            display_version: Some("0.1.0".to_owned()),
+            install_location: Some(install_dir.clone()),
+            payload_sha256: None,
+        };
+        let older = detect_existing_install(&install_dir, Some(&reg_older), &header, "0.1.1", true);
+        assert_eq!(older.status, InstallStatus::OlderVersion);
+        assert_eq!(older.installed_version.as_deref(), Some("0.1.0"));
+
+        // 4. Newer / wrong version detected (0.2.0 != 0.1.1).
+        let reg_newer = InstalledAppRegistry {
+            display_version: Some("0.2.0".to_owned()),
+            install_location: Some(install_dir.clone()),
+            payload_sha256: Some(expected_fp.clone()),
+        };
+        let newer = detect_existing_install(&install_dir, Some(&reg_newer), &header, "0.1.1", true);
+        assert_eq!(newer.status, InstallStatus::WrongOrCorrupted);
+
+        // 5. Unparseable version string detected as WrongOrCorrupted.
+        let reg_bad_ver = InstalledAppRegistry {
+            display_version: Some("corrupt-ver".to_owned()),
+            install_location: Some(install_dir.clone()),
+            payload_sha256: None,
+        };
+        let bad_ver =
+            detect_existing_install(&install_dir, Some(&reg_bad_ver), &header, "0.1.1", true);
+        assert_eq!(bad_ver.status, InstallStatus::WrongOrCorrupted);
+
+        // 6. Different InstallLocation detected and previous_install_dir populated safely.
+        let reg_moved = InstalledAppRegistry {
+            display_version: Some("0.1.1".to_owned()),
+            install_location: Some(prev_dir.clone()),
+            payload_sha256: Some(expected_fp.clone()),
+        };
+        let moved = detect_existing_install(&install_dir, Some(&reg_moved), &header, "0.1.1", true);
+        assert_eq!(moved.status, InstallStatus::WrongOrCorrupted);
+        assert_eq!(moved.previous_install_dir.as_deref(), Some(prev_dir.as_path()));
+
+        // Drive root in corrupt registry InstallLocation is never returned as cleanup dir.
+        let reg_root = InstalledAppRegistry {
+            display_version: Some("0.1.1".to_owned()),
+            install_location: Some(PathBuf::from(r"C:\")),
+            payload_sha256: Some(expected_fp.clone()),
+        };
+        let root_case =
+            detect_existing_install(&install_dir, Some(&reg_root), &header, "0.1.1", true);
+        assert_eq!(root_case.status, InstallStatus::WrongOrCorrupted);
+        assert!(root_case.previous_install_dir.is_none());
+
+        // 7. Same version string (0.1.1), but different on-disk binary SHA-256 (wrong build!).
+        fs::write(install_dir.join("feather-viewer.exe"), b"OLD-BUILD-BYTES").expect("corrupt worker");
+        let wrong_hash =
+            detect_existing_install(&install_dir, Some(&reg_ok), &header, "0.1.1", true);
+        assert_eq!(wrong_hash.status, InstallStatus::WrongOrCorrupted);
+
+        // 8. Missing binary detected as WrongOrCorrupted.
+        fs::remove_file(install_dir.join("feather-viewer.exe")).expect("remove worker");
+        let missing = detect_existing_install(&install_dir, Some(&reg_ok), &header, "0.1.1", true);
+        assert_eq!(missing.status, InstallStatus::WrongOrCorrupted);
+
+        // 9. No-registry mode with matching binaries is UpToDate; with require_registry=true is WrongOrCorrupted.
+        fs::write(install_dir.join("feather-viewer.exe"), worker_bytes).expect("restore worker");
+        let no_reg_ok = detect_existing_install(&install_dir, None, &header, "0.1.1", false);
+        assert_eq!(no_reg_ok.status, InstallStatus::UpToDate);
+        let missing_reg = detect_existing_install(&install_dir, None, &header, "0.1.1", true);
+        assert_eq!(missing_reg.status, InstallStatus::WrongOrCorrupted);
+
+        // 10. Clean reinstall helper removes old binaries & temp files, preserving unrelated files.
+        fs::write(install_dir.join("feather.exe.tmp"), b"stale").expect("write stale tmp");
+        fs::write(install_dir.join("user-note.txt"), b"keep me").expect("write user note");
+        let fake_setup = tmp_root.join("FeatherSetup.exe");
+        clean_install_dir_binaries(&install_dir, &fake_setup, false).expect("clean install dir");
+        assert!(!install_dir.join("feather.exe").exists());
+        assert!(!install_dir.join("feather-viewer.exe").exists());
+        assert!(!install_dir.join("uninstall.exe").exists());
+        assert!(!install_dir.join("feather.exe.tmp").exists());
+        assert!(install_dir.join("user-note.txt").is_file());
+
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }
