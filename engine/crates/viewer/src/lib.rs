@@ -83,6 +83,11 @@ pub const MAX_LINKED_SHEETS: usize = 64;
 /// How many `@import` rules may lead to a sheet, one inside the other.
 pub const MAX_IMPORT_DEPTH: usize = 8;
 
+/// Maximum number of client-side script redirects (`location.replace()`,
+/// `location.href = ...`, `location.reload()`) automatically followed during
+/// a single page load before stopping to prevent infinite redirect loops.
+pub const MAX_CLIENT_REDIRECTS: usize = 5;
+
 /// Font files beyond this many are not fetched.
 pub const MAX_FONT_FILES: usize = 32;
 
@@ -276,6 +281,10 @@ pub struct Page {
     /// The page's scripts, when it was loaded with scripting on (an HTML
     /// page): timers and animation frames go on through it.
     pub script: Option<PageScript>,
+    /// Whether this HTML page was loaded with scripting enabled (even when
+    /// the page had no `<script>` tags and therefore skipped creating a JS
+    /// runtime), so `@media (scripting: enabled)` hides `<noscript>`.
+    pub scripting_enabled: bool,
     /// What the page's `<style>` and `<link rel=stylesheet>` elements said
     /// when `sheets` were made ([`sheets_signature`]).
     pub sheets_signature: u64,
@@ -356,136 +365,183 @@ pub(crate) fn load_with_fetcher(
     address: &str,
     scripting: Option<&Scripting>,
 ) -> Result<Page, LoadError> {
-    let requested =
+    let mut current_url =
         Url::parse(address, None).map_err(|_| LoadError::Address("not a valid address".into()))?;
     let mut timing = Timing::default();
-    let started = Instant::now();
-    // A page is shown whatever status the server answers with; a page in
-    // a `data:` address has no status and counts as 200.
-    let fetched_doc = fetcher.fetch_document(&requested)?;
-    let status = fetched_doc.status;
-    let response = fetched_doc.resource;
-    let response_headers = fetched_doc.headers;
-    timing.fetch = started.elapsed();
-    let url = Url::parse(&response.url, None).unwrap_or(requested);
+    let mut hop = 0usize;
 
-    let syntax = Syntax::for_media_type(response.media_type.as_deref());
-    let started = Instant::now();
-    let mut script = None;
-    let Parsed {
-        document,
-        encoding,
-        xml_error,
-    } = match scripting {
-        Some(scripting) if syntax == Syntax::Html => {
-            let (text, encoding) =
-                feather_encoding::decode_html(&response.body, response.charset.as_deref());
-            if !script::needs_runtime(&text) {
-                // Nothing in the page can run script: no runtime, but
-                // parsed as a page with scripting on (`<noscript>` is text).
-                let options = feather_html::ParseOptions {
-                    scripting: true,
-                    ..feather_html::ParseOptions::default()
-                };
-                Parsed {
-                    document: feather_html::parse_document_with(&text, &options).document,
-                    encoding,
-                    xml_error: None,
-                }
-            } else {
-                let network = page_network(
-                    fetcher.session_fetcher(),
-                    fetcher.local_storage(),
-                    &response_headers,
-                );
-                let parsed_script = match fetcher.script_loader(&url, &scripting.user_agent) {
-                    Some(loader) => PageScript::parse_with_loader(
-                        &text,
-                        &url,
-                        &scripting.user_agent,
-                        scripting.viewport,
-                        scripting.settle,
-                        network,
-                        loader,
-                    ),
-                    None => PageScript::parse(
-                        &text,
-                        &url,
-                        &scripting.user_agent,
-                        scripting.viewport,
-                        scripting.settle,
-                        network,
-                    ),
-                };
-                match parsed_script {
-                    Some((document, page_script)) => {
-                        script = Some(page_script);
-                        Parsed {
-                            document,
-                            encoding,
-                            xml_error: None,
-                        }
+    loop {
+        let started = Instant::now();
+        // A page is shown whatever status the server answers with; a page in
+        // a `data:` address has no status and counts as 200.
+        let fetched_doc = fetcher.fetch_document(&current_url)?;
+        let status = fetched_doc.status;
+        let response = fetched_doc.resource;
+        let response_headers = fetched_doc.headers;
+        timing.fetch += started.elapsed();
+        let url = Url::parse(&response.url, None).unwrap_or(current_url);
+
+        let syntax = Syntax::for_media_type(response.media_type.as_deref());
+        let scripting_enabled = scripting.is_some() && syntax == Syntax::Html;
+        let cookies_before = if scripting_enabled {
+            fetcher
+                .session_fetcher()
+                .map(|f| f.document_cookie(&url, current_unix_seconds()))
+        } else {
+            None
+        };
+
+        let started = Instant::now();
+        let mut script = None;
+        let Parsed {
+            document,
+            encoding,
+            xml_error,
+        } = match scripting {
+            Some(scripting) if syntax == Syntax::Html => {
+                let (text, encoding) =
+                    feather_encoding::decode_html(&response.body, response.charset.as_deref());
+                if !script::needs_runtime(&text) {
+                    // Nothing in the page can run script: no runtime, but
+                    // parsed as a page with scripting on (`<noscript>` is text).
+                    let options = feather_html::ParseOptions {
+                        scripting: true,
+                        ..feather_html::ParseOptions::default()
+                    };
+                    Parsed {
+                        document: feather_html::parse_document_with(&text, &options).document,
+                        encoding,
+                        xml_error: None,
                     }
-                    None => parse_page(&response.body, response.charset.as_deref(), syntax),
+                } else {
+                    let network = page_network(
+                        fetcher.session_fetcher(),
+                        fetcher.local_storage(),
+                        &response_headers,
+                    );
+                    let parsed_script = match fetcher.script_loader(&url, &scripting.user_agent) {
+                        Some(loader) => PageScript::parse_with_loader(
+                            &text,
+                            &url,
+                            &scripting.user_agent,
+                            scripting.viewport,
+                            scripting.settle,
+                            network,
+                            loader,
+                        ),
+                        None => PageScript::parse(
+                            &text,
+                            &url,
+                            &scripting.user_agent,
+                            scripting.viewport,
+                            scripting.settle,
+                            network,
+                        ),
+                    };
+                    match parsed_script {
+                        Some((document, page_script)) => {
+                            script = Some(page_script);
+                            Parsed {
+                                document,
+                                encoding,
+                                xml_error: None,
+                            }
+                        }
+                        None => parse_page(&response.body, response.charset.as_deref(), syntax),
+                    }
                 }
             }
+            _ => parse_page(&response.body, response.charset.as_deref(), syntax),
+        };
+        timing.parse_html += started.elapsed();
+
+        let mut security = extract_page_security(&response_headers, &document);
+        let base = base_url(&document, &url, &mut security);
+
+        // Follow script-initiated client redirects (`location.replace()`,
+        // `location.href = ...`, `location.assign()`, `location.reload()`,
+        // `window.location = ...`) up to `MAX_CLIENT_REDIRECTS` hops without
+        // pushing intermediate redirect stubs onto Back/Forward history.
+        if hop < MAX_CLIENT_REDIRECTS
+            && let Some(raw_target) = script
+                .as_mut()
+                .and_then(PageScript::take_navigation_request)
+            && let Ok(next_url) = base.join(&raw_target)
+            && crate::may_navigate(&url, &next_url)
+        {
+            let same_url = next_url.href_without_fragment() == url.href_without_fragment();
+            let cookies_changed = if same_url {
+                let cookies_after = fetcher
+                    .session_fetcher()
+                    .map(|f| f.document_cookie(&url, current_unix_seconds()));
+                cookies_before != cookies_after
+            } else {
+                false
+            };
+            if !same_url || cookies_changed {
+                fetcher.reset_for_redirect(if same_url {
+                    CacheMode::Reload
+                } else {
+                    CacheMode::Default
+                });
+                current_url = next_url;
+                hop += 1;
+                continue;
+            }
         }
-        _ => parse_page(&response.body, response.charset.as_deref(), syntax),
-    };
-    timing.parse_html = started.elapsed();
 
-    let mut security = extract_page_security(&response_headers, &document);
-    let base = base_url(&document, &url, &mut security);
+        // What the page's scripts already did to its sheets.
+        let mut document = document;
+        let script_epoch = script.as_ref().map_or(0, PageScript::script_sheets_epoch);
+        let script_sheets = match script.as_mut() {
+            Some(s) if script_epoch != 0 => s.script_sheets(&mut document),
+            _ => None,
+        };
+        let (sheets, mut failed) = collect_sheets(
+            fetcher,
+            &document,
+            syntax,
+            &url,
+            &base,
+            &mut security,
+            encoding.encoding,
+            &mut timing,
+            script_sheets.as_ref(),
+        );
 
-    // What the page's scripts already did to its sheets.
-    let mut document = document;
-    let script_epoch = script.as_ref().map_or(0, PageScript::script_sheets_epoch);
-    let script_sheets = match script.as_mut() {
-        Some(s) if script_epoch != 0 => s.script_sheets(&mut document),
-        _ => None,
-    };
-    let (sheets, mut failed) = collect_sheets(
-        fetcher,
-        &document,
-        syntax,
-        &url,
-        &base,
-        &mut security,
-        encoding.encoding,
-        &mut timing,
-        script_sheets.as_ref(),
-    );
+        let started = Instant::now();
+        let fonts = fetch_fonts(
+            fetcher,
+            &document,
+            &url,
+            &base,
+            &sheets,
+            &mut security,
+            &mut failed,
+        );
+        timing.fetch_fonts = started.elapsed();
 
-    let started = Instant::now();
-    let fonts = fetch_fonts(
-        fetcher,
-        &document,
-        &url,
-        &base,
-        &sheets,
-        &mut security,
-        &mut failed,
-    );
-    timing.fetch_fonts = started.elapsed();
-
-    let signature = sheets_signature(&document).wrapping_add(script_epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    Ok(Page {
-        url,
-        base,
-        status,
-        encoding,
-        syntax,
-        xml_error,
-        html_bytes: response.body.len(),
-        document,
-        sheets,
-        fonts,
-        failed,
-        security,
-        timing,
-        sheets_signature: signature,
-        script,
-    })
+        let signature =
+            sheets_signature(&document).wrapping_add(script_epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        return Ok(Page {
+            url,
+            base,
+            status,
+            encoding,
+            syntax,
+            xml_error,
+            html_bytes: response.body.len(),
+            document,
+            sheets,
+            fonts,
+            failed,
+            security,
+            timing,
+            sheets_signature: signature,
+            script,
+            scripting_enabled,
+        });
+    }
 }
 
 /// What a page's scripts get from the session: its fetcher (cookies,

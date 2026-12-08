@@ -213,7 +213,8 @@ pub(crate) fn ensure_styles(h: &mut HostState) {
             r
         })
         .collect();
-    let viewport = feather_style::Viewport::new(h.viewport.0 as f32, h.viewport.1 as f32);
+    let viewport =
+        feather_style::Viewport::new(h.viewport.0 as f32, h.viewport.1 as f32).with_scripting(true);
     let base = crate::util::base_url(h).href().to_string();
     let options = feather_style::Options::new().with_document_base(&base);
     let styles = feather_style::compute_animated(&h.doc, &refs, &viewport, &options, None, &mut h.animations);

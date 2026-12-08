@@ -81,6 +81,11 @@ pub(crate) trait ResourceFetcher {
     fn script_loader(&self, _page: &Url, _user_agent: &str) -> Option<Box<dyn feather_runtime::ScriptLoader>> {
         None
     }
+
+    /// Switches subsequent document fetches to a plain `GET` with `cache_mode`
+    /// (used when following a script-initiated client redirect such as
+    /// `location.replace(...)` after an initial load or `POST` submission).
+    fn reset_for_redirect(&mut self, _cache_mode: CacheMode) {}
 }
 
 impl ResourceFetcher for &Client {
@@ -151,6 +156,11 @@ impl ResourceFetcher for FetcherTransport<'_> {
 
     fn local_storage(&self) -> Option<feather_runtime::SharedStorage> {
         self.local_storage.map(std::sync::Arc::clone)
+    }
+
+    fn reset_for_redirect(&mut self, cache_mode: CacheMode) {
+        self.post = None;
+        self.cache_mode = cache_mode;
     }
 
     fn fetch_document(&mut self, url: &Url) -> Result<FetchedDocument, LoadError> {

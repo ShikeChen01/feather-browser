@@ -9,8 +9,7 @@
 mod sha256;
 
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -429,14 +428,221 @@ fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+const DEFAULT_SEARCH_URL: &str = "https://html.duckduckgo.com/html/?q={}";
+const LEGACY_GOOGLE_SEARCH_URL: &str = "https://www.google.com/search?q={}";
+const MAX_JSON_DEPTH: usize = 64;
+
 fn build_default_config_json(engine: EngineChoice) -> String {
     format!(
-        "{{\n  \"engine\": \"{}\",\n  \"search_url\": \"https://www.google.com/search?q={{}}\",\n  \"suspend_after_secs\": 30,\n  \"discard_after_secs\": 600,\n  \"memory_budget_mb\": 1200,\n  \"block_trackers\": true,\n  \"restore_session\": true,\n  \"process_per_site\": false,\n  \"remote_debugging_port\": 0\n}}\n",
+        "{{\n  \"engine\": \"{}\",\n  \"search_url\": \"{DEFAULT_SEARCH_URL}\",\n  \"suspend_after_secs\": 30,\n  \"discard_after_secs\": 600,\n  \"memory_budget_mb\": 1200,\n  \"block_trackers\": true,\n  \"restore_session\": true,\n  \"process_per_site\": false,\n  \"remote_debugging_port\": 0\n}}\n",
         engine.cli_value()
     )
 }
 
-fn write_config_if_absent(config_dir: &Path, engine: EngineChoice) -> Result<(), String> {
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+/// Scans a JSON string literal starting at `bytes[start] == b'"'`, returning
+/// `(end_exclusive, decoded_value)` or `None` on invalid JSON syntax.
+fn scan_json_string(text: &str, start: usize) -> Option<(usize, String)> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some((i + 1, out)),
+            b'\\' => {
+                i += 1;
+                let esc = *bytes.get(i)?;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hex = text.get(i + 1..i + 5)?;
+                        let cp = u32::from_str_radix(hex, 16).ok()?;
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                        }
+                        i += 4;
+                    }
+                    _ => return None,
+                }
+                i += 1;
+            }
+            b if b < 0x20 => return None,
+            _ => {
+                let ch = text[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+/// Skips one JSON value starting at `start` (after whitespace) and returns its
+/// exclusive end byte offset, or `None` if malformed or deeper than `MAX_JSON_DEPTH`.
+fn skip_json_value(text: &str, start: usize, depth: usize) -> Option<usize> {
+    if depth > MAX_JSON_DEPTH {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let i = skip_json_ws(bytes, start);
+    let first = *bytes.get(i)?;
+    match first {
+        b'"' => scan_json_string(text, i).map(|(end, _)| end),
+        b'{' => {
+            let mut pos = skip_json_ws(bytes, i + 1);
+            if bytes.get(pos) == Some(&b'}') {
+                return Some(pos + 1);
+            }
+            loop {
+                let (key_end, _) = scan_json_string(text, pos)?;
+                pos = skip_json_ws(bytes, key_end);
+                if bytes.get(pos) != Some(&b':') {
+                    return None;
+                }
+                pos = skip_json_value(text, pos + 1, depth + 1)?;
+                pos = skip_json_ws(bytes, pos);
+                match bytes.get(pos) {
+                    Some(&b',') => pos = skip_json_ws(bytes, pos + 1),
+                    Some(&b'}') => return Some(pos + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            let mut pos = skip_json_ws(bytes, i + 1);
+            if bytes.get(pos) == Some(&b']') {
+                return Some(pos + 1);
+            }
+            loop {
+                pos = skip_json_value(text, pos, depth + 1)?;
+                pos = skip_json_ws(bytes, pos);
+                match bytes.get(pos) {
+                    Some(&b',') => pos = skip_json_ws(bytes, pos + 1),
+                    Some(&b']') => return Some(pos + 1),
+                    _ => return None,
+                }
+            }
+        }
+        _ => {
+            let mut pos = i;
+            while pos < bytes.len()
+                && !matches!(
+                    bytes[pos],
+                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']'
+                )
+            {
+                pos += 1;
+            }
+            (pos > i).then_some(pos)
+        }
+    }
+}
+
+/// Upgrades an existing `config.json` text cleanly in place:
+/// - Updates top-level `"engine"` to `engine` (inserting it if absent).
+/// - When `engine == EngineChoice::Feather` and top-level `"search_url"` is
+///   still the legacy Google template, migrates it to [`DEFAULT_SEARCH_URL`].
+/// - Preserves all other fields, custom search URLs, and formatting untouched.
+///
+/// Returns `None` if `existing` is not a valid top-level JSON object.
+fn upgrade_config_json(existing: &str, engine: EngineChoice) -> Option<String> {
+    let text = existing.strip_prefix('\u{FEFF}').unwrap_or(existing);
+    let bytes = text.as_bytes();
+    let open = skip_json_ws(bytes, 0);
+    if bytes.get(open) != Some(&b'{') {
+        return None;
+    }
+
+    let mut pos = skip_json_ws(bytes, open + 1);
+    let mut has_entries = false;
+    let mut engine_span: Option<(usize, usize)> = None;
+    let mut search_url_entry: Option<(usize, usize, String)> = None;
+
+    if bytes.get(pos) == Some(&b'}') {
+        pos += 1;
+    } else {
+        has_entries = true;
+        loop {
+            let (key_end, key) = scan_json_string(text, pos)?;
+            pos = skip_json_ws(bytes, key_end);
+            if bytes.get(pos) != Some(&b':') {
+                return None;
+            }
+            let val_start = skip_json_ws(bytes, pos + 1);
+            let val_end = skip_json_value(text, val_start, 1)?;
+            if key == "engine" {
+                engine_span = Some((val_start, val_end));
+            } else if key == "search_url"
+                && bytes.get(val_start) == Some(&b'"')
+                && let Some((str_end, decoded)) = scan_json_string(text, val_start)
+                && str_end == val_end
+            {
+                search_url_entry = Some((val_start, val_end, decoded));
+            }
+            pos = skip_json_ws(bytes, val_end);
+            match bytes.get(pos) {
+                Some(&b',') => pos = skip_json_ws(bytes, pos + 1),
+                Some(&b'}') => {
+                    pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    if skip_json_ws(bytes, pos) != bytes.len() {
+        return None;
+    }
+
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    if let Some((start, end)) = engine_span {
+        replacements.push((start, end, format!("\"{}\"", engine.cli_value())));
+    }
+    if engine == EngineChoice::Feather
+        && let Some((start, end, decoded)) = search_url_entry
+        && decoded == LEGACY_GOOGLE_SEARCH_URL
+    {
+        replacements.push((start, end, format!("\"{DEFAULT_SEARCH_URL}\"")));
+    }
+
+    let mut updated = text.to_owned();
+    replacements.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
+    for (start, end, replacement) in replacements {
+        updated.replace_range(start..end, &replacement);
+    }
+
+    if engine_span.is_none() {
+        let insertion = if !has_entries {
+            format!("\n  \"engine\": \"{}\"\n", engine.cli_value())
+        } else if updated.contains('\n') {
+            format!("\n  \"engine\": \"{}\",", engine.cli_value())
+        } else {
+            format!("\"engine\": \"{}\", ", engine.cli_value())
+        };
+        updated.insert_str(open + 1, &insertion);
+    }
+
+    Some(updated)
+}
+
+fn write_or_upgrade_config(config_dir: &Path, engine: EngineChoice) -> Result<(), String> {
     fs::create_dir_all(config_dir).map_err(|e| {
         format!(
             "failed to create config directory {}: {e}",
@@ -445,19 +651,20 @@ fn write_config_if_absent(config_dir: &Path, engine: EngineChoice) -> Result<(),
     })?;
 
     let config_path = config_dir.join("config.json");
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&config_path)
-    {
-        Ok(mut file) => {
-            let content = build_default_config_json(engine);
-            file.write_all(content.as_bytes())
-                .map_err(|e| format!("failed to write {}: {e}", config_path.display()))?;
-            Ok(())
+    match fs::read_to_string(&config_path) {
+        Ok(existing) => {
+            let content = match upgrade_config_json(&existing, engine) {
+                Some(upgraded) => upgraded,
+                None if existing.trim().is_empty() => build_default_config_json(engine),
+                None => return Ok(()),
+            };
+            write_file_atomic(&config_path, content.as_bytes())
         }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(err) => Err(format!("failed to create {}: {err}", config_path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let content = build_default_config_json(engine);
+            write_file_atomic(&config_path, content.as_bytes())
+        }
+        Err(err) => Err(format!("failed to read {}: {err}", config_path.display())),
     }
 }
 
@@ -624,7 +831,7 @@ fn run_install(opts: &CliOptions) -> Result<(), String> {
 
     if !opts.no_config {
         let config_dir = known_folder_path(FOLDER_LOCAL_APPDATA)?.join("Feather");
-        write_config_if_absent(&config_dir, engine)?;
+        write_or_upgrade_config(&config_dir, engine)?;
     }
 
     if !opts.no_shortcuts {
@@ -902,24 +1109,67 @@ mod tests {
     }
 
     #[test]
-    fn write_config_if_absent_does_not_clobber_existing_file() {
+    fn write_or_upgrade_config_writes_fresh_and_upgrades_legacy_cleanly() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "feather-installer-cfg-test-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
 
-        write_config_if_absent(&tmp_dir, EngineChoice::Feather).expect("initial write");
+        // 1. Fresh install writes chosen engine and DuckDuckGo default search URL.
+        write_or_upgrade_config(&tmp_dir, EngineChoice::Feather).expect("initial write");
         let cfg_path = tmp_dir.join("config.json");
         let first = fs::read_to_string(&cfg_path).expect("read initial config");
         assert!(first.contains(r#""engine": "feather""#));
+        assert!(first.contains(r#""search_url": "https://html.duckduckgo.com/html/?q={}""#));
+        assert!(!tmp_dir.join("config.json.tmp").exists());
 
-        fs::write(&cfg_path, r#"{"engine": "webview2", "custom": true}"#)
-            .expect("simulate user edit");
-        write_config_if_absent(&tmp_dir, EngineChoice::Feather)
-            .expect("must not fail or overwrite");
-        let second = fs::read_to_string(&cfg_path).expect("read preserved config");
-        assert_eq!(second, r#"{"engine": "webview2", "custom": true}"#);
+        // 2. Upgrading a legacy config (engine: webview2, Google search_url, custom
+        //    memory_budget_mb: 800) with Feather updates engine -> feather and
+        //    search_url -> duckduckgo while preserving memory_budget_mb: 800.
+        let legacy = "{\n  \"engine\": \"webview2\",\n  \"search_url\": \"https://www.google.com/search?q={}\",\n  \"memory_budget_mb\": 800,\n  \"block_trackers\": false\n}\n";
+        fs::write(&cfg_path, legacy).expect("write legacy config");
+        write_or_upgrade_config(&tmp_dir, EngineChoice::Feather).expect("upgrade legacy config");
+        let upgraded = fs::read_to_string(&cfg_path).expect("read upgraded config");
+        assert!(upgraded.contains(r#""engine": "feather""#), "upgraded={upgraded}");
+        assert!(
+            upgraded.contains(r#""search_url": "https://html.duckduckgo.com/html/?q={}""#),
+            "upgraded={upgraded}"
+        );
+        assert!(upgraded.contains(r#""memory_budget_mb": 800"#), "upgraded={upgraded}");
+        assert!(upgraded.contains(r#""block_trackers": false"#), "upgraded={upgraded}");
+        assert!(!tmp_dir.join("config.json.tmp").exists());
+
+        // 3. Upgrading preserves any non-Google custom search_url untouched.
+        let custom_search = "{\n  \"engine\": \"webview2\",\n  \"search_url\": \"https://search.brave.com/search?q={}\",\n  \"memory_budget_mb\": 800\n}\n";
+        fs::write(&cfg_path, custom_search).expect("write custom search config");
+        write_or_upgrade_config(&tmp_dir, EngineChoice::Feather).expect("upgrade custom search");
+        let preserved = fs::read_to_string(&cfg_path).expect("read preserved custom search");
+        assert!(preserved.contains(r#""engine": "feather""#), "preserved={preserved}");
+        assert!(
+            preserved.contains(r#""search_url": "https://search.brave.com/search?q={}""#),
+            "preserved={preserved}"
+        );
+        assert!(preserved.contains(r#""memory_budget_mb": 800"#), "preserved={preserved}");
+
+        // 4. Choosing WebView2 updates engine -> webview2 without rewriting search_url.
+        let google_for_wv2 = "{\n  \"engine\": \"feather\",\n  \"search_url\": \"https://www.google.com/search?q={}\",\n  \"custom\": true\n}\n";
+        fs::write(&cfg_path, google_for_wv2).expect("write google config");
+        write_or_upgrade_config(&tmp_dir, EngineChoice::WebView2).expect("switch to webview2");
+        let wv2 = fs::read_to_string(&cfg_path).expect("read webview2 config");
+        assert!(wv2.contains(r#""engine": "webview2""#), "wv2={wv2}");
+        assert!(
+            wv2.contains(r#""search_url": "https://www.google.com/search?q={}""#),
+            "wv2={wv2}"
+        );
+        assert!(wv2.contains(r#""custom": true"#), "wv2={wv2}");
+
+        // 5. Minimal config without `"engine"` inserts `"engine"` cleanly.
+        fs::write(&cfg_path, r#"{"memory_budget_mb": 640}"#).expect("write minimal config");
+        write_or_upgrade_config(&tmp_dir, EngineChoice::Feather).expect("insert engine");
+        let inserted = fs::read_to_string(&cfg_path).expect("read inserted config");
+        assert!(inserted.contains(r#""engine": "feather""#), "inserted={inserted}");
+        assert!(inserted.contains(r#""memory_budget_mb": 640"#), "inserted={inserted}");
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

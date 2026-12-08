@@ -1802,6 +1802,23 @@ fn d_location(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     Ok(host!(cx).realm.location)
 }
 
+fn d_set_location(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    let d = this_document(cx, this)?;
+    let value = arg_string(cx, &args, 0)?;
+    let h = host!(cx);
+    if d == h.doc.root() {
+        crate::window::request_navigation(h, &value);
+    } else if let Some(frame_idx) = h.frame_of_doc(d) {
+        let target = h
+            .document_url(d)
+            .join(&value)
+            .map(|u| u.href().to_string())
+            .unwrap_or(value);
+        crate::frames::navigate(h, frame_idx, &target);
+    }
+    Ok(Value::UNDEFINED)
+}
+
 /// The URL a document's cookies are for: the page's or a frame's
 /// document (others are "cookie-averse": no cookies).
 fn cookie_url(cx: &mut Cx<'_>, d: NodeId) -> JsResult<Option<feather_url::Url>> {
@@ -2400,7 +2417,7 @@ pub(crate) static DOCUMENT: Interface = Interface {
         ro("readyState", d_ready_state),
         ro("currentScript", d_current_script),
         ro("defaultView", d_default_view),
-        ro("location", d_location),
+        rw("location", d_location, d_set_location),
         rw("cookie", d_cookie, d_set_cookie),
         ro("referrer", d_referrer),
         ro("domain", d_domain),

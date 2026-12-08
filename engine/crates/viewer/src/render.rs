@@ -331,7 +331,8 @@ fn compute_styles(
     state: Option<&Interaction>,
     animations: &mut feather_style::Animations,
 ) -> Styles {
-    let window = Viewport::new(options.width as f32, options.height as f32);
+    let window = Viewport::new(options.width as f32, options.height as f32)
+        .with_scripting(page.scripting_enabled || page.script.is_some());
     let sheets: Vec<SheetRef<'_>> = page
         .sheets
         .iter()
@@ -419,7 +420,8 @@ pub(crate) fn render_state(
         &page.security,
         &SvgHost {
             sheets: &page.sheets,
-            viewport: Viewport::new(options.width as f32, options.height as f32),
+            viewport: Viewport::new(options.width as f32, options.height as f32)
+                .with_scripting(page.scripting_enabled || page.script.is_some()),
             fonts: Some(Rc::clone(&fonts)),
             scale: options.scale,
         },

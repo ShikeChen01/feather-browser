@@ -878,7 +878,9 @@ pub fn show_session(
         view.run_animations(session, &window)?;
         view.send_animation_events();
         if let Some(address) = view.run_scripts(session, &window)?
-            && let Ok(next) = session.navigate(&address)
+            && let Ok(target) = view.page.base.join(&address)
+            && crate::may_navigate(&view.page.url, &target)
+            && let Ok(next) = session.navigate(target.href())
         {
             view = show_page(next, session, &window)?;
             active = Instant::now();

@@ -22,6 +22,7 @@ use feather_url::Url;
 use crate::broker::{
     BrokerFetchRequest, BrokerFetchResponse, BrokerMessage, CompactMemoryResult, JsEvalResult,
     MAX_BROKER_FETCH_BODY_BYTES, TabCursor, TabFrameMeta, WorkerMessage, WorkerSecurityStatus,
+    export_document_cookies_for_url, ingest_response_cookies,
 };
 use crate::interact::{
     Action, Interaction, Key, Modifiers, Outcome, Pointer, PointerKind, hit_at, needs_restyle,
@@ -186,6 +187,39 @@ impl SharedIpc {
 /// [`SharedIpc`] to the parent broker's [`BrowserSession`].
 struct BrokerTransport {
     ipc: SharedIpc,
+    cookie_fetcher: Arc<Mutex<Option<Fetcher>>>,
+}
+
+impl BrokerTransport {
+    fn export_cookies(&self, raw_url: &str) -> Vec<String> {
+        let Ok(url) = Url::parse(raw_url, None) else {
+            return Vec::new();
+        };
+        let fetcher = self
+            .cookie_fetcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match fetcher {
+            Some(f) => {
+                let now = crate::current_unix_seconds();
+                let jar = f.cookies();
+                export_document_cookies_for_url(&jar, &url, now)
+            }
+            None => Vec::new(),
+        }
+    }
+
+    fn ingest_cookies(&self, resp: &BrokerFetchResponse) {
+        let fetcher = self
+            .cookie_fetcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(f) = fetcher {
+            ingest_response_cookies(&f, &resp.final_url, &resp.headers, &resp.document_cookies);
+        }
+    }
 }
 
 impl Transport for BrokerTransport {
@@ -202,11 +236,16 @@ impl Transport for BrokerTransport {
             }
             None => String::new(),
         };
+        // Strip raw `Cookie` headers so the broker's `BrowserSession` remains
+        // authoritative for `Cookie` (preserving `HttpOnly` cookies); worker-side
+        // non-`HttpOnly` JS cookie writes are synced via `document_cookies`.
         let headers: Vec<(String, String)> = request
             .headers
             .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie"))
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
+        let document_cookies = self.export_cookies(request.url);
         let req = BrokerFetchRequest {
             id: 0,
             method: request.method.to_owned(),
@@ -217,6 +256,7 @@ impl Transport for BrokerTransport {
             origin_url: None,
             cache_mode: None,
             manual_redirects: true,
+            document_cookies,
         };
         let resp = self
             .ipc
@@ -225,6 +265,7 @@ impl Transport for BrokerTransport {
         if !resp.ok {
             return Err(feather_net::Error::Connect { code: 0 });
         }
+        self.ingest_cookies(&resp);
         let body = if resp.body_b64.is_empty() {
             Vec::new()
         } else {
@@ -246,6 +287,7 @@ impl Transport for BrokerTransport {
 struct BrokerScriptLoader {
     ipc: SharedIpc,
     page: Url,
+    session_fetcher: Option<Fetcher>,
 }
 
 impl BrokerScriptLoader {
@@ -258,6 +300,7 @@ impl BrokerScriptLoader {
             &url,
             None,
             CacheMode::Default,
+            self.session_fetcher.as_ref(),
         )?;
         Ok(resource.body)
     }
@@ -303,7 +346,13 @@ impl ResourceFetcher for BrokerResourceFetcher<'_> {
         Some(Box::new(BrokerScriptLoader {
             ipc: self.ipc.clone(),
             page: page.clone(),
+            session_fetcher: self.session_fetcher.clone(),
         }))
+    }
+
+    fn reset_for_redirect(&mut self, cache_mode: CacheMode) {
+        self.post = None;
+        self.cache_mode = cache_mode;
     }
 
     fn fetch_document(&mut self, url: &Url) -> Result<FetchedDocument, LoadError> {
@@ -332,6 +381,16 @@ impl ResourceFetcher for BrokerResourceFetcher<'_> {
             None => ("GET".to_owned(), Vec::new(), String::new()),
         };
 
+        let document_cookies = self
+            .session_fetcher
+            .as_ref()
+            .map(|f| {
+                let now = crate::current_unix_seconds();
+                let jar = f.cookies();
+                export_document_cookies_for_url(&jar, url, now)
+            })
+            .unwrap_or_default();
+
         let req = BrokerFetchRequest {
             id: 0,
             method,
@@ -342,6 +401,7 @@ impl ResourceFetcher for BrokerResourceFetcher<'_> {
             origin_url: None,
             cache_mode: Some(cache_mode_str(self.cache_mode).to_owned()),
             manual_redirects: false,
+            document_cookies,
         };
 
         let resp = self.ipc.broker_fetch(req).map_err(LoadError::Address)?;
@@ -349,6 +409,9 @@ impl ResourceFetcher for BrokerResourceFetcher<'_> {
             return Err(LoadError::Address(
                 resp.error.unwrap_or_else(|| "broker fetch failed".into()),
             ));
+        }
+        if let Some(f) = self.session_fetcher.as_ref() {
+            ingest_response_cookies(f, &resp.final_url, &resp.headers, &resp.document_cookies);
         }
         let body = if resp.body_b64.is_empty() {
             Vec::new()
@@ -376,7 +439,14 @@ impl ResourceFetcher for BrokerResourceFetcher<'_> {
         url: &Url,
         referer: Option<&str>,
     ) -> Result<Resource, String> {
-        fetch_subresource_via_ipc(&self.ipc, from, url, referer, self.cache_mode)
+        fetch_subresource_via_ipc(
+            &self.ipc,
+            from,
+            url,
+            referer,
+            self.cache_mode,
+            self.session_fetcher.as_ref(),
+        )
     }
 }
 
@@ -386,6 +456,7 @@ fn fetch_subresource_via_ipc(
     url: &Url,
     referer: Option<&str>,
     cache_mode: CacheMode,
+    session_fetcher: Option<&Fetcher>,
 ) -> Result<Resource, String> {
     if url.scheme() == "file" && from.scheme() != "file" {
         return Err("only a page that is a file may read files of this machine".into());
@@ -397,6 +468,13 @@ fn fetch_subresource_via_ipc(
     if let Some(r) = referer {
         headers.push(("Referer".to_owned(), r.to_owned()));
     }
+    let document_cookies = session_fetcher
+        .map(|f| {
+            let now = crate::current_unix_seconds();
+            let jar = f.cookies();
+            export_document_cookies_for_url(&jar, url, now)
+        })
+        .unwrap_or_default();
     let req = BrokerFetchRequest {
         id: 0,
         method: "GET".to_owned(),
@@ -407,10 +485,14 @@ fn fetch_subresource_via_ipc(
         origin_url: Some(from.href().to_owned()),
         cache_mode: Some(cache_mode_str(cache_mode).to_owned()),
         manual_redirects: false,
+        document_cookies,
     };
     let resp = ipc.broker_fetch(req)?;
     if !resp.ok {
         return Err(resp.error.unwrap_or_else(|| "broker fetch failed".into()));
+    }
+    if let Some(f) = session_fetcher {
+        ingest_response_cookies(f, &resp.final_url, &resp.headers, &resp.document_cookies);
     }
     if !(200..300).contains(&resp.status) {
         return Err(format!("the server answered {}", resp.status));
@@ -469,6 +551,7 @@ struct ContentWorker {
     ipc: SharedIpc,
     slot: SharedFrameSlot,
     broker_fetcher: Option<Fetcher>,
+    transport_cookie_fetcher: Arc<Mutex<Option<Fetcher>>>,
     local_storage: feather_runtime::SharedStorage,
     history: Vec<String>,
     history_index: Option<usize>,
@@ -493,14 +576,21 @@ impl ContentWorker {
         // `WinHttpOpen` syscall!) so JS `fetch()`, `XMLHttpRequest`, and
         // subresource image probes all proxy over broker IPC inside a
         // zero-capability Windows AppContainer + Low-IL + ACG worker.
-        let broker_fetcher = Some(Fetcher::from_transport(Arc::new(BrokerTransport {
+        let transport_cookie_fetcher = Arc::new(Mutex::new(None));
+        let fetcher = Fetcher::from_transport(Arc::new(BrokerTransport {
             ipc: ipc.clone(),
-        })));
+            cookie_fetcher: Arc::clone(&transport_cookie_fetcher),
+        }));
+        *transport_cookie_fetcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fetcher.clone());
+        let broker_fetcher = Some(fetcher);
         let local_storage = Arc::new(Mutex::new(feather_webcore::StorageManager::new()));
         Self {
             ipc,
             slot,
             broker_fetcher,
+            transport_cookie_fetcher,
             local_storage,
             history: Vec::new(),
             history_index: None,
@@ -1085,6 +1175,7 @@ impl ContentWorker {
             let loader = Box::new(BrokerScriptLoader {
                 ipc,
                 page: page.url.clone(),
+                session_fetcher: session_fetcher.clone(),
             });
             let network = feather_runtime::Network {
                 fetcher: session_fetcher,
@@ -1248,9 +1339,22 @@ impl ContentWorker {
         self.rendered = None;
         self.cache.clear_cached_resources();
         self.page = None;
+        *self
+            .transport_cookie_fetcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.broker_fetcher = None;
         // Brief yield so any waking fetch helper thread observes `shutting_down`.
         std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+impl Drop for ContentWorker {
+    fn drop(&mut self) {
+        *self
+            .transport_cookie_fetcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 

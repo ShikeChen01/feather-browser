@@ -735,6 +735,7 @@ fn usable(viewport: &Viewport) -> Viewport {
     Viewport {
         width: clean(viewport.width).max(0.0),
         height: clean(viewport.height).max(0.0),
+        scripting: viewport.scripting,
     }
 }
 

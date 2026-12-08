@@ -237,6 +237,10 @@ pub(crate) struct BrokerFetchRequest {
     pub origin_url: Option<String>,
     pub cache_mode: Option<String>,
     pub manual_redirects: bool,
+    /// Non-`HttpOnly` cookies from the worker's cookie jar matching `url`
+    /// (serialized as RFC 6265 `Set-Cookie`-style entries) to merge into the
+    /// broker's `CookieJar` before sending the HTTP request.
+    pub document_cookies: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -249,6 +253,10 @@ pub(crate) struct BrokerFetchResponse {
     pub headers: Vec<(String, String)>,
     pub body_b64: String,
     pub error: Option<String>,
+    /// Non-`HttpOnly` cookies from the broker's `CookieJar` matching
+    /// `final_url` after the fetch completes (covers profile cookies and
+    /// cookies set on intermediate HTTP redirect hops).
+    pub document_cookies: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -330,6 +338,161 @@ fn modifiers_from_json(val: Option<&JsonValue>) -> Modifiers {
         ctrl: obj.get("ctrl").and_then(JsonValue::as_bool).unwrap_or(false),
         alt: obj.get("alt").and_then(JsonValue::as_bool).unwrap_or(false),
         meta: obj.get("meta").and_then(JsonValue::as_bool).unwrap_or(false),
+    }
+}
+
+const MAX_SYNCED_COOKIES: usize = 256;
+const MAX_SYNCED_COOKIE_LEN: usize = 8_192;
+
+fn string_list_to_json(items: &[String]) -> JsonValue {
+    JsonValue::Array(
+        items
+            .iter()
+            .take(MAX_SYNCED_COOKIES)
+            .map(|s| JsonValue::from(s.as_str()))
+            .collect(),
+    )
+}
+
+fn string_list_from_json(val: Option<&JsonValue>) -> Vec<String> {
+    let Some(arr) = val.and_then(JsonValue::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr.iter().take(MAX_SYNCED_COOKIES) {
+        if let Some(s) = item.as_str()
+            && s.len() <= MAX_SYNCED_COOKIE_LEN
+        {
+            out.push(s.to_owned());
+        }
+    }
+    out
+}
+
+fn cookie_domain_matches(req_host: &str, req_host_is_ip: bool, cookie_domain: &str) -> bool {
+    if req_host.eq_ignore_ascii_case(cookie_domain) {
+        return true;
+    }
+    if req_host_is_ip || cookie_domain.is_empty() || req_host.len() <= cookie_domain.len() {
+        return false;
+    }
+    let split = req_host.len() - cookie_domain.len();
+    req_host.as_bytes()[split - 1] == b'.'
+        && req_host[split..].eq_ignore_ascii_case(cookie_domain)
+}
+
+fn cookie_path_matches(req_path: &str, cookie_path: &str) -> bool {
+    if req_path == cookie_path {
+        return true;
+    }
+    if req_path.starts_with(cookie_path) {
+        if cookie_path.ends_with('/') {
+            return true;
+        }
+        if req_path.as_bytes().get(cookie_path.len()) == Some(&b'/') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Serializes non-`HttpOnly` cookies from `jar` matching `url` as RFC 6265
+/// `Set-Cookie`-style entries so they can be merged across the broker/worker
+/// IPC boundary while preserving `Path`, `Domain`, `Max-Age`, `Secure`, and
+/// `SameSite` attributes.
+pub(crate) fn export_document_cookies_for_url(
+    jar: &feather_fetch::CookieJar,
+    url: &Url,
+    now: u64,
+) -> Vec<String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Vec::new();
+    }
+    let req_host = url.hostname();
+    if req_host.is_empty() {
+        return Vec::new();
+    }
+    let req_host_is_ip = matches!(
+        url.host_kind(),
+        feather_url::HostKind::Ipv4 | feather_url::HostKind::Ipv6
+    );
+    let req_path = url.pathname();
+    let req_secure = url.scheme() == "https"
+        || req_host.eq_ignore_ascii_case("localhost")
+        || req_host == "127.0.0.1"
+        || req_host == "[::1]"
+        || req_host.to_ascii_lowercase().ends_with(".localhost");
+
+    let mut out = Vec::new();
+    for cookie in jar.cookies() {
+        if out.len() >= MAX_SYNCED_COOKIES {
+            break;
+        }
+        if cookie.http_only || cookie.is_expired(now) {
+            continue;
+        }
+        if cookie.secure && !req_secure {
+            continue;
+        }
+        let domain_ok = if cookie.host_only {
+            req_host.eq_ignore_ascii_case(&cookie.domain)
+        } else {
+            cookie_domain_matches(req_host, req_host_is_ip, &cookie.domain)
+        };
+        if !domain_ok || !cookie_path_matches(req_path, &cookie.path) {
+            continue;
+        }
+
+        let mut entry = format!("{}={}; Path={}", cookie.name, cookie.value, cookie.path);
+        if !cookie.host_only && !cookie.domain.is_empty() {
+            entry.push_str("; Domain=");
+            entry.push_str(&cookie.domain);
+        }
+        if let Some(exp) = cookie.expires {
+            let delta = exp.saturating_sub(now as i64);
+            if delta > 0 {
+                entry.push_str(&format!("; Max-Age={delta}"));
+            }
+        }
+        if cookie.secure {
+            entry.push_str("; Secure");
+        }
+        match cookie.same_site {
+            feather_fetch::SameSite::Strict => entry.push_str("; SameSite=Strict"),
+            feather_fetch::SameSite::Lax => entry.push_str("; SameSite=Lax"),
+            feather_fetch::SameSite::None => entry.push_str("; SameSite=None"),
+        }
+        if entry.len() <= MAX_SYNCED_COOKIE_LEN {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// Applies `Set-Cookie` headers and broker-synced non-`HttpOnly` cookies
+/// from a [`BrokerFetchResponse`] into `fetcher`'s cookie jar so worker-side
+/// `document.cookie` immediately observes server and session cookies.
+pub(crate) fn ingest_response_cookies(
+    fetcher: &feather_fetch::Fetcher,
+    final_url: &str,
+    headers: &[(String, String)],
+    document_cookies: &[String],
+) {
+    let Ok(url) = Url::parse(final_url, None) else {
+        return;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return;
+    }
+    let now = crate::current_unix_seconds();
+    let mut jar = fetcher.cookies();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("set-cookie") {
+            jar.set_cookie(&url, value, now);
+        }
+    }
+    for entry in document_cookies {
+        jar.set_document_cookie(&url, entry, now);
     }
 }
 
@@ -508,6 +671,9 @@ impl BrokerMessage {
                 if let Some(err) = &resp.error {
                     obj.set("error", JsonValue::from(err.as_str()));
                 }
+                if !resp.document_cookies.is_empty() {
+                    obj.set("document_cookies", string_list_to_json(&resp.document_cookies));
+                }
                 obj
             }
         };
@@ -592,6 +758,7 @@ impl BrokerMessage {
                     .unwrap_or("")
                     .to_owned(),
                 error: obj.get("error").and_then(JsonValue::as_str).map(str::to_owned),
+                document_cookies: string_list_from_json(obj.get("document_cookies")),
             })),
             other => Err(format!("unknown broker message type '{other}'")),
         }
@@ -638,6 +805,9 @@ impl WorkerMessage {
                 }
                 if let Some(mode) = &req.cache_mode {
                     obj.set("cache_mode", JsonValue::from(mode.as_str()));
+                }
+                if !req.document_cookies.is_empty() {
+                    obj.set("document_cookies", string_list_to_json(&req.document_cookies));
                 }
                 obj
             }
@@ -729,6 +899,7 @@ impl WorkerMessage {
                     .get("manual_redirects")
                     .and_then(JsonValue::as_bool)
                     .unwrap_or(false),
+                document_cookies: string_list_from_json(obj.get("document_cookies")),
             })),
             "FrameResult" => Ok(WorkerMessage::FrameResult(TabFrameMeta {
                 generation: req_u64(&obj, "generation")?,
@@ -1144,6 +1315,7 @@ impl SandboxedTab {
             headers: Vec::new(),
             body_b64: String::new(),
             error: Some(msg),
+            document_cookies: Vec::new(),
         };
 
         let Ok(url) = Url::parse(&req.url, None) else {
@@ -1186,6 +1358,7 @@ impl SandboxedTab {
                             headers,
                             body_b64: base64_encode(&res.body),
                             error: None,
+                            document_cookies: Vec::new(),
                         }
                     }
                     Err(e) => fail(req.id, e),
@@ -1234,8 +1407,22 @@ impl SandboxedTab {
             fetch_req = fetch_req.origin_url(&origin_url);
         }
 
+        // Merge any non-`HttpOnly` JS `document.cookie` writes synced from the
+        // sandboxed worker into the broker's authoritative `CookieJar` before
+        // sending the HTTP request. `set_document_cookie` enforces RFC 6265
+        // domain/path rules and prevents overwriting `HttpOnly` cookies.
+        if !req.document_cookies.is_empty() {
+            let now = crate::current_unix_seconds();
+            let mut jar = self.session.fetcher().cookies();
+            for entry in &req.document_cookies {
+                jar.set_document_cookie(&url, entry, now);
+            }
+        }
+
         for (k, v) in &req.headers {
-            fetch_req = fetch_req.header(k.as_str(), v.as_str());
+            if !k.eq_ignore_ascii_case("cookie") {
+                fetch_req = fetch_req.header(k.as_str(), v.as_str());
+            }
         }
 
         if !req.body_b64.is_empty() {
@@ -1253,6 +1440,13 @@ impl SandboxedTab {
                 if resp.body.len() > MAX_BROKER_FETCH_BODY_BYTES {
                     return fail(req.id, "response body exceeds broker IPC transfer limit".into());
                 }
+                let document_cookies = Url::parse(&resp.url, None)
+                    .map(|final_u| {
+                        let now = crate::current_unix_seconds();
+                        let jar = self.session.fetcher().cookies();
+                        export_document_cookies_for_url(&jar, &final_u, now)
+                    })
+                    .unwrap_or_default();
                 BrokerFetchResponse {
                     id: req.id,
                     ok: true,
@@ -1262,6 +1456,7 @@ impl SandboxedTab {
                     headers: resp.headers,
                     body_b64: base64_encode(&resp.body),
                     error: None,
+                    document_cookies,
                 }
             }
             Err(err) => fail(req.id, err.to_string()),

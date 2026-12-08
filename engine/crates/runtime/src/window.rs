@@ -314,12 +314,18 @@ fn w_get_computed_style(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Va
 fn w_match_media(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     this_window(cx, this)?;
     let query = arg_string(cx, &args, 0)?;
+    let matched = {
+        let h = host!(cx);
+        let vp = feather_style::Viewport::new(h.viewport.0 as f32, h.viewport.1 as f32)
+            .with_scripting(true);
+        feather_style::media_matches(&query, &vp)
+    };
     let o = cx.new_object();
     let mark = cx.roots_mark();
     cx.root(Value::object(o));
     let q = cx.string(&query);
     cx.define_value(o, "media", q, feather_js::ATTR_DEFAULT);
-    cx.define_value(o, "matches", Value::FALSE, feather_js::ATTR_DEFAULT);
+    cx.define_value(o, "matches", Value::boolean(matched), feather_js::ATTR_DEFAULT);
     static NOOP: NativeSpec = NativeSpec::function("", 0, plain_noop);
     for name in ["addListener", "removeListener", "addEventListener", "removeEventListener"] {
         let f = cx.native_function_with(&NOOP, name, &[]);
@@ -501,6 +507,31 @@ fn loc_part(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     Ok(cx.string(&text))
 }
 
+/// Resolves `value` against the current realm's URL and requests navigation
+/// (navigating a child frame in-place when inside an `<iframe>`, or setting
+/// `HostState::navigation_request` for top-level pages).
+pub(crate) fn request_navigation(h: &mut crate::host::HostState, value: &str) {
+    let base = match h.realm.frame.and(h.realm.doc) {
+        Some(d) => h.document_url(d),
+        None => &h.url,
+    };
+    let target = base
+        .join(value)
+        .map(|u| u.href().to_string())
+        .unwrap_or_else(|_| value.to_owned());
+    if crate::frames::navigate_current(h, &target) {
+        return;
+    }
+    h.navigation_request = Some(target);
+}
+
+fn w_set_location(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
+    this_window(cx, this)?;
+    let value = arg_string(cx, &args, 0)?;
+    request_navigation(host!(cx), &value);
+    Ok(Value::UNDEFINED)
+}
+
 fn loc_set_part(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     let which = args.captured(cx, 0).as_int().unwrap_or(0);
     let value = arg_string(cx, &args, 0)?;
@@ -518,33 +549,67 @@ fn loc_set_part(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
         }
         return Ok(Value::UNDEFINED);
     }
+    let base = match h.realm.frame.and(h.realm.doc) {
+        Some(d) => h.document_url(d).clone(),
+        None => h.url.clone(),
+    };
     let target = match which {
-        0 => h.url.join(&value).map(|u| u.href().to_string()).unwrap_or(value),
+        0 => base.join(&value).map(|u| u.href().to_string()).unwrap_or(value),
+        2 => {
+            let mut u = base;
+            u.set_protocol(&value);
+            u.href().to_string()
+        }
+        3 => {
+            let mut u = base;
+            u.set_host(&value);
+            u.href().to_string()
+        }
+        4 => {
+            let mut u = base;
+            u.set_hostname(&value);
+            u.href().to_string()
+        }
+        5 => {
+            let mut u = base;
+            u.set_port(&value);
+            u.href().to_string()
+        }
+        6 => {
+            let mut u = base;
+            u.set_pathname(&value);
+            u.href().to_string()
+        }
+        7 => {
+            let mut u = base;
+            u.set_search(&value);
+            u.href().to_string()
+        }
         _ => value,
     };
     if crate::frames::navigate_current(h, &target) {
         return Ok(Value::UNDEFINED);
     }
-    h.log(ConsoleLevel::Warn, format!("navigation to '{target}' is not supported"));
     h.navigation_request = Some(target);
     Ok(Value::UNDEFINED)
 }
 
 fn loc_assign(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     let value = arg_string(cx, &args, 0)?;
-    let h = host!(cx);
-    let target = h.url.join(&value).map(|u| u.href().to_string()).unwrap_or(value);
-    if crate::frames::navigate_current(h, &target) {
-        return Ok(Value::UNDEFINED);
-    }
-    h.log(ConsoleLevel::Warn, format!("navigation to '{target}' is not supported"));
-    h.navigation_request = Some(target);
+    request_navigation(host!(cx), &value);
     Ok(Value::UNDEFINED)
 }
 
 fn loc_reload(cx: &mut Cx<'_>, _this: Value, _: Args) -> JsResult<Value> {
     let h = host!(cx);
-    h.log(ConsoleLevel::Warn, "location.reload() is not supported".into());
+    let target = match h.realm.frame.and(h.realm.doc) {
+        Some(d) => h.document_url(d).href().to_string(),
+        None => h.url.href().to_string(),
+    };
+    if crate::frames::navigate_current(h, &target) {
+        return Ok(Value::UNDEFINED);
+    }
+    h.navigation_request = Some(target);
     Ok(Value::UNDEFINED)
 }
 
@@ -1107,16 +1172,22 @@ pub(crate) fn install(cx: &mut Cx<'_>) {
     }
     // Window's singletons as accessors on its prototype.
     static GET: NativeSpec = NativeSpec::function("", 0, realm_value);
+    static SET_LOCATION: NativeSpec = NativeSpec::function("set location", 1, w_set_location);
     if let Some(proto) = proto_of(cx, Iface::Window).as_object() {
         for (i, name) in ["location", "navigator", "history", "screen", "performance", "console"].iter().enumerate() {
             let get = cx.native_function_with(&GET, &format!("get {name}"), &[Value::int(i as i32)]);
+            let set = if i == 0 {
+                Value::object(cx.native_function_with(&SET_LOCATION, "set location", &[]))
+            } else {
+                Value::UNDEFINED
+            };
             let key = cx.key(name);
             let _ = cx.define_own_property(
                 proto,
                 key,
                 &feather_js::Descriptor {
                     get: Some(Value::object(get)),
-                    set: Some(Value::UNDEFINED),
+                    set: Some(set),
                     enumerable: Some(true),
                     configurable: Some(true),
                     ..feather_js::Descriptor::default()

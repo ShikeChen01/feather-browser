@@ -1532,3 +1532,191 @@ fn broker_transport_proxies_js_fetch_over_ipc() {
 
     tab.shutdown();
 }
+
+// =========================================================================
+// Test 8: AppContainer JS `document.cookie` + `location.replace()` / `reload()`
+//         + bidirectional cookie sync + `@media (scripting: enabled)` `<noscript>`
+// =========================================================================
+
+#[test]
+fn sandboxed_worker_js_redirect_cookie_sync_and_noscript_hidden() {
+    let server = TestHttpServer::start(|req| match req.path.as_str() {
+        "/step1" => HttpReply::new(
+            "200 OK",
+            "text/html; charset=utf-8",
+            r#"<!doctype html>
+<html>
+<head><title>Step 1 Gate</title></head>
+<body style="margin:0;background:#ffffff">
+  <noscript>Please enable JavaScript</noscript>
+  <script>
+    document.cookie = "js_verified=yes; path=/";
+    location.replace("/step2");
+  </script>
+</body>
+</html>"#,
+        )
+        .header("Set-Cookie", "srv_visible=from_server; Path=/")
+        .header("Set-Cookie", "srv_secret=top_secret; HttpOnly; Path=/")
+        .header("Cache-Control", "no-store"),
+        "/step2" => {
+            let ck = req.headers.get("cookie").cloned().unwrap_or_default();
+            let has_js = ck.split(';').any(|p| p.trim() == "js_verified=yes");
+            let has_secret = ck.split(';').any(|p| p.trim() == "srv_secret=top_secret");
+            if has_js && has_secret {
+                HttpReply::new(
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    r#"<!doctype html>
+<html>
+<head>
+  <title>JS Redirect Worked!</title>
+  <style>
+    html, body { margin: 0; padding: 0; background: #183048; }
+    noscript { display: block !important; width: 200px; height: 150px; background: #ff0000; }
+  </style>
+</head>
+<body>
+  <noscript id="ns">Please enable JavaScript</noscript>
+  <h1 id="heading">JS Redirect Worked!</h1>
+  <script>window.__seenCookie = document.cookie;</script>
+</body>
+</html>"#,
+                )
+                .header("Cache-Control", "no-store")
+            } else {
+                HttpReply::new(
+                    "403 Forbidden",
+                    "text/html; charset=utf-8",
+                    format!(
+                        "<!doctype html><html><head><title>Forbidden</title></head><body><h1>Missing cookie: {ck}</h1></body></html>"
+                    ),
+                )
+                .header("Cache-Control", "no-store")
+            }
+        }
+        "/self-loop" => HttpReply::new(
+            "200 OK",
+            "text/html; charset=utf-8",
+            r#"<!doctype html><html><head><title>Loop Guard</title></head><body><script>location.reload();</script></body></html>"#,
+        )
+        .header("Cache-Control", "no-store"),
+        "/cookie-reload" => {
+            let ck = req.headers.get("cookie").cloned().unwrap_or_default();
+            if ck.split(';').any(|p| p.trim() == "reloaded=1") {
+                HttpReply::new(
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    r#"<!doctype html><html><head><title>Cookie Reload OK</title></head><body><h1>Passed</h1></body></html>"#,
+                )
+                .header("Cache-Control", "no-store")
+            } else {
+                HttpReply::new(
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    r#"<!doctype html><html><head><title>Gate</title></head><body><script>document.cookie = "reloaded=1; path=/"; location.reload();</script></body></html>"#,
+                )
+                .header("Cache-Control", "no-store")
+            }
+        }
+        _ => HttpReply::new("404 Not Found", "text/plain", b"404".to_vec()),
+    });
+
+    let session = BrowserSession::new("Feather-JsRedirectTest/0.1").unwrap();
+    let worker_exe = Path::new(env!("CARGO_BIN_EXE_feather-viewer"));
+
+    let mut tab = SandboxedTab::spawn(worker_exe, SandboxedTabConfig::default(), session)
+        .expect("spawn full AppContainer worker");
+    assert!(tab.security_status().is_app_container);
+
+    // 1. Navigate to /step1 -> sets `js_verified=yes` via `document.cookie`,
+    //    follows `location.replace("/step2")` automatically, sends BOTH the
+    //    JS-set cookie and broker-held `HttpOnly` cookie to `/step2`, and lands
+    //    on `/step2` without pushing `/step1` onto Back history.
+    let step1_url = format!("{}/step1", server.origin());
+    let step2_url = format!("{}/step2", server.origin());
+    let meta = tab.navigate(&step1_url, 200, 150, 1.0).unwrap();
+    assert_eq!(meta.url, step2_url, "must land on /step2 after location.replace()");
+    assert_eq!(meta.title, "JS Redirect Worked!");
+    assert!(
+        !meta.can_go_back,
+        "intermediate script-redirect stub /step1 must not be pushed onto Back history"
+    );
+
+    let heading = tab
+        .evaluate_js("document.getElementById('heading').textContent")
+        .unwrap();
+    assert!(heading.ok, "heading eval failed: {heading:?}");
+    assert_eq!(heading.value_json, "\"JS Redirect Worked!\"");
+
+    // 2. Verify bidirectional cookie sync + HttpOnly isolation in `document.cookie`.
+    let doc_ck = tab.evaluate_js("window.__seenCookie").unwrap();
+    assert!(doc_ck.ok, "document.cookie eval failed: {doc_ck:?}");
+    assert!(
+        doc_ck.value_json.contains("js_verified=yes"),
+        "expected js_verified=yes in document.cookie, got {}",
+        doc_ck.value_json
+    );
+    assert!(
+        doc_ck.value_json.contains("srv_visible=from_server"),
+        "expected server Set-Cookie synced to worker document.cookie, got {}",
+        doc_ck.value_json
+    );
+    assert!(
+        !doc_ck.value_json.contains("srv_secret"),
+        "HttpOnly cookie must remain hidden from document.cookie, got {}",
+        doc_ck.value_json
+    );
+    assert!(
+        tab.session()
+            .fetcher()
+            .cookies()
+            .cookies()
+            .iter()
+            .any(|c| c.name == "js_verified" && c.value == "yes"),
+        "worker JS document.cookie write must be synced into broker BrowserSession CookieJar"
+    );
+
+    // 3. Verify `<noscript>` is hidden both in CSSOM (`display: none`) and painted
+    //    pixels (`#183048` background, NOT `#ff0000` red `<noscript>` box).
+    let ns_display = tab
+        .evaluate_js("getComputedStyle(document.getElementById('ns')).display")
+        .unwrap();
+    assert!(ns_display.ok, "noscript computed style eval failed: {ns_display:?}");
+    assert_eq!(ns_display.value_json, "\"none\"");
+    {
+        let (hdr, rgba) = tab.read_frame().unwrap();
+        let (r, g, b, a) = pixel_at(rgba, hdr.width, 100, 120);
+        assert!(
+            r < 48 && g < 72 && (50..=100).contains(&b) && a == 255,
+            "expected #183048 background (noscript hidden, not red), got rgba=({r},{g},{b},{a})"
+        );
+    }
+
+    // 4. Verify unconditional `location.reload()` without cookie changes does NOT loop.
+    let loop_url = format!("{}/self-loop", server.origin());
+    let loop_meta = tab.navigate(&loop_url, 200, 150, 1.0).unwrap();
+    assert_eq!(loop_meta.title, "Loop Guard");
+    let loop_hits = server
+        .requests()
+        .iter()
+        .filter(|r| r.path == "/self-loop")
+        .count();
+    assert_eq!(
+        loop_hits, 1,
+        "identical self-reload without cookie changes must stop after 1 fetch"
+    );
+
+    // 5. Verify `document.cookie = ...; location.reload()` DOES reload once with the new cookie.
+    let reload_url = format!("{}/cookie-reload", server.origin());
+    let reload_meta = tab.navigate(&reload_url, 200, 150, 1.0).unwrap();
+    assert_eq!(reload_meta.title, "Cookie Reload OK");
+    let reload_hits = server
+        .requests()
+        .iter()
+        .filter(|r| r.path == "/cookie-reload")
+        .count();
+    assert_eq!(reload_hits, 2);
+
+    tab.shutdown();
+}

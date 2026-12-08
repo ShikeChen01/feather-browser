@@ -736,3 +736,53 @@ fn script_navigates_frames_and_cross_origin_ones_are_opaque() {
     assert_eq!(eval(&mut rt, &mut doc, "try { g.contentWindow.document; 'no' } catch (e) { e.name }"), "SecurityError");
     assert_eq!(eval(&mut rt, &mut doc, "g.contentWindow.parent === window && g.contentWindow === g.contentWindow.self"), "true");
 }
+
+#[test]
+fn location_setters_reload_and_noscript_computed_style() {
+    let (mut rt, mut doc) = load("<noscript id=ns>no js</noscript>");
+    assert_eq!(eval(&mut rt, &mut doc, "getComputedStyle(ns).display"), "none");
+    assert_eq!(eval(&mut rt, &mut doc, "matchMedia('(scripting: enabled)').matches"), "true");
+
+    eval(&mut rt, &mut doc, "window.location = 'next.html'");
+    assert_eq!(
+        rt.take_navigation_request().as_deref(),
+        Some("http://test.local/dir/next.html")
+    );
+
+    eval(&mut rt, &mut doc, "document.location = '/root.html'");
+    assert_eq!(
+        rt.take_navigation_request().as_deref(),
+        Some("http://test.local/root.html")
+    );
+
+    eval(&mut rt, &mut doc, "location.replace('/replaced?k=1')");
+    assert_eq!(
+        rt.take_navigation_request().as_deref(),
+        Some("http://test.local/replaced?k=1")
+    );
+
+    eval(&mut rt, &mut doc, "location.reload()");
+    assert_eq!(
+        rt.take_navigation_request().as_deref(),
+        Some("http://test.local/dir/page.html")
+    );
+
+    eval(&mut rt, &mut doc, "location.search = '?q=rust'");
+    assert_eq!(
+        rt.take_navigation_request().as_deref(),
+        Some("http://test.local/dir/page.html?q=rust")
+    );
+
+    eval(&mut rt, &mut doc, "location.pathname = '/other'");
+    assert_eq!(
+        rt.take_navigation_request().as_deref(),
+        Some("http://test.local/other")
+    );
+
+    // No misleading "is not supported" warnings logged for location navigations.
+    assert!(
+        rt.take_console()
+            .iter()
+            .all(|m| !m.text.contains("is not supported"))
+    );
+}
