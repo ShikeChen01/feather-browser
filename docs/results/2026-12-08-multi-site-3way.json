@@ -1,0 +1,161 @@
+{
+  "recorded_at": "2026-12-08T17:30:17-0400",
+  "sites": [
+    {
+      "name": "DuckDuckGo Search",
+      "category": "Search",
+      "url": "https://html.duckduckgo.com/html/?q=rust+browser"
+    },
+    {
+      "name": "Wikipedia",
+      "category": "Encyclopedia",
+      "url": "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+    },
+    {
+      "name": "GitHub",
+      "category": "Developer",
+      "url": "https://github.com/rust-lang/rust"
+    },
+    {
+      "name": "LinkedIn",
+      "category": "Social / Jobs",
+      "url": "https://www.linkedin.com/"
+    },
+    {
+      "name": "Python.org",
+      "category": "Tech / Media",
+      "url": "https://www.python.org/"
+    },
+    {
+      "name": "Rust-lang.org",
+      "category": "Modern CSS",
+      "url": "https://www.rust-lang.org/"
+    },
+    {
+      "name": "Hacker News",
+      "category": "Tech News",
+      "url": "https://news.ycombinator.com/"
+    },
+    {
+      "name": "MDN Web Docs",
+      "category": "Documentation",
+      "url": "https://developer.mozilla.org/en-US/docs/Web/HTML"
+    },
+    {
+      "name": "BBC News",
+      "category": "News Portal",
+      "url": "https://www.bbc.com/news"
+    },
+    {
+      "name": "YouTube",
+      "category": "Video SPA",
+      "url": "https://www.youtube.com/"
+    }
+  ],
+  "feather_rust_headless": {
+    "tabs_1": {
+      "private_ws_mb": 16.79,
+      "private_commit_mb": 21.64,
+      "working_set_mb": 79.65,
+      "procs": 4,
+      "by_exe": {
+        "unknown": 0.04,
+        "feather.exe": 6.32,
+        "feather-viewer.exe": 10.43
+      }
+    },
+    "tabs_5": {
+      "private_ws_mb": 85.34,
+      "private_commit_mb": 97.47,
+      "working_set_mb": 264.14,
+      "procs": 7,
+      "by_exe": {
+        "feather.exe": 15.8,
+        "feather-viewer.exe": 69.54
+      }
+    },
+    "tabs_10": {
+      "private_ws_mb": 147.69,
+      "private_commit_mb": 170.38,
+      "working_set_mb": 473.04,
+      "procs": 13,
+      "by_exe": {
+        "unknown": 0.04,
+        "feather.exe": 29.93,
+        "feather-viewer.exe": 117.72
+      }
+    },
+    "tabs_10_settled_35s": {
+      "private_ws_mb": 147.17,
+      "private_commit_mb": 169.47,
+      "working_set_mb": 472.54,
+      "procs": 12,
+      "by_exe": {
+        "feather.exe": 29.88,
+        "feather-viewer.exe": 117.29
+      }
+    },
+    "after_close_9_to_1": {
+      "private_ws_mb": 31.29,
+      "private_commit_mb": 34.95,
+      "working_set_mb": 92.21,
+      "procs": 4,
+      "by_exe": {
+        "unknown": 0.04,
+        "feather.exe": 26.56,
+        "feather-viewer.exe": 4.7
+      }
+    }
+  },
+  "chrome_windowed": {
+    "tabs_1": {
+      "private_ws_mb": 169.44,
+      "private_commit_mb": 347.16,
+      "working_set_mb": 616.72,
+      "procs": 12,
+      "by_exe": {
+        "unknown": 0.04,
+        "chrome.exe": 169.4
+      }
+    },
+    "tabs_5": {
+      "private_ws_mb": 671.38,
+      "private_commit_mb": 1100.71,
+      "working_set_mb": 1630.68,
+      "procs": 21,
+      "by_exe": {
+        "unknown": 0.04,
+        "chrome.exe": 671.34
+      }
+    },
+    "tabs_10": {
+      "private_ws_mb": 1311.93,
+      "private_commit_mb": 1888.55,
+      "working_set_mb": 3036.64,
+      "procs": 35,
+      "by_exe": {
+        "unknown": 0.04,
+        "chrome.exe": 1311.89
+      }
+    },
+    "tabs_10_settled_35s": {
+      "private_ws_mb": 1279.81,
+      "private_commit_mb": 1881.08,
+      "working_set_mb": 3463.29,
+      "procs": 47,
+      "by_exe": {
+        "unknown": 0.04,
+        "chrome.exe": 1279.77
+      }
+    },
+    "after_close_9_to_1": {
+      "private_ws_mb": 402.5,
+      "private_commit_mb": 717.18,
+      "working_set_mb": 964.72,
+      "procs": 11,
+      "by_exe": {
+        "chrome.exe": 402.5
+      }
+    }
+  }
+}

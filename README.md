@@ -1,8 +1,19 @@
 # Feather Browser
 
-A lightweight, memory-efficient tabbed web browser for Windows, built in Rust and C++ around one goal: fast browsing where tabs do not eat your RAM.
+A lightweight, memory-efficient tabbed web browser for Windows, built in Rust and C++ around one goal: fast browsing where open tabs do not eat your RAM.
 
-Feather ships with its own clean-room sandboxed Rust web engine by default (~15 MiB per tab, 98.25% ECMA-262 / ECMA-402 `test262`, AppContainer + Low-IL + ACG + Job Object isolation), plus 1-click **Windows WebView2 Compatibility Mode** right inside the toolbar **`⚙` Settings** drawer whenever you need full Chromium compatibility.
+Feather ships with its own clean-room sandboxed Rust web engine by default (**5–9x less RAM than Chrome** across 10 live websites, **98.25%** `test262`, AppContainer + Low-IL + ACG + Job Object isolation), plus 1-click **Windows WebView2 Compatibility Mode** right inside the toolbar **`⚙` Settings** drawer whenever you need full Chromium compatibility.
+
+![Feather Browser v0.1.1 vs Google Chrome 158 side-by-side](docs/benchmarks/side-by-side-python.png)
+
+> **Watch the full 1080p side-by-side live benchmark video (10 real websites):** [`docs/benchmarks/feather-vs-chrome-demo.mp4`](docs/benchmarks/feather-vs-chrome-demo.mp4)
+
+## Documentation
+
+- **[User Guide (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md)** — Installing, auto-updates/reinstall, `⚙` Settings, shortcuts, choosing Rust Engine vs WebView2 Mode, uninstalling
+- **[Benchmarks & Video Demo (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md)** — Live 10-website RAM & commit benchmarks vs Chrome 158, charts, raw telemetry, and conformance results
+- **[Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — Process architecture, 28 clean-room Rust engine crates, Windows AppContainer/ACG sandbox, memory lifecycle, LZMS installer
+- **[Developer & Release Guide (`docs/DEVELOPER.md`)](docs/DEVELOPER.md)** — Building from source, running tests/benchmarks, packaging (`pack-release.ps1`), and GitHub Releases CI
 
 ## Download & Install (Windows x64)
 
@@ -81,9 +92,23 @@ Tabs playing audio are never frozen or unloaded. Clicking the memory figure in t
 
 ## Measured
 
-### Feather Rust Engine vs Chrome 158 (apples-to-apples local workload)
+### Live 10-Website Side-by-Side Benchmark (Windowed GUI vs Chrome 158)
 
-Identical 103-element HTML/CSS Grid/Flexbox/SVG/PNG/Canvas/JS pages measured with `tools/engine-parity-bench.mjs` (summed private working set and commit across the full browser process tree):
+Same 10 public websites (**DuckDuckGo, Wikipedia, GitHub, LinkedIn, Python.org, Rust-lang.org, Hacker News, MDN, BBC News, YouTube**), measured live via Windows `PROCESS_MEMORY_COUNTERS_EX2` across each browser's full process tree (including Feather's entire toolbar UI — full charts, pure-engine numbers, and raw CSV/JSON are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)):
+
+| Milestone | Feather v0.1.1 Windowed (Private WS / Commit) | Feather Pure Rust Engine (Headless) | Chrome 158 Windowed (Private WS / Commit) | Windowed / Pure-Engine Savings |
+| --- | ---: | ---: | ---: | ---: |
+| **1 Tab** (DuckDuckGo) | 112.3 MiB / 212.6 MiB (8p) | 16.8 MiB / 21.6 MiB (4p) | 175.6 MiB / 369.1 MiB (12p) | **1.56x / 10.09x** |
+| **5 Tabs** (+Wiki/GH/LI/Py) | 190.2 MiB / 295.2 MiB (12p) | 85.3 MiB / 97.5 MiB (7p) | 602.6 MiB / 1,079.7 MiB (21p) | **3.17x / 7.87x** |
+| **10 Tabs Open** | 258.1 MiB / 370.7 MiB (17p) | 147.7 MiB / 170.4 MiB (13p) | 1,567.0 MiB / 2,346.0 MiB (54p) | **6.07x / 8.88x** |
+| **10 Tabs Settled** | 257.7 MiB / 367.4 MiB (17p) | 147.2 MiB / 169.5 MiB (12p) | 1,454.6 MiB / 2,243.2 MiB (55p) | **5.65x / 8.70x** |
+| **Close 9 → 1 Tab** | 141.3 MiB / 241.6 MiB (8p) | 31.3 MiB / 35.0 MiB (4p) | 525.8 MiB / 857.7 MiB (12p) | **3.72x / 12.86x** |
+
+![Multi-Website Memory Comparison](docs/benchmarks/ram-comparison-bars.png)
+
+### Deterministic Apples-to-Apples Local Parity Benchmark (`tools/engine-parity-bench.mjs`)
+
+Identical 103-element HTML/CSS Grid/Flexbox/SVG/PNG/Canvas/JS pages (summed private working set and commit across the full browser process tree):
 
 | Scenario | Feather Rust Engine (WS / Commit) | Chrome 158 (WS / Commit) | Memory Savings |
 | --- | ---: | ---: | ---: |
