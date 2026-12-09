@@ -36,6 +36,7 @@ struct CliOptions {
     memory_budget_mb: u64,
     renderer_limit: u32,
     block_trackers: bool,
+    no_sandbox: bool,
     extra_blocklist: Option<PathBuf>,
     close_after_ms: Option<u64>,
     show_help: bool,
@@ -55,6 +56,7 @@ impl Default for CliOptions {
             memory_budget_mb: 1200,
             renderer_limit: 6,
             block_trackers: true,
+            no_sandbox: false,
             extra_blocklist: None,
             close_after_ms: None,
             show_help: false,
@@ -78,6 +80,7 @@ where
             "-V" | "--version" => opts.show_version = true,
             "--headless" => opts.headless = true,
             "--no-blocker" => opts.block_trackers = false,
+            "--no-sandbox" => opts.no_sandbox = true,
             "--remote-debugging-port" => {
                 let val = iter
                     .next()
@@ -233,6 +236,7 @@ Options:
   --discard-after-secs <SECS>    Auto-close idle background tabs after SECS (default: 600, 0 = off)
   --renderer-limit <N>           Cap Chromium renderer processes (default: 6)
   --no-blocker                   Disable built-in 4,805-domain ad/tracker blocker
+  --no-sandbox                   Pass --no-sandbox to Chromium (for Docker / Linux CI containers)
   --extra-blocklist <FILE>       Append custom ad/tracker domains (one per line or hosts format)
   --close-after-ms <MS>          Exit cleanly after MS milliseconds (useful for CI/smoke tests)
   -V, --version                  Print version and platform
@@ -544,6 +548,10 @@ fn build_chromium_args(
         args.push("--disable-gpu".to_owned());
         args.push("--hide-scrollbars".to_owned());
     }
+    if opts.no_sandbox {
+        args.push("--no-sandbox".to_owned());
+        args.push("--disable-dev-shm-usage".to_owned());
+    }
     if let Some(pac) = pac_url {
         args.push(format!("--proxy-pac-url={pac}"));
     }
@@ -559,20 +567,54 @@ fn cdp_http_request(cdp_port: u16, method: &str, path: &str) -> Result<String, S
     let addr: SocketAddr = ([127, 0, 0, 1], cdp_port).into();
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
         .map_err(|e| format!("CDP HTTP connect failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{cdp_port}\r\nConnection: close\r\n\r\n");
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{cdp_port}\r\nConnection: close\r\n\r\n"
+    );
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("CDP HTTP write failed: {e}"))?;
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("CDP HTTP read failed: {e}"))?;
-    let text = String::from_utf8_lossy(&raw);
-    let (_, body) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| "malformed CDP HTTP response".to_owned())?;
-    Ok(body.to_owned())
+
+    // Read headers line-by-line and honor Content-Length so keep-alive responses
+    // from Chromium's CDP HTTP server return in <1ms instead of blocking for EOF.
+    let mut reader = BufReader::new(stream);
+    let mut content_length: Option<usize> = None;
+    let mut saw_status = false;
+    loop {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("CDP HTTP header read failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if !saw_status {
+            saw_status = true;
+            continue;
+        }
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+            && let Ok(len) = v.trim().parse::<usize>()
+        {
+            content_length = Some(len);
+        }
+    }
+
+    if let Some(len) = content_length {
+        let mut body = vec![0u8; len];
+        reader
+            .read_exact(&mut body)
+            .map_err(|e| format!("CDP HTTP body read failed: {e}"))?;
+        return Ok(String::from_utf8_lossy(&body).into_owned());
+    }
+
+    let mut body = Vec::new();
+    let _ = reader.read_to_end(&mut body);
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 fn wait_for_cdp_ready(cdp_port: u16, timeout: Duration) -> Result<Value, String> {
@@ -1162,7 +1204,7 @@ mod tests {
 
     #[test]
     fn chromium_args_apply_memory_tuning_and_headless_mode() {
-        let opts = parse_cli(["--headless", "--renderer-limit", "4"]).expect("opts");
+        let opts = parse_cli(["--headless", "--no-sandbox", "--renderer-limit", "4"]).expect("opts");
         let args = build_chromium_args(
             &opts,
             9222,
@@ -1170,6 +1212,7 @@ mod tests {
             Some("http://127.0.0.1:18080/feather.pac"),
         );
         assert!(args.iter().any(|a| a == "--headless=new"));
+        assert!(args.iter().any(|a| a == "--no-sandbox"));
         assert!(args.iter().any(|a| a == "--js-flags=--optimize-for-size"));
         assert!(args.iter().any(|a| a == "--renderer-process-limit=4"));
         assert!(args.iter().any(|a| a.contains("BackForwardCache")));

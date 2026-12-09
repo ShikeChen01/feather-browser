@@ -111,16 +111,19 @@ jobs:
           ./target/release/feather --version
           ./target/release/feather --help >/dev/null
           if command -v google-chrome >/dev/null 2>&1 || command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1; then
-            ./target/release/feather --headless --remote-debugging-port 19222 --control-port 19223 --close-after-ms 4000 &
+            ./target/release/feather --headless --no-sandbox --remote-debugging-port 19222 --control-port 19223 --close-after-ms 6000 &
             FPID=$!
-            for i in $(seq 1 40); do
-              if curl -sf http://127.0.0.1:19222/json/version >/dev/null 2>&1; then
+            for i in $(seq 1 60); do
+              if curl -sf http://127.0.0.1:19223/state >/dev/null 2>&1; then
                 break
               fi
               sleep 0.15
             done
             curl -sf http://127.0.0.1:19222/json/version
+            echo ""
             curl -sf http://127.0.0.1:19223/state
+            echo ""
+            curl -sf http://127.0.0.1:19223/quit
             wait "$FPID"
           fi
 
@@ -167,16 +170,19 @@ jobs:
           ./target/aarch64-apple-darwin/release/feather --version
           ./target/aarch64-apple-darwin/release/feather --help >/dev/null
           if [ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]; then
-            ./target/aarch64-apple-darwin/release/feather --headless --remote-debugging-port 19224 --control-port 19225 --close-after-ms 4000 &
+            ./target/aarch64-apple-darwin/release/feather --headless --remote-debugging-port 19224 --control-port 19225 --close-after-ms 8000 &
             FPID=$!
-            for i in $(seq 1 40); do
-              if curl -sf http://127.0.0.1:19224/json/version >/dev/null 2>&1; then
+            for i in $(seq 1 60); do
+              if curl -sf http://127.0.0.1:19225/state >/dev/null 2>&1; then
                 break
               fi
               sleep 0.15
             done
             curl -sf http://127.0.0.1:19224/json/version
+            echo ""
             curl -sf http://127.0.0.1:19225/state
+            echo ""
+            curl -sf http://127.0.0.1:19225/quit
             wait "$FPID"
           fi
 
