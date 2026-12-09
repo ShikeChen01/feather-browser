@@ -1,99 +1,60 @@
-# Feather Browser User Guide
+# Feather Browser — User Guide
 
-Welcome to **Feather Browser** — an ultra-light, fast Windows web browser with **100% modern web compatibility** built so open tabs never eat your RAM.
+Are you tired of Chrome eating your RAM? Feather gives you a clean, fast Windows browser that stays out of your way and keeps your memory free.
 
 ---
 
-## 1. Downloading & Installing Feather Browser
+## 1. Install or Run Portable
 
-### Option A: Native Windows Installer (Recommended)
-1. **[Download `FeatherSetup.exe` (5.83 MiB)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/FeatherSetup.exe)** — per-user install, **no administrator privileges (UAC) required**.
+### Installer (Recommended)
+1. **[Download `FeatherSetup.exe` (5.8 MB)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/FeatherSetup.exe)** — clicks straight into a download; no admin password required.
 2. Double-click `FeatherSetup.exe` and click **Install Feather Browser**.
-3. Setup checks that the Microsoft Edge WebView2 Runtime is available (preinstalled on Windows 11 and updated Windows 10), installs into `%LOCALAPPDATA%\Programs\Feather`, creates Start Menu & Desktop shortcuts, and registers cleanly in **Windows Settings → Apps → Installed apps**.
+   - *Note:* If Chrome says *"isn't commonly downloaded"* click **Keep**; if Windows SmartScreen pops up, click **More info → Run anyway** (Feather is an indie open-source build without a paid code-signing cert yet).
+3. Updating later? Just run the newer `FeatherSetup.exe` — it detects your older version automatically, closes running Feather windows, replaces the binaries, and keeps all your bookmarks and settings.
 
-### Automatic Updates & Clean Reinstall
-Whenever you run a newer (or fresh) `FeatherSetup.exe`:
-- Setup automatically inspects both your installed version (`DisplayVersion`) and the actual on-disk SHA-256 checksums of `feather.exe` and `feather-viewer.exe`.
-- If an **older**, **mismatched**, or **incomplete** installation is detected, Setup automatically closes running Feather windows cleanly, removes stale files, installs fresh SHA-256-verified binaries, and preserves your profile, bookmarks, and custom settings.
+### Portable ZIP (No Install)
+1. **[Download `Feather-win64.zip` (6.1 MB)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/Feather-win64.zip)** and unzip it anywhere.
+2. Double-click **`feather.exe`** (or `Feather Browser.cmd`).
+3. Optional: set `FEATHER_DATA_DIR` to store your profile inside the same folder.
 
-#### Silent / Automated Setup Commands
+### Silent Setup Commands (Optional)
 ```powershell
-FeatherSetup.exe --check                 # Inspect installed version & integrity without modifying files
-FeatherSetup.exe --silent                # Silent install (or auto-reinstall older/corrupted builds)
-FeatherSetup.exe --silent --force        # Force clean reinstall even when already up to date
-FeatherSetup.exe --uninstall --silent    # Silent clean uninstall
-```
-
-### Option B: Portable Bundle (`Feather-win64.zip`)
-1. **[Download `Feather-win64.zip` (6.05 MiB)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/Feather-win64.zip)** and unzip anywhere on your PC.
-2. Double-click **`feather.exe`** (or **`Feather Browser.cmd`**).
-3. Optional: set the environment variable `FEATHER_DATA_DIR` to a folder beside `feather.exe` for a completely self-contained portable profile.
-
-### Verifying Downloads
-Verify your downloads against **[`SHA256SUMS.txt`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/SHA256SUMS.txt)** in PowerShell:
-```powershell
-Get-FileHash .\FeatherSetup.exe -Algorithm SHA256
-Get-FileHash .\Feather-win64.zip -Algorithm SHA256
+FeatherSetup.exe --check                 # Check installed version & file integrity
+FeatherSetup.exe --silent                # Silent install or upgrade
+FeatherSetup.exe --uninstall --silent    # Silent uninstall
 ```
 
 ---
 
-## 2. Navigating the Interface
+## 2. Using Feather Day-to-Day
 
-| Control | What It Does |
-| --- | --- |
-| **Tab strip** | Click `+` for a new tab (instant 2.7 MiB Start Page), middle-click any tab to close it. Frozen tabs show `zz`; hibernated/unloaded tabs show `off` (click to reload with your saved scroll position restored). |
-| **Address / Search bar** | Type a web address (`example.com`) or any search query. Inline autocomplete suggests matching bookmarks and visited URLs as you type. |
-| **Bookmark star (`☆` / `★`)** | Click the star inside the address bar (or press `Ctrl+D`) to save or remove the current page from your bookmarks. |
-| **Shield pill (`Shield` / `Ads N`)** | Green when the built-in 4,805-domain ad & tracker blocker is active and shows blocked count per tab. Click to toggle on/off. |
-| **Memory pill (`78 MB`, `167 MB`)** | Live private RAM across Feather's entire OS process tree. **Click it anytime to hibernate all background tabs immediately** (preserving scroll position) and reclaim memory. |
-| **`⚙` Settings button** | Opens the native Settings popover — change search engine, tracker blocking, session restore, and memory saving presets without editing files. |
-
----
-
-## 3. Built-In Settings (`⚙`)
-
-Click the **`⚙`** icon at the far right of the toolbar to customize Feather:
-- **Search Engine:** Pick **DuckDuckGo** (default), **Bing**, **Google**, **Brave Search**, **Startpage**, or any custom URL containing `{}` (e.g., `https://kagi.com/search?q={}`).
-- **Privacy & Session:** Toggle **Block ads & trackers** (4,805 curated domains) and **Restore previous tabs on startup** (restored tabs stay unloaded at 0 MB until clicked).
-- **Memory Management Presets:** Choose **Balanced** (default: freeze after 30 s, unload after 10 min, 1,200 MB budget), **Aggressive**, or **Relaxed**, or click **Reset to Defaults**.
+- **Tab bar:** Click `+` for a new tab (2.7 MB native Start Page). Middle-click any tab to close it.
+  - `zz` means the background tab is **frozen** (zero CPU, instant resume).
+  - `off` means the tab is **unloaded** (zero RAM; click it to reload right back to your scroll position).
+- **Address bar:** Type a website or search query — bookmarks and past pages autocomplete as you type. Click **`☆` / `★`** (or press `Ctrl+D`) to bookmark a page.
+- **Shield button:** Green when the 4,805-domain ad & tracker blocker is on (shows how many ads were blocked on the current tab). Click to pause or resume.
+- **Memory pill (e.g., `167 MB`):** Shows Feather's live RAM across all processes. **Click it anytime to immediately sleep all background tabs** and free up memory.
+- **Settings (`⚙`):** Pick your search engine (DuckDuckGo, Google, Bing, Brave, Startpage, or custom), toggle ad blocking or session restore, and switch between Balanced / Aggressive / Relaxed memory presets.
 
 ---
 
-## 4. Keyboard & Mouse Shortcuts
+## 3. Shortcuts
 
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl+T` | Open a new tab |
-| `Ctrl+W` or **Middle-click tab** | Close current tab |
-| `Ctrl+Shift+T` | Reopen last closed tab |
-| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Switch to next / previous tab |
-| `Ctrl+1` … `Ctrl+8` / `Ctrl+9` | Jump to tab 1–8 / last tab |
-| `Ctrl+L`, `Alt+D`, `F6` | Focus address & search bar |
-| `Ctrl+D` | Bookmark / unbookmark current page (`☆` / `★`) |
-| `Ctrl+F` | Find in page |
-| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` / `Ctrl` + wheel | Zoom in / out / reset to 100% |
-| `F5` / `Ctrl+R` | Reload current page |
-| `Alt+Left` / `Alt+Right` | Navigate Back / Forward |
-| `Esc` | Stop loading / close popover |
-| `F11` / `F12` / `Ctrl+P` | Toggle fullscreen / Developer Tools / Print |
+| `Ctrl+T` / `Ctrl+W` / `Ctrl+Shift+T` | New tab / close tab / reopen closed tab |
+| `Ctrl+Tab` / `Ctrl+1`–`9` | Switch tabs |
+| `Ctrl+L` or `Alt+D` | Jump to address bar |
+| `Ctrl+D` | Bookmark current page |
+| `Ctrl+F` | Find on page |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset |
+| `F5`, `Alt+Left` / `Alt+Right` | Reload, Back, Forward |
+| `F11` / `F12` / `Ctrl+P` | Fullscreen / DevTools / Print |
 
 ---
 
-## 5. Profile Data, Extensions & Custom Blocklists
+## 4. Profile & Uninstalling
 
-Profile files live in `%LOCALAPPDATA%\Feather\`:
-- `config.json` — Settings saved by the `⚙` Settings popover (human-editable JSON).
-- `bookmarks.json` & `history.json` — Saved bookmarks (`Ctrl+D`) and visited URL autocomplete history.
-- `session.json` & `window.json` — Open tabs and last window size/position.
-- `profile/` — Cookies, HTTP cache, and site storage.
-- `blocklist.txt` *(optional)* — Add extra ad/tracker domains (one domain per line or hosts-file format) to extend Feather's built-in 4,805-domain blocklist.
-- `extensions/` *(optional)* — Drop unpacked Chrome extension folders here (one subfolder per extension).
-
----
-
-## 6. Uninstalling
-
-1. Open **Windows Settings → Apps → Installed apps**, find **Feather Browser**, and click **Uninstall** — or run `%LOCALAPPDATA%\Programs\Feather\uninstall.exe --uninstall`.
-2. Feather automatically closes any running Feather windows, removes binaries, Start Menu & Desktop shortcuts, and its Installed Apps registration.
-3. Your user profile folder (`%LOCALAPPDATA%\Feather`) is preserved unless you delete it manually.
+- **Your data:** Stored in `%LOCALAPPDATA%\Feather\` (`config.json`, `bookmarks.json`, `history.json`, `session.json`, `profile/`). You can add extra blocked domains in `blocklist.txt` (one domain per line).
+- **Unpacked extensions (experimental):** Drop unpacked Chrome extension folders in `%LOCALAPPDATA%\Feather\extensions\`. Background/content-script extensions work, though Chrome Web Store installs and toolbar popups aren't supported yet.
+- **Uninstall:** Open **Windows Settings → Apps → Installed apps → Feather Browser → Uninstall**. Your profile folder is kept safe unless you delete it manually.
