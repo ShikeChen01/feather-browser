@@ -1,4 +1,4 @@
-name: Release Windows Installer
+name: Release Feather Browser (Windows, Linux, macOS)
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build, Test & Package Feather Browser (Windows x64)
+    name: Windows x64 (FeatherSetup.exe + Feather-win64.zip)
     runs-on: windows-latest
     defaults:
       run:
@@ -52,13 +52,8 @@ jobs:
           $dataDir = Join-Path $env:RUNNER_TEMP "feather-ci-data"
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $dir, $dataDir
 
-          Write-Host "=== Smoke-testing FeatherSetup.exe ($setup) ==="
-
-          # 1. Fresh install
           $p = Start-Process -FilePath $setup -ArgumentList "--silent","--install-dir",$dir,"--no-shortcuts","--no-registry","--no-config" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Fresh install failed: $($p.ExitCode)" }
-
-          # 2. Verify installed binaries match release SHA-256
           if ((Get-FileHash "$dir\feather.exe" -Algorithm SHA256).Hash -ne $refShell) {
             throw "Installed feather.exe SHA-256 mismatch"
           }
@@ -66,7 +61,6 @@ jobs:
             throw "Installed feather-viewer.exe SHA-256 mismatch"
           }
 
-          # 3. Simulate older/corrupted binary and verify automatic reinstall restores exact hash
           [System.IO.File]::WriteAllText("$dir\feather-viewer.exe", "OLD-CORRUPT-BUILD")
           $p2 = Start-Process -FilePath $setup -ArgumentList "--silent","--install-dir",$dir,"--no-shortcuts","--no-registry","--no-config" -Wait -PassThru
           if ($p2.ExitCode -ne 0) { throw "Reinstall failed: $($p2.ExitCode)" }
@@ -74,49 +68,173 @@ jobs:
             throw "Reinstalled feather-viewer.exe SHA-256 did not recover"
           }
 
-          # 4. Headless smoke test of installed feather.exe
           $env:FEATHER_DATA_DIR = $dataDir
           $run = Start-Process -FilePath "$dir\feather.exe" -ArgumentList "--engine","feather","--headless","--remote-debugging-port","0","--close-after-ms","300" -Wait -PassThru
           if ($run.ExitCode -ne 0) { throw "Installed feather.exe headless run failed: $($run.ExitCode)" }
 
-          # 5. Silent uninstall and clean removal check
           $u = Start-Process -FilePath "$dir\uninstall.exe" -ArgumentList "--uninstall","--silent","--install-dir",$dir,"--no-shortcuts","--no-registry" -Wait -PassThru
           if ($u.ExitCode -ne 0) { throw "Uninstall failed: $($u.ExitCode)" }
           Start-Sleep -Milliseconds 1500
           if (Test-Path "$dir\feather.exe") { throw "feather.exe still exists after uninstall" }
 
-          # Verify SHA256SUMS.txt lists all release archives accurately
-          $sumLines = Get-Content "dist\SHA256SUMS.txt" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-          if ($sumLines.Count -ne 2) {
-            throw "Expected 2 entries in dist\SHA256SUMS.txt, found $($sumLines.Count)"
-          }
-          foreach ($line in $sumLines) {
-            $parts = $line -split '\s+', 2
-            $expected = $parts[0].Trim().ToLowerInvariant()
-            $fileName = $parts[1].Trim()
-            $actual = (Get-FileHash (Join-Path "dist" $fileName) -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actual -ne $expected) {
-              throw "SHA256SUMS mismatch for $fileName (expected $expected, got $actual)"
-            }
-          }
-
-      - name: Upload build artifacts
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: feather-browser-windows-x64
+          name: release-windows
           path: |
             dist/FeatherSetup.exe
             dist/Feather-win64.zip
-            dist/SHA256SUMS.txt
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+  build-linux:
+    name: Linux x64 (feather-linux-x64.tar.gz)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Lint, test & build release binary (Linux x64)
+        run: |
+          set -euo pipefail
+          cargo clippy --all-targets -- -D warnings
+          cargo test -- --nocapture
+          cargo build --release
+
+      - name: Smoke-test Linux AI-agent headless CDP & control API
+        run: |
+          set -euo pipefail
+          ./target/release/feather --version
+          ./target/release/feather --help >/dev/null
+          if command -v google-chrome >/dev/null 2>&1 || command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1; then
+            ./target/release/feather --headless --remote-debugging-port 19222 --control-port 19223 --close-after-ms 4000 &
+            FPID=$!
+            for i in $(seq 1 40); do
+              if curl -sf http://127.0.0.1:19222/json/version >/dev/null 2>&1; then
+                break
+              fi
+              sleep 0.15
+            done
+            curl -sf http://127.0.0.1:19222/json/version
+            curl -sf http://127.0.0.1:19223/state
+            wait "$FPID"
+          fi
+
+      - name: Package feather-linux-x64.tar.gz
+        run: |
+          set -euo pipefail
+          mkdir -p dist/feather-linux-x64
+          cp target/release/feather dist/feather-linux-x64/feather
+          cp LICENSE THIRD_PARTY_NOTICES.md dist/feather-linux-x64/
+          chmod +x dist/feather-linux-x64/feather
+          tar -C dist -czf dist/feather-linux-x64.tar.gz feather-linux-x64
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/feather-linux-x64.tar.gz
+
+  build-macos:
+    name: macOS arm64 + x64 (feather-macos-*.tar.gz)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Lint, test & build macOS arm64 + x64 binaries
+        run: |
+          set -euo pipefail
+          cargo clippy --all-targets -- -D warnings
+          cargo test -- --nocapture
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+      - name: Smoke-test macOS AI-agent binary
+        run: |
+          set -euo pipefail
+          ./target/aarch64-apple-darwin/release/feather --version
+          ./target/aarch64-apple-darwin/release/feather --help >/dev/null
+          if [ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]; then
+            ./target/aarch64-apple-darwin/release/feather --headless --remote-debugging-port 19224 --control-port 19225 --close-after-ms 4000 &
+            FPID=$!
+            for i in $(seq 1 40); do
+              if curl -sf http://127.0.0.1:19224/json/version >/dev/null 2>&1; then
+                break
+              fi
+              sleep 0.15
+            done
+            curl -sf http://127.0.0.1:19224/json/version
+            curl -sf http://127.0.0.1:19225/state
+            wait "$FPID"
+          fi
+
+      - name: Package macOS arm64 and x64 archives
+        run: |
+          set -euo pipefail
+          mkdir -p dist/feather-macos-arm64 dist/feather-macos-x64
+          cp target/aarch64-apple-darwin/release/feather dist/feather-macos-arm64/feather
+          cp LICENSE THIRD_PARTY_NOTICES.md dist/feather-macos-arm64/
+          chmod +x dist/feather-macos-arm64/feather
+          tar -C dist -czf dist/feather-macos-arm64.tar.gz feather-macos-arm64
+
+          cp target/x86_64-apple-darwin/release/feather dist/feather-macos-x64/feather
+          cp LICENSE THIRD_PARTY_NOTICES.md dist/feather-macos-x64/
+          chmod +x dist/feather-macos-x64/feather
+          tar -C dist -czf dist/feather-macos-x64.tar.gz feather-macos-x64
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            dist/feather-macos-arm64.tar.gz
+            dist/feather-macos-x64.tar.gz
+
+  publish-release:
+    name: Publish Unified GitHub Release (Win + Linux + macOS)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-linux, build-macos]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all OS release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum FeatherSetup.exe Feather-win64.zip feather-linux-x64.tar.gz feather-macos-arm64.tar.gz feather-macos-x64.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attach all OS binaries & demos to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            dist/FeatherSetup.exe
-            dist/Feather-win64.zip
-            dist/SHA256SUMS.txt
+            release-assets/FeatherSetup.exe
+            release-assets/Feather-win64.zip
+            release-assets/feather-linux-x64.tar.gz
+            release-assets/feather-macos-arm64.tar.gz
+            release-assets/feather-macos-x64.tar.gz
+            release-assets/SHA256SUMS.txt
             docs/benchmarks/feather-vs-chrome-15s-demo.mp4
             docs/benchmarks/feather-vs-chrome-demo.mp4

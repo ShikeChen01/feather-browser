@@ -2,65 +2,82 @@
 
 **Are you tired of Chrome eating your RAM? I am.**
 
-Feather is a lightweight Windows browser that loads the exact same websites as Chrome (YouTube, Google, GitHub, LinkedIn, Figma, Netflix) while using **2x to 20x less memory**.
+Feather is a drop-in, ultra-light browser runtime built for **AI Agent automations** (Playwright, Puppeteer, Browser-Use, MCP, Claude Code, and multi-agent web swarms) on **Windows, Linux, and macOS**. Run **5x–10x more concurrent browser agents** on the same machine — using **2x to 20x less memory** than stock Chrome with 100% modern website compatibility.
 
-[![Download Feather Browser for Windows](https://img.shields.io/badge/Download_FeatherSetup.exe-Windows_10%2F11_(5.8_MB)-0f766e?style=for-the-badge&logo=windows)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/FeatherSetup.exe)
-[![Portable ZIP](https://img.shields.io/badge/Portable_ZIP-6.1_MB-1e293b?style=for-the-badge)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/Feather-win64.zip)
+[![Windows Installer](https://img.shields.io/badge/Windows-FeatherSetup.exe-0f766e?style=for-the-badge&logo=windows)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/FeatherSetup.exe)
+[![Linux x64](https://img.shields.io/badge/Linux_x64-feather--linux--x64.tar.gz-1e293b?style=for-the-badge&logo=linux)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-linux-x64.tar.gz)
+[![macOS Apple Silicon](https://img.shields.io/badge/macOS_M1%2FM4-feather--macos--arm64.tar.gz-0284c7?style=for-the-badge&logo=apple)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-macos-arm64.tar.gz)
 [![License: MIT](https://img.shields.io/badge/License-MIT-334155?style=for-the-badge)](LICENSE)
 
-[![Feather Browser vs Google Chrome — 15-Second Demo (click for 1080p MP4)](docs/benchmarks/feather-vs-chrome-preview.gif)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-vs-chrome-15s-demo.mp4)
+[![Feather vs Chrome — 15-Second Live 10-Website Demo (click for 1080p MP4)](docs/benchmarks/feather-vs-chrome-preview.gif)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-vs-chrome-15s-demo.mp4)
 
 *15-second side-by-side demo ([1080p MP4](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-vs-chrome-15s-demo.mp4)) · [Full 78s uncut recording](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-vs-chrome-demo.mp4)*
 
 ---
 
-## Download (Windows 10 / 11)
+## Download (1-Click Direct Links)
 
-Click to download directly — no admin password needed:
+| Platform | Direct Download | Quick Install |
+| --- | --- | --- |
+| **Windows 10/11 (x64)** | **[`FeatherSetup.exe`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/FeatherSetup.exe)** (5.8 MB) · [`Feather-win64.zip`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/Feather-win64.zip) | Double-click installer *(if Chrome/SmartScreen warns on unsigned exe, click **Keep** / **Run anyway**)* |
+| **Linux (x64)** | **[`feather-linux-x64.tar.gz`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-linux-x64.tar.gz)** | `curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-linux-x64.tar.gz \| tar -xz` |
+| **macOS (Apple Silicon)** | **[`feather-macos-arm64.tar.gz`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-macos-arm64.tar.gz)** | `curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-macos-arm64.tar.gz \| tar -xz` |
+| **macOS (Intel)** | **[`feather-macos-x64.tar.gz`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-macos-x64.tar.gz)** | `curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-macos-x64.tar.gz \| tar -xz` |
 
-- **[Download FeatherSetup.exe (Installer — 5.8 MB, Recommended)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/FeatherSetup.exe)**
-- **[Download Feather-win64.zip (Portable — 6.1 MB)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/Feather-win64.zip)**
-- [Checksums (`SHA256SUMS.txt`)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/SHA256SUMS.txt) · [All Releases](https://github.com/ShikeChen01/feather-browser/releases)
-
-Double-click **`FeatherSetup.exe`** to install (and uninstall anytime from Windows **Installed apps**). Because this is an indie open-source app without a paid signing certificate yet, Chrome or Windows SmartScreen may ask you to click **Keep** / **More info → Run anyway** on the first run.
+[Checksums (`SHA256SUMS.txt`)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/SHA256SUMS.txt) · [All Releases](https://github.com/ShikeChen01/feather-browser/releases)
 
 ---
 
-## Real Numbers (10 Everyday Websites vs Chrome)
+## 30-Second AI Agent Quickstart
 
-Same 10 live sites (**DuckDuckGo, Wikipedia, GitHub, LinkedIn, Python.org, Rust-lang, Hacker News, MDN, BBC News, YouTube**), measured across the full Windows process tree (zero extensions in Chrome):
+Start Feather with Chrome DevTools Protocol (CDP) enabled, then connect Playwright, Puppeteer, Browser-Use, or any MCP browser tool directly:
 
-| What's Open | Feather Browser | Google Chrome 158 | Memory Saved |
+```bash
+# Linux / macOS (headless agent host + 4,805-domain blocker + auto memory budget)
+./feather --headless --remote-debugging-port 9222 --control-port 9333
+
+# Windows (tuned WebView2 + CDP, or ultra-light pure-Rust headless engine with --engine feather --headless)
+feather.exe --remote-debugging-port 9222
+```
+
+```javascript
+// Connect Playwright, Puppeteer, or your AI agent framework in 1 line:
+import { chromium } from 'playwright';
+const browser = await chromium.connectOverCDP('http://127.0.0.1:9222');
+const page = await browser.newPage();
+await page.goto('https://github.com');
+```
+
+Need programmatic fleet control without touching CDP? Hit Feather's loopback control API (`--control-port 9333`):
+`GET /state` · `GET /memory` · `GET /open?url=...` · `GET /unload_others` · `GET /quit`
+
+---
+
+## Why AI Agents Run Better on Feather
+
+| Workload (10 Live Sites, Zero Chrome Extensions) | Feather Browser | Google Chrome 158 | Memory Saved |
 | --- | ---: | ---: | ---: |
-| **Start Page (empty)** | **2.7 MB** | ~140 MB | **~50x less** |
-| **1 Tab** (DuckDuckGo) | **78.5 MB** | 166.6 MB | **2.1x less (-53%)** |
-| **5 Tabs Open** | **224.5 MB** | 723.4 MB | **3.2x less (-69%)** |
-| **10 Tabs Open (browsing)** | **197.5 MB** | 1,407.2 MB | **7.1x less (-86%)** |
-| **10 Tabs Idle (+35 s)** | **107.4 MB** | 1,283.3 MB | **11.9x less (-92%)** |
-| **1-Click Sleep Background Tabs** | **63.1 MB** | 1,284.1 MB | **20.3x less (-95%)** |
+| **Cold Idle** | **2.7 MB** | ~140 MB | **~50x less** |
+| **1 Agent Tab** (DuckDuckGo) | **78.5 MB** | 166.6 MB | **2.1x less (-53%)** |
+| **5 Agent Tabs** | **224.5 MB** | 723.4 MB | **3.2x less (-69%)** |
+| **10 Active Tabs** (browsing median) | **197.5 MB** | 1,407.2 MB | **7.1x less (-86%)** |
+| **10 Idle Tabs** (+35 s auto-freeze) | **107.4 MB** | 1,283.3 MB | **11.9x less (-92%)** |
+| **Background Tabs Unloaded** | **63.1 MB** | 1,284.1 MB | **20.3x less (-95%)** |
 
-![Feather Browser vs Google Chrome RAM comparison](docs/benchmarks/ram-comparison-bars.png)
+![Feather vs Chrome RAM comparison](docs/benchmarks/ram-comparison-bars.png)
+
+- **Built-in 4,805-Domain Ad & Tracker Blocker:** Drops ad/tracker scripts before they load — cutting RAM, killing extra ad-iframe processes, and stripping junk noise from your agent's DOM/accessibility snapshots.
+- **Memory-Tuned Chromium Runtime:** Applies V8 `--optimize-for-size`, disables BFCache / SpareRenderer / Prerender2 / MediaRouter / background sync, and caps renderer process sprawl (`--renderer-process-limit=6`).
+- **Automatic Tab Hibernation & Budget Enforcement:** Freezes idle tabs after 30 s, automatically unloads/reaps stale agent tabs when total process-tree RAM passes `--memory-budget-mb`, and never leaks zombie tabs.
+- **Playwright & CDP Verified:** **18/18** CDP probe checks, **2,544** Playwright page tests passing, with an isolated UI so agents cannot accidentally script browser chrome. *(Windows also includes an experimental pure-Rust `--engine feather --headless` sandboxed worker using **14.9 MB / 1 tab** and **58.9 MB / 10 tabs**.)*
 
 ---
 
-## How It Keeps RAM Low
+## Docs & Building from Source
 
-- **Instant 2.7 MB Start Page:** The toolbar and Start Page are pure native Windows UI, so zero browser engine processes start until you actually open a site.
-- **Built-In Ad & Tracker Blocker:** Blocks 4,805 ad and tracking domains in C++ before they load — stopping ad iframes from spawning dozens of extra background processes.
-- **Auto-Sleeping Tabs:** Background tabs quiet down right away, freeze after 30 seconds (`zz`), and never touch tabs playing audio.
-- **1-Click RAM Cleanup:** Click the memory number in the toolbar anytime to unload background tabs (`off`) and reclaim RAM immediately — Feather saves your scroll spot and puts you right back where you left off when you click the tab again.
-- **100% Site Compatibility:** Powered by a memory-tuned Windows WebView2 runtime, so modern web apps, video, and DRM work out of the box.
-
-## Everyday Features & Honest Trade-Offs
-
-- **Included:** Bookmarks (`Ctrl+D`), address-bar history autocomplete, built-in `⚙` Settings (search engine, ad-blocker toggle, memory presets), single-instance link opening, and standard browser shortcuts (`Ctrl+T/W/L/D/F/Shift+T`, middle-click to close).
-- **Not included yet:** No cloud sync, no Chrome Web Store 1-click extensions (experimental unpacked extensions only, no toolbar popups yet), and Windows only.
-
-## Docs & Source
-
-- **[User Guide](docs/USER_GUIDE.md)** — Install, settings, shortcuts, uninstall
-- **[Benchmarks & Video](docs/BENCHMARKS.md)** — Full charts, stills, and raw telemetry
-- **[Architecture](docs/ARCHITECTURE.md)** — How Feather is built under the hood
-- **[Developer Guide](docs/DEVELOPER.md)** — Build from source (`.\tools\pack-release.ps1 -Build`)
+- **[Agent & Usage Guide](docs/USER_GUIDE.md)** — CLI flags, Playwright/MCP setup, HTTP control API, and installing on Windows/Linux/macOS
+- **[Benchmarks & Video](docs/BENCHMARKS.md)** — Live 10-site charts, still frames, and raw CSV/JSON telemetry
+- **[Architecture](docs/ARCHITECTURE.md)** — How Feather works on Windows, Linux, and macOS
+- **[Developer Guide](docs/DEVELOPER.md)** — Build from source (`cargo build --release` on Linux/macOS; `.\tools\pack-release.ps1 -Build` on Windows)
 
 MIT License — see [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

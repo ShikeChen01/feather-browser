@@ -372,24 +372,48 @@ bool create_private_desktop(const std::wstring& package_sid,
     err = GetLastError();
     return false;
   }
-  std::wstring sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;" + user_sid + L")";
+  // When multiple sandboxed workers run concurrently in a non-interactive session,
+  // Windows may reuse the same anonymous window station across launches. Granting
+  // ALL APPLICATION PACKAGES (AC) on the station lets each worker traverse to its
+  // own desktop, while each private desktop DACL remains locked strictly to that
+  // single worker's unique AppContainer package SID.
+  std::wstring winsta_sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;" + user_sid + L")";
   if (!package_sid.empty()) {
-    sddl += L"(A;;GA;;;" + package_sid + L")";
+    winsta_sddl += L"(A;;GA;;;AC)(A;;GA;;;" + package_sid + L")";
   }
-  sddl += L"S:(ML;;NW;;;LW)";
+  winsta_sddl += L"S:(ML;;NW;;;LW)";
 
-  LocalGuard sd;
-  PSECURITY_DESCRIPTOR raw_sd = nullptr;
-  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1,
-                                                            &raw_sd, nullptr)) {
+  std::wstring desktop_sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;" + user_sid + L")";
+  if (!package_sid.empty()) {
+    desktop_sddl += L"(A;;GA;;;" + package_sid + L")";
+  }
+  desktop_sddl += L"S:(ML;;NW;;;LW)";
+
+  LocalGuard winsta_sd_guard;
+  PSECURITY_DESCRIPTOR raw_winsta_sd = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          winsta_sddl.c_str(), SDDL_REVISION_1, &raw_winsta_sd, nullptr)) {
     err = GetLastError();
     return false;
   }
-  sd.p = raw_sd;
-  SECURITY_ATTRIBUTES sa = {};
-  sa.nLength = sizeof(sa);
-  sa.lpSecurityDescriptor = raw_sd;
-  sa.bInheritHandle = FALSE;
+  winsta_sd_guard.p = raw_winsta_sd;
+  SECURITY_ATTRIBUTES winsta_sa = {};
+  winsta_sa.nLength = sizeof(winsta_sa);
+  winsta_sa.lpSecurityDescriptor = raw_winsta_sd;
+  winsta_sa.bInheritHandle = FALSE;
+
+  LocalGuard desktop_sd_guard;
+  PSECURITY_DESCRIPTOR raw_desktop_sd = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          desktop_sddl.c_str(), SDDL_REVISION_1, &raw_desktop_sd, nullptr)) {
+    err = GetLastError();
+    return false;
+  }
+  desktop_sd_guard.p = raw_desktop_sd;
+  SECURITY_ATTRIBUTES desktop_sa = {};
+  desktop_sa.nLength = sizeof(desktop_sa);
+  desktop_sa.lpSecurityDescriptor = raw_desktop_sd;
+  desktop_sa.bInheritHandle = FALSE;
 
   // Creating a named window station needs a privilege a normal user lacks,
   // so let Windows pick the name and read it back. Desktop names are unique
@@ -400,7 +424,7 @@ bool create_private_desktop(const std::wstring& package_sid,
 
   std::lock_guard<std::mutex> lock(g_window_station_lock);
   PrivateDesktop result;
-  result.winsta = api.create_window_station(nullptr, 0, WINSTA_ALL_ACCESS, &sa);
+  result.winsta = api.create_window_station(nullptr, 0, WINSTA_ALL_ACCESS, &winsta_sa);
   if (!result.winsta) {
     err = GetLastError();
     return false;
@@ -418,7 +442,7 @@ bool create_private_desktop(const std::wstring& package_sid,
     return false;
   }
   result.desktop = api.create_desktop(desktop_name.c_str(), nullptr, nullptr, 0,
-                                      GENERIC_ALL, &sa);
+                                      GENERIC_ALL, &desktop_sa);
   const DWORD desktop_err = result.desktop ? 0 : GetLastError();
   // Always switch back, even if the desktop could not be created.
   if (!api.set_process_window_station(previous)) {

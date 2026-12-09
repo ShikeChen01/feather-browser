@@ -218,6 +218,7 @@ impl FeatherProfile {
 /// Latest RGBA8888 pixels copied out of a tab's shared memory frame slot.
 #[derive(Clone)]
 pub struct FramePixels {
+    #[allow(dead_code)]
     pub generation: u64,
     pub width: u32,
     pub height: u32,
@@ -325,6 +326,7 @@ enum TabCmd {
     CapturePng {
         reply: mpsc::SyncSender<Result<Vec<u8>, String>>,
     },
+    #[allow(dead_code)]
     ReadFrame {
         reply: mpsc::SyncSender<Result<FramePixels, String>>,
     },
@@ -628,6 +630,7 @@ impl FeatherTabHandle {
         rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn compact_memory_sync(&self) -> Result<CompactMemoryResult, BrokerError> {
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx
@@ -645,6 +648,7 @@ impl FeatherTabHandle {
             .unwrap_or_else(|_| Err("sandboxed tab worker exited".to_owned()))
     }
 
+    #[allow(dead_code)]
     pub fn read_frame_sync(&self) -> Result<FramePixels, String> {
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx

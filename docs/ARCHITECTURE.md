@@ -1,45 +1,35 @@
-# Feather Browser — Architecture
+# Feather Browser — Architecture (Windows, Linux, macOS)
 
-Feather is a small Rust + C++20 Windows shell (`feather.exe`) built around a **4-part memory architecture** that keeps 100% Chrome web compatibility while cutting memory dramatically.
+Feather is designed as a **low-memory browser host for AI Agent automations** that keeps 100% Chrome DevTools Protocol (CDP) and modern website compatibility across all three desktop OSes.
 
 ```mermaid
 flowchart LR
-    subgraph Shell["feather.exe (Rust + C++20)"]
-        UI["Native Win32 Toolbar & Start Page<br/>(2.7 MB cold idle, 0 WebView2)"]
-        BLK["4,805-Domain C++ Host Blocker<br/>(flat arena, O(1) lookup)"]
-        MEM["Process-Tree RAM Counter & Trimmer<br/>(EX2 counters + EmptyWorkingSet)"]
-        POL["Tab Lifecycle Manager<br/>(Low-Mem -> Freeze zz -> Unload off)"]
+    AGENT["AI Agent Framework<br/>(Playwright / Puppeteer / Browser-Use / MCP)"]
+    AGENT -->|"CDP (127.0.0.1:9222)"| HOST
+    AGENT -->|"HTTP Fleet Control (--control-port)"| HOST
+
+    subgraph HOST["Feather Native Rust Host"]
+        BLK["4,805-Domain Ad & Tracker Blocker<br/>Win: Flat-Arena C++ | Unix: O(1) Loopback PAC + Sink"]
+        MEM["Process-Tree RAM Watchdog<br/>Win: EX2 + EmptyWorkingSet | Linux: /proc | macOS: ps"]
+        TUN["Memory-Tuned Chromium Launch<br/>V8 --optimize-for-size · No BFCache/Prerender2 · Cap Renderers"]
     end
 
-    subgraph Runtime["Tuned WebView2 (Starts Lazily on First URL)"]
-        BRW["Shared Browser / GPU / Network<br/>(V8 --optimize-for-size, no BFCache/Prerender2)"]
-        TABS["Active / Frozen / Unloaded Tabs"]
-    end
-
-    UI <--> Shell
-    POL --> BRW
-    BLK -->|"Drop ad/tracker hosts before network"| BRW
-    MEM -->|"Sample & trim physical RAM"| Runtime
-    BRW --> TABS
+    HOST --> ENGINE["Windows: Tuned WebView2 (+ optional --engine feather Rust worker)<br/>Linux & macOS: Tuned Headless / Windowed Chromium"]
 ```
 
 ---
 
-## The 4 Pillars That Save RAM
+## How Each Platform Works
 
-1. **Native Win32 Chrome + Lazy WebView2 (`native/toolbar_host.cpp`, `src/native_ui.rs`):**
-   The entire tab strip, address bar, autocomplete, bookmark star, Start Page, and `⚙` Settings popover are drawn natively in Win32 GDI. Launching Feather spawns **zero WebView2 processes** (**2.7 MB** total) until you open a real webpage.
-2. **Memory-Tuned Chromium Runtime (`src/view.rs`):**
-   Turns on V8 `--optimize-for-size`, disables `BackForwardCache`, `SpareRendererForSitePerProcess`, `Prerender2`, `MediaRouter`, and background telemetry, and caps renderer sprawl (`--renderer-process-limit=6`) without breaking sites, video, or DRM.
-3. **Flat-Arena C++ Blocker (`native/blocker.cpp`, `assets/blocklist.txt`):**
-   Packs 4,805 ad and tracking domains into one contiguous byte array with an open-addressed FNV-1a hash table (zero per-entry heap allocations, < 0.5 MB). Blocking third-party ad requests stops ad iframes from spawning extra renderer processes.
-4. **Auto-Freeze + Scroll-Preserving Unload (`native/memstat.cpp`, `src/view.rs`):**
-   Background tabs enter low-memory mode immediately, freeze after 30 s (`TrySuspend` + `EmptyWorkingSet` via `feather_trim_tree`), and unload cleanly after 10 min or on 1 click of the RAM badge — saving `(scrollX, scrollY)` so clicking the tab brings you right back where you were reading. Audible tabs are never frozen or unloaded.
+### Windows (`src/win_main.rs` + `native/`)
+- **Native Win32 Toolbar & Lazy WebView2 (`native/toolbar_host.cpp`):** Zero WebView2 processes start on cold idle (**2.7 MB**), avoiding Chromium's ~140 MB UI overhead.
+- **Flat-Arena C++ Blocker (`native/blocker.cpp`):** Open-addressed FNV-1a hash table over a single contiguous byte buffer holding **4,805 ad/tracker domains** (< 0.5 MB, zero per-entry heap allocations) blocking ad requests before extra renderer processes spawn.
+- **Memory Trimming & Scroll-Preserving Unload (`native/memstat.cpp`, `src/view.rs`):** Background tabs enter low-memory mode immediately, freeze after 30 s (`TrySuspend` + `EmptyWorkingSet`), and unload cleanly while saving scroll position.
+- **Isolated Automation:** When `--remote-debugging-port` is active, the toolbar runs in an isolated profile so AI agents never see or script browser chrome.
+- **Experimental Pure-Rust Engine (`--engine feather --headless`):** 28-crate clean-room Rust engine running each tab inside a Windows **AppContainer + Low-IL + Kernel ACG + Job Object** sandbox (~14.9 MB / 1 tab, 98.25% `test262`).
 
----
-
-## Installer & Extras
-
-- **Single-Instance Link Handling (`native/win_shell.cpp`, `src/single_instance.rs`):** Clicking external links or launching Feather a second time forwards the URL straight into your open window over `WM_COPYDATA`.
-- **Native Windows Installer (`installer/`):** Standalone 5.8 MB Rust + C++20 `FeatherSetup.exe` using Windows LZMS compression, built-in SHA-256 verification, WebView2 Runtime detection, automatic upgrade/repair of older or corrupted installs, and clean per-user Installed Apps registration (no UAC needed).
-- **Optional Pure-Rust Engine (`engine/`):** The repo also includes an experimental 28-crate clean-room Rust engine (`feather-viewer.exe`, AppContainer + Kernel ACG, 98.25% `test262`), still accessible via `feather.exe --engine feather` for CLI/CDP/headless testing.
+### Linux & macOS (`src/unix_host.rs`)
+- **Zero-Dependency Native Rust Binary:** Compiles cleanly on `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-apple-darwin` with `#![forbid(unsafe_code)]`.
+- **Auto-Discovery + Tuned Chromium Launch:** Finds system Chromium / Chrome / Brave / Edge / Playwright Chromium automatically and launches it with Feather's memory-saving V8/Chromium flags (`--js-flags=--optimize-for-size`, disabled BFCache/SpareRenderer/Prerender2/MediaRouter/OptimizationHints, `--renderer-process-limit=6`, `--headless=new`).
+- **Zero-Interference 4,805-Domain Blocker:** Serves an O(1) `Object.create(null)` PAC script on loopback (`--proxy-pac-url`) that blackholes blocked ad/tracker domains instantly via an internal 403 sink while routing real websites `"DIRECT"` — leaving the CDP WebSocket 100% free for Playwright/Puppeteer!
+- **Process-Tree RAM Watchdog:** Measures full tree memory via `/proc/<pid>/smaps_rollup` on Linux and `ps` on macOS, automatically closing stale background tabs if `--memory-budget-mb` or `--discard-after-secs` is exceeded.

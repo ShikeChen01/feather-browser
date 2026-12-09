@@ -1,60 +1,81 @@
-# Feather Browser — User Guide
+# Feather Browser — AI Agent & CLI Guide
 
-Are you tired of Chrome eating your RAM? Feather gives you a clean, fast Windows browser that stays out of your way and keeps your memory free.
+Feather is built for **AI Agent browser automations** — giving Playwright, Puppeteer, Browser-Use, OpenClaw, and MCP browser tools a drop-in Chrome DevTools Protocol (CDP) runtime that uses a fraction of Chrome's RAM on **Windows, Linux, and macOS**.
 
 ---
 
-## 1. Install or Run Portable
+## 1. Install
 
-### Installer (Recommended)
-1. **[Download `FeatherSetup.exe` (5.8 MB)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/FeatherSetup.exe)** — clicks straight into a download; no admin password required.
-2. Double-click `FeatherSetup.exe` and click **Install Feather Browser**.
-   - *Note:* If Chrome says *"isn't commonly downloaded"* click **Keep**; if Windows SmartScreen pops up, click **More info → Run anyway** (Feather is an indie open-source build without a paid code-signing cert yet).
-3. Updating later? Just run the newer `FeatherSetup.exe` — it detects your older version automatically, closes running Feather windows, replaces the binaries, and keeps all your bookmarks and settings.
+### Windows 10/11 (x64)
+- **[Download `FeatherSetup.exe` (5.8 MB)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/FeatherSetup.exe)** (per-user install, no admin needed) or **[`Feather-win64.zip`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/Feather-win64.zip)**.
+- Silent/CI install: `FeatherSetup.exe --silent` · uninstall: `FeatherSetup.exe --uninstall --silent`.
 
-### Portable ZIP (No Install)
-1. **[Download `Feather-win64.zip` (6.1 MB)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/Feather-win64.zip)** and unzip it anywhere.
-2. Double-click **`feather.exe`** (or `Feather Browser.cmd`).
-3. Optional: set `FEATHER_DATA_DIR` to store your profile inside the same folder.
+### Linux (x64) & macOS (Apple Silicon / Intel)
+Download the native binary archive and make sure Chromium or Chrome (or Playwright's bundled Chromium) is installed on the host:
+```bash
+# Linux x64
+curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-linux-x64.tar.gz | tar -xz
+./feather-linux-x64/feather --version
 
-### Silent Setup Commands (Optional)
-```powershell
-FeatherSetup.exe --check                 # Check installed version & file integrity
-FeatherSetup.exe --silent                # Silent install or upgrade
-FeatherSetup.exe --uninstall --silent    # Silent uninstall
+# macOS Apple Silicon (use feather-macos-x64.tar.gz on Intel Macs)
+curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-macos-arm64.tar.gz | tar -xz
+./feather-macos-arm64/feather --version
 ```
 
 ---
 
-## 2. Using Feather Day-to-Day
+## 2. Connecting AI Agents (Playwright / Puppeteer / Browser-Use)
 
-- **Tab bar:** Click `+` for a new tab (2.7 MB native Start Page). Middle-click any tab to close it.
-  - `zz` means the background tab is **frozen** (zero CPU, instant resume).
-  - `off` means the tab is **unloaded** (zero RAM; click it to reload right back to your scroll position).
-- **Address bar:** Type a website or search query — bookmarks and past pages autocomplete as you type. Click **`☆` / `★`** (or press `Ctrl+D`) to bookmark a page.
-- **Shield button:** Green when the 4,805-domain ad & tracker blocker is on (shows how many ads were blocked on the current tab). Click to pause or resume.
-- **Memory pill (e.g., `167 MB`):** Shows Feather's live RAM across all processes. **Click it anytime to immediately sleep all background tabs** and free up memory.
-- **Settings (`⚙`):** Pick your search engine (DuckDuckGo, Google, Bing, Brave, Startpage, or custom), toggle ad blocking or session restore, and switch between Balanced / Aggressive / Relaxed memory presets.
+Launch Feather with `--remote-debugging-port`:
+```bash
+# Linux & macOS (headless server/swarm mode)
+feather --headless --remote-debugging-port 9222 --memory-budget-mb 800
+
+# Windows (full Chromium compatibility via tuned WebView2)
+feather.exe --remote-debugging-port 9222
+
+# Windows (experimental pure-Rust zero-WebView2 headless engine, ~15 MB/tab)
+feather.exe --engine feather --headless --remote-debugging-port 9222
+```
+
+Connect from your agent code:
+```python
+# Python Playwright / Browser-Use
+from playwright.sync_api import sync_playwright
+
+with sync_playwright() as p:
+    browser = p.chromium.connect_over_cdp("http://127.0.0.1:9222")
+    page = browser.new_page()
+    page.goto("https://example.com")
+```
+
+```javascript
+// Node.js Playwright / Puppeteer
+import { chromium } from 'playwright';
+const browser = await chromium.connectOverCDP('http://127.0.0.1:9222');
+```
 
 ---
 
-## 3. Shortcuts
+## 3. CLI Flags & Loopback Control API
 
-| Shortcut | Action |
-| --- | --- |
-| `Ctrl+T` / `Ctrl+W` / `Ctrl+Shift+T` | New tab / close tab / reopen closed tab |
-| `Ctrl+Tab` / `Ctrl+1`–`9` | Switch tabs |
-| `Ctrl+L` or `Alt+D` | Jump to address bar |
-| `Ctrl+D` | Bookmark current page |
-| `Ctrl+F` | Find on page |
-| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset |
-| `F5`, `Alt+Left` / `Alt+Right` | Reload, Back, Forward |
-| `F11` / `F12` / `Ctrl+P` | Fullscreen / DevTools / Print |
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--remote-debugging-port <PORT>` | `9222` (Unix) / `0` (Win) | Expose CDP on `127.0.0.1:<PORT>` (`0` picks an ephemeral port). |
+| `--headless` | off | Run headless for Docker, Linux servers, CI, and background agent swarms. |
+| `--control-port <PORT>` | off | Enable loopback HTTP JSON fleet control API (`127.0.0.1:<PORT>`). |
+| `--memory-budget-mb <MB>` | `1200` | Automatically unload/reap oldest idle background tabs above budget. |
+| `--discard-after-secs <SECS>` | `600` | Automatically unload/reap idle background tabs after `<SECS>`. |
+| `--renderer-limit <N>` | `6` | Cap Chromium renderer process sprawl (Linux/macOS). |
+| `--browser-bin <PATH>` | auto | Override Chromium/Chrome binary path (or set `FEATHER_BROWSER_BIN`). |
+| `--data-dir <PATH>` | isolated | Profile directory (or set `FEATHER_DATA_DIR`). |
+| `--no-blocker` | blocker on | Disable Feather's built-in 4,805-domain ad/tracker blocker. |
+| `--close-after-ms <MS>` | off | Exit cleanly after `<MS>` ms (handy for bounded jobs & CI smoke checks). |
 
----
-
-## 4. Profile & Uninstalling
-
-- **Your data:** Stored in `%LOCALAPPDATA%\Feather\` (`config.json`, `bookmarks.json`, `history.json`, `session.json`, `profile/`). You can add extra blocked domains in `blocklist.txt` (one domain per line).
-- **Unpacked extensions (experimental):** Drop unpacked Chrome extension folders in `%LOCALAPPDATA%\Feather\extensions\`. Background/content-script extensions work, though Chrome Web Store installs and toolbar popups aren't supported yet.
-- **Uninstall:** Open **Windows Settings → Apps → Installed apps → Feather Browser → Uninstall**. Your profile folder is kept safe unless you delete it manually.
+### Loopback HTTP Control Endpoints (`--control-port`)
+- `GET /state` — active tab list, target IDs, process count, and live tree RAM (MB)
+- `GET /memory` — live private RAM across the entire process tree
+- `GET /open?url=<encoded>` — open a new tab
+- `GET /select?index=<N>` / `GET /close?index=<N>` — activate or close a tab
+- `GET /unload_others` — immediately unload/close all background tabs to reclaim RAM
+- `GET /quit` — shut down cleanly and release all child processes

@@ -1,18 +1,20 @@
 [package]
 name = "feather"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "A small tabbed browser that keeps background tabs from eating memory"
+description = "Ultra-light, CDP-compatible browser host for AI agent automations on Windows, Linux, and macOS"
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
 feather-canvas = { path = "engine/crates/canvas" }
 feather-cdp = { path = "engine/crates/cdp" }
 feather-fetch = { path = "engine/crates/fetch" }
 feather-sandbox = { path = "engine/crates/sandbox" }
 feather-viewer = { path = "engine/crates/viewer" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 tao = "0.37"
 wry = "0.57.3"
 webview2-com = "0.39"
@@ -23,7 +25,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 cc = "1"
 
 [profile.release]
