@@ -2,28 +2,29 @@
 
 A lightweight, memory-efficient tabbed web browser for Windows, built in Rust and C++ around one goal: fast browsing where open tabs do not eat your RAM.
 
-Feather v0.2.0 ships in **two standalone editions** (which can even be installed side-by-side!) so you can pick the exact balance of memory savings and web compatibility you want:
+Feather **v1.0.0** ships in **two standalone editions** (installable side-by-side with completely isolated profiles!) so you can pick the exact balance of memory savings and web compatibility you want:
 
-- **Feather Browser Lite (`FeatherLiteSetup.exe`)** — Pure-Rust sandboxed engine with a **zero-WebView2 native Win32 toolbar** (**0 `msedgewebview2.exe` processes**, **25.1 MiB** on 1 tab, **178.3 MiB** across 10 live websites — **5.8–26.2x less RAM than Chrome**, **98.25%** `test262`, AppContainer + Low-IL + Kernel ACG + Job Object isolation).
-- **Feather Browser Full (`FeatherFullSetup.exe`)** — **100% Chromium web compatibility** (YouTube 4K, Widevine DRM, Figma, Google Docs, LinkedIn) via Windows WebView2 + Feather's built-in tracker blocker, automatic 30 s background tab freezing (`zz`), and 1-click background unload (`off`) — **1.5–4.4x less RAM than Chrome** with zero broken sites.
+- **Feather Browser Lite (`FeatherLiteSetup.exe`)** — Pure-Rust sandboxed engine with a **zero-WebView2 native Win32 toolbar** (**0 `msedgewebview2.exe` processes**, **23.5 MiB** on 1 tab, **103.9 MiB** active → **45.8 MiB** auto-frozen across 10 live websites — **6.0–28.5x less RAM than Chrome**, **98.25%** `test262`, AppContainer + Low-IL + Kernel ACG + Job Object isolation, **4,805-domain** flat-arena host blocker, `Ctrl+D` bookmarks, inline history autocomplete, `Ctrl+F` find-in-page, zoom, and Save-As downloads).
+- **Feather Browser Full (`FeatherFullSetup.exe`)** — **Rewritten WebView2 host layer with 100% Chromium web compatibility** (YouTube 4K, Widevine DRM, Figma, Google Docs, LinkedIn): zero-WebView2 native Win32 toolbar (**4.6 MiB / 1 proc on Start Page!**), V8 `--optimize-for-size` & memory-tuned Chromium flags, **4,805-domain** flat-arena ad/tracker blocker, automatic 30 s tab freeze (`zz`) + `EmptyWorkingSet` trimming, scroll-preserving 1-click hibernation (`off`), `Ctrl+D` bookmarks, inline history autocomplete, and single-instance link opening — **2.1–21.7x less Private RAM than Chrome** with zero broken sites.
 
-![Feather Lite v0.2.0 vs Feather Full v0.2.0 vs Google Chrome 158 on Python.org](docs/benchmarks/3way-python.png)
+![Feather Lite v1.0.0 vs Feather Full v1.0.0 vs Google Chrome 158 on Python.org](docs/benchmarks/3way-python.png)
 
 > **Watch the full 1080p 3-way live comparison video (10 real websites, isolated passes composited side-by-side):** [`docs/benchmarks/feather-3way-demo.mp4`](docs/benchmarks/feather-3way-demo.mp4)
 
 ## Choose Your Edition
 
-| Feature | **Feather Lite** (`FeatherLiteSetup.exe`) | **Feather Full** (`FeatherFullSetup.exe`) | **Google Chrome 158** |
+| Feature | **Feather Lite v1.0.0** (`FeatherLiteSetup.exe`) | **Feather Full v1.0.0** (`FeatherFullSetup.exe`) | **Google Chrome 158** |
 | --- | --- | --- | --- |
-| **Rendering Engine** | Clean-room pure-Rust engine (`--engine feather --native-ui`) | Windows WebView2 Chromium (`--engine webview2`) | Stock Chromium |
-| **Toolbar / Shell** | Native Win32 GDI (**0 WebView2 processes**) | Embedded WebView2 toolbar | Chromium Views |
-| **1 Tab (DuckDuckGo)** | **25.1 MiB** (2 procs) — **6.7x less** | **112.5 MiB** (8 procs) — **1.5x less** | 167.5 MiB (11 procs) |
-| **10 Live Websites Open** | **178.3 MiB** (11 procs) — **7.0x less** | **756.9 MiB** (22 procs) — **1.6x less** | 1,245.7 MiB (36 procs) |
-| **10 Tabs Auto-Frozen (+35 s)** | **180.1 MiB** (11 procs) — **6.9x less** | **588.8 MiB** (21 procs) — **2.1x less** | 1,244.2 MiB (47 procs) |
-| **1-Click Background Unload** | **47.3 MiB** (2 procs) — **26.2x less** | **284.1 MiB** (10 procs) — **4.4x less** | 1,237.2 MiB (46 procs) |
-| **Sandbox & Security** | AppContainer + Low-IL + **Kernel ACG always-on** | Chromium sandbox + host tracker blocker | Chromium sandbox |
-| **Best For** | Ultra-low RAM, research, docs, GitHub, Wikipedia, news | YouTube 4K, Widevine DRM, Figma, Google Docs, heavy SPAs | Baseline |
-| **Trade-Offs / Sacrifices** | No WebGL/GPU 3D, no Widevine DRM, no JS JIT (by design for ACG), heavy video SPAs | Higher baseline RAM than Lite (~112 MiB vs ~25 MiB) | High RAM & commit, 36–47 procs |
+| **Rendering Engine** | Clean-room pure-Rust engine (`--engine feather --native-ui`) | Rewritten tuned WebView2 host (`--engine webview2 --native-ui`) | Stock Chromium |
+| **Toolbar / Start Page** | Native Win32 GDI (**0 WebView2 ever**) | Native Win32 GDI (**4.6 MiB / 0 WebView2 on Start Page**) | Chromium Views |
+| **1 Tab (DuckDuckGo)** | **23.5 MiB** / 27.6 MiB Cm (3p) — **7.2x less** | **79.2 MiB** / 191.9 MiB Cm (8p) — **2.1x less** | 168.3 MiB / 330.4 MiB Cm (12p) |
+| **10 Live Websites Open** | **103.9 MiB** / 195.6 MiB Cm (12p) — **13.3x less** | **139.8 MiB** / 1,199.8 MiB Cm (20p) — **9.9x less** | 1,379.3 MiB / 2,044.9 MiB Cm (48p) |
+| **10 Tabs Auto-Frozen (+35 s)** | **45.8 MiB** / 199.2 MiB Cm (12p) — **28.0x less** | **106.0 MiB** / 1,015.0 MiB Cm (19p) — **12.1x less** | 1,279.1 MiB / 1,957.1 MiB Cm (52p) |
+| **1-Click Background Unload** | **44.9 MiB** / 49.3 MiB Cm (3p) — **28.5x less** | **58.9 MiB** / 434.2 MiB Cm (10p) — **21.7x less** | 1,277.7 MiB / 1,956.2 MiB Cm (52p) |
+| **Sandbox & Security** | AppContainer + Low-IL + **Kernel ACG always-on** | Chromium sandbox + 4,805-host C++ tracker blocker | Chromium sandbox |
+| **Profile Isolation** | `%LOCALAPPDATA%\Feather Lite` | `%LOCALAPPDATA%\Feather Full` | `%LOCALAPPDATA%\Google\Chrome` |
+| **Best For** | Ultra-low RAM & Commit (196 MiB), research, docs, GitHub, news | YouTube 4K, Widevine DRM, Figma, Google Docs, 100% compat | Baseline |
+| **Trade-Offs / Sacrifices** | No WebGL/GPU 3D, no Widevine DRM, no JS JIT (by design for ACG), heavy video SPAs | Higher Private Commit than Lite while tabs stay loaded | High RAM & commit, 48–52 procs |
 
 Both editions install cleanly side-by-side (`%LOCALAPPDATA%\Programs\Feather Lite` and `%LOCALAPPDATA%\Programs\Feather Full`) with separate Start Menu/Desktop shortcuts and separate Windows Installed Apps entries.
 
@@ -117,20 +118,20 @@ Tabs playing audio are never frozen or unloaded. Clicking the memory figure in t
 
 ## Measured
 
-### Live 3-Way 10-Website Benchmark (Feather Lite v0.2.0 vs Feather Full v0.2.0 vs Chrome 158)
+### Live 3-Way 10-Website Benchmark (Feather Lite v1.0.0 vs Feather Full v1.0.0 vs Chrome 158)
 
-Same 10 public websites (**DuckDuckGo, Wikipedia, GitHub, LinkedIn, Python.org, Rust-lang.org, Hacker News, MDN, BBC News, YouTube**), measured across isolated uncontested runs via Windows `PROCESS_MEMORY_COUNTERS_EX2` across each browser's full OS process tree (full 3-way charts, architectural RAM trade-off breakdown, and raw CSV/JSON are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)):
+Same 10 public websites (**DuckDuckGo, Wikipedia, GitHub, LinkedIn, Python.org, Rust-lang.org, Hacker News, MDN, BBC News, YouTube**), measured across isolated uncontested runs via Windows `PROCESS_MEMORY_COUNTERS_EX2` across each browser's full OS process tree (full 3-way charts, v0.2.0 → v1.0.0 before/after comparison, and raw CSV/JSON are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)):
 
-| Milestone | Feather Lite v0.2.0 (Pure Rust · 0 WebView2) | Feather Full v0.2.0 (WebView2 + Blocker + Freeze) | Chrome 158 (Baseline) | Savings vs Chrome (Lite / Full) |
+| Milestone | Feather Lite v1.0.0 (Pure Rust · 0 WebView2) | Feather Full v1.0.0 (Rewritten WebView2 Host) | Chrome 158 (Baseline) | Savings vs Chrome (Lite / Full) |
 | --- | ---: | ---: | ---: | ---: |
-| **1 Tab** (DuckDuckGo) | **25.1 MiB** / 29.1 MiB (2p) | **112.5 MiB** / 232.7 MiB (8p) | 167.5 MiB / 342.6 MiB (11p) | **6.68x / 1.49x** |
-| **5 Tabs** (+Wiki/GH/LI/Py) | **115.0 MiB** / 131.4 MiB (6p) | **420.3 MiB** / 896.5 MiB (14p) | 668.1 MiB / 1,051.5 MiB (21p) | **5.81x / 1.59x** |
-| **10 Tabs Open (Active)** | **178.3 MiB** / 201.6 MiB (11p) | **756.9 MiB** / 1,425.9 MiB (22p) | 1,245.7 MiB / 1,810.8 MiB (36p) | **6.98x / 1.65x** |
-| **10 Tabs Auto-Frozen (+35 s)** | **180.1 MiB** / 202.3 MiB (11p) | **588.8 MiB** / 1,162.3 MiB (21p) | 1,244.2 MiB / 1,856.9 MiB (47p) | **6.91x / 2.11x** |
-| **1-Click Background Unload** | **47.3 MiB** / 51.0 MiB (2p) | **284.1 MiB** / 518.4 MiB (10p) | 1,237.2 MiB / 1,840.9 MiB (46p) | **26.17x / 4.35x** |
-| **Close 9 → 1 Tab** | **47.3 MiB** / 51.0 MiB (2p) | **199.5 MiB** / 375.0 MiB (9p) | 379.1 MiB / 664.1 MiB (11p) | **8.02x / 1.90x** |
+| **1 Tab** (DuckDuckGo) | **23.5 MiB** / 27.6 MiB (3p) | **79.2 MiB** / 191.9 MiB (8p) | 168.3 MiB / 330.4 MiB (12p) | **7.16x / 2.12x** |
+| **5 Tabs** (+Wiki/GH/LI/Py) | **107.3 MiB** / 125.1 MiB (7p) | **239.3 MiB** / 771.6 MiB (14p) | 646.6 MiB / 1,050.3 MiB (21p) | **6.03x / 2.70x** |
+| **10 Tabs Open (Active)** | **103.9 MiB** / 195.6 MiB (12p) | **139.8 MiB** / 1,199.8 MiB (20p) | 1,379.3 MiB / 2,044.9 MiB (48p) | **13.27x / 9.86x** |
+| **10 Tabs Auto-Frozen (+35 s)** | **45.8 MiB** / 199.2 MiB (12p) | **106.0 MiB** / 1,015.0 MiB (19p) | 1,279.1 MiB / 1,957.1 MiB (52p) | **27.96x / 12.07x** |
+| **1-Click Background Unload** | **44.9 MiB** / 49.3 MiB (3p) | **58.9 MiB** / 434.2 MiB (10p) | 1,277.7 MiB / 1,956.2 MiB (52p) | **28.46x / 21.68x** |
+| **Close 9 → 1 Tab** | **44.9 MiB** / 49.3 MiB (3p) | **49.0 MiB** / 311.0 MiB (9p) | 295.0 MiB / 598.5 MiB (12p) | **6.57x / 6.03x** |
 
-*(Each cell reports **Private Working Set** / Private Commit and OS process count.)*
+*(Each cell reports **Private Working Set** / Private Commit and OS process count. Blank Start Page on Feather Full v1.0.0 uses **4.6 MiB / 1 proc**, zero WebView2.)*
 
 ![3-Way Multi-Website Memory Comparison](docs/benchmarks/3way-ram-bars.png)
 
@@ -234,20 +235,26 @@ The Playwright run needs a built checkout of the Playwright repository in `third
 | `Ctrl+T` / `Ctrl+W` / `Ctrl+Shift+T` | New tab / close tab / reopen closed tab |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Ctrl+1`…`Ctrl+8`, `Ctrl+9` | Go to tab N / last tab |
-| `Ctrl+L`, `Alt+D`, `F6` | Address bar |
+| `Ctrl+L`, `Alt+D`, `F6` | Address bar (with inline history & bookmark autocomplete) |
+| `Ctrl+D` | Bookmark / unbookmark current page (`☆` / `★`) |
+| `Ctrl+F` | Find in page (inline bar in Lite, native Chromium find in Full) |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` / `Ctrl` + wheel | Zoom in / out / reset (both Lite and Full) |
 | `F5`, `Alt+Left`, `Alt+Right` | Reload, back, forward |
 | `F11` | Full screen |
-| `F12`, `Ctrl+F`, `Ctrl+P`, `Ctrl` + wheel | Developer tools, find, print, zoom (provided by WebView2) |
+| `F12`, `Ctrl+P` | Developer tools, print (WebView2 Full) |
 
 Middle-click a tab to close it.
 
 ## What it does not have
 
-- Bookmarks, a history page, sync, multiple profiles, private windows, multiple windows, tab dragging, address suggestions.
-- An unloaded tab reloads from its URL: its back/forward history, scroll position and anything typed into a form are lost.
-- The blocker matches host names only. It is not a replacement for a full content blocker.
-- Starting a second copy works, but both write the same session file and the last one to close wins.
+- Cloud account sync, private/incognito windows, tab dragging across windows.
+- An unloaded tab reloads from its URL (Feather Full preserves and restores your scroll position automatically).
+- The blocker matches host names (4,805 curated domains). It is not a full cosmetic/element-hiding filter engine.
 - Windows only.
+
+## License
+
+MIT License — see [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## Code
 

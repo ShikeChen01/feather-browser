@@ -4,14 +4,14 @@ Welcome to **Feather Browser** — a fast, lightweight Windows web browser built
 
 ---
 
-## 1. Choosing & Installing Feather Browser (v0.2.0)
+## 1. Choosing & Installing Feather Browser (v1.0.0)
 
-Feather Browser ships in **two standalone editions** — you can install either one, or **both side-by-side** (they use separate folders, separate shortcuts, and separate Windows Installed Apps entries):
+Feather Browser ships in **two standalone editions** — you can install either one, or **both side-by-side** (they use separate install folders, separate shortcuts, separate Windows Installed Apps entries, AND completely separate `%LOCALAPPDATA%` profile folders so settings, sessions, bookmarks, and history never conflict):
 
-| Edition | Installer / Portable ZIP | Default Install Folder | Best For |
+| Edition | Installer / Portable ZIP | Default Install / Data Folders | Best For |
 | --- | --- | --- | --- |
-| **Feather Browser Lite** | `FeatherLiteSetup.exe` (~5.8 MiB) / `FeatherLite-win64.zip` | `%LOCALAPPDATA%\Programs\Feather Lite` | **Ultra-low RAM** (**25 MiB** 1-tab, **178 MiB** 10-tab, **0 WebView2 processes**, Kernel ACG sandbox). Ideal for research, documentation, GitHub, Wikipedia, news, and low-RAM laptops. |
-| **Feather Browser Full** | `FeatherFullSetup.exe` (~5.8 MiB) / `FeatherFull-win64.zip` | `%LOCALAPPDATA%\Programs\Feather Full` | **100% web compatibility** (YouTube 4K, Netflix/Spotify DRM, Figma, Google Docs/Meet, LinkedIn) via Windows WebView2 + Feather's tracker blocker, automatic 30 s tab freezing (`zz`), and 1-click unload (`off`). |
+| **Feather Browser Lite** | `FeatherLiteSetup.exe` (~5.8 MiB) / `FeatherLite-win64.zip` | `Programs\Feather Lite` · `%LOCALAPPDATA%\Feather Lite` | **Ultra-low RAM & Commit** (**23.5 MiB** 1-tab, **103.9 MiB** active → **45.8 MiB** frozen / **196 MiB** Commit 10-tab, **0 WebView2 processes**, Kernel ACG sandbox). Ideal for research, docs, GitHub, Wikipedia, news, and 4–8 GB laptops. |
+| **Feather Browser Full** | `FeatherFullSetup.exe` (~5.8 MiB) / `FeatherFull-win64.zip` | `Programs\Feather Full` · `%LOCALAPPDATA%\Feather Full` | **100% web compatibility** (YouTube 4K, DRM, Figma, Google Docs/Meet, LinkedIn) via Feather's rewritten tuned WebView2 host: **4.6 MiB** Start Page (native Win32 UI), **79 MiB** 1-tab, **140 MiB** active → **106 MiB** frozen → **59 MiB** 1-click hibernated (with scroll restore) + **4,805-domain** tracker blocker. |
 
 ### Option A: Native Windows Installer (Recommended)
 1. Download **`FeatherLiteSetup.exe`** and/or **`FeatherFullSetup.exe`** from the release page (~5.8 MiB each).
@@ -56,10 +56,10 @@ Get-FileHash .\FeatherFull-win64.zip -Algorithm SHA256
 | Control | What It Does |
 | --- | --- |
 | **Tab strip** | Click `+` for a new tab, middle-click a tab to close it. Frozen tabs show `zz`; unloaded tabs show `off` (click to reload). |
-| **Address / Search bar** | Type a web address (`example.com`) or any search query (searches with **DuckDuckGo** by default). |
+| **Address / Search bar** | Type a web address (`example.com`) or any search query (searches with **DuckDuckGo** by default). Inline autocomplete completes from your bookmarks and visited history as you type. Click **`☆` / `★`** (or press `Ctrl+D`) to bookmark any page. |
 | **Shield icon** | Green when built-in ad & tracker blocking is active. Click to toggle on/off. |
-| **Engine pill (`Rust Lite` / `Compat`)** | Shows which edition / rendering engine is active in the current window. |
-| **Memory pill (`25 MB` / `112 MB`)** | Live private RAM across the entire browser process tree. **Click it anytime to unload all background tabs immediately** and reclaim memory (`off` badge). |
+| **Engine pill (`Rust Lite` / `Full Compat`)** | Shows which edition / rendering engine is active in the current window. |
+| **Memory pill (`25 MB` / `80 MB`)** | Live private RAM across the entire browser process tree. **Click it anytime to hibernate all background tabs immediately** (preserving scroll position on Feather Full!) and reclaim memory (`off` badge). |
 | **`⚙` Settings button** | Opens the built-in Settings drawer — no config file editing required. |
 
 ---
@@ -95,7 +95,10 @@ Click the **`⚙`** icon at the far right of the toolbar to customize Feather:
 | `Ctrl+Shift+T` | Reopen last closed tab |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Switch to next / previous tab |
 | `Ctrl+1` … `Ctrl+8` / `Ctrl+9` | Jump to tab 1–8 / last tab |
-| `Ctrl+L`, `Alt+D`, `F6` | Focus the address & search bar |
+| `Ctrl+L`, `Alt+D`, `F6` | Focus the address & search bar (with inline autocomplete) |
+| `Ctrl+D` | Bookmark / unbookmark the current page (`☆` / `★`) |
+| `Ctrl+F` | Find in page (inline toolbar bar in Lite; native find in Full) |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` / `Ctrl` + wheel | Zoom in / out / reset to 100% |
 | `F5` / `Ctrl+R` | Reload current page |
 | `Alt+Left` / `Alt+Right` | Navigate Back / Forward |
 | `Esc` | Stop loading |
@@ -105,11 +108,12 @@ Click the **`⚙`** icon at the far right of the toolbar to customize Feather:
 
 ## 6. Profile Data & Custom Blocklists
 
-Your configuration and profile live in `%LOCALAPPDATA%\Feather\`:
-- `config.json` — Settings saved by the `⚙` drawer (also human-editable JSON).
+Each edition stores its configuration and profile independently (`%LOCALAPPDATA%\Feather Lite\` for Lite and `%LOCALAPPDATA%\Feather Full\` for Full):
+- `config.json` — Settings saved by the `⚙` Settings panel (also human-editable JSON).
+- `bookmarks.json` & `history.json` — Saved bookmarks (`Ctrl+D`) and visited URL autocomplete history.
 - `session.json` & `window.json` — Open tabs and last window size/position.
-- `feather-profile/` — On-disk cookies, HTTP cache, and `localStorage` for the Rust engine.
-- `blocklist.txt` *(optional)* — Add extra ad/tracker domains here (one domain per line or standard hosts-file format) to extend Feather's built-in blocklist.
+- `feather-profile/` — On-disk cookies, HTTP cache, and `localStorage` for Feather Lite.
+- `blocklist.txt` *(optional)* — Add extra ad/tracker domains here (one domain per line or standard hosts-file format) to extend Feather's built-in 4,805-domain blocklist.
 
 ---
 

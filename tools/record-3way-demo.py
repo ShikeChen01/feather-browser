@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 3-Way Isolated-Pass Live Browser Benchmark & Phase-Synced 1080p Comparison Video:
-  1. Feather Browser Lite v0.2.0  (Pure-Rust Engine, Zero WebView2)
-  2. Feather Browser Full v0.2.0  (WebView2 + Tracker Blocker + 30s Auto-Freeze + Unload)
+  1. Feather Browser Lite v1.0.0  (Pure-Rust Engine, Zero WebView2, 4.8k Blocker)
+  2. Feather Browser Full v1.0.0  (Tuned WebView2 + Native Win32 UI + 4.8k Blocker + Hibernate)
   3. Google Chrome 158            (Chromium Baseline, Clean Profile)
 
 Runs each browser in its own isolated, uncontested pass on the primary monitor
@@ -168,7 +168,7 @@ def run_single_browser_pass(mode: str, scratch_dir: Path) -> dict:
             json.dumps(
                 {
                     "engine": "feather" if is_lite else "webview2",
-                    "native_ui": is_lite,
+                    "native_ui": True,
                     "search_url": "https://html.duckduckgo.com/html/?q={}",
                     "suspend_after_secs": 30,
                     "discard_after_secs": 600,
@@ -188,9 +188,7 @@ def run_single_browser_pass(mode: str, scratch_dir: Path) -> dict:
         )
         env = os.environ.copy()
         env["FEATHER_DATA_DIR"] = str(profile_dir)
-        cmd = [str(exe), "--engine", "feather" if is_lite else "webview2"]
-        if is_lite:
-            cmd.append("--native-ui")
+        cmd = [str(exe), "--engine", "feather" if is_lite else "webview2", "--native-ui"]
         cmd.extend(["--control-port", str(port), first_url])
         proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
@@ -543,13 +541,13 @@ class ThreeWayHud:
 
         card(
             10, 632, (13, 30, 38), (20, 184, 166), (45, 212, 191),
-            "FEATHER LITE v0.2.0", "Pure-Rust Engine · Zero WebView2 · ACG Sandbox",
+            "FEATHER LITE v1.0.0", "Pure-Rust Engine · Zero WebView2 · 4.8k Blocker · ACG",
             l["private_ws_mb"], l["private_commit_mb"], l["procs"],
             f"{l_ratio:.1f}x LESS RAM" if l_ratio >= 1.1 else None, (6, 95, 70),
         )
         card(
             644, 1276, (15, 25, 42), (56, 189, 248), (125, 211, 252),
-            "FEATHER FULL v0.2.0", "100% Web Compat (WebView2) + Blocker + Auto-Freeze",
+            "FEATHER FULL v1.0.0", "Tuned WebView2 + Native UI + 4.8k Blocker + Hibernate",
             f["private_ws_mb"], f["private_commit_mb"], f["procs"],
             f"{f_ratio:.1f}x LESS RAM" if f_ratio >= 1.1 else "100% COMPAT", (12, 74, 110),
         )
@@ -603,7 +601,7 @@ class ThreeWayHud:
 
         draw.ellipse([70, 52, 118, 100], fill=(15, 118, 110))
         draw.line([82, 88, 106, 64], fill=(240, 253, 250), width=5)
-        draw.text((138, 50), "Feather Lite  vs  Feather Full  vs  Google Chrome 158", font=self.f_ec_title, fill=(248, 250, 252))
+        draw.text((138, 50), "Feather v1.0.0 Lite  vs  Full (Rewritten Host)  vs  Chrome 158", font=self.f_ec_title, fill=(248, 250, 252))
         draw.text(
             (138, 102),
             "Isolated Uncontested 10-Website Benchmark — Windows Private Working Set (PROCESS_MEMORY_COUNTERS_EX2)",
@@ -647,10 +645,10 @@ class ThreeWayHud:
         draw.text((98, 934), "Sacrifices: WebGL/GPU 3D, Widevine DRM, heavy video SPAs.", font=self.f_ec_sub, fill=(94, 234, 212))
 
         draw.rounded_rectangle([975, 796, 1850, 1008], radius=14, fill=(15, 25, 42), outline=(56, 189, 248), width=2)
-        draw.text((1003, 818), "Feather Full (FeatherFullSetup.exe)", font=self.f_brand, fill=(125, 211, 252))
-        draw.text((1003, 852), "100% Web compatibility (YouTube 4K, DRM, Figma, Google, LinkedIn).", font=self.f_ec_sub, fill=(226, 232, 240))
-        draw.text((1003, 888), "Tracker blocker + automatic 30s tab freeze (zz) + 1-click tab unload.", font=self.f_ec_sub, fill=(148, 163, 184))
-        draw.text((1003, 934), "Cuts Chrome's RAM dramatically with zero broken websites.", font=self.f_ec_sub, fill=(186, 230, 253))
+        draw.text((1003, 818), "Feather Full v1.0.0 (FeatherFullSetup.exe)", font=self.f_brand, fill=(125, 211, 252))
+        draw.text((1003, 852), "100% Web compat (YouTube 4K, DRM, Figma, Google, LinkedIn).", font=self.f_ec_sub, fill=(226, 232, 240))
+        draw.text((1003, 888), "Native Win32 UI + V8/Chromium tuning + 4.8k blocker + hibernate.", font=self.f_ec_sub, fill=(148, 163, 184))
+        draw.text((1003, 934), "Rewritten host layer cuts Chrome RAM deeply with zero broken sites.", font=self.f_ec_sub, fill=(186, 230, 253))
         return img
 
 
@@ -902,8 +900,8 @@ def composite_from_passes(meta_path: Path, out_mp4: Path, out_json: Path, out_cs
 def main() -> None:
     parser = argparse.ArgumentParser(description="Isolated 3-way benchmark & phase-locked 1080p comparison video")
     parser.add_argument("--out-mp4", type=Path, default=REPO_ROOT / "docs" / "benchmarks" / "feather-3way-demo.mp4")
-    parser.add_argument("--out-json", type=Path, default=REPO_ROOT / "docs" / "results" / "2026-12-08-3way-comparison.json")
-    parser.add_argument("--out-csv", type=Path, default=REPO_ROOT / "docs" / "results" / "2026-12-08-3way-comparison.csv")
+    parser.add_argument("--out-json", type=Path, default=REPO_ROOT / "docs" / "results" / "2026-12-09-v100-3way-comparison.json")
+    parser.add_argument("--out-csv", type=Path, default=REPO_ROOT / "docs" / "results" / "2026-12-09-v100-3way-comparison.csv")
     parser.add_argument("--scratch-dir", type=Path, default=Path(tempfile.gettempdir()) / "feather-3way-record")
     parser.add_argument("--recomposite", action="store_true")
     args = parser.parse_args()

@@ -15,7 +15,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, ContainsFullScreenElementChangedEventHandler,
     CoreWebView2EnvironmentOptions, CreateCoreWebView2EnvironmentCompletedHandler,
-    FaviconChangedEventHandler, HistoryChangedEventHandler,
+    ExecuteScriptCompletedHandler, FaviconChangedEventHandler, HistoryChangedEventHandler,
     IsDocumentPlayingAudioChangedEventHandler, NavigationStartingEventHandler,
     ProcessFailedEventHandler, SourceChangedEventHandler, TrySuspendCompletedHandler,
     WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler,
@@ -204,6 +204,19 @@ impl Drop for ComString {
     fn drop(&mut self) {
         unsafe { CoTaskMemFree(Some(self.0.0 as *const _)) };
     }
+}
+
+fn parse_scroll_pair(raw: &str) -> Option<(i32, i32)> {
+    let trimmed = raw.trim();
+    if let Ok([x, y]) = serde_json::from_str::<[i32; 2]>(trimmed) {
+        return Some((x.max(0), y.max(0)));
+    }
+    if let Ok(inner) = serde_json::from_str::<String>(trimmed)
+        && let Ok([x, y]) = serde_json::from_str::<[i32; 2]>(inner.trim())
+    {
+        return Some((x.max(0), y.max(0)));
+    }
+    None
 }
 
 fn without_fragment(url: &str) -> &str {
@@ -414,6 +427,38 @@ impl TabView {
             let _ = core.CanGoForward(&mut forward);
         }
         (back.as_bool(), forward.as_bool())
+    }
+
+    /// Asynchronously reads `(window.scrollX, window.scrollY)` so the shell can
+    /// restore the exact reading position if this background tab is unloaded.
+    pub fn capture_scroll(&self, proxy: &EventLoopProxy<Ev>, id: u32) {
+        let core = self.webview.webview();
+        let proxy = proxy.clone();
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |result, raw| {
+            if result.is_ok()
+                && let Some((x, y)) = parse_scroll_pair(&raw)
+            {
+                let _ = proxy.send_event(Ev::ScrollSaved(id, x, y));
+            }
+            Ok(())
+        }));
+        let _ = unsafe {
+            core.ExecuteScript(
+                w!("[Math.round(window.scrollX||0),Math.round(window.scrollY||0)]"),
+                &handler,
+            )
+        };
+    }
+
+    /// Restores a previously saved scroll offset after a hibernated tab reloads.
+    pub fn restore_scroll(&self, x: i32, y: i32) {
+        if x <= 0 && y <= 0 {
+            return;
+        }
+        let script = format!(
+            "(function(){{var x={x},y={y};window.scrollTo(x,y);setTimeout(function(){{window.scrollTo(x,y);}},250);}})();"
+        );
+        let _ = self.webview.evaluate_script(&script);
     }
 
     pub fn command(&self, key: Key) {
@@ -706,6 +751,11 @@ pub(crate) fn shortcut(virtual_key: u32, modifiers: Modifiers, in_ui: bool) -> O
     const F5: u32 = 0x74;
     const F6: u32 = 0x75;
     const F11: u32 = 0x7A;
+    const OEM_PLUS: u32 = 0xBB;
+    const OEM_MINUS: u32 = 0xBD;
+    const ADD: u32 = 0x6B;
+    const SUBTRACT: u32 = 0x6D;
+    const NUMPAD0: u32 = 0x60;
     let letter = |c: char| virtual_key == c as u32;
 
     match modifiers {
@@ -722,6 +772,11 @@ pub(crate) fn shortcut(virtual_key: u32, modifiers: Modifiers, in_ui: bool) -> O
             _ if letter('W') && !shift => Some(Key::CloseTab),
             F4 if !shift => Some(Key::CloseTab),
             _ if letter('L') && !shift => Some(Key::FocusAddress),
+            _ if letter('D') && !shift => Some(Key::ToggleBookmark),
+            _ if letter('F') && !shift && in_ui => Some(Key::FindInPage),
+            OEM_PLUS | ADD if !shift && in_ui => Some(Key::ZoomIn),
+            OEM_MINUS | SUBTRACT if !shift && in_ui => Some(Key::ZoomOut),
+            0x30 | NUMPAD0 if !shift && in_ui => Some(Key::ZoomReset),
             TAB => Some(if shift { Key::PrevTab } else { Key::NextTab }),
             PAGE_DOWN if !shift => Some(Key::NextTab),
             PAGE_UP if !shift => Some(Key::PrevTab),
@@ -1071,5 +1126,14 @@ mod tests {
             },
             7,
         );
+    }
+
+    #[test]
+    fn parse_scroll_pair_handles_json_array_and_quoted_string() {
+        assert_eq!(parse_scroll_pair("[0, 420]"), Some((0, 420)));
+        assert_eq!(parse_scroll_pair("\"[12,850]\""), Some((12, 850)));
+        assert_eq!(parse_scroll_pair("[-5, 100]"), Some((0, 100)));
+        assert_eq!(parse_scroll_pair("null"), None);
+        assert_eq!(parse_scroll_pair(""), None);
     }
 }

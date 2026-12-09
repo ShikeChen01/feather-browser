@@ -256,14 +256,223 @@ pub fn save_window(dir: &Path, place: &WindowPlace) {
     }
 }
 
-pub fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("FEATHER_DATA_DIR") {
+/// Resolves the per-edition user data directory under `%LOCALAPPDATA%` so
+/// Feather Lite and Feather Full never overwrite each other's config, session,
+/// bookmarks, or history when installed side-by-side.
+///
+/// Always honors `FEATHER_DATA_DIR` when explicitly set (for portable installs,
+/// benchmarks, and tests).
+pub fn data_dir_for(engine: Option<EngineKind>) -> PathBuf {
+    if let Some(dir) = std::env::var_os("FEATHER_DATA_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("Feather")
+    edition_data_dir_from(&base, engine)
+}
+
+pub fn edition_data_dir_from(local_app_data: &Path, engine: Option<EngineKind>) -> PathBuf {
+    match engine {
+        Some(EngineKind::Feather) => local_app_data.join("Feather Lite"),
+        Some(EngineKind::WebView2) => local_app_data.join("Feather Full"),
+        None => local_app_data.join("Feather"),
+    }
+}
+
+/// On first launch of an edition's dedicated profile folder, migrates `config.json`
+/// and `bookmarks.json` from the legacy `%LOCALAPPDATA%\Feather` directory if its
+/// configured engine matches `engine`.
+pub fn migrate_legacy_config_if_needed(target_dir: &Path, engine: EngineKind) {
+    if std::env::var_os("FEATHER_DATA_DIR").is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    if target_dir.join("config.json").is_file() {
+        return;
+    }
+    let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+        return;
+    };
+    let legacy_dir = base.join("Feather");
+    if legacy_dir == target_dir {
+        return;
+    }
+    let legacy_cfg_path = legacy_dir.join("config.json");
+    let Ok(text) = std::fs::read_to_string(&legacy_cfg_path) else {
+        return;
+    };
+    let Ok(parsed) = serde_json::from_str::<Config>(&text) else {
+        return;
+    };
+    if parsed.engine != engine {
+        return;
+    }
+    let _ = std::fs::create_dir_all(target_dir);
+    let _ = std::fs::copy(&legacy_cfg_path, target_dir.join("config.json"));
+    let legacy_bm = legacy_dir.join("bookmarks.json");
+    if legacy_bm.is_file() && !target_dir.join("bookmarks.json").exists() {
+        let _ = std::fs::copy(legacy_bm, target_dir.join("bookmarks.json"));
+    }
+}
+
+// ---- Bookmarks & visited history -------------------------------------------
+
+const MAX_BOOKMARKS: usize = 500;
+const MAX_HISTORY_ENTRIES: usize = 500;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Bookmark {
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default = "default_visits")]
+    pub visits: u32,
+}
+
+fn default_visits() -> u32 {
+    1
+}
+
+fn is_persistable_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    !trimmed.is_empty()
+        && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+}
+
+pub fn load_bookmarks(dir: &Path) -> Vec<Bookmark> {
+    std::fs::read_to_string(dir.join("bookmarks.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_bookmarks(dir: &Path, bookmarks: &[Bookmark]) {
+    let Ok(text) = serde_json::to_string_pretty(bookmarks) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(dir);
+    let tmp = dir.join("bookmarks.json.tmp");
+    if std::fs::write(&tmp, text).is_ok()
+        && std::fs::rename(&tmp, dir.join("bookmarks.json")).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+pub fn is_bookmarked(bookmarks: &[Bookmark], url: &str) -> bool {
+    let target = url.trim();
+    !target.is_empty() && bookmarks.iter().any(|b| b.url == target)
+}
+
+/// Adds or removes `url` from `bookmarks`. Returns `true` if now bookmarked.
+pub fn toggle_bookmark(bookmarks: &mut Vec<Bookmark>, url: &str, title: &str) -> bool {
+    let target = url.trim();
+    if !is_persistable_url(target) {
+        return false;
+    }
+    if let Some(pos) = bookmarks.iter().position(|b| b.url == target) {
+        bookmarks.remove(pos);
+        return false;
+    }
+    let clean_title = if title.trim().is_empty() {
+        target
+    } else {
+        title.trim()
+    };
+    bookmarks.insert(
+        0,
+        Bookmark {
+            url: target.to_owned(),
+            title: clean_title.chars().take(80).collect(),
+        },
+    );
+    if bookmarks.len() > MAX_BOOKMARKS {
+        bookmarks.truncate(MAX_BOOKMARKS);
+    }
+    true
+}
+
+pub fn load_history(dir: &Path) -> Vec<HistoryEntry> {
+    std::fs::read_to_string(dir.join("history.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_history(dir: &Path, history: &[HistoryEntry]) {
+    let Ok(text) = serde_json::to_string(history) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(dir);
+    let tmp = dir.join("history.json.tmp");
+    if std::fs::write(&tmp, text).is_ok()
+        && std::fs::rename(&tmp, dir.join("history.json")).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+pub fn record_history(history: &mut Vec<HistoryEntry>, url: &str, title: &str) -> bool {
+    let target = url.trim();
+    if !is_persistable_url(target) {
+        return false;
+    }
+    let clean_title = title.trim();
+    if let Some(pos) = history.iter().position(|h| h.url == target) {
+        let mut entry = history.remove(pos);
+        entry.visits = entry.visits.saturating_add(1);
+        if !clean_title.is_empty() {
+            entry.title = clean_title.chars().take(120).collect();
+        }
+        history.insert(0, entry);
+        return true;
+    }
+    history.insert(
+        0,
+        HistoryEntry {
+            url: target.to_owned(),
+            title: clean_title.chars().take(120).collect(),
+            visits: 1,
+        },
+    );
+    if history.len() > MAX_HISTORY_ENTRIES {
+        history.truncate(MAX_HISTORY_ENTRIES);
+    }
+    true
+}
+
+/// Returns up to `limit` deduplicated URLs (bookmarks first, then recent/frequent
+/// visited URLs) for fast inline address-bar autocomplete.
+pub fn top_suggestions(
+    bookmarks: &[Bookmark],
+    history: &[HistoryEntry],
+    limit: usize,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(limit.min(bookmarks.len() + history.len()));
+    for b in bookmarks {
+        if out.len() >= limit {
+            break;
+        }
+        if !out.iter().any(|u| u == &b.url) {
+            out.push(b.url.clone());
+        }
+    }
+    for h in history {
+        if out.len() >= limit {
+            break;
+        }
+        if !out.iter().any(|u| u == &h.url) {
+            out.push(h.url.clone());
+        }
+    }
+    out
 }
 
 /// Loads the config, writing the defaults on first run so they are easy to edit.
@@ -322,8 +531,9 @@ pub fn save_session(dir: &Path, session: &Session) {
 mod tests {
     use super::{
         Config, DEFAULT_SEARCH_URL, EngineKind, MAX_DISCARD_SECS, MAX_MEMORY_BUDGET_MB,
-        MAX_SUSPEND_SECS, SettingsUpdate, WindowPlace, is_valid_search_url, load_config,
-        save_config,
+        MAX_SUSPEND_SECS, SettingsUpdate, WindowPlace, edition_data_dir_from, is_bookmarked,
+        is_valid_search_url, load_bookmarks, load_config, load_history, record_history,
+        save_bookmarks, save_config, save_history, toggle_bookmark, top_suggestions,
     };
 
     const MONITORS: [(i32, i32, u32, u32); 2] = [(0, 0, 1920, 1080), (1920, 0, 2560, 1440)];
@@ -510,5 +720,76 @@ mod tests {
             "monitor was unplugged"
         );
         assert!(!place(100, 100).reachable(&[]));
+    }
+
+    #[test]
+    fn edition_data_dirs_are_isolated_and_bookmarks_and_history_persist() {
+        let base = std::path::Path::new(r"C:\Users\Test\AppData\Local");
+        let lite = edition_data_dir_from(base, Some(EngineKind::Feather));
+        let full = edition_data_dir_from(base, Some(EngineKind::WebView2));
+        let legacy = edition_data_dir_from(base, None);
+        assert_ne!(lite, full);
+        assert_ne!(lite, legacy);
+        assert_ne!(full, legacy);
+
+        let dir = std::env::temp_dir().join(format!(
+            "feather-bookmarks-history-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut bookmarks = Vec::new();
+        assert!(!toggle_bookmark(&mut bookmarks, "about:blank", "Blank"));
+        assert!(toggle_bookmark(
+            &mut bookmarks,
+            "https://www.rust-lang.org/",
+            "Rust"
+        ));
+        assert!(is_bookmarked(&bookmarks, "https://www.rust-lang.org/"));
+        save_bookmarks(&dir, &bookmarks);
+        assert_eq!(load_bookmarks(&dir), bookmarks);
+        assert!(!toggle_bookmark(
+            &mut bookmarks,
+            "https://www.rust-lang.org/",
+            "Rust"
+        ));
+        assert!(!is_bookmarked(&bookmarks, "https://www.rust-lang.org/"));
+        assert!(toggle_bookmark(
+            &mut bookmarks,
+            "https://github.com/rust-lang/rust",
+            "GitHub"
+        ));
+
+        let mut history = Vec::new();
+        assert!(!record_history(&mut history, "data:text/html,hi", "Hi"));
+        assert!(record_history(
+            &mut history,
+            "https://www.python.org/",
+            "Python"
+        ));
+        assert!(record_history(
+            &mut history,
+            "https://github.com/rust-lang/rust",
+            "GitHub"
+        ));
+        assert!(record_history(
+            &mut history,
+            "https://www.python.org/",
+            "Welcome to Python.org"
+        ));
+        assert_eq!(history[0].url, "https://www.python.org/");
+        assert_eq!(history[0].visits, 2);
+        save_history(&dir, &history);
+        assert_eq!(load_history(&dir), history);
+
+        let sugg = top_suggestions(&bookmarks, &history, 10);
+        assert_eq!(
+            sugg,
+            vec![
+                "https://github.com/rust-lang/rust".to_owned(),
+                "https://www.python.org/".to_owned(),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

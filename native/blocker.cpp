@@ -1,36 +1,129 @@
 // Ad/tracker request matcher.
 //
-// Runs once for every network request a page makes, so it is written to do
-// no heap allocation per lookup: the host is lower-cased into a stack buffer
-// and probed against the set through string_view.
+// Runs once for every network request a page makes, so it is written for
+// zero heap allocations per lookup and minimal memory footprint: all blocked
+// domain strings live packed inside a single contiguous byte arena indexed by
+// an open-addressed FNV-1a 64-bit hash table (no per-entry std::string or
+// hash-node heap allocations).
 
 #include "feather_native.h"
 
-#include <string>
+#include <cstdint>
+#include <cstring>
 #include <string_view>
-#include <unordered_set>
+#include <vector>
 
 namespace {
 
-struct ViewHash {
-    using is_transparent = void;
-    size_t operator()(std::string_view text) const noexcept {
-        return std::hash<std::string_view>{}(text);
-    }
+constexpr size_t kMaxHost = 253;  // longest legal DNS name
+
+struct Slot {
+    uint64_t hash = 0;    // 0 == empty slot (non-zero sentinel guaranteed)
+    uint32_t offset = 0;  // byte offset inside `arena`
+    uint32_t len = 0;     // byte length inside `arena`
 };
 
-std::unordered_set<std::string, ViewHash, std::equal_to<>>& domains() {
-    static std::unordered_set<std::string, ViewHash, std::equal_to<>> set;
+uint64_t fnv1a_64(const char* data, size_t len) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<unsigned char>(data[i]);
+        h *= 1099511628211ULL;
+    }
+    return (h == 0) ? 1ULL : h;
+}
+
+class FlatDomainSet {
+public:
+    size_t size() const noexcept { return count_; }
+    bool empty() const noexcept { return count_ == 0; }
+
+    void reserve_additional(size_t extra_domains, size_t extra_bytes) {
+        if (extra_bytes > 0) {
+            arena_.reserve(arena_.size() + extra_bytes);
+        }
+        size_t need_slots = 16;
+        const size_t target = (count_ + extra_domains) * 2;
+        while (need_slots < target) need_slots <<= 1;
+        if (need_slots > slots_.size()) {
+            rehash(need_slots);
+        }
+    }
+
+    bool insert(const char* data, size_t len) {
+        if (len == 0 || len > kMaxHost) return false;
+        if (slots_.empty()) {
+            rehash(256);
+        } else if ((count_ + 1) * 10 >= slots_.size() * 7) {
+            rehash(slots_.size() * 2);
+        }
+
+        const uint64_t h = fnv1a_64(data, len);
+        const size_t mask = slots_.size() - 1;
+        size_t idx = static_cast<size_t>(h) & mask;
+        while (true) {
+            Slot& slot = slots_[idx];
+            if (slot.hash == 0) {
+                const uint32_t off = static_cast<uint32_t>(arena_.size());
+                arena_.insert(arena_.end(), data, data + len);
+                slot.hash = h;
+                slot.offset = off;
+                slot.len = static_cast<uint32_t>(len);
+                ++count_;
+                return true;
+            }
+            if (slot.hash == h && slot.len == len &&
+                std::memcmp(arena_.data() + slot.offset, data, len) == 0) {
+                return false;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    bool contains(std::string_view key) const noexcept {
+        if (count_ == 0 || slots_.empty()) return false;
+        const uint64_t h = fnv1a_64(key.data(), key.size());
+        const size_t mask = slots_.size() - 1;
+        size_t idx = static_cast<size_t>(h) & mask;
+        const char* base = arena_.data();
+        while (true) {
+            const Slot& slot = slots_[idx];
+            if (slot.hash == 0) return false;
+            if (slot.hash == h && slot.len == key.size() &&
+                std::memcmp(base + slot.offset, key.data(), key.size()) == 0) {
+                return true;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+private:
+    void rehash(size_t new_cap) {
+        std::vector<Slot> next(new_cap);
+        const size_t mask = new_cap - 1;
+        for (const Slot& s : slots_) {
+            if (s.hash == 0) continue;
+            size_t idx = static_cast<size_t>(s.hash) & mask;
+            while (next[idx].hash != 0) idx = (idx + 1) & mask;
+            next[idx] = s;
+        }
+        slots_.swap(next);
+    }
+
+    std::vector<char> arena_;
+    std::vector<Slot> slots_;
+    size_t count_ = 0;
+};
+
+FlatDomainSet& domains() {
+    static FlatDomainSet set;
     return set;
 }
 
-constexpr size_t kMaxHost = 253;  // longest legal DNS name
-
-bool is_host_char(char c) {
+bool is_host_char(char c) noexcept {
     return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_';
 }
 
-char lower(char c) {
+char lower(char c) noexcept {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
 }
 
@@ -40,23 +133,30 @@ bool add_token(std::string_view token) {
     if (token.size() < 4 || token.size() > kMaxHost) return false;
     if (token.find('.') == std::string_view::npos) return false;  // "localhost", junk
 
-    std::string domain;
-    domain.reserve(token.size());
+    char buf[kMaxHost];
     bool has_letter = false;
-    for (char raw : token) {
-        char c = lower(raw);
+    for (size_t i = 0; i < token.size(); ++i) {
+        char c = lower(token[i]);
         if (!is_host_char(c)) return false;
         if (c >= 'a' && c <= 'z') has_letter = true;
-        domain.push_back(c);
+        buf[i] = c;
     }
     if (!has_letter) return false;  // an IP address such as 0.0.0.0
-    return domains().insert(std::move(domain)).second;
+    return domains().insert(buf, token.size());
 }
 
 }  // namespace
 
 extern "C" size_t feather_blocker_load(const char* data, size_t len) {
-    if (!data) return 0;
+    if (!data || len == 0) return 0;
+
+    // Pre-size once based on newline count to avoid repeated arena/table growth.
+    size_t est_lines = 1;
+    for (size_t i = 0; i < len; ++i) {
+        if (data[i] == '\n') ++est_lines;
+    }
+    domains().reserve_additional(est_lines, len);
+
     std::string_view text(data, len);
     size_t added = 0;
 
@@ -128,7 +228,7 @@ extern "C" int feather_blocker_match_url(const wchar_t* url) {
     std::string_view name(buffer, len);
     const auto& set = domains();
     while (true) {
-        if (set.find(name) != set.end()) return 1;
+        if (set.contains(name)) return 1;
         size_t dot = name.find('.');
         if (dot == std::string_view::npos) return 0;
         name.remove_prefix(dot + 1);

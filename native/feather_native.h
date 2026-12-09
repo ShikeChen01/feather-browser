@@ -25,6 +25,11 @@ typedef struct FeatherMemStats {
 // Returns 1 on success, 0 if the process snapshot could not be taken.
 int feather_mem_tree(const uint32_t* roots, size_t root_count, FeatherMemStats* out);
 
+// Trims cold working-set pages (via Windows `EmptyWorkingSet`) across every
+// process in the trees rooted at `roots`, skipping `exclude_pid` (when non-0).
+// Returns the number of processes successfully trimmed.
+uint32_t feather_trim_tree(const uint32_t* roots, size_t root_count, uint32_t exclude_pid);
+
 // ---- Request blocker -------------------------------------------------------
 
 // Adds domains from a text buffer. Accepts one domain per line or hosts-file
@@ -104,6 +109,36 @@ int feather_surface_upload_rgba(
     const uint8_t* rgba,
     size_t rgba_len);
 void feather_surface_clear(FeatherSurfaceHost* host);
+
+// ---- Single-instance IPC & Win32 Save-As dialog ----------------------------
+
+typedef struct FeatherSingleInstance FeatherSingleInstance;
+
+typedef void (*FeatherSingleInstanceCallback)(
+    void* user_data,
+    const uint8_t* payload_utf8,
+    size_t payload_len);
+
+int feather_single_instance_try_forward(
+    const char* key_utf8,
+    const char* payload_utf8,
+    size_t payload_len);
+
+FeatherSingleInstance* feather_single_instance_create(
+    const char* key_utf8,
+    void* main_hwnd,
+    FeatherSingleInstanceCallback callback,
+    void* user_data);
+
+void feather_single_instance_destroy(FeatherSingleInstance* handle);
+
+int feather_save_file_dialog(
+    void* owner_hwnd,
+    const uint8_t* default_name_utf8,
+    size_t name_len,
+    uint8_t* out_path_utf8,
+    size_t out_cap,
+    size_t* out_len);
 
 #ifdef __cplusplus
 }

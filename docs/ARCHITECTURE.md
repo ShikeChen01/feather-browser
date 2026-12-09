@@ -3,7 +3,7 @@
 Feather Browser combines a lightweight Windows native browser shell (`feather.exe`) with two user-selectable runtime configurations shipped as **Feather Browser Lite** and **Feather Browser Full**:
 
 - **Feather Lite (`--engine feather --native-ui`):** Clean-room **28-crate pure-Rust web engine** (`engine/`) running inside hardened Windows AppContainer worker processes (`feather-viewer.exe --content-worker`) paired with a **zero-WebView2 double-buffered Win32 GDI toolbar** (`native/toolbar_host.cpp`). Spawns **0 `msedgewebview2.exe` processes**.
-- **Feather Full (`--engine webview2`):** Windows WebView2 Chromium compatibility mode wrapped with Feather's host tracker blocker, automatic 30 s tab freezing (`zz`), 1-click background tab unloading (`off`), and memory-budget eviction.
+- **Feather Full (`--engine webview2 --native-ui`):** Rewritten Windows WebView2 host layer featuring the **zero-WebView2 native Win32 toolbar** with lazy WebView2 startup (**4.6 MiB / 1 proc on Start Page**), memory-tuned V8/Chromium runtime flags (`--js-flags=--optimize-for-size`, disabled BFCache/SpareRenderer/Prerender2/MediaRouter), a flat-arena **4,805-domain C++ host tracker blocker** (`native/blocker.cpp`), automatic 30 s tab freezing (`zz`) + `EmptyWorkingSet` trimming (`feather_trim_tree`), and scroll-preserving 1-click hibernation (`off`).
 
 ---
 
@@ -82,7 +82,9 @@ stateDiagram-v2
 
 - **True Process-Tree Accounting (`native/memstat.cpp`):** Measures exact `PrivateWorkingSetSize` and `PrivateUsage` via Windows `PROCESS_MEMORY_COUNTERS_EX2` across the entire parent + worker + toolbar process tree (with `GetProcessTimes` PID-reuse protection), matching Windows Task Manager.
 - **Lazy Startup & Tab Unloading:** Empty tabs spawn zero renderers; restored session tabs stay unloaded until clicked; clicking the toolbar memory pill immediately unloads all background tabs.
-- **Built-in Host Blocker (`native/blocker.cpp`):** Allocation-free host & subdomain matcher drops ad/tracker requests before leaving the machine.
+- **Built-in Flat-Arena Host Blocker (`native/blocker.cpp`):** Open-addressed FNV-1a 64-bit hash table over a single contiguous byte arena holding **4,805 curated ad & tracking domains** (Peter Lowe + Disconnect + Feather baseline, zero per-entry heap allocations, O(1) allocation-free lookup) that drops ad/tracker requests before leaving the machine.
+- **Working-Set Trimming & Scroll-Preserving Hibernation (`native/memstat.cpp`, `src/view.rs`):** Captures `(window.scrollX, window.scrollY)` whenever a WebView2 tab backgrounds so unloaded tabs automatically restore reading position on reload, and invokes `feather_trim_tree` (`EmptyWorkingSet`) immediately on freeze (`zz`) and unload (`off`) across both Feather Full and sleeping Feather Lite workers to return cold physical pages to the OS.
+- **Single-Instance IPC & Isolated Edition Profiles (`native/win_shell.cpp`, `src/single_instance.rs`, `src/config.rs`):** Per-profile `WM_COPYDATA` message-only IPC forwards external link clicks and second launches into the running window as new tabs without interfering between side-by-side Lite (`%LOCALAPPDATA%\Feather Lite`) and Full (`%LOCALAPPDATA%\Feather Full`) installations.
 
 ---
 

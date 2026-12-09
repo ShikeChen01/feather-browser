@@ -270,15 +270,20 @@ fn main() {
         .file("native/blocker.cpp")
         .file("native/surface_host.cpp")
         .file("native/toolbar_host.cpp")
+        .file("native/win_shell.cpp")
         .include("native")
         .warnings(true)
         .compile("feather_native");
 
     // GetProcessMemoryInfo lives in psapi on older SDK configurations;
-    // surface_host uses Win32 user32/gdi32 for child HWND + StretchDIBits.
+    // surface_host uses Win32 user32/gdi32 for child HWND + StretchDIBits;
+    // win_shell uses comdlg32/shell32/ole32 for Save-As dialog + Downloads folder.
     println!("cargo:rustc-link-lib=psapi");
     println!("cargo:rustc-link-lib=user32");
     println!("cargo:rustc-link-lib=gdi32");
+    println!("cargo:rustc-link-lib=comdlg32");
+    println!("cargo:rustc-link-lib=shell32");
+    println!("cargo:rustc-link-lib=ole32");
 
     let target = std::env::var("TARGET").unwrap_or_else(|_| "x86_64-pc-windows-msvc".to_owned());
     if target.contains("windows") {

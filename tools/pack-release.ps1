@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Packages dual-edition Feather Browser v0.2.0 release artifacts into `dist\`:
+    Packages dual-edition Feather Browser v1.0.0 release artifacts into `dist\`:
       - dist\FeatherLite\            (portable Feather Lite folder: pure Rust, zero WebView2)
       - dist\FeatherLite-win64.zip   (portable Feather Lite ZIP archive)
       - dist\FeatherLiteSetup.exe    (native Windows LZMS installer/uninstaller for Feather Lite)
@@ -214,7 +214,7 @@ Keyboard Shortcuts
 
 Configuration & Memory Tips
 ---------------------------
-- Settings live in: %LOCALAPPDATA%\Feather\config.json
+- Settings live in: %LOCALAPPDATA%\Feather Lite\config.json
   (override with the FEATHER_DATA_DIR environment variable for a fully
   self-contained portable profile).
 - Default search engine is DuckDuckGo HTML ("https://html.duckduckgo.com/html/?q={}").
@@ -240,8 +240,8 @@ Reset-Directory -Path $fullDir
 Copy-Item -LiteralPath $shellExe -Destination (Join-Path $fullDir "feather.exe") -Force
 Copy-Item -LiteralPath $workerExe -Destination (Join-Path $fullDir "feather-viewer.exe") -Force
 
-$fullWv2Launcher = "@echo off`r`nstart `"`" `"%~dp0feather.exe`" --engine webview2 %*`r`n"
-$fullRustLauncher = "@echo off`r`nstart `"`" `"%~dp0feather.exe`" --engine feather %*`r`n"
+$fullWv2Launcher = "@echo off`r`nstart `"`" `"%~dp0feather.exe`" --engine webview2 --native-ui %*`r`n"
+$fullRustLauncher = "@echo off`r`nstart `"`" `"%~dp0feather.exe`" --engine feather --native-ui %*`r`n"
 [System.IO.File]::WriteAllText((Join-Path $fullDir "Feather Full (WebView2).cmd"), $fullWv2Launcher, $utf8NoBom)
 [System.IO.File]::WriteAllText((Join-Path $fullDir "Feather (Rust Engine).cmd"), $fullRustLauncher, $utf8NoBom)
 
@@ -304,7 +304,7 @@ Keyboard Shortcuts
 
 Configuration & Memory Tips
 ---------------------------
-- Settings live in: %LOCALAPPDATA%\Feather\config.json
+- Settings live in: %LOCALAPPDATA%\Feather Lite\config.json
   (override with the FEATHER_DATA_DIR environment variable for a fully
   self-contained portable profile).
 - Default search engine is DuckDuckGo HTML; change anytime from the toolbar

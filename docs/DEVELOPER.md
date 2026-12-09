@@ -61,7 +61,7 @@ cargo build --release --manifest-path installer\Cargo.toml --target-dir target\i
 ## 4. Running Tests & Lints
 
 ```powershell
-# Parent shell lint + 34 unit & live sandboxed E2E tests
+# Parent shell lint + 39 unit & live sandboxed E2E tests
 cargo clippy --all-targets -- -D warnings
 cargo test -- --test-threads=2
 
@@ -102,7 +102,7 @@ python tools\generate-3way-charts.py
    - Before distributing publicly outside your organization, sign `target\release\feather.exe`, `engine\target\viewer\release\feather-viewer.exe`, `dist\FeatherLiteSetup.exe`, and `dist\FeatherFullSetup.exe` with `signtool.exe` and a trusted Windows code-signing certificate (e.g., Azure Trusted Signing or EV cert) to prevent Windows SmartScreen warnings.
 4. **Publish via GitHub Actions:**
    ```powershell
-   git tag -a v0.2.0 -m "Feather Browser v0.2.0"
-   git push origin v0.2.0
+   git tag -a v1.0.0 -m "Feather Browser v1.0.0"
+   git push origin v1.0.0
    ```
    [`.github/workflows/release.yml`](../.github/workflows/release.yml) automatically builds on `windows-latest`, runs unit tests + dual-edition installer smoke tests (including corrupt-binary auto-reinstall and headless launch), and attaches `FeatherLiteSetup.exe`, `FeatherLite-win64.zip`, `FeatherFullSetup.exe`, `FeatherFull-win64.zip`, and `SHA256SUMS.txt` to the GitHub Release.

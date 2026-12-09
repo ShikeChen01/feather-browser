@@ -94,6 +94,11 @@ unsafe extern "C" {
         out_payload_sha256_len: *mut usize,
     ) -> u32;
     fn feather_unregister_uninstall(reg_subkey: *const u16) -> u32;
+    fn feather_detect_webview2_runtime(
+        out_ver_buf: *mut u16,
+        out_ver_cap: usize,
+        out_ver_len: *mut usize,
+    ) -> u32;
     fn feather_stop_running_processes(
         dir_path: *const u16,
         timeout_ms: u32,
@@ -235,6 +240,13 @@ impl Edition {
         }
     }
 
+    fn default_data_subdir(self) -> &'static str {
+        match self {
+            Self::Lite => "Feather Lite",
+            Self::Full => "Feather Full",
+        }
+    }
+
     fn default_install_subdir(self) -> &'static str {
         match self {
             Self::Lite => "Feather Lite",
@@ -271,8 +283,7 @@ impl Edition {
 
     fn default_native_ui(self) -> bool {
         match self {
-            Self::Lite => true,
-            Self::Full => false,
+            Self::Lite | Self::Full => true,
         }
     }
 
@@ -286,9 +297,10 @@ impl Edition {
             },
             Self::Full => LaunchProfile {
                 engine: EngineChoice::WebView2,
-                native_ui: false,
-                launch_args: "--engine webview2",
-                display_label: "Feather Full (Windows WebView2 \u{2014} 100% Web Compatibility)",
+                native_ui: true,
+                launch_args: "--engine webview2 --native-ui",
+                display_label:
+                    "Feather Full (Tuned WebView2 + Native UI \u{2014} 100% Web Compatibility)",
             },
         }
     }
@@ -304,10 +316,10 @@ impl Edition {
             }),
             (Self::Full, CHOICE_PRIMARY) => Some(self.default_launch_profile()),
             (Self::Full, CHOICE_SECONDARY) => Some(LaunchProfile {
-                engine: EngineChoice::Feather,
+                engine: EngineChoice::WebView2,
                 native_ui: false,
-                launch_args: "--engine feather",
-                display_label: "Feather Rust Engine (sandboxed)",
+                launch_args: "--engine webview2 --webview-ui",
+                display_label: "Feather Full (WebView2 + HTML Toolbar)",
             }),
             _ => None,
         }
@@ -319,15 +331,27 @@ impl Edition {
         native_ui_override: Option<bool>,
     ) -> LaunchProfile {
         let engine = engine_override.unwrap_or_else(|| self.default_engine());
+        let native_ui = native_ui_override.unwrap_or_else(|| self.default_native_ui());
         match engine {
-            EngineChoice::WebView2 => LaunchProfile {
-                engine: EngineChoice::WebView2,
-                native_ui: false,
-                launch_args: "--engine webview2",
-                display_label: "Feather Full (Windows WebView2 \u{2014} 100% Web Compatibility)",
-            },
+            EngineChoice::WebView2 => {
+                if native_ui {
+                    LaunchProfile {
+                        engine: EngineChoice::WebView2,
+                        native_ui: true,
+                        launch_args: "--engine webview2 --native-ui",
+                        display_label:
+                            "Feather Full (Tuned WebView2 + Native UI \u{2014} 100% Web Compatibility)",
+                    }
+                } else {
+                    LaunchProfile {
+                        engine: EngineChoice::WebView2,
+                        native_ui: false,
+                        launch_args: "--engine webview2 --webview-ui",
+                        display_label: "Feather Full (WebView2 + HTML Toolbar)",
+                    }
+                }
+            }
             EngineChoice::Feather => {
-                let native_ui = native_ui_override.unwrap_or_else(|| self.default_native_ui());
                 if native_ui {
                     LaunchProfile {
                         engine: EngineChoice::Feather,
@@ -1546,6 +1570,18 @@ fn register_installed_app(
     Ok(())
 }
 
+fn detect_webview2_runtime_version() -> Option<String> {
+    let mut buf = vec![0u16; 128];
+    let mut len: usize = 0;
+    // SAFETY: `buf` has capacity `buf.len()` and `len` is a valid out pointer.
+    let rc = unsafe { feather_detect_webview2_runtime(buf.as_mut_ptr(), buf.len(), &mut len) };
+    if rc == 0 && len > 0 && len <= buf.len() {
+        Some(String::from_utf16_lossy(&buf[..len]))
+    } else {
+        None
+    }
+}
+
 fn unregister_installed_app(edition: Edition) -> Result<(), String> {
     let subkey_w = str_to_wide_null(edition.reg_subkey());
     // SAFETY: `subkey_w` is NUL-terminated UTF-16 for the duration of the FFI call.
@@ -1595,11 +1631,20 @@ fn run_install(edition: Edition, opts: &CliOptions) -> Result<(), String> {
 
     let mut profile = edition.resolve_cli_profile(opts.engine, opts.native_ui);
 
+    let mut summary = existing.dialog_summary(edition, APP_VERSION);
+    if edition == Edition::Full && detect_webview2_runtime_version().is_none() {
+        summary.push_str(
+            "\n\nNote: Microsoft Edge WebView2 Runtime was not detected on this PC. \
+             Download the free Evergreen Runtime from https://developer.microsoft.com/en-us/microsoft-edge/webview2/ \
+             if pages do not render on Windows 10.",
+        );
+    }
+
     if !opts.silent {
         let name_w = str_to_wide_null(edition.app_name());
         let dir_w = to_wide_null(install_dir.as_os_str());
         let ver_w = str_to_wide_null(APP_VERSION);
-        let summary_w = str_to_wide_null(&existing.dialog_summary(edition, APP_VERSION));
+        let summary_w = str_to_wide_null(&summary);
         let mut choice: i32 = CHOICE_CANCEL;
         // SAFETY: All wide strings are NUL-terminated UTF-16 and `choice` is a valid out pointer.
         let rc = unsafe {
@@ -1676,7 +1721,7 @@ fn run_install(edition: Edition, opts: &CliOptions) -> Result<(), String> {
     };
 
     if !opts.no_config {
-        let config_dir = known_folder_path(FOLDER_LOCAL_APPDATA)?.join("Feather");
+        let config_dir = known_folder_path(FOLDER_LOCAL_APPDATA)?.join(edition.default_data_subdir());
         write_or_upgrade_config(&config_dir, profile.engine, profile.native_ui)?;
     }
 
@@ -1985,8 +2030,8 @@ mod tests {
         );
         let full_default = Edition::Full.default_launch_profile();
         assert_eq!(full_default.engine, EngineChoice::WebView2);
-        assert!(!full_default.native_ui);
-        assert_eq!(full_default.launch_args, "--engine webview2");
+        assert!(full_default.native_ui);
+        assert_eq!(full_default.launch_args, "--engine webview2 --native-ui");
 
         assert_eq!(
             Edition::Full.resolve_dialog_choice(CHOICE_PRIMARY),
@@ -1995,9 +2040,9 @@ mod tests {
         let full_secondary = Edition::Full
             .resolve_dialog_choice(CHOICE_SECONDARY)
             .expect("full secondary choice");
-        assert_eq!(full_secondary.engine, EngineChoice::Feather);
+        assert_eq!(full_secondary.engine, EngineChoice::WebView2);
         assert!(!full_secondary.native_ui);
-        assert_eq!(full_secondary.launch_args, "--engine feather");
+        assert_eq!(full_secondary.launch_args, "--engine webview2 --webview-ui");
         assert_eq!(Edition::Full.resolve_dialog_choice(CHOICE_CANCEL), None);
 
         // Side-by-side isolation invariants: distinct install dirs, shortcuts, and registry keys.
@@ -2016,12 +2061,12 @@ mod tests {
         );
         let lite_wv2 = Edition::Lite.resolve_cli_profile(Some(EngineChoice::WebView2), None);
         assert_eq!(lite_wv2.engine, EngineChoice::WebView2);
-        assert!(!lite_wv2.native_ui);
-        assert_eq!(lite_wv2.launch_args, "--engine webview2");
+        assert!(lite_wv2.native_ui);
+        assert_eq!(lite_wv2.launch_args, "--engine webview2 --native-ui");
 
         assert_eq!(Edition::Full.resolve_cli_profile(None, None), full_default);
         assert_eq!(
-            Edition::Full.resolve_cli_profile(Some(EngineChoice::Feather), None),
+            Edition::Full.resolve_cli_profile(None, Some(false)),
             full_secondary
         );
         let full_native =

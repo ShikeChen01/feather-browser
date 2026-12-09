@@ -468,6 +468,44 @@ extern "C" uint32_t feather_query_installed_app(
     return static_cast<uint32_t>(rc);
 }
 
+extern "C" uint32_t feather_detect_webview2_runtime(
+    uint16_t* out_ver_buf,
+    size_t out_ver_cap,
+    size_t* out_ver_len) {
+    if (!out_ver_buf || out_ver_cap == 0 || !out_ver_len) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    out_ver_buf[0] = 0;
+    *out_ver_len = 0;
+
+    struct Probe {
+        HKEY root;
+        const wchar_t* subkey;
+    };
+    const Probe kProbes[] = {
+        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"},
+        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"},
+        {HKEY_CURRENT_USER,  L"Software\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"},
+    };
+    for (const auto& p : kProbes) {
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(p.root, p.subkey, 0, KEY_READ, &key) == ERROR_SUCCESS) {
+            size_t len = 0;
+            const LONG rc = reg_read_string_optional(key, L"pv", out_ver_buf, out_ver_cap, &len);
+            RegCloseKey(key);
+            if (rc == ERROR_SUCCESS && len > 0) {
+                const std::wstring v(as_wide(out_ver_buf), len);
+                if (v != L"0.0.0.0") {
+                    *out_ver_len = len;
+                    return ERROR_SUCCESS;
+                }
+            }
+            out_ver_buf[0] = 0;
+        }
+    }
+    return ERROR_FILE_NOT_FOUND;
+}
+
 extern "C" uint32_t feather_unregister_uninstall(const uint16_t* reg_subkey) {
     if (!reg_subkey || as_wide(reg_subkey)[0] == L'\0') {
         return ERROR_INVALID_PARAMETER;
@@ -604,42 +642,42 @@ extern "C" uint32_t feather_ui_show_install_dialog(
             case FEATHER_STATUS_OLDER:
                 instruction = L"Older version detected \u2014 update & reinstall " + name + L" v" + ver;
                 primary_btn_text =
-                    L"Update & Reinstall Feather Full (100% Web Compatibility)\n"
+                    L"Update & Reinstall Feather Full (Tuned WebView2 + Native Win32 UI)\n"
                     L"Recommended \u2014 closes Feather, removes older files, and installs v" + ver +
-                    L" (WebView2 + Blocker + Auto-Freeze)";
+                    L" (100% Web Compat + 4,800-Host Blocker + Hibernate)";
                 secondary_btn_text =
-                    L"Update & Reinstall with Feather Rust Engine\n"
-                    L"Closes Feather, removes older files, and sets sandboxed Feather Rust Engine as default";
+                    L"Update & Reinstall Feather Full (WebView2 + HTML Toolbar)\n"
+                    L"Closes Feather, removes older files, and installs v" + ver + L" with the classic HTML toolbar";
                 break;
             case FEATHER_STATUS_WRONG:
                 instruction = L"Wrong or incomplete installation detected \u2014 reinstall " + name + L" v" + ver;
                 primary_btn_text =
-                    L"Clean Reinstall Feather Full (100% Web Compatibility)\n"
+                    L"Clean Reinstall Feather Full (Tuned WebView2 + Native Win32 UI)\n"
                     L"Recommended \u2014 closes Feather, replaces mismatched files, and installs v" + ver +
-                    L" (WebView2 + Blocker + Auto-Freeze)";
+                    L" (100% Web Compat + 4,800-Host Blocker + Hibernate)";
                 secondary_btn_text =
-                    L"Clean Reinstall with Feather Rust Engine\n"
-                    L"Closes Feather, replaces mismatched files, and sets sandboxed Feather Rust Engine as default";
+                    L"Clean Reinstall Feather Full (WebView2 + HTML Toolbar)\n"
+                    L"Closes Feather, replaces mismatched files, and installs v" + ver + L" with the classic HTML toolbar";
                 break;
             case FEATHER_STATUS_UP_TO_DATE:
                 instruction = name + L" v" + ver + L" is already up to date";
                 primary_btn_text =
-                    L"Reinstall / Use Feather Full (WebView2 + Blocker + Auto-Freeze)\n"
-                    L"Cleanly reinstalls v" + ver + L" with 100% compatible WebView2 engine as default";
+                    L"Reinstall Feather Full (Tuned WebView2 + Native Win32 UI)\n"
+                    L"Cleanly reinstalls v" + ver + L" with native Win32 toolbar & tuned WebView2 engine";
                 secondary_btn_text =
-                    L"Reinstall / Switch to Feather Rust Engine\n"
-                    L"Cleanly reinstalls v" + ver + L" and sets sandboxed Feather Rust Engine as default";
+                    L"Reinstall Feather Full (WebView2 + HTML Toolbar)\n"
+                    L"Cleanly reinstalls v" + ver + L" with the classic HTML toolbar";
                 default_button = IDCANCEL;
                 break;
             case FEATHER_STATUS_FRESH:
             default:
                 instruction = L"Install " + name + L" v" + ver;
                 primary_btn_text =
-                    L"Install Feather Full (100% Web Compatibility \u2014 WebView2 + Blocker + Auto-Freeze)\n"
-                    L"Recommended \u2014 full modern web compatibility with tracker blocker, tab auto-freeze, and shortcuts";
+                    L"Install Feather Full (100% Web Compat \u2014 Tuned WebView2 + Native UI)\n"
+                    L"Recommended \u2014 full Chromium compatibility with native Win32 toolbar, 4,800-host blocker & hibernation";
                 secondary_btn_text =
-                    L"Install with Feather Rust Engine as Default\n"
-                    L"Uses Feather\u2019s sandboxed pure-Rust engine as default (WebView2 remains available in Settings)";
+                    L"Install Feather Full (WebView2 + Classic HTML Toolbar)\n"
+                    L"Uses the embedded HTML toolbar instead of the native Win32 toolbar";
                 break;
         }
     } else {
@@ -800,7 +838,7 @@ extern "C" uint32_t feather_ui_show_uninstall_confirm_dialog(
         L" binaries, Start Menu and Desktop shortcuts, "
         L"and its Windows Installed Apps registration from:\n" +
         as_wide(install_dir) +
-        L"\n\nYour profile settings in %LOCALAPPDATA%\\Feather will be kept.";
+        L"\n\nYour profile settings in %LOCALAPPDATA%\\Feather Lite / Feather Full will be kept.";
 
     const TASKDIALOG_BUTTON buttons[] = {
         {kBtnConfirmUninstall, confirm_label.c_str()},

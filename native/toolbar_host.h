@@ -34,6 +34,18 @@ typedef struct FeatherToolbarTabDesc {
     int32_t audible;
 } FeatherToolbarTabDesc;
 
+typedef struct FeatherToolbarBookmarkDesc {
+    const uint8_t* title_utf8;
+    size_t title_len;
+    const uint8_t* url_utf8;
+    size_t url_len;
+} FeatherToolbarBookmarkDesc;
+
+typedef struct FeatherToolbarStr {
+    const uint8_t* utf8;
+    size_t len;
+} FeatherToolbarStr;
+
 typedef struct FeatherToolbarState {
     const FeatherToolbarTabDesc* tabs;
     size_t tab_count;
@@ -42,13 +54,25 @@ typedef struct FeatherToolbarState {
     size_t url_len;
     const uint8_t* search_url_utf8;
     size_t search_url_len;
+    const uint8_t* status_utf8;
+    size_t status_len;
+    const FeatherToolbarBookmarkDesc* bookmarks;
+    size_t bookmark_count;
+    const FeatherToolbarStr* suggestions;
+    size_t suggestion_count;
     int32_t blank;
     int32_t settings_open;
+    int32_t find_open;
+    int32_t is_bookmarked;
     int32_t can_back;
     int32_t can_forward;
     int32_t loading;
     int32_t blocker_enabled;
     int32_t restore_session;
+    int32_t is_webview2;
+    uint32_t find_current;
+    uint32_t find_total;
+    uint32_t zoom_pct;
     uint32_t blocked_tab;
     uint64_t blocked_total;
     double memory_mb;
@@ -80,6 +104,7 @@ void feather_toolbar_set_bounds(
 void feather_toolbar_set_visible(FeatherToolbarHost* host, int32_t visible);
 void feather_toolbar_focus(FeatherToolbarHost* host);
 void feather_toolbar_focus_address(FeatherToolbarHost* host);
+void feather_toolbar_focus_find(FeatherToolbarHost* host);
 void feather_toolbar_set_state(FeatherToolbarHost* host, const FeatherToolbarState* state);
 
 #ifdef __cplusplus

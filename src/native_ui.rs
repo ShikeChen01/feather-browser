@@ -33,6 +33,20 @@ mod ffi {
     }
 
     #[repr(C)]
+    pub struct FeatherToolbarBookmarkDesc {
+        pub title_utf8: *const u8,
+        pub title_len: usize,
+        pub url_utf8: *const u8,
+        pub url_len: usize,
+    }
+
+    #[repr(C)]
+    pub struct FeatherToolbarStr {
+        pub utf8: *const u8,
+        pub len: usize,
+    }
+
+    #[repr(C)]
     pub struct FeatherToolbarState {
         pub tabs: *const FeatherToolbarTabDesc,
         pub tab_count: usize,
@@ -41,13 +55,25 @@ mod ffi {
         pub url_len: usize,
         pub search_url_utf8: *const u8,
         pub search_url_len: usize,
+        pub status_utf8: *const u8,
+        pub status_len: usize,
+        pub bookmarks: *const FeatherToolbarBookmarkDesc,
+        pub bookmark_count: usize,
+        pub suggestions: *const FeatherToolbarStr,
+        pub suggestion_count: usize,
         pub blank: i32,
         pub settings_open: i32,
+        pub find_open: i32,
+        pub is_bookmarked: i32,
         pub can_back: i32,
         pub can_forward: i32,
         pub loading: i32,
         pub blocker_enabled: i32,
         pub restore_session: i32,
+        pub is_webview2: i32,
+        pub find_current: u32,
+        pub find_total: u32,
+        pub zoom_pct: u32,
         pub blocked_tab: u32,
         pub blocked_total: u64,
         pub memory_mb: f64,
@@ -87,6 +113,7 @@ mod ffi {
         pub fn feather_toolbar_set_visible(host: *mut FeatherToolbarHost, visible: i32);
         pub fn feather_toolbar_focus(host: *mut FeatherToolbarHost);
         pub fn feather_toolbar_focus_address(host: *mut FeatherToolbarHost);
+        pub fn feather_toolbar_focus_find(host: *mut FeatherToolbarHost);
         pub fn feather_toolbar_set_state(
             host: *mut FeatherToolbarHost,
             state: *const FeatherToolbarState,
@@ -102,18 +129,32 @@ pub struct NativeTabSummary<'a> {
     pub audible: bool,
 }
 
+pub struct NativeBookmarkSummary<'a> {
+    pub title: &'a str,
+    pub url: &'a str,
+}
+
 pub struct NativeToolbarSnapshot<'a> {
     pub tabs: &'a [NativeTabSummary<'a>],
     pub active_tab_id: u32,
     pub url: &'a str,
     pub search_url: &'a str,
+    pub status_msg: &'a str,
+    pub bookmarks: &'a [NativeBookmarkSummary<'a>],
+    pub suggestions: &'a [String],
     pub blank: bool,
     pub settings_open: bool,
+    pub find_open: bool,
+    pub is_bookmarked: bool,
     pub can_back: bool,
     pub can_forward: bool,
     pub loading: bool,
     pub blocker_enabled: bool,
     pub restore_session: bool,
+    pub is_webview2: bool,
+    pub find_current: u32,
+    pub find_total: u32,
+    pub zoom_pct: u32,
     pub blocked_tab: u32,
     pub blocked_total: u64,
     pub memory_mb: f64,
@@ -220,6 +261,11 @@ impl NativeToolbar {
         unsafe { ffi::feather_toolbar_focus_address(self.raw.as_ptr()) };
     }
 
+    pub fn focus_find(&self) {
+        // SAFETY: `self.raw` is live until `Drop`.
+        unsafe { ffi::feather_toolbar_focus_find(self.raw.as_ptr()) };
+    }
+
     pub fn push_state(&self, snap: &NativeToolbarSnapshot<'_>) {
         let descriptors: Vec<ffi::FeatherToolbarTabDesc> = snap
             .tabs
@@ -233,6 +279,24 @@ impl NativeToolbar {
                 audible: i32::from(t.audible),
             })
             .collect();
+        let bookmark_descs: Vec<ffi::FeatherToolbarBookmarkDesc> = snap
+            .bookmarks
+            .iter()
+            .map(|b| ffi::FeatherToolbarBookmarkDesc {
+                title_utf8: b.title.as_ptr(),
+                title_len: b.title.len(),
+                url_utf8: b.url.as_ptr(),
+                url_len: b.url.len(),
+            })
+            .collect();
+        let suggestion_descs: Vec<ffi::FeatherToolbarStr> = snap
+            .suggestions
+            .iter()
+            .map(|s| ffi::FeatherToolbarStr {
+                utf8: s.as_ptr(),
+                len: s.len(),
+            })
+            .collect();
 
         let state = ffi::FeatherToolbarState {
             tabs: descriptors.as_ptr(),
@@ -242,13 +306,25 @@ impl NativeToolbar {
             url_len: snap.url.len(),
             search_url_utf8: snap.search_url.as_ptr(),
             search_url_len: snap.search_url.len(),
+            status_utf8: snap.status_msg.as_ptr(),
+            status_len: snap.status_msg.len(),
+            bookmarks: bookmark_descs.as_ptr(),
+            bookmark_count: bookmark_descs.len(),
+            suggestions: suggestion_descs.as_ptr(),
+            suggestion_count: suggestion_descs.len(),
             blank: i32::from(snap.blank),
             settings_open: i32::from(snap.settings_open),
+            find_open: i32::from(snap.find_open),
+            is_bookmarked: i32::from(snap.is_bookmarked),
             can_back: i32::from(snap.can_back),
             can_forward: i32::from(snap.can_forward),
             loading: i32::from(snap.loading),
             blocker_enabled: i32::from(snap.blocker_enabled),
             restore_session: i32::from(snap.restore_session),
+            is_webview2: i32::from(snap.is_webview2),
+            find_current: snap.find_current,
+            find_total: snap.find_total,
+            zoom_pct: snap.zoom_pct,
             blocked_tab: snap.blocked_tab,
             blocked_total: snap.blocked_total,
             memory_mb: snap.memory_mb,

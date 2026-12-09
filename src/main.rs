@@ -24,6 +24,7 @@ mod feather_tab;
 mod input;
 mod native;
 mod native_ui;
+mod single_instance;
 mod surface_host;
 mod view;
 
@@ -50,14 +51,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use wry::{Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
-use config::{Config, EngineKind, SavedTab, Session, WindowPlace};
+use config::{Bookmark, Config, EngineKind, HistoryEntry, SavedTab, Session, WindowPlace};
 use control::ControlRequest;
 use extensions::Extensions;
 use feather_cdp_bridge::{
     CdpUiRequest, FeatherCdpServer, WindowedTargetEntry, WindowedTargetRegistry,
 };
+use feather_fetch::FetchRequest;
 use feather_tab::{FeatherProfile, FeatherTab, FeatherTabObserver, NoopObserver};
-use native_ui::{NativeTabSummary, NativeToolbar, NativeToolbarSnapshot};
+use native_ui::{NativeBookmarkSummary, NativeTabSummary, NativeToolbar, NativeToolbarSnapshot};
+use single_instance::SingleInstanceGuard;
 use surface_host::{SurfaceEvent, SurfaceHost};
 use view::{BlockerShared, TabView};
 
@@ -65,8 +68,28 @@ use view::{BlockerShared, TabView};
 const CHROME_HEIGHT: f64 = 80.0;
 /// WebView2 profile that holds nothing but the toolbar page.
 const UI_PROFILE: &str = "FeatherUI";
-/// Base Chromium flags passed to every WebView2 environment.
-const BASE_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI";
+/// Memory-tuned Chromium flags passed to every WebView2 environment while
+/// preserving 100% web compatibility (YouTube 4K, DRM, WebGL, Figma, Google).
+const BASE_BROWSER_ARGS: &str = concat!(
+    "--disable-features=",
+    "msWebOOUI,msPdfOOUI,",
+    "BackForwardCache,",
+    "SpareRendererForSitePerProcess,",
+    "Prerender2,",
+    "OptimizationHints,",
+    "MediaRouter,",
+    "Translate,",
+    "CalculateNativeWinOcclusion ",
+    "--js-flags=--optimize-for-size ",
+    "--renderer-process-limit=6 ",
+    "--disable-background-networking ",
+    "--disable-component-update ",
+    "--disable-domain-reliability ",
+    "--disable-sync ",
+    "--metrics-recording-only ",
+    "--no-first-run ",
+    "--no-default-browser-check"
+);
 const TICK: Duration = Duration::from_secs(2);
 /// Active animation/timer cadence for the visible Feather engine tab.
 const FEATHER_ANIM_TICK: Duration = Duration::from_millis(100);
@@ -249,6 +272,12 @@ pub enum Ev {
     Audio(u32, bool),
     Fullscreen(u32, bool),
     Suspended(u32, bool),
+    /// Saved `(scrollX, scrollY)` for a background WebView2 tab before hibernation.
+    ScrollSaved(u32, i32, i32),
+    /// Match counts `(current_1based, total)` returned by Feather Lite Find-in-Page.
+    FindResult(u32, u32),
+    /// Completion of a background Feather Lite file download.
+    DownloadDone(String, Result<usize, String>),
     /// The page called `window.close()`.
     CloseRequested(u32),
     /// The renderer behind a tab died.
@@ -285,6 +314,11 @@ pub enum Key {
     /// 0-based position; `usize::MAX` means the last tab.
     SelectTab(usize),
     ToggleFullscreen,
+    ToggleBookmark,
+    FindInPage,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     Back,
     Forward,
     Reload,
@@ -337,6 +371,10 @@ struct Tab {
     last_active: Instant,
     hidden_since: Option<Instant>,
     suspend_tried: Option<Instant>,
+    /// Preserved `(scrollX, scrollY)` across WebView2 tab unload/reload.
+    saved_scroll: Option<(i32, i32)>,
+    /// Per-tab zoom multiplier for Feather Lite (`0.50..=2.50`, default `1.0`).
+    zoom: f32,
 }
 
 impl Tab {
@@ -357,6 +395,8 @@ impl Tab {
             last_active: Instant::now(),
             hidden_since: None,
             suspend_tried: None,
+            saved_scroll: None,
+            zoom: 1.0,
         }
     }
 
@@ -461,6 +501,12 @@ impl UiChrome {
         }
     }
 
+    fn focus_find(&self) {
+        if let Self::Native(n) = self {
+            n.focus_find();
+        }
+    }
+
     fn browser_process_id(&self) -> u32 {
         match self {
             Self::WebView(w) => view::browser_process_id(&w.webview()),
@@ -495,7 +541,18 @@ struct App {
     next_id: u32,
     closed: Vec<SavedTab>,
     memory: native::MemStats,
+    bookmarks: Vec<Bookmark>,
+    history: Vec<HistoryEntry>,
+    history_dirty: bool,
     settings_open: bool,
+    find_open: bool,
+    find_query: String,
+    find_index: usize,
+    find_current: u32,
+    find_total: u32,
+    status_msg: String,
+    status_expires: Option<Instant>,
+    _single_instance: Option<SingleInstanceGuard>,
     window_fullscreen: bool,
     minimized: bool,
     ui_ready: bool,
@@ -513,12 +570,17 @@ impl App {
 
     fn content_css_viewport(&self) -> (u32, u32, f32) {
         let size = self.window.inner_size();
-        let scale = self.window.scale_factor() as f32;
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale
+        let dpi_scale = self.window.scale_factor() as f32;
+        let dpi_scale = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+            dpi_scale
         } else {
             1.0
         };
+        let zoom = self
+            .tabs
+            .get(self.active)
+            .map_or(1.0, |t| t.zoom.clamp(0.5, 2.5));
+        let scale = dpi_scale * zoom;
         let chrome = if self.window_fullscreen {
             0
         } else {
@@ -529,6 +591,173 @@ impl App {
         let css_w = ((phys_w as f32 / scale).ceil() as u32).max(1);
         let css_h = ((phys_h as f32 / scale).ceil() as u32).max(1);
         (css_w, css_h, scale)
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>, secs: u64) {
+        self.status_msg = msg.into();
+        self.status_expires = Some(Instant::now() + Duration::from_secs(secs));
+        self.dirty = true;
+    }
+
+    fn toggle_active_bookmark(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if tab.url.is_empty() {
+            return;
+        }
+        let url = tab.url.clone();
+        let title = tab.title.clone();
+        let added = config::toggle_bookmark(&mut self.bookmarks, &url, &title);
+        config::save_bookmarks(&self.data_dir, &self.bookmarks);
+        self.set_status(if added { "Bookmarked" } else { "Bookmark removed" }, 3);
+    }
+
+    fn adjust_lite_zoom(&mut self, next_zoom: f32) {
+        if self.active_engine != EngineKind::Feather {
+            return;
+        }
+        let clamped = (next_zoom.clamp(0.5, 2.5) * 20.0).round() / 20.0;
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if (tab.zoom - clamped).abs() < 0.001 {
+            return;
+        }
+        tab.zoom = clamped;
+        let viewport = self.content_css_viewport();
+        if let Some(TabBackend::Feather(ftab)) =
+            self.tabs.get(self.active).and_then(|t| t.view.as_ref())
+        {
+            ftab.resize(viewport.0, viewport.1, viewport.2);
+        }
+        if let Some(feather) = &mut self.feather {
+            feather.last_viewport = viewport;
+        }
+        self.dirty = true;
+    }
+
+    fn run_feather_find(&mut self, query: String, step: isize) {
+        self.find_query = query;
+        if self.active_engine != EngineKind::Feather {
+            return;
+        }
+        let Some(TabBackend::Feather(ftab)) =
+            self.tabs.get(self.active).and_then(|t| t.view.as_ref())
+        else {
+            self.find_current = 0;
+            self.find_total = 0;
+            self.dirty = true;
+            return;
+        };
+        if step > 0 {
+            self.find_index = self.find_index.saturating_add(1);
+        } else if step < 0 {
+            self.find_index = self.find_index.saturating_sub(1);
+        } else {
+            self.find_index = 0;
+        }
+        let q_lit = serde_json::to_string(&self.find_query).unwrap_or_else(|_| "\"\"".to_owned());
+        let idx = self.find_index;
+        let script = format!(
+            "(function(){{\
+                var old=document.querySelectorAll('mark[data-feather-find]');\
+                for(var i=0;i<old.length;i++){{var m=old[i],p=m.parentNode;if(p){{p.replaceChild(document.createTextNode(m.textContent||''),m);p.normalize();}}}}\
+                var q={q_lit}.toLowerCase();\
+                if(!q)return JSON.stringify([0,0]);\
+                var nodes=[],stack=[document.body];\
+                while(stack.length){{var n=stack.pop();if(!n)continue;\
+                    if(n.nodeType===3){{if((n.nodeValue||'').toLowerCase().indexOf(q)!==-1)nodes.push(n);}}\
+                    else if(n.nodeType===1&&n.tagName!=='SCRIPT'&&n.tagName!=='STYLE'&&n.tagName!=='TEXTAREA'){{for(var c=n.childNodes.length-1;c>=0;c--)stack.push(n.childNodes[c]);}}\
+                }}\
+                var marks=[];\
+                for(var k=0;k<nodes.length&&marks.length<200;k++){{\
+                    var tn=nodes[k],txt=tn.nodeValue||'',low=txt.toLowerCase(),pos=0,frag=document.createDocumentFragment();\
+                    while(marks.length<200){{var hit=low.indexOf(q,pos);if(hit===-1)break;\
+                        if(hit>pos)frag.appendChild(document.createTextNode(txt.slice(pos,hit)));\
+                        var mk=document.createElement('mark');mk.setAttribute('data-feather-find','1');\
+                        mk.style.background='#fde047';mk.style.color='#111';mk.textContent=txt.slice(hit,hit+q.length);\
+                        frag.appendChild(mk);marks.push(mk);pos=hit+q.length;\
+                    }}\
+                    if(pos<txt.length)frag.appendChild(document.createTextNode(txt.slice(pos)));\
+                    if(tn.parentNode)tn.parentNode.replaceChild(frag,tn);\
+                }}\
+                if(!marks.length)return JSON.stringify([0,0]);\
+                var cur=(({idx}%marks.length)+marks.length)%marks.length;\
+                marks[cur].style.background='#fb923c';\
+                if(marks[cur].scrollIntoView)marks[cur].scrollIntoView();\
+                return JSON.stringify([cur+1,marks.length]);\
+            }})();"
+        );
+        let handle = ftab.handle();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            if let Ok(res) = handle.evaluate_js_sync(script)
+                && res.ok
+            {
+                let parsed = serde_json::from_str::<[u32; 2]>(&res.value_json).ok().or_else(|| {
+                    serde_json::from_str::<String>(&res.value_json)
+                        .ok()
+                        .and_then(|inner| serde_json::from_str::<[u32; 2]>(&inner).ok())
+                });
+                if let Some([cur, total]) = parsed {
+                    let _ = proxy.send_event(Ev::FindResult(cur, total));
+                }
+            }
+        });
+    }
+
+    fn close_find(&mut self) {
+        if !self.find_open && self.find_query.is_empty() {
+            return;
+        }
+        self.find_open = false;
+        self.find_current = 0;
+        self.find_total = 0;
+        self.run_feather_find(String::new(), 0);
+        self.focus_active_page();
+        self.dirty = true;
+    }
+
+    fn start_lite_download(&mut self, url: &str, filename: &str) {
+        let Some(fetcher) = self
+            .feather
+            .as_ref()
+            .map(|f| f.profile.fetcher().clone())
+        else {
+            return;
+        };
+        let Some(dest) = single_instance::prompt_save_file(&self.window, filename) else {
+            return;
+        };
+        let display_name = dest
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(filename)
+            .to_owned();
+        self.set_status(format!("Downloading {display_name}..."), 30);
+        let url_owned = url.to_owned();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let outcome = match fetcher.fetch(&FetchRequest::get(&url_owned)) {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    let bytes = resp.body.len();
+                    let tmp = dest.with_extension("featherpart");
+                    match std::fs::write(&tmp, &resp.body)
+                        .and_then(|()| std::fs::rename(&tmp, &dest))
+                    {
+                        Ok(()) => Ok(bytes),
+                        Err(err) => {
+                            let _ = std::fs::remove_file(&tmp);
+                            Err(err.to_string())
+                        }
+                    }
+                }
+                Ok(resp) => Err(format!("HTTP {}", resp.status)),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = proxy.send_event(Ev::DownloadDone(display_name, outcome));
+        });
     }
 
     fn layout(&mut self) {
@@ -688,8 +917,37 @@ impl App {
         feather.cdp_registry.sync_entries(entries);
     }
 
-    fn create_webview(&self, id: u32, url: Option<&str>, visible: bool) -> Option<TabView> {
-        let env = self.env.as_ref()?;
+    fn ensure_webview_env(&mut self) -> Option<ICoreWebView2Environment> {
+        if let Some(env) = &self.env {
+            return Some(env.clone());
+        }
+        let plan = environment_plan(&self.data_dir, &self.config, self.extensions.is_some());
+        let (dir, args, ext) = match plan.tabs_env {
+            Some(tabs_env) => (
+                tabs_env.data_dir,
+                tabs_env.browser_args,
+                tabs_env.extensions_enabled,
+            ),
+            None => (
+                plan.ui_data_dir,
+                plan.ui_browser_args,
+                plan.ui_extensions_enabled,
+            ),
+        };
+        match view::create_environment(&dir, &args, ext) {
+            Ok(env) => {
+                self.env = Some(env.clone());
+                Some(env)
+            }
+            Err(error) => {
+                eprintln!("feather: could not create WebView2 environment: {error}");
+                None
+            }
+        }
+    }
+
+    fn create_webview(&mut self, id: u32, url: Option<&str>, visible: bool) -> Option<TabView> {
+        let env = self.ensure_webview_env()?;
         let opener = self.this.clone();
         let proxy = self.proxy.clone();
         let new_window = move |url: String| -> Option<ICoreWebView2> {
@@ -711,7 +969,7 @@ impl App {
 
         match TabView::create(
             &self.window,
-            env,
+            &env,
             &self.proxy,
             &self.blocker,
             id,
@@ -753,7 +1011,7 @@ impl App {
         }
     }
 
-    fn create_backend(&self, id: u32, url: Option<&str>, visible: bool) -> Option<TabBackend> {
+    fn create_backend(&mut self, id: u32, url: Option<&str>, visible: bool) -> Option<TabBackend> {
         match self.active_engine {
             EngineKind::WebView2 => self
                 .create_webview(id, url, visible)
@@ -830,7 +1088,8 @@ impl App {
         if self.tabs[index].view.is_none() && !self.tabs[index].url.is_empty() {
             let id = self.tabs[index].id;
             let url = self.tabs[index].url.clone();
-            self.tabs[index].view = self.create_backend(id, Some(&url), true);
+            let backend = self.create_backend(id, Some(&url), true);
+            self.tabs[index].view = backend;
             self.tabs[index].loading = self.tabs[index].view.is_some();
             self.sync_cdp_registry();
         }
@@ -880,13 +1139,18 @@ impl App {
     }
 
     fn hide(&mut self, index: usize, now: Instant) {
+        let proxy = self.proxy.clone();
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
+        let id = tab.id;
         tab.last_active = now;
         tab.hidden_since = Some(now);
         match tab.view.as_mut() {
-            Some(TabBackend::WebView(view)) => view.background(),
+            Some(TabBackend::WebView(view)) => {
+                view.capture_scroll(&proxy, id);
+                view.background();
+            }
             Some(TabBackend::Feather(ftab)) => ftab.on_background(),
             None => {}
         }
@@ -950,6 +1214,12 @@ impl App {
             self.settings_open = false;
             self.layout();
         }
+        if self.active_engine == EngineKind::Feather
+            && let Some(filename) = downloadable_filename(&url)
+        {
+            self.start_lite_download(&url, &filename);
+            return;
+        }
         let index = self.active;
         let viewport = self.content_css_viewport();
         let Some(tab) = self.tabs.get_mut(index) else {
@@ -957,6 +1227,7 @@ impl App {
         };
         tab.url = url.clone();
         tab.loading = true;
+        tab.saved_scroll = None;
         match tab.view.as_ref() {
             Some(TabBackend::WebView(view)) => {
                 let _ = view.webview.load_url(&url);
@@ -1006,10 +1277,10 @@ impl App {
     }
 
     fn update_title(&self) {
-        let app_name = if self.ui.is_native() {
-            "Feather Lite"
-        } else {
-            "Feather"
+        let app_name = match (self.ui.is_native(), self.active_engine) {
+            (true, EngineKind::Feather) => "Feather Lite",
+            (true, EngineKind::WebView2) => "Feather Full",
+            (false, _) => "Feather",
         };
         let title = self
             .tabs
@@ -1033,30 +1304,30 @@ impl App {
 
     // ---- memory policy -----------------------------------------------------
 
-    fn sample_memory(&mut self) {
+    fn memory_roots(&self) -> Vec<u32> {
         let ui_pid = self.ui.browser_process_id();
         let mut roots = vec![std::process::id(), ui_pid];
 
         match self.active_engine {
             EngineKind::WebView2 => {
-                // When CDP is enabled, tabs live in a separate WebView2 environment
-                // with its own browser process tree; include both trees (mem_tree
-                // ignores 0 and deduplicates identical roots).
-                if self.config.remote_debugging_port != 0 {
-                    let tabs_pid = self
-                        .tabs
-                        .iter()
-                        .find_map(|tab| match &tab.view {
-                            Some(TabBackend::WebView(view)) => Some(view),
-                            _ => None,
-                        })
-                        .map(|view| view::browser_process_id(&view.webview.webview()))
-                        .filter(|&pid| pid != 0)
-                        .unwrap_or_else(|| {
-                            self.env
-                                .as_ref()
-                                .map_or(0, view::environment_browser_process_id)
-                        });
+                // Always include the WebView2 tabs browser process tree (essential
+                // both when CDP isolates the toolbar and when Feather Full uses
+                // the zero-WebView2 native Win32 toolbar where `ui_pid == 0`).
+                let tabs_pid = self
+                    .tabs
+                    .iter()
+                    .find_map(|tab| match &tab.view {
+                        Some(TabBackend::WebView(view)) => Some(view),
+                        _ => None,
+                    })
+                    .map(|view| view::browser_process_id(&view.webview.webview()))
+                    .filter(|&pid| pid != 0)
+                    .unwrap_or_else(|| {
+                        self.env
+                            .as_ref()
+                            .map_or(0, view::environment_browser_process_id)
+                    });
+                if tabs_pid != 0 {
                     roots.push(tabs_pid);
                 }
             }
@@ -1071,7 +1342,26 @@ impl App {
                 }
             }
         }
+        roots
+    }
 
+    fn trim_webview_memory(&self) {
+        if self.active_engine != EngineKind::WebView2 {
+            return;
+        }
+        let self_pid = std::process::id();
+        let roots: Vec<u32> = self
+            .memory_roots()
+            .into_iter()
+            .filter(|&pid| pid != 0 && pid != self_pid)
+            .collect();
+        if !roots.is_empty() {
+            let _ = native::trim_tree(&roots, self_pid);
+        }
+    }
+
+    fn sample_memory(&mut self) {
+        let roots = self.memory_roots();
         if let Some(stats) = native::mem_tree(&roots) {
             self.memory = stats;
         }
@@ -1090,10 +1380,15 @@ impl App {
 
     fn unload_background_tabs(&mut self) {
         let active = self.active;
+        let mut unloaded = false;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             if index != active && tab.view.is_some() && !tab.audible {
                 tab.unload();
+                unloaded = true;
             }
+        }
+        if unloaded {
+            self.trim_webview_memory();
         }
         self.sync_cdp_registry();
         self.dirty = true;
@@ -1147,6 +1442,10 @@ impl App {
                     {
                         ftab.mark_sleeping();
                         ftab.on_background();
+                        let pid = ftab.pid();
+                        if pid != 0 {
+                            let _ = native::trim_tree(&[pid], 0);
+                        }
                     }
                 }
                 None => {}
@@ -1175,10 +1474,21 @@ impl App {
         }
 
         if unloaded_any {
+            self.trim_webview_memory();
             self.sync_cdp_registry();
         }
         if self.session_dirty {
             self.save_session();
+        }
+        if self.history_dirty {
+            self.history_dirty = false;
+            config::save_history(&self.data_dir, &self.history);
+        }
+        if let Some(exp) = self.status_expires
+            && now >= exp
+        {
+            self.status_expires = None;
+            self.status_msg.clear();
         }
         self.dirty = true;
     }
@@ -1325,18 +1635,39 @@ impl App {
                         audible: tab.audible,
                     })
                     .collect();
+                let bookmark_summaries: Vec<NativeBookmarkSummary<'_>> = self
+                    .bookmarks
+                    .iter()
+                    .take(12)
+                    .map(|b| NativeBookmarkSummary {
+                        title: &b.title,
+                        url: &b.url,
+                    })
+                    .collect();
+                let suggestions = config::top_suggestions(&self.bookmarks, &self.history, 64);
+                let active_url = active.map_or("", |t| t.url.as_str());
+                let active_zoom = active.map_or(100, |t| (t.zoom * 100.0).round() as u32);
                 let snap = NativeToolbarSnapshot {
                     tabs: &tab_summaries,
                     active_tab_id: active.map_or(0, |t| t.id),
-                    url: active.map_or("", |t| t.url.as_str()),
+                    url: active_url,
                     search_url: &self.config.search_url,
+                    status_msg: &self.status_msg,
+                    bookmarks: &bookmark_summaries,
+                    suggestions: &suggestions,
                     blank: active.is_none_or(|t| t.view.is_none()),
                     settings_open: self.settings_open,
+                    find_open: self.find_open,
+                    is_bookmarked: config::is_bookmarked(&self.bookmarks, active_url),
                     can_back: active.is_some_and(|t| t.can_back),
                     can_forward: active.is_some_and(|t| t.can_forward),
                     loading: active.is_some_and(|t| t.loading),
                     blocker_enabled: self.blocker.enabled.get(),
                     restore_session: self.config.restore_session,
+                    is_webview2: self.active_engine == EngineKind::WebView2,
+                    find_current: self.find_current,
+                    find_total: self.find_total,
+                    zoom_pct: active_zoom,
                     blocked_tab: blocker_tab,
                     blocked_total: blocker_total,
                     memory_mb: self.memory.private_working_set as f64 / MB as f64,
@@ -1430,6 +1761,23 @@ impl App {
                 self.sync_blocker();
                 self.dirty = true;
             }
+            "toggle_bookmark" => self.toggle_active_bookmark(),
+            "find_query" => {
+                if let Some(q) = message["query"].as_str() {
+                    self.run_feather_find(q.to_owned(), 0);
+                }
+            }
+            "find_step" => {
+                let forward = message["forward"].as_bool().unwrap_or(true);
+                let q = self.find_query.clone();
+                self.run_feather_find(q, if forward { 1 } else { -1 });
+            }
+            "find_close" => self.close_find(),
+            "clear_status" => {
+                self.status_msg.clear();
+                self.status_expires = None;
+                self.dirty = true;
+            }
             "free_memory" => self.unload_background_tabs(),
             "set_settings_open" => {
                 if let Some(open) = message["open"].as_bool() {
@@ -1456,6 +1804,10 @@ impl App {
                 "next_tab" => self.on_key(Key::NextTab),
                 "prev_tab" => self.on_key(Key::PrevTab),
                 "fullscreen" => self.on_key(Key::ToggleFullscreen),
+                "find" => self.on_key(Key::FindInPage),
+                "zoom_in" => self.on_key(Key::ZoomIn),
+                "zoom_out" => self.on_key(Key::ZoomOut),
+                "zoom_reset" => self.on_key(Key::ZoomReset),
                 "select_tab" => {
                     if let Some(idx) = message["index"].as_u64() {
                         self.on_key(Key::SelectTab(idx as usize));
@@ -1489,6 +1841,25 @@ impl App {
                 self.set_fullscreen(on);
                 self.layout();
             }
+            Key::ToggleBookmark => self.toggle_active_bookmark(),
+            Key::FindInPage => {
+                if self.active_engine == EngineKind::Feather {
+                    self.find_open = true;
+                    self.push_state();
+                    self.ui.focus_find();
+                } else {
+                    self.focus_active_page();
+                }
+            }
+            Key::ZoomIn => {
+                let cur = self.tabs.get(self.active).map_or(1.0, |t| t.zoom);
+                self.adjust_lite_zoom(cur + 0.10);
+            }
+            Key::ZoomOut => {
+                let cur = self.tabs.get(self.active).map_or(1.0, |t| t.zoom);
+                self.adjust_lite_zoom(cur - 0.10);
+            }
+            Key::ZoomReset => self.adjust_lite_zoom(1.0),
             Key::Back | Key::Forward | Key::Reload | Key::Stop => {
                 if self.settings_open && key != Key::Stop {
                     self.settings_open = false;
@@ -1595,6 +1966,14 @@ impl App {
                 delta_y,
                 modifiers,
             } => {
+                if modifiers.ctrl {
+                    if delta_y > 0.0 {
+                        self.on_key(Key::ZoomIn);
+                    } else if delta_y < 0.0 {
+                        self.on_key(Key::ZoomOut);
+                    }
+                    return;
+                }
                 ftab.wheel(
                     x as f32 / scale,
                     y as f32 / scale,
@@ -1778,19 +2157,48 @@ impl App {
             Ev::Cdp(cdp_req) => self.handle_cdp_request(cdp_req),
             Ev::Control(ctrl_req) => self.handle_control_request(ctrl_req),
             Ev::OpenTab(url) => {
-                let index = self.new_tab(Some(url));
-                self.select(index);
+                if let Some(resolved) = input::resolve(&url, &self.config.search_url) {
+                    let index = self.new_tab(Some(resolved));
+                    self.select(index);
+                }
             }
+            Ev::FindResult(cur, total) => {
+                self.find_current = cur;
+                self.find_total = total;
+                self.dirty = true;
+            }
+            Ev::DownloadDone(name, outcome) => match outcome {
+                Ok(bytes) => {
+                    let kb = (bytes as f64) / 1024.0;
+                    if kb >= 1024.0 {
+                        self.set_status(format!("Saved {name} ({:.1} MB)", kb / 1024.0), 6);
+                    } else {
+                        self.set_status(format!("Saved {name} ({kb:.0} KB)"), 6);
+                    }
+                }
+                Err(err) => {
+                    self.set_status(format!("Download failed: {err}"), 6);
+                }
+            },
             Ev::Title(id, title) => {
                 let mut changed_info = None;
+                let mut hist_pair = None;
                 if let Some(tab) = self.tab_mut(id) {
                     if tab.title != title {
                         tab.title = title;
                         changed_info = Some(tab.cdp_target_info());
+                        if !tab.url.is_empty() {
+                            hist_pair = Some((tab.url.clone(), tab.title.clone()));
+                        }
                     }
                     self.update_title();
                     self.dirty = true;
                     self.session_dirty = true;
+                }
+                if let Some((u, t)) = hist_pair
+                    && config::record_history(&mut self.history, &u, &t)
+                {
+                    self.history_dirty = true;
                 }
                 if let Some(info) = changed_info {
                     self.sync_cdp_registry();
@@ -1803,14 +2211,21 @@ impl App {
             }
             Ev::Source(id, url) => {
                 let mut changed_info = None;
+                let mut hist_pair = None;
                 if let Some(tab) = self.tab_mut(id) {
                     // A popup starts at about:blank before its real page arrives.
                     if (url != "about:blank" || tab.url.is_empty()) && tab.url != url {
                         tab.url = url;
                         changed_info = Some(tab.cdp_target_info());
+                        hist_pair = Some((tab.url.clone(), tab.title.clone()));
                     }
                     self.dirty = true;
                     self.session_dirty = true;
+                }
+                if let Some((u, t)) = hist_pair
+                    && config::record_history(&mut self.history, &u, &t)
+                {
+                    self.history_dirty = true;
                 }
                 if let Some(info) = changed_info {
                     self.sync_cdp_registry();
@@ -1853,6 +2268,10 @@ impl App {
                     tab.loading = loading;
                     if loading {
                         tab.favicon.clear();
+                    } else if let Some((sx, sy)) = tab.saved_scroll.take()
+                        && let Some(TabBackend::WebView(view)) = tab.view.as_ref()
+                    {
+                        view.restore_scroll(sx, sy);
                     }
                     self.dirty = true;
                 }
@@ -1887,6 +2306,14 @@ impl App {
                     view.on_suspend_result(ok);
                     self.dirty = true;
                 }
+                if ok {
+                    self.trim_webview_memory();
+                }
+            }
+            Ev::ScrollSaved(id, x, y) => {
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.saved_scroll = (x > 0 || y > 0).then_some((x, y));
+                }
             }
             Ev::CloseRequested(id) => {
                 if let Some(index) = self.index_of(id) {
@@ -1910,6 +2337,26 @@ impl App {
             }
         }
     }
+}
+
+/// Returns the suggested filename when `url` points directly to a downloadable
+/// binary/archive/document file (used by Feather Lite's Save-As downloader).
+fn downloadable_filename(url: &str) -> Option<String> {
+    let clean = url.split(['?', '#']).next().unwrap_or(url);
+    let rest = clean
+        .strip_prefix("https://")
+        .or_else(|| clean.strip_prefix("http://"))?;
+    let path_start = rest.find('/')?;
+    let segment = rest[path_start + 1..].rsplit('/').next()?;
+    if segment.is_empty() || segment.contains(['\\', ':', '*', '"', '<', '>', '|']) {
+        return None;
+    }
+    let ext = segment.rsplit('.').next()?.to_ascii_lowercase();
+    const EXTS: &[&str] = &[
+        "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "exe", "msi", "dmg", "deb", "rpm", "apk",
+        "iso", "pdf", "docx", "xlsx", "pptx", "csv", "bin",
+    ];
+    EXTS.contains(&ext.as_str()).then(|| segment.to_owned())
 }
 
 fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
@@ -2123,7 +2570,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let data_dir = config::data_dir();
+    let data_dir = config::data_dir_for(cli.engine);
+    if let Some(eng) = cli.engine {
+        config::migrate_legacy_config_if_needed(&data_dir, eng);
+    }
     std::fs::create_dir_all(&data_dir)?;
     let mut config = config::load_config(&data_dir);
     if let Some(engine) = cli.engine {
@@ -2132,9 +2582,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(native_ui) = cli.native_ui {
         config.native_ui = native_ui;
     }
-    let use_native_ui = config.engine == EngineKind::Feather && config.native_ui;
+    let use_native_ui = config.native_ui;
     if let Some(port) = cli.remote_debugging_port {
         config.remote_debugging_port = port;
+    }
+    // Single-instance forwarding for normal interactive launches (never intercepts
+    // headless, CDP, or automated `--control-port` sessions).
+    let allow_single_instance = !cli.headless
+        && cli.remote_debugging_port.is_none()
+        && cli.control_port.is_none()
+        && cli.close_after_ms.is_none();
+    if allow_single_instance && single_instance::try_forward_to_existing(&data_dir, &cli.urls) {
+        return Ok(());
     }
     // In `--engine feather` mode, an explicit `--remote-debugging-port 0` on the
     // CLI selects an OS-assigned ephemeral port, while omitting the flag uses
@@ -2311,6 +2770,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .close_after_ms
         .map(|ms| Instant::now() + Duration::from_millis(ms));
 
+    let bookmarks = config::load_bookmarks(&data_dir);
+    let history = config::load_history(&data_dir);
+    let single_instance_guard = if allow_single_instance {
+        SingleInstanceGuard::register(&data_dir, &window, proxy.clone())
+    } else {
+        None
+    };
+
     let active_engine = config.engine;
     let app = Rc::new_cyclic(|this| {
         RefCell::new(App {
@@ -2330,7 +2797,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             next_id: 1,
             closed: Vec::new(),
             memory: native::MemStats::default(),
+            bookmarks,
+            history,
+            history_dirty: false,
             settings_open: false,
+            find_open: false,
+            find_query: String::new(),
+            find_index: 0,
+            find_current: 0,
+            find_total: 0,
+            status_msg: String::new(),
+            status_expires: None,
+            _single_instance: single_instance_guard,
             window_fullscreen: false,
             minimized: false,
             ui_ready,
@@ -2431,6 +2909,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.closed_down = true;
                 app.save_session();
                 app.save_place();
+                if app.history_dirty {
+                    app.history_dirty = false;
+                    config::save_history(&app.data_dir, &app.history);
+                }
                 if let Some(feather) = &mut app.feather
                     && let Some(cdp) = feather.cdp.take()
                 {
@@ -2613,6 +3095,21 @@ mod tests {
         assert!(parse_cli_args(["--remote-debugging-port=abc"]).is_err());
         assert!(parse_cli_args(["--worker-exe="]).is_err());
         assert!(parse_cli_args(["--unknown-flag"]).is_err());
+    }
+
+    #[test]
+    fn downloadable_filename_matches_binary_and_archive_urls_only() {
+        assert_eq!(
+            downloadable_filename("https://example.com/releases/FeatherLite-win64.zip?dl=1"),
+            Some("FeatherLite-win64.zip".to_owned())
+        );
+        assert_eq!(
+            downloadable_filename("https://example.com/docs/manual.PDF#page=2"),
+            Some("manual.PDF".to_owned())
+        );
+        assert_eq!(downloadable_filename("https://example.com/index.html"), None);
+        assert_eq!(downloadable_filename("https://example.com/logo.png"), None);
+        assert_eq!(downloadable_filename("https://example.com/"), None);
     }
 
     struct WsTestClient {

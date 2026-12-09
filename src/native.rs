@@ -12,6 +12,7 @@ pub struct MemStats {
 
 unsafe extern "C" {
     fn feather_mem_tree(roots: *const u32, root_count: usize, out: *mut MemStats) -> i32;
+    fn feather_trim_tree(roots: *const u32, root_count: usize, exclude_pid: u32) -> u32;
     fn feather_blocker_load(data: *const c_char, len: usize) -> usize;
     fn feather_blocker_count() -> usize;
     fn feather_blocker_match_url(url: *const u16) -> i32;
@@ -22,6 +23,13 @@ pub fn mem_tree(roots: &[u32]) -> Option<MemStats> {
     let mut stats = MemStats::default();
     let ok = unsafe { feather_mem_tree(roots.as_ptr(), roots.len(), &mut stats) };
     (ok != 0).then_some(stats)
+}
+
+/// Trims cold working-set pages across all processes in the trees rooted at
+/// `roots` (skipping `exclude_pid` when non-zero). Returns how many processes
+/// were trimmed.
+pub fn trim_tree(roots: &[u32], exclude_pid: u32) -> u32 {
+    unsafe { feather_trim_tree(roots.as_ptr(), roots.len(), exclude_pid) }
 }
 
 /// Adds domains (plain list or hosts-file format) to the blocker.
@@ -84,5 +92,7 @@ mod tests {
         assert!(stats.process_count >= 1);
         assert!(stats.private_commit > 0);
         assert!(stats.private_working_set > 0);
+        // `exclude_pid` skips the current process without crashing.
+        assert_eq!(trim_tree(&[std::process::id()], std::process::id()), 0);
     }
 }

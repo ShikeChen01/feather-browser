@@ -24,7 +24,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-JSON_PATH = REPO_ROOT / "docs" / "results" / "2026-12-08-3way-comparison.json"
+JSON_PATH = REPO_ROOT / "docs" / "results" / "2026-12-09-v100-3way-comparison.json"
+V020_JSON_PATH = REPO_ROOT / "docs" / "results" / "2026-12-08-3way-comparison.json"
 OUT_DIR = REPO_ROOT / "docs" / "benchmarks"
 
 BG_DARK = "#0b111d"
@@ -68,9 +69,9 @@ def plot_all() -> None:
     style_axes(ax1)
     ax1.plot(t, c_ws, color=AMBER, linewidth=2.3, label="Google Chrome 158 (Baseline)")
     ax1.fill_between(t, c_ws, color=AMBER, alpha=0.08)
-    ax1.plot(t, f_ws, color=SKY, linewidth=2.4, label="Feather Full v0.2.0 (WebView2 + Blocker + Auto-Freeze)")
+    ax1.plot(t, f_ws, color=SKY, linewidth=2.4, label="Feather Full v1.0.0 (Tuned WebView2 + Native UI + Hibernate)")
     ax1.fill_between(t, f_ws, color=SKY, alpha=0.10)
-    ax1.plot(t, l_ws, color=TEAL, linewidth=2.8, label="Feather Lite v0.2.0 (Pure Rust · Zero WebView2)")
+    ax1.plot(t, l_ws, color=TEAL, linewidth=2.8, label="Feather Lite v1.0.0 (Pure Rust · Zero WebView2)")
     ax1.fill_between(t, l_ws, color=TEAL, alpha=0.16)
 
     top_y = max(c_ws + f_ws + l_ws) * 1.20
@@ -83,9 +84,9 @@ def plot_all() -> None:
 
     ax1.set_ylabel("Private Working Set (MiB)", color=TEXT_LIGHT, fontsize=11, fontweight="bold")
     ax1.set_title(
-        "3-Way Live 10-Website Benchmark: Feather Lite vs Feather Full vs Google Chrome 158",
+        "v1.0.0 3-Way Live 10-Website Benchmark: Feather Lite vs Feather Full (Rewritten Host) vs Chrome 158",
         color=TEXT_LIGHT,
-        fontsize=13.5,
+        fontsize=13.0,
         fontweight="bold",
         pad=12,
     )
@@ -93,8 +94,8 @@ def plot_all() -> None:
 
     style_axes(ax2)
     ax2.plot(t, c_cm, color=CORAL, linewidth=2.2, label="Google Chrome 158 — Private Commit")
-    ax2.plot(t, f_cm, color=SKY, linewidth=2.2, label="Feather Full v0.2.0 — Private Commit")
-    ax2.plot(t, l_cm, color=TEAL, linewidth=2.5, label="Feather Lite v0.2.0 — Private Commit")
+    ax2.plot(t, f_cm, color=SKY, linewidth=2.2, label="Feather Full v1.0.0 — Private Commit")
+    ax2.plot(t, l_cm, color=TEAL, linewidth=2.5, label="Feather Lite v1.0.0 — Private Commit")
     ax2.set_xlabel("Elapsed Time (seconds)", color=TEXT_LIGHT, fontsize=11, fontweight="bold")
     ax2.set_ylabel("Private Commit (MiB)", color=TEXT_LIGHT, fontsize=11, fontweight="bold")
     ax2.legend(loc="upper left", facecolor=BG_DARK, edgecolor="#334155", labelcolor=TEXT_LIGHT, fontsize=9.5)
@@ -124,8 +125,8 @@ def plot_all() -> None:
     style_axes(ax)
 
     for bars in (
-        ax.bar(x - w, lv, w, label="Feather Lite v0.2.0 (Pure Rust · Zero WebView2)", color=TEAL),
-        ax.bar(x, fv, w, label="Feather Full v0.2.0 (WebView2 + Blocker + Freeze)", color=SKY),
+        ax.bar(x - w, lv, w, label="Feather Lite v1.0.0 (Pure Rust · Zero WebView2)", color=TEAL),
+        ax.bar(x, fv, w, label="Feather Full v1.0.0 (Tuned WebView2 + Native UI + Hibernate)", color=SKY),
         ax.bar(x + w, cv, w, label="Google Chrome 158 (Baseline)", color=AMBER),
     ):
         for bar in bars:
@@ -204,6 +205,59 @@ def plot_all() -> None:
     fig.savefig(OUT_DIR / "3way-process-commit.png", facecolor=BG_DARK)
     plt.close(fig)
     print("[chart] Saved 3way-process-commit.png")
+
+    # 4. Before/After Chart: Feather Full v0.2.0 -> v0.3.0 (WebView2 Host Rewrite Impact)
+    if V020_JSON_PATH.is_file():
+        old_data = json.loads(V020_JSON_PATH.read_text(encoding="utf-8"))
+        old_ms = old_data["summary"]["milestones"]
+        if len(old_ms) == len(ms):
+            x3 = np.arange(len(labels))
+            w3 = 0.25
+            fig, (b1, b2) = plt.subplots(1, 2, figsize=(14.2, 5.8), dpi=160)
+            fig.patch.set_facecolor(BG_DARK)
+
+            style_axes(b1)
+            old_ws = [m["full_ws_mb"] for m in old_ms]
+            new_ws = [m["full_ws_mb"] for m in ms]
+            chr_ws = [m["chrome_ws_mb"] for m in ms]
+            for bars in (
+                b1.bar(x3 - w3, old_ws, w3, label="Feather Full v0.2.0 (Before)", color="#64748b"),
+                b1.bar(x3, new_ws, w3, label="Feather Full v1.0.0 (Rewritten Host)", color=SKY),
+                b1.bar(x3 + w3, chr_ws, w3, label="Chrome 158", color=AMBER),
+            ):
+                for bar in bars:
+                    h = bar.get_height()
+                    b1.annotate(f"{h:.0f}", (bar.get_x() + bar.get_width() / 2, h), xytext=(0, 3), textcoords="offset points", ha="center", va="bottom", color=TEXT_LIGHT, fontsize=8.2, fontweight="bold")
+            b1.set_xticks(x3)
+            b1.set_xticklabels(["1 Tab", "5 Tabs", "10 Active", "10 Frozen", "Unload", "Close 9->1"][: len(ms)], color=TEXT_LIGHT, fontsize=9.5)
+            b1.set_ylabel("Private Working Set (MiB)", color=TEXT_LIGHT, fontsize=11, fontweight="bold")
+            b1.set_title("Feather Full v0.2.0 -> v1.0.0: Private Working Set", color=TEXT_LIGHT, fontsize=12, fontweight="bold")
+            b1.set_ylim(0, max(chr_ws + old_ws + new_ws) * 1.28)
+            b1.legend(loc="upper left", facecolor=BG_DARK, edgecolor="#334155", labelcolor=TEXT_LIGHT, fontsize=9.2)
+
+            style_axes(b2)
+            old_cm = [m["full_commit_mb"] for m in old_ms]
+            new_cm = [m["full_commit_mb"] for m in ms]
+            chr_cm = [m["chrome_commit_mb"] for m in ms]
+            for bars in (
+                b2.bar(x3 - w3, old_cm, w3, label="Feather Full v0.2.0 (Before)", color="#64748b"),
+                b2.bar(x3, new_cm, w3, label="Feather Full v1.0.0 (Rewritten Host)", color=SKY),
+                b2.bar(x3 + w3, chr_cm, w3, label="Chrome 158", color=AMBER),
+            ):
+                for bar in bars:
+                    h = bar.get_height()
+                    b2.annotate(f"{h:.0f}", (bar.get_x() + bar.get_width() / 2, h), xytext=(0, 3), textcoords="offset points", ha="center", va="bottom", color=TEXT_LIGHT, fontsize=8.2, fontweight="bold")
+            b2.set_xticks(x3)
+            b2.set_xticklabels(["1 Tab", "5 Tabs", "10 Active", "10 Frozen", "Unload", "Close 9->1"][: len(ms)], color=TEXT_LIGHT, fontsize=9.5)
+            b2.set_ylabel("Private Commit (MiB)", color=TEXT_LIGHT, fontsize=11, fontweight="bold")
+            b2.set_title("Feather Full v0.2.0 -> v1.0.0: Private Commit", color=TEXT_LIGHT, fontsize=12, fontweight="bold")
+            b2.set_ylim(0, max(chr_cm + old_cm + new_cm) * 1.28)
+            b2.legend(loc="upper left", facecolor=BG_DARK, edgecolor="#334155", labelcolor=TEXT_LIGHT, fontsize=9.2)
+
+            plt.tight_layout()
+            fig.savefig(OUT_DIR / "v100-vs-v020-improvement.png", facecolor=BG_DARK)
+            plt.close(fig)
+            print("[chart] Saved v100-vs-v020-improvement.png")
 
 
 if __name__ == "__main__":

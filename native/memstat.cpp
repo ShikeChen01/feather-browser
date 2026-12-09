@@ -123,3 +123,54 @@ extern "C" int feather_mem_tree(const uint32_t* roots, size_t root_count, Feathe
     }
     return 1;
 }
+
+extern "C" uint32_t feather_trim_tree(const uint32_t* roots, size_t root_count, uint32_t exclude_pid) {
+    if (!roots || root_count == 0) return 0;
+
+    Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    if (!snapshot) return 0;
+
+    std::unordered_map<uint32_t, std::vector<uint32_t>> children;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (Process32FirstW(snapshot.h, &entry)) {
+        do {
+            children[entry.th32ParentProcessID].push_back(entry.th32ProcessID);
+        } while (Process32NextW(snapshot.h, &entry));
+    }
+
+    struct Item {
+        uint32_t pid;
+        uint64_t parent_created;
+    };
+    std::vector<Item> stack;
+    std::unordered_set<uint32_t> seen;
+    for (size_t i = 0; i < root_count; ++i) {
+        if (roots[i] != 0 && seen.insert(roots[i]).second) stack.push_back({roots[i], 0});
+    }
+
+    uint32_t trimmed = 0;
+    while (!stack.empty()) {
+        Item item = stack.back();
+        stack.pop_back();
+
+        Handle query_proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, item.pid));
+        if (!query_proc) continue;
+        uint64_t created = creation_time(query_proc.h);
+        if (item.parent_created != 0 && created != 0 && created < item.parent_created) continue;
+
+        if (item.pid != exclude_pid) {
+            Handle trim_proc(OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, item.pid));
+            if (trim_proc && EmptyWorkingSet(trim_proc.h)) {
+                ++trimmed;
+            }
+        }
+
+        auto found = children.find(item.pid);
+        if (found == children.end()) continue;
+        for (uint32_t child : found->second) {
+            if (seen.insert(child).second) stack.push_back({child, created});
+        }
+    }
+    return trimmed;
+}

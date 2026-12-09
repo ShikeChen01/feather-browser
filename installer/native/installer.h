@@ -96,6 +96,15 @@ uint32_t feather_query_installed_app(
     size_t out_payload_sha256_cap,
     size_t* out_payload_sha256_len);
 
+// Detects whether Microsoft Edge WebView2 Evergreen Runtime is installed on this PC.
+// Checks HKLM (WOW6432Node + native) and HKCU client registry keys for GUID
+// `{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}`. Returns 0 if installed (writing the
+// version string into `out_ver_buf`), or ERROR_FILE_NOT_FOUND (2) if missing.
+uint32_t feather_detect_webview2_runtime(
+    uint16_t* out_ver_buf,
+    size_t out_ver_cap,
+    size_t* out_ver_len);
+
 // Removes the HKCU Installed Apps / Add or Remove Programs registration at `reg_subkey`.
 // Succeeds (returns 0) even if the key does not exist.
 uint32_t feather_unregister_uninstall(const uint16_t* reg_subkey);
