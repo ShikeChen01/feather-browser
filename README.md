@@ -7,9 +7,9 @@
 [![Latest Release](https://img.shields.io/github/v/release/ShikeChen01/feather-browser?style=for-the-badge&color=0284c7)](https://github.com/ShikeChen01/feather-browser/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-334155?style=for-the-badge)](LICENSE)
 
-[![Feather Browser v1.0.1 vs Google Chrome 158 — Live 10-Website Comparison Demo (click for full 1080p MP4)](docs/benchmarks/feather-vs-chrome-preview.gif)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-vs-chrome-demo.mp4)
+[![Feather Browser v1.0.1 vs Google Chrome 158 — 15-Second Live 10-Website Demo (click for 1080p MP4)](docs/benchmarks/feather-vs-chrome-preview.gif)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-vs-chrome-15s-demo.mp4)
 
-> **Click the animated preview above** to download/watch the full **1080p 30 fps side-by-side video** ([direct MP4](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-vs-chrome-demo.mp4) · [repo copy](docs/benchmarks/feather-vs-chrome-demo.mp4)): Feather Browser v1.0.1 vs Google Chrome 158 across 10 real public websites.
+> **15-second side-by-side demo** ([1080p MP4](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-vs-chrome-15s-demo.mp4) · [repo copy](docs/benchmarks/feather-vs-chrome-15s-demo.mp4)) — or watch the [full 78s uncut 10-website run](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-vs-chrome-demo.mp4) ([repo copy](docs/benchmarks/feather-vs-chrome-demo.mp4)).
 
 ---
 

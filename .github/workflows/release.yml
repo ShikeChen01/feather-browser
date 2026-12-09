@@ -118,4 +118,5 @@ jobs:
             dist/FeatherSetup.exe
             dist/Feather-win64.zip
             dist/SHA256SUMS.txt
+            docs/benchmarks/feather-vs-chrome-15s-demo.mp4
             docs/benchmarks/feather-vs-chrome-demo.mp4

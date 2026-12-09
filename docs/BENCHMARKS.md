@@ -4,11 +4,12 @@ This document reports live memory, process-tree, v0.2.0 → v1.0.1 WebView2 host
 
 ---
 
-## 1. Live Side-by-Side Demo Video & Auto-Playing Preview (v1.0.1)
+## 1. Live 15-Second Demo & Full Uncut Recording (v1.0.1)
 
-[![Feather Browser v1.0.1 vs Google Chrome 158 — Click for 1080p MP4](benchmarks/feather-vs-chrome-preview.gif)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-vs-chrome-demo.mp4)
+[![Feather Browser v1.0.1 vs Google Chrome 158 — 15-Second Demo (click for 1080p MP4)](benchmarks/feather-vs-chrome-preview.gif)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-vs-chrome-15s-demo.mp4)
 
-> **Full 78.5-second 1080p 30 fps H.264 video:** [`docs/benchmarks/feather-vs-chrome-demo.mp4`](benchmarks/feather-vs-chrome-demo.mp4) (4.96 MiB) · [Direct Release Download](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-vs-chrome-demo.mp4)
+> **15-second 1080p 30 fps highlight cut:** [`docs/benchmarks/feather-vs-chrome-15s-demo.mp4`](benchmarks/feather-vs-chrome-15s-demo.mp4) (0.95 MiB) · [Direct Download](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-vs-chrome-15s-demo.mp4)  
+> **Full 78.5-second uncut 1080p recording:** [`docs/benchmarks/feather-vs-chrome-demo.mp4`](benchmarks/feather-vs-chrome-demo.mp4) (4.96 MiB) · [Direct Download](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-vs-chrome-demo.mp4)
 
 Each browser ran in its own **isolated, uncontested pass** with a clean fresh profile across the exact same 10 real public websites (preventing memory contention between browsers), with Windows full-process-tree memory sampled continuously every 250 ms, then composited **phase-locked side-by-side** with live HUD telemetry and a real-time 2-line RAM sparkline.
 
