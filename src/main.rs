@@ -1277,10 +1277,9 @@ impl App {
     }
 
     fn update_title(&self) {
-        let app_name = match (self.ui.is_native(), self.active_engine) {
-            (true, EngineKind::Feather) => "Feather Lite",
-            (true, EngineKind::WebView2) => "Feather Full",
-            (false, _) => "Feather",
+        let app_name = match self.active_engine {
+            EngineKind::WebView2 => "Feather",
+            EngineKind::Feather => "Feather (Rust)",
         };
         let title = self
             .tabs
@@ -3022,8 +3021,11 @@ mod tests {
     #[test]
     fn feather_mode_never_passes_cdp_to_toolbar_webview() {
         let data_dir = Path::new("C:\\FeatherData");
-        // Default config uses EngineKind::Feather and isolates the toolbar WebView.
-        let default_plan = environment_plan(data_dir, &Config::default(), true);
+        let feather_default = Config {
+            engine: EngineKind::Feather,
+            ..Config::default()
+        };
+        let default_plan = environment_plan(data_dir, &feather_default, true);
         assert_eq!(default_plan.ui_data_dir, data_dir.join("ui-profile"));
         assert!(!default_plan.ui_extensions_enabled);
         assert_eq!(default_plan.tabs_env, None);

@@ -642,30 +642,30 @@ extern "C" uint32_t feather_ui_show_install_dialog(
             case FEATHER_STATUS_OLDER:
                 instruction = L"Older version detected \u2014 update & reinstall " + name + L" v" + ver;
                 primary_btn_text =
-                    L"Update & Reinstall Feather Full (Tuned WebView2 + Native Win32 UI)\n"
+                    L"Update & Reinstall Feather Browser (Native Win32 UI)\n"
                     L"Recommended \u2014 closes Feather, removes older files, and installs v" + ver +
-                    L" (100% Web Compat + 4,800-Host Blocker + Hibernate)";
+                    L" (100% Web Compat + 4,800-Host Blocker + Tab Hibernation)";
                 secondary_btn_text =
-                    L"Update & Reinstall Feather Full (WebView2 + HTML Toolbar)\n"
+                    L"Update & Reinstall Feather Browser (Classic HTML Toolbar)\n"
                     L"Closes Feather, removes older files, and installs v" + ver + L" with the classic HTML toolbar";
                 break;
             case FEATHER_STATUS_WRONG:
                 instruction = L"Wrong or incomplete installation detected \u2014 reinstall " + name + L" v" + ver;
                 primary_btn_text =
-                    L"Clean Reinstall Feather Full (Tuned WebView2 + Native Win32 UI)\n"
+                    L"Clean Reinstall Feather Browser (Native Win32 UI)\n"
                     L"Recommended \u2014 closes Feather, replaces mismatched files, and installs v" + ver +
-                    L" (100% Web Compat + 4,800-Host Blocker + Hibernate)";
+                    L" (100% Web Compat + 4,800-Host Blocker + Tab Hibernation)";
                 secondary_btn_text =
-                    L"Clean Reinstall Feather Full (WebView2 + HTML Toolbar)\n"
+                    L"Clean Reinstall Feather Browser (Classic HTML Toolbar)\n"
                     L"Closes Feather, replaces mismatched files, and installs v" + ver + L" with the classic HTML toolbar";
                 break;
             case FEATHER_STATUS_UP_TO_DATE:
                 instruction = name + L" v" + ver + L" is already up to date";
                 primary_btn_text =
-                    L"Reinstall Feather Full (Tuned WebView2 + Native Win32 UI)\n"
+                    L"Reinstall Feather Browser (Native Win32 UI)\n"
                     L"Cleanly reinstalls v" + ver + L" with native Win32 toolbar & tuned WebView2 engine";
                 secondary_btn_text =
-                    L"Reinstall Feather Full (WebView2 + HTML Toolbar)\n"
+                    L"Reinstall Feather Browser (Classic HTML Toolbar)\n"
                     L"Cleanly reinstalls v" + ver + L" with the classic HTML toolbar";
                 default_button = IDCANCEL;
                 break;
@@ -673,10 +673,10 @@ extern "C" uint32_t feather_ui_show_install_dialog(
             default:
                 instruction = L"Install " + name + L" v" + ver;
                 primary_btn_text =
-                    L"Install Feather Full (100% Web Compat \u2014 Tuned WebView2 + Native UI)\n"
-                    L"Recommended \u2014 full Chromium compatibility with native Win32 toolbar, 4,800-host blocker & hibernation";
+                    L"Install Feather Browser (Recommended \u2014 Native Win32 UI)\n"
+                    L"Ultra-light tuned WebView2 with 100% web compatibility, 4,800-host blocker & auto-hibernation";
                 secondary_btn_text =
-                    L"Install Feather Full (WebView2 + Classic HTML Toolbar)\n"
+                    L"Install Feather Browser (Classic HTML Toolbar)\n"
                     L"Uses the embedded HTML toolbar instead of the native Win32 toolbar";
                 break;
         }
@@ -746,7 +746,7 @@ extern "C" uint32_t feather_ui_show_install_dialog(
     cfg.nDefaultButton = default_button;
     cfg.pszFooter =
         L"Per-user install \u2014 no administrator privileges required. "
-        L"Can be installed side-by-side with the other edition.";
+        L"Uninstall cleanly anytime from Windows Installed Apps.";
 
     int selected = IDCANCEL;
     const HRESULT hr = TaskDialogIndirect(&cfg, &selected, nullptr, nullptr);
@@ -838,7 +838,7 @@ extern "C" uint32_t feather_ui_show_uninstall_confirm_dialog(
         L" binaries, Start Menu and Desktop shortcuts, "
         L"and its Windows Installed Apps registration from:\n" +
         as_wide(install_dir) +
-        L"\n\nYour profile settings in %LOCALAPPDATA%\\Feather Lite / Feather Full will be kept.";
+        L"\n\nYour profile settings in %LOCALAPPDATA%\\Feather will be kept.";
 
     const TASKDIALOG_BUTTON buttons[] = {
         {kBtnConfirmUninstall, confirm_label.c_str()},

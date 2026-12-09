@@ -1,9 +1,6 @@
 # Feather Browser Architecture
 
-Feather Browser combines a lightweight Windows native browser shell (`feather.exe`) with two user-selectable runtime configurations shipped as **Feather Browser Lite** and **Feather Browser Full**:
-
-- **Feather Lite (`--engine feather --native-ui`):** Clean-room **28-crate pure-Rust web engine** (`engine/`) running inside hardened Windows AppContainer worker processes (`feather-viewer.exe --content-worker`) paired with a **zero-WebView2 double-buffered Win32 GDI toolbar** (`native/toolbar_host.cpp`). Spawns **0 `msedgewebview2.exe` processes**.
-- **Feather Full (`--engine webview2 --native-ui`):** Rewritten Windows WebView2 host layer featuring the **zero-WebView2 native Win32 toolbar** with lazy WebView2 startup (**4.6 MiB / 1 proc on Start Page**), memory-tuned V8/Chromium runtime flags (`--js-flags=--optimize-for-size`, disabled BFCache/SpareRenderer/Prerender2/MediaRouter), a flat-arena **4,805-domain C++ host tracker blocker** (`native/blocker.cpp`), automatic 30 s tab freezing (`zz`) + `EmptyWorkingSet` trimming (`feather_trim_tree`), and scroll-preserving 1-click hibernation (`off`).
+Feather Browser is a lightweight Windows native browser shell (`feather.exe`) written in Rust and C++20 around a **4-pillar memory-optimized WebView2 host layer** that achieves **100% Chromium web compatibility** at a fraction of Chrome's RAM footprint — while also retaining an optional experimental clean-room pure-Rust engine (`--engine feather`, `engine/`).
 
 ---
 
@@ -11,87 +8,86 @@ Feather Browser combines a lightweight Windows native browser shell (`feather.ex
 
 ```mermaid
 flowchart LR
-    subgraph Parent["Parent Shell: feather.exe (Normal IL)"]
-        UI["Win32 Window + Toolbar<br/>Lite: Pure Win32 GDI (0 WebView2)<br/>Full: Embedded WebView2 UI"]
-        SH["SurfaceHost Child HWND<br/>(Win32 StretchDIBits Presenter)"]
-        MEM["Memory Manager<br/>(memstat.cpp PROCESS_MEMORY_COUNTERS_EX2)"]
-        BRK["Network & Storage Broker<br/>(feather-fetch, CookieJar, HttpCache, Blocklist)"]
-        CDP["feather-cdp & Loopback Control<br/>(127.0.0.1, Toolbar Isolated)"]
+    subgraph Parent["Parent Shell: feather.exe (Rust + C++20 Win32)"]
+        UI["Native Win32 GDI Toolbar & Start Page<br/>(toolbar_host.cpp — 2.7 MiB Cold Idle, 0 WebView2)"]
+        BLK["Flat-Arena Host Blocker<br/>(blocker.cpp — 4,805 Domains, O(1) Allocation-Free)"]
+        MEM["Process-Tree Memory Manager & Trimmer<br/>(memstat.cpp — EX2 Counters + EmptyWorkingSet)"]
+        IPC["Single-Instance WM_COPYDATA IPC<br/>(win_shell.cpp + single_instance.rs)"]
+        POL["Tab Lifecycle Controller<br/>(Low-Mem -> Auto-Freeze zz -> Scroll-Preserving Unload off)"]
     end
 
-    subgraph Workers["Sandboxed Content Workers (1 per Active Tab)"]
-        W1["feather-viewer.exe --content-worker<br/>AppContainer + Low-IL + ACG + Job Cap"]
-        W2["feather-viewer.exe --content-worker<br/>AppContainer + Low-IL + ACG + Job Cap"]
+    subgraph Runtime["Tuned WebView2 Runtime (Lazy-Initialized on First URL)"]
+        BRW["Browser / GPU / Network<br/>(V8 --optimize-for-size, No BFCache/Prerender2/SpareRenderer)"]
+        T1["Active Tab Renderer"]
+        T2["Frozen Tab (zz, Trimmed)"]
+        T3["Unloaded Tab (off, 0 MB + Saved Scroll)"]
     end
 
     UI <--> Parent
-    BRK <-->|"Length-Prefixed Pipe IPC<br/>(Fetch + Cookie Sync)"| W1
-    BRK <-->|"Length-Prefixed Pipe IPC"| W2
-    W1 -->|"Zero-Copy SharedFrameSlot<br/>(RGBA8888 Win32 Section)"| SH
-    W2 -->|"Zero-Copy SharedFrameSlot"| SH
-    CDP <-->|"CDP Commands<br/>(Playwright Compatible)"| W1
+    POL --> BRW
+    BLK -->|"Drop Blocked Hosts Pre-Network"| BRW
+    MEM -->|"Sample & Trim Working Set"| Runtime
+    BRW --> T1
+    BRW --> T2
 ```
 
-### Key Architectural Properties
-- **Zero-WebView2 Native Toolbar (`native/toolbar_host.cpp` + `src/native_ui.rs`):** In Feather Lite (`--native-ui`), the entire browser chrome — tab strip (`×` close, `+` new tab, `zz`/`off` badges, middle-click close), navigation buttons, subclassed Win32 `EDIT` address bar, `Shield` toggle, `Rust Lite` indicator, clickable RAM pill, native Start Page (with quick links and live stats), and interactive `⚙` Settings panel — is rendered directly via double-buffered Win32 GDI inside `feather.exe`, eliminating ~84 MiB Private WS / ~150 MiB Commit / 6 `msedgewebview2.exe` processes per window.
-- **Strict Process Isolation:** Every active Rust-engine tab runs in its own `feather-viewer.exe --content-worker` OS process. A tab crash never brings down the browser shell or other tabs.
-- **Zero-Copy Frame Presentation:** Workers rasterize directly into a Win32 shared-memory `SharedFrameSlot` (measured **590+ MiB/s** at 1080p in debug builds); the parent's C++20 `native/surface_host.cpp` child HWND presents frames directly via `StretchDIBits` without copying frames through pipes or WebView2.
-- **Brokered Networking & `HttpOnly` Isolation:** Sandboxed AppContainer workers have **no direct network or filesystem capabilities**. All HTTP/HTTPS requests (navigation, subresources, JS `fetch()`) flow over a length-prefixed IPC pipe to the parent broker, which enforces the host blocklist (`assets/blocklist.txt`), manages atomic CRC32-verified `CookieJar` / `HttpCache` persistence, and syncs only non-`HttpOnly` cookies to `document.cookie`.
-- **Isolated Automation (`feather-cdp` & `src/control.rs`):** When `--remote-debugging-port` is enabled, `src/feather_cdp_bridge.rs` serves Chrome DevTools Protocol (`127.0.0.1:<port>`) exclusively for content tabs — the toolbar UI is never exposed to CDP clients. An opt-in strictly loopback (`127.0.0.1`) HTTP JSON tab-control server (`--control-port`, off by default) drives both Lite and Full editions identically for deterministic 3-way benchmarks.
+---
+
+## 2. The 4-Pillar WebView2 Memory Architecture
+
+1. **Zero-WebView2 Native Win32 Chrome & Lazy Initialization (`native/toolbar_host.cpp`, `src/native_ui.rs`):**
+   - The entire browser UI — tab strip (`×` close, `+` new tab, `zz`/`off` badges, middle-click close), navigation buttons, subclassed Win32 `EDIT` address bar with inline history/bookmark autocomplete, bookmark star (`☆`/`★`), `Shield` pill with per-tab blocked counter, live clickable RAM pill, native Start Page, and interactive `⚙` Settings popover — is rendered directly via double-buffered Win32 GDI inside `feather.exe`.
+   - Launching Feather to the Start Page starts **zero `msedgewebview2.exe` processes** (**2.7 MiB** Private Working Set). WebView2 initializes lazily only when you navigate to a real website.
+
+2. **Memory-Tuned Chromium & V8 Runtime Flags (`src/view.rs`):**
+   - Configures the shared WebView2 environment with `--js-flags=--optimize-for-size`, disables `BackForwardCache`, `SpareRendererForSitePerProcess`, `Prerender2`, `MediaRouter`, and `OptimizationHints`, disables background networking / telemetry, and bounds renderer process sprawl (`--renderer-process-limit=6`) without breaking modern sites, video playback, or DRM.
+
+3. **Flat-Arena 4,805-Domain C++ Host Blocker (`native/blocker.cpp`, `assets/blocklist.txt`):**
+   - Compiles 4,805 curated ad and tracking domains (Peter Lowe + Disconnect + Feather baseline) into a single contiguous byte arena indexed by an open-addressed 64-bit FNV-1a hash table with **zero per-entry heap allocations**.
+   - Intercepts requests at the WebView2 `WebResourceRequested` hook before third-party ad scripts or iframes can connect or spawn extra site-isolated renderer processes.
+
+4. **Scroll-Preserving Tab Hibernation & OS Working-Set Trimming (`native/memstat.cpp`, `src/view.rs`):**
+   - **Immediate Low-Memory Mode:** Background tabs enter WebView2 low-memory mode as soon as you switch away.
+   - **Auto-Freeze (`zz`):** After `suspend_after_secs` (default `30 s`), background tabs freeze timers/scripts via `TrySuspend` and invoke `feather_trim_tree` (`EmptyWorkingSet`) to return cold physical pages immediately to Windows.
+   - **Scroll-Preserving Unload (`off`):** After `discard_after_secs` (default `600 s`), when `memory_budget_mb` (default `1,200 MB`) is exceeded, or on **1-click of the toolbar RAM pill**, Feather captures `(window.scrollX, window.scrollY)` and destroys the background WebView2 instance completely (reclaiming both Private Working Set and Private Commit), then automatically restores your exact scroll offset on click.
 
 ---
 
-## 2. Clean-Room Rust Web Engine (`engine/crates/*`)
-
-The `engine/` workspace is structured into **28 focused crates** with minimal external dependencies and `#![forbid(unsafe_code)]` across core parsers and renderers:
-
-| Layer | Crates | Responsibilities |
-| --- | --- | --- |
-| **Document & Markup** | `url`, `encoding`, `html`, `xml`, `dom`, `webcore`, `forms` | WHATWG URL, Encoding Standard, HTML5 tree builder (incl. Declarative Shadow DOM `<template shadowrootmode>`), XML/XHTML parser, compact arena DOM + ShadowRoot/`<slot>` flat-tree, composed event dispatch (`composedPath`), HTML form controls & validation. |
-| **Styling & Layout** | `css`, `style`, `layout` | CSS Syntax/Selectors 4 (`:is()`, `:where()`, `:has()`, `:host`, `::slotted()`, `::part()`), Media Queries 5 (`@media (scripting: enabled)`), cascade & computed styles (**~165 bytes/element**), Block/Inline/Flexbox/Grid/Table/Positioned layout, `filter` & `clip-path`. |
-| **Graphics & Media** | `gfx`, `svg`, `canvas`, `media`, `reftest` | Pure-Rust 2D software rasterizer, DirectWrite text shaping, WIC zero-disk PNG/JPEG/WebP decoding & encoding, CSS Filter Effects 1, nearest-neighbor sampling, SVG 1.1/2 renderer, HTML `<canvas>` 2D API, WebVTT parser, Windows WASAPI live audio playback. |
-| **JavaScript & Web APIs** | `js`, `bigint`, `regexp`, `date`, `icu`, `runtime` | Bytecode VM & GC (**52,860 / 53,801 — 98.25% `test262`**, 0 crashes), BigInt, ECMAScript RegExp, `Temporal` + all 16 ECMA-402 calendars (`intl402` 99.26%, `Temporal` 99.75%), DOM/CSSOM bindings, Custom Elements, `fetch()`, `postMessage`, `localStorage`, `location` navigation & client redirect following. |
-| **Networking & Security** | `net`, `wincrypto`, `fetch`, `security` | Native WinHTTP HTTP/1.1 + HTTP/2 client with incremental streaming & cancellation, Windows CNG crypto, RFC 9110 `Range`/`206`, atomic CRC32 on-disk `CookieJar` & `HttpCache`, `DomainBlocklist`, CORS / CSP / Origin checks. |
-| **Sandboxing, CDP & Worker** | `sandbox`, `cdp`, `viewer` | Windows AppContainer + Low-IL + ACG + Job Object spawner, `SharedFrameSlot`, CDP WebSocket/HTTP server (Playwright `connectOverCDP` compatible), worker event loop & broker. |
-
----
-
-## 3. Windows Defense-in-Depth Sandbox (`feather-sandbox`)
-
-Every `feather-viewer.exe --content-worker` process is launched with layered OS-enforced mitigations:
-1. **AppContainer SID:** Zero network capabilities, zero user-profile filesystem access.
-2. **Low Integrity Level (Low-IL):** Prevents write access to medium/high-IL desktop objects and user files.
-3. **Kernel Arbitrary Code Guard (ACG):** `PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON` blocks RWX/JIT code injection (Feather's bytecode JS VM runs cleanly without writable executable memory).
-4. **Private Desktop & Strict Handles:** Prevents UIPI/window-message snooping and restricts handle inheritance solely to the broker IPC pipe and shared-memory section.
-5. **Job Object Memory & Process Limits:** Caps worker memory and enforces automatic child cleanup if the parent exits (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
-
----
-
-## 4. Memory Management Lifecycle
+## 3. Tab Memory Lifecycle
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Active: Tab created / navigated
-    Active --> BackgroundTrimmed: Tab loses focus<br/>(CompactMemory / Low-Memory mode)
-    BackgroundTrimmed --> Frozen: Unused > suspend_after_secs (30s)<br/>Badge: zz
-    Frozen --> Unloaded: Unused > discard_after_secs (600s)<br/>or total RAM > memory_budget_mb<br/>Badge: off (0 MB worker)
-    BackgroundTrimmed --> Active: User selects tab
+    [*] --> StartPage: New empty tab (0 WebView2)
+    StartPage --> Active: Navigate to URL
+    Active --> LowMemory: Tab goes to background (captures scrollX/scrollY)
+    LowMemory --> Frozen: Idle > suspend_after_secs (30s)<br/>TrySuspend + EmptyWorkingSet (Badge: zz)
+    Frozen --> Unloaded: Idle > discard_after_secs (600s)<br/>or RAM > budget or 1-click RAM pill<br/>Destroy WebView2 (Badge: off)
+    LowMemory --> Active: User selects tab
     Frozen --> Active: User selects tab (instant resume)
-    Unloaded --> Active: User selects tab (reloads URL)
+    Unloaded --> Active: User selects tab (reloads URL & restores scroll)
 ```
 
-- **True Process-Tree Accounting (`native/memstat.cpp`):** Measures exact `PrivateWorkingSetSize` and `PrivateUsage` via Windows `PROCESS_MEMORY_COUNTERS_EX2` across the entire parent + worker + toolbar process tree (with `GetProcessTimes` PID-reuse protection), matching Windows Task Manager.
-- **Lazy Startup & Tab Unloading:** Empty tabs spawn zero renderers; restored session tabs stay unloaded until clicked; clicking the toolbar memory pill immediately unloads all background tabs.
-- **Built-in Flat-Arena Host Blocker (`native/blocker.cpp`):** Open-addressed FNV-1a 64-bit hash table over a single contiguous byte arena holding **4,805 curated ad & tracking domains** (Peter Lowe + Disconnect + Feather baseline, zero per-entry heap allocations, O(1) allocation-free lookup) that drops ad/tracker requests before leaving the machine.
-- **Working-Set Trimming & Scroll-Preserving Hibernation (`native/memstat.cpp`, `src/view.rs`):** Captures `(window.scrollX, window.scrollY)` whenever a WebView2 tab backgrounds so unloaded tabs automatically restore reading position on reload, and invokes `feather_trim_tree` (`EmptyWorkingSet`) immediately on freeze (`zz`) and unload (`off`) across both Feather Full and sleeping Feather Lite workers to return cold physical pages to the OS.
-- **Single-Instance IPC & Isolated Edition Profiles (`native/win_shell.cpp`, `src/single_instance.rs`, `src/config.rs`):** Per-profile `WM_COPYDATA` message-only IPC forwards external link clicks and second launches into the running window as new tabs without interfering between side-by-side Lite (`%LOCALAPPDATA%\Feather Lite`) and Full (`%LOCALAPPDATA%\Feather Full`) installations.
+Audible tabs (e.g., playing music or video) are automatically exempted from freezing and unloading.
 
 ---
 
-## 5. Dual-Edition Native Windows Installers (`installer/`)
+## 4. Process-Tree Accounting & Single-Instance IPC
 
-`FeatherLiteSetup.exe` and `FeatherFullSetup.exe` are built from the same standalone, zero-external-dependency Rust + C++20 Win32 installer crate (`~5.8 MiB` each) parameterized at compile time via `FEATHER_EDITION=lite|full`:
-- **Payload:** Embeds both `feather.exe` and `feather-viewer.exe` compressed with Windows `cabinet.lib` **LZMS** compression and verified via built-in FIPS 180-4 **SHA-256** before writing.
-- **Side-by-Side Edition Isolation:** Lite and Full use distinct default folders (`%LOCALAPPDATA%\Programs\Feather Lite` vs `Programs\Feather Full`), distinct Start Menu/Desktop shortcuts, and distinct HKCU Uninstall keys (`FeatherBrowserLite` vs `FeatherBrowserFull`) so both can coexist cleanly.
-- **Smart Version & Integrity Detection:** Queries each edition's HKCU Uninstall entry (`DisplayVersion`, `InstallLocation`, `PayloadSha256`) and hashes on-disk binaries to distinguish `Fresh`, `OlderVersion`, `WrongOrCorrupted`, and `UpToDate`.
-- **Safe Auto-Close Reinstall:** Enumerates only `feather.exe` / `feather-viewer.exe` processes residing inside that edition's install folder (`QueryFullProcessImageNameW`), sends graceful `WM_CLOSE` (3 s timeout + forced fallback), cleans stale binaries, writes atomically with retry handling, updates `config.json` (`engine` + `native_ui`), creates Shell `.lnk` shortcuts, and registers in **Installed Apps** (`HKCU`, zero UAC).
+- **Accurate Task-Manager Memory Accounting (`native/memstat.cpp`):** Walks Feather's full process tree via `CreateToolhelp32Snapshot` with `GetProcessTimes` PID-reuse verification and sums exact `PrivateWorkingSetSize` and `PrivateUsage` via `PROCESS_MEMORY_COUNTERS_EX2`.
+- **Per-Profile Single-Instance Forwarding (`native/win_shell.cpp`, `src/single_instance.rs`):** External link clicks and second launches forward URLs into the already-running Feather window over a hidden message-only `WM_COPYDATA` HWND keyed by profile path hash (bypassed automatically for `--headless`, `--remote-debugging-port`, and `--control-port` sessions).
+
+---
+
+## 5. Native Windows LZMS Installer (`installer/`)
+
+`FeatherSetup.exe` (~5.83 MiB) is a standalone Rust + C++20 Win32 installer/uninstaller with zero external dependencies:
+- **Payload:** Embeds LZMS-compressed `feather.exe` and `feather-viewer.exe` via Windows `cabinet.lib`, verified with built-in FIPS 180-4 SHA-256 before writing.
+- **WebView2 Runtime Detection (`feather_detect_webview2_runtime`):** Checks Windows registry `HKLM`/`HKCU` WebView2 client keys before installing and provides a clear guidance message if missing on older Windows 10 systems.
+- **Smart Version & Integrity Detection:** Compares `HKCU` Installed Apps metadata (`DisplayVersion`, `InstallLocation`, `PayloadSha256`) and hashes on-disk binaries to distinguish `Fresh`, `OlderVersion`, `WrongOrCorrupted`, and `UpToDate`.
+- **Safe Auto-Close Reinstall:** Closes only `feather.exe`/`feather-viewer.exe` processes residing inside `%LOCALAPPDATA%\Programs\Feather`, cleans stale binaries, writes atomically with retry handling, preserves user profile data, creates Start Menu/Desktop `.lnk` shortcuts, and registers cleanly in **Installed Apps** (`HKCU`, zero UAC).
+
+---
+
+## 6. Optional Experimental Pure-Rust Engine (`--engine feather`)
+
+The repository also contains a clean-room 28-crate Rust browser engine (`engine/`, compiled into `feather-viewer.exe`) featuring a bytecode JS VM (**98.25% `test262`**), CSS Grid/Flexbox/Shadow DOM layout, DirectWrite/WIC graphics, and Windows **AppContainer + Low-IL + Kernel ACG + Job Object** content-worker isolation with zero-copy shared-memory frames and headless `feather-cdp` automation. It remains selectable via `feather.exe --engine feather` for CLI/CDP/headless testing.

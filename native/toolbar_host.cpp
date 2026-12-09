@@ -43,9 +43,6 @@ constexpr COLORREF kColBorder = RGB(0xD0, 0xD6, 0xDD);
 constexpr COLORREF kColAccent = RGB(0x0F, 0x76, 0x6E);
 constexpr COLORREF kColAccentSoft = RGB(0xDD, 0xF2, 0xF0);
 constexpr COLORREF kColAccentText = RGB(0x0F, 0x76, 0x6E);
-constexpr COLORREF kColFullAccent = RGB(0x02, 0x84, 0xC7);
-constexpr COLORREF kColFullSoft = RGB(0xE0, 0xF2, 0xFE);
-constexpr COLORREF kColFullText = RGB(0x03, 0x69, 0xA1);
 constexpr COLORREF kColGold = RGB(0xD9, 0x77, 0x06);
 constexpr COLORREF kColGoldSoft = RGB(0xFE, 0xF3, 0xC7);
 constexpr COLORREF kColCardBg = RGB(0xFF, 0xFF, 0xFF);
@@ -474,9 +471,11 @@ struct FeatherToolbarHost {
         zones.push_back({{rx - mem_w, by0 + s(2), rx, by1 - s(2)}, HitKind::MemoryPill, 0, {}});
         rx -= mem_w + s(6);
 
-        const int eng_w = s(is_webview2 ? 84 : 70);
-        zones.push_back({{rx - eng_w, by0 + s(2), rx, by1 - s(2)}, HitKind::EnginePill, 0, {}});
-        rx -= eng_w + s(6);
+        if (!is_webview2) {
+            const int eng_w = s(58);
+            zones.push_back({{rx - eng_w, by0 + s(2), rx, by1 - s(2)}, HitKind::EnginePill, 0, {}});
+            rx -= eng_w + s(6);
+        }
 
         const int shield_w = (blocked_tab > 0) ? s(78) : s(56);
         zones.push_back({{rx - shield_w, by0 + s(2), rx, by1 - s(2)}, HitKind::Shield, 0, {}});
@@ -786,14 +785,11 @@ struct FeatherToolbarHost {
                 RECT src = z.rc;
                 DrawTextW(mem, buf, -1, &src, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             } else if (z.kind == HitKind::EnginePill) {
-                const COLORREF bg = is_webview2 ? kColFullSoft : kColAccentSoft;
-                const COLORREF border = is_webview2 ? kColFullAccent : kColAccent;
-                const COLORREF fg = is_webview2 ? kColFullText : kColAccentText;
-                draw_round_rect(mem, z.rc, s(12), bg, border, 1);
+                draw_round_rect(mem, z.rc, s(12), kColAccentSoft, kColAccent, 1);
                 SelectObject(mem, font_small);
-                SetTextColor(mem, fg);
+                SetTextColor(mem, kColAccentText);
                 RECT erc = z.rc;
-                DrawTextW(mem, is_webview2 ? L"Full Compat" : L"Rust Lite", -1, &erc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(mem, L"Rust", -1, &erc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             } else if (z.kind == HitKind::MemoryPill) {
                 const COLORREF bg = hovered ? kColHover : kColAccentSoft;
                 draw_round_rect(mem, z.rc, s(12), bg, kColAccent, 1);
@@ -832,21 +828,21 @@ struct FeatherToolbarHost {
         const int cx = w / 2;
         const int base_y = chrome_h + std::max(s(40), (h - chrome_h) / 6);
 
-        // Feather emblem + heading (teal for Lite, sky blue for Full)
+        // Teal Feather emblem + heading
         const int r = s(22);
-        const COLORREF emblem_col = is_webview2 ? kColFullAccent : kColAccent;
-        draw_round_rect(mem, {cx - s(128), base_y + s(2), cx - s(128) + r * 2, base_y + s(2) + r * 2}, r, emblem_col, emblem_col, 0);
+        const int logo_x = cx - s(162);
+        draw_round_rect(mem, {logo_x, base_y + s(2), logo_x + r * 2, base_y + s(2) + r * 2}, r, kColAccent, kColAccent, 0);
         HPEN qpen = CreatePen(PS_SOLID, s(3), RGB(0xF0, 0xFD, 0xFA));
         HGDIOBJ old_p = SelectObject(mem, qpen);
-        MoveToEx(mem, cx - s(128) + s(12), base_y + s(34), nullptr);
-        LineTo(mem, cx - s(128) + s(32), base_y + s(14));
+        MoveToEx(mem, logo_x + s(12), base_y + s(34), nullptr);
+        LineTo(mem, logo_x + s(32), base_y + s(14));
         SelectObject(mem, old_p);
         DeleteObject(qpen);
 
         SelectObject(mem, font_title);
         SetTextColor(mem, kColText);
-        RECT hrc{cx - s(72), base_y, cx + s(240), base_y + s(46)};
-        DrawTextW(mem, is_webview2 ? L"Feather Full" : L"Feather Lite", -1, &hrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT hrc{logo_x + s(56), base_y, cx + s(260), base_y + s(46)};
+        DrawTextW(mem, is_webview2 ? L"Feather Browser" : L"Feather (Rust)", -1, &hrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         SelectObject(mem, font_ui);
         SetTextColor(mem, kColMuted);
@@ -854,8 +850,8 @@ struct FeatherToolbarHost {
         DrawTextW(
             mem,
             is_webview2
-                ? L"100% Chromium Web Compatibility  \u00B7  Tuned WebView2 + Native UI + Hibernate"
-                : L"Pure-Rust Sandboxed Engine  \u00B7  Zero WebView2  \u00B7  Type a URL or search above (Ctrl+L)",
+                ? L"Fast, Ultra-Light Windows Browser  \u00B7  100% Web Compatibility  \u00B7  Ctrl+L to search"
+                : L"Experimental Sandboxed Rust Engine  \u00B7  Type a URL or search above (Ctrl+L)",
             -1,
             &subrc,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -937,7 +933,7 @@ struct FeatherToolbarHost {
         SelectObject(mem, font_stat);
         SetTextColor(mem, kColText);
         RECT trc{cx0 + s(24), cy0 + s(18), cx0 + card_w - s(24), cy0 + s(48)};
-        DrawTextW(mem, is_webview2 ? L"Feather Full Settings" : L"Feather Lite Settings", -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, is_webview2 ? L"Feather Settings" : L"Feather (Rust) Settings", -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         SelectObject(mem, font_small);
         SetTextColor(mem, kColMuted);

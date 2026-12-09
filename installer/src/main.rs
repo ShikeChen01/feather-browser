@@ -1,11 +1,9 @@
-//! Native Windows Installer & Uninstaller for Feather Browser
-//! (`FeatherLiteSetup.exe` and `FeatherFullSetup.exe`).
+//! Native Windows Installer & Uninstaller for Feather Browser (`FeatherSetup.exe`).
 //!
 //! Embeds LZMS-compressed `feather.exe` and `feather-viewer.exe` payloads verified
 //! by SHA-256, presents a native Windows 11 `TaskDialogIndirect` GUI when double-clicked,
-//! supports side-by-side Lite/Full installations with isolated install folders,
-//! shortcuts, and Installed Apps registry keys, and supports `--silent` CLI automation
-//! for scripted deployment and verification.
+//! checks WebView2 Runtime availability, detects older/corrupted builds for clean
+//! reinstalls, and supports `--silent` CLI automation for scripted deployment.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -195,7 +193,7 @@ impl Edition {
     }
 
     fn current() -> Self {
-        Self::parse(COMPILED_EDITION).unwrap_or(Self::Lite)
+        Self::parse(COMPILED_EDITION).unwrap_or(Self::Full)
     }
 
     fn as_cli_name(self) -> &'static str {
@@ -215,42 +213,42 @@ impl Edition {
     fn app_name(self) -> &'static str {
         match self {
             Self::Lite => "Feather Browser Lite",
-            Self::Full => "Feather Browser Full",
+            Self::Full => "Feather Browser",
         }
     }
 
     fn setup_title(self) -> &'static str {
         match self {
             Self::Lite => "Feather Browser Lite Setup",
-            Self::Full => "Feather Browser Full Setup",
+            Self::Full => "Feather Browser Setup",
         }
     }
 
     fn setup_exe_name(self) -> &'static str {
         match self {
             Self::Lite => "FeatherLiteSetup.exe",
-            Self::Full => "FeatherFullSetup.exe",
+            Self::Full => "FeatherSetup.exe",
         }
     }
 
     fn setup_log_prefix(self) -> &'static str {
         match self {
             Self::Lite => "FeatherLiteSetup",
-            Self::Full => "FeatherFullSetup",
+            Self::Full => "FeatherSetup",
         }
     }
 
     fn default_data_subdir(self) -> &'static str {
         match self {
             Self::Lite => "Feather Lite",
-            Self::Full => "Feather Full",
+            Self::Full => "Feather",
         }
     }
 
     fn default_install_subdir(self) -> &'static str {
         match self {
             Self::Lite => "Feather Lite",
-            Self::Full => "Feather Full",
+            Self::Full => "Feather",
         }
     }
 
@@ -263,14 +261,14 @@ impl Edition {
     fn shortcut_name(self) -> &'static str {
         match self {
             Self::Lite => "Feather Browser Lite.lnk",
-            Self::Full => "Feather Browser Full.lnk",
+            Self::Full => "Feather Browser.lnk",
         }
     }
 
     fn reg_subkey(self) -> &'static str {
         match self {
             Self::Lite => r"Software\Microsoft\Windows\CurrentVersion\Uninstall\FeatherBrowserLite",
-            Self::Full => r"Software\Microsoft\Windows\CurrentVersion\Uninstall\FeatherBrowserFull",
+            Self::Full => r"Software\Microsoft\Windows\CurrentVersion\Uninstall\FeatherBrowser",
         }
     }
 
@@ -300,7 +298,7 @@ impl Edition {
                 native_ui: true,
                 launch_args: "--engine webview2 --native-ui",
                 display_label:
-                    "Feather Full (Tuned WebView2 + Native UI \u{2014} 100% Web Compatibility)",
+                    "Feather Browser (Tuned WebView2 + Native Win32 UI \u{2014} 100% Web Compatibility)",
             },
         }
     }
@@ -319,7 +317,7 @@ impl Edition {
                 engine: EngineChoice::WebView2,
                 native_ui: false,
                 launch_args: "--engine webview2 --webview-ui",
-                display_label: "Feather Full (WebView2 + HTML Toolbar)",
+                display_label: "Feather Browser (WebView2 + Classic HTML Toolbar)",
             }),
             _ => None,
         }
@@ -340,14 +338,14 @@ impl Edition {
                         native_ui: true,
                         launch_args: "--engine webview2 --native-ui",
                         display_label:
-                            "Feather Full (Tuned WebView2 + Native UI \u{2014} 100% Web Compatibility)",
+                            "Feather Browser (Tuned WebView2 + Native Win32 UI \u{2014} 100% Web Compatibility)",
                     }
                 } else {
                     LaunchProfile {
                         engine: EngineChoice::WebView2,
                         native_ui: false,
                         launch_args: "--engine webview2 --webview-ui",
-                        display_label: "Feather Full (WebView2 + HTML Toolbar)",
+                        display_label: "Feather Browser (WebView2 + Classic HTML Toolbar)",
                     }
                 }
             }
@@ -2013,20 +2011,20 @@ mod tests {
         assert_eq!(lite_secondary.launch_args, "--engine feather --webview-ui");
         assert_eq!(Edition::Lite.resolve_dialog_choice(CHOICE_CANCEL), None);
 
-        // Full edition metadata & defaults.
+        // Flagship Feather Browser (Full) metadata & defaults.
         assert_eq!(Edition::Full.as_cli_name(), "full");
         assert_eq!(Edition::Full.as_ffi(), EDITION_FULL);
-        assert_eq!(Edition::Full.app_name(), "Feather Browser Full");
-        assert_eq!(Edition::Full.setup_title(), "Feather Browser Full Setup");
-        assert_eq!(Edition::Full.setup_exe_name(), "FeatherFullSetup.exe");
-        assert_eq!(Edition::Full.shortcut_name(), "Feather Browser Full.lnk");
+        assert_eq!(Edition::Full.app_name(), "Feather Browser");
+        assert_eq!(Edition::Full.setup_title(), "Feather Browser Setup");
+        assert_eq!(Edition::Full.setup_exe_name(), "FeatherSetup.exe");
+        assert_eq!(Edition::Full.shortcut_name(), "Feather Browser.lnk");
         assert_eq!(
             Edition::Full.reg_subkey(),
-            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\FeatherBrowserFull"
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\FeatherBrowser"
         );
         assert_eq!(
             Edition::Full.default_install_dir_from(local),
-            PathBuf::from(r"C:\Users\Test\AppData\Local\Programs\Feather Full")
+            PathBuf::from(r"C:\Users\Test\AppData\Local\Programs\Feather")
         );
         let full_default = Edition::Full.default_launch_profile();
         assert_eq!(full_default.engine, EngineChoice::WebView2);
@@ -2348,7 +2346,7 @@ mod tests {
         let fresh_full =
             detect_existing_install(Edition::Full, &install_dir, None, &header, "0.2.0", true);
         assert_eq!(fresh_full.status, InstallStatus::Fresh);
-        assert!(fresh_full.reason.contains("Feather Browser Full"));
+        assert!(fresh_full.reason.contains("Feather Browser"));
         assert!(fresh_full
             .dialog_summary(Edition::Full, "0.2.0")
             .contains("100% modern web compatibility"));
@@ -2374,7 +2372,7 @@ mod tests {
         );
         assert_eq!(up_to_date.status, InstallStatus::UpToDate);
         assert!(up_to_date.previous_install_dir.is_none());
-        assert!(up_to_date.reason.contains("Feather Browser Full"));
+        assert!(up_to_date.reason.contains("Feather Browser"));
 
         // 3. Older version detected via SemVer (0.1.1 < 0.2.0).
         let reg_older = InstalledAppRegistry {

@@ -17,10 +17,10 @@ const MAX_SEARCH_URL_LEN: usize = 2048;
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum EngineKind {
-    /// Feather's own sandboxed pure-Rust browser engine (`feather-viewer --content-worker`) — default.
-    #[default]
+    /// Feather's experimental sandboxed pure-Rust browser engine (`--engine feather`).
     Feather,
-    /// Windows WebView2 (Chromium-based) runtime for compatibility mode.
+    /// Memory-tuned Windows WebView2 runtime with native Win32 toolbar (flagship default).
+    #[default]
     WebView2,
 }
 
@@ -60,8 +60,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            engine: EngineKind::Feather,
-            native_ui: false,
+            engine: EngineKind::WebView2,
+            native_ui: true,
             search_url: DEFAULT_SEARCH_URL.into(),
             suspend_after_secs: 30,
             discard_after_secs: 600,
@@ -275,8 +275,7 @@ pub fn data_dir_for(engine: Option<EngineKind>) -> PathBuf {
 pub fn edition_data_dir_from(local_app_data: &Path, engine: Option<EngineKind>) -> PathBuf {
     match engine {
         Some(EngineKind::Feather) => local_app_data.join("Feather Lite"),
-        Some(EngineKind::WebView2) => local_app_data.join("Feather Full"),
-        None => local_app_data.join("Feather"),
+        Some(EngineKind::WebView2) | None => local_app_data.join("Feather"),
     }
 }
 
@@ -541,28 +540,30 @@ mod tests {
     #[test]
     fn config_defaults_to_feather_and_duckduckgo_and_parses_webview2() {
         let default = Config::default();
-        assert_eq!(default.engine, EngineKind::Feather);
+        assert_eq!(default.engine, EngineKind::WebView2);
+        assert!(default.native_ui);
         assert_eq!(default.search_url, DEFAULT_SEARCH_URL);
         assert_eq!(default.search_url, "https://html.duckduckgo.com/html/?q={}");
 
-        // Config JSON omitting `engine` and `search_url` defaults to Feather + DuckDuckGo.
+        // Config JSON omitting `engine` and `search_url` defaults to WebView2 + native UI + DuckDuckGo.
         let minimal = r#"{"block_trackers": false, "remote_debugging_port": 9222}"#;
         let parsed: Config = serde_json::from_str(minimal).expect("minimal config JSON");
-        assert_eq!(parsed.engine, EngineKind::Feather);
+        assert_eq!(parsed.engine, EngineKind::WebView2);
+        assert!(parsed.native_ui);
         assert_eq!(parsed.search_url, DEFAULT_SEARCH_URL);
         assert!(!parsed.block_trackers);
         assert_eq!(parsed.remote_debugging_port, 9222);
 
-        // Explicit `"engine": "webview2"` round-trips cleanly.
-        let wv2_json = r#"{"engine": "webview2", "remote_debugging_port": 9333}"#;
-        let wv2: Config = serde_json::from_str(wv2_json).expect("webview2 config JSON");
-        assert_eq!(wv2.engine, EngineKind::WebView2);
-        assert_eq!(wv2.remote_debugging_port, 9333);
+        // Explicit `"engine": "feather"` round-trips cleanly.
+        let rust_json = r#"{"engine": "feather", "remote_debugging_port": 9333}"#;
+        let rust_cfg: Config = serde_json::from_str(rust_json).expect("feather config JSON");
+        assert_eq!(rust_cfg.engine, EngineKind::Feather);
+        assert_eq!(rust_cfg.remote_debugging_port, 9333);
 
-        let serialized = serde_json::to_string(&wv2).expect("serialize config");
-        assert!(serialized.contains(r#""engine":"webview2""#));
+        let serialized = serde_json::to_string(&rust_cfg).expect("serialize config");
+        assert!(serialized.contains(r#""engine":"feather""#));
         let roundtrip: Config = serde_json::from_str(&serialized).expect("roundtrip config");
-        assert_eq!(roundtrip.engine, EngineKind::WebView2);
+        assert_eq!(roundtrip.engine, EngineKind::Feather);
     }
 
     #[test]
@@ -636,12 +637,12 @@ mod tests {
         }));
         assert!(!cfg.apply_settings_update(&invalid));
         assert_eq!(cfg.search_url, DEFAULT_SEARCH_URL);
-        assert_eq!(cfg.engine, EngineKind::Feather);
+        assert_eq!(cfg.engine, EngineKind::WebView2);
 
         // Valid fields apply and out-of-range numeric values are capped safely.
         let valid = SettingsUpdate::from_json(&serde_json::json!({
             "searchUrl": "  https://en.wikipedia.org/w/index.php?search={}  ",
-            "engine": "webview2",
+            "engine": "feather",
             "blockTrackers": false,
             "restoreSession": false,
             "suspendSecs": 999_999,
@@ -653,7 +654,7 @@ mod tests {
             cfg.search_url,
             "https://en.wikipedia.org/w/index.php?search={}"
         );
-        assert_eq!(cfg.engine, EngineKind::WebView2);
+        assert_eq!(cfg.engine, EngineKind::Feather);
         assert!(!cfg.block_trackers);
         assert!(!cfg.restore_session);
         assert_eq!(cfg.suspend_after_secs, MAX_SUSPEND_SECS);
@@ -677,7 +678,7 @@ mod tests {
         };
         cfg.reset_user_settings();
 
-        assert_eq!(cfg.engine, EngineKind::Feather);
+        assert_eq!(cfg.engine, EngineKind::WebView2);
         assert_eq!(cfg.search_url, DEFAULT_SEARCH_URL);
         assert_eq!(cfg.suspend_after_secs, 30);
         assert_eq!(cfg.discard_after_secs, 600);
@@ -727,10 +728,9 @@ mod tests {
         let base = std::path::Path::new(r"C:\Users\Test\AppData\Local");
         let lite = edition_data_dir_from(base, Some(EngineKind::Feather));
         let full = edition_data_dir_from(base, Some(EngineKind::WebView2));
-        let legacy = edition_data_dir_from(base, None);
+        let default_dir = edition_data_dir_from(base, None);
         assert_ne!(lite, full);
-        assert_ne!(lite, legacy);
-        assert_ne!(full, legacy);
+        assert_eq!(full, default_dir);
 
         let dir = std::env::temp_dir().join(format!(
             "feather-bookmarks-history-test-{}",

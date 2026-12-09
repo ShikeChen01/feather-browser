@@ -310,17 +310,17 @@ impl BuildEdition {
         match std::env::var("FEATHER_EDITION") {
             Ok(raw) => {
                 let trimmed = raw.trim();
-                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("lite") {
-                    Ok(Self::Lite)
-                } else if trimmed.eq_ignore_ascii_case("full") {
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("full") {
                     Ok(Self::Full)
+                } else if trimmed.eq_ignore_ascii_case("lite") {
+                    Ok(Self::Lite)
                 } else {
                     Err(format!(
-                        "invalid FEATHER_EDITION '{raw}' (expected 'lite' or 'full')"
+                        "invalid FEATHER_EDITION '{raw}' (expected 'full' or 'lite')"
                     ))
                 }
             }
-            Err(std::env::VarError::NotPresent) => Ok(Self::Lite),
+            Err(std::env::VarError::NotPresent) => Ok(Self::Full),
             Err(std::env::VarError::NotUnicode(_)) => {
                 Err("FEATHER_EDITION environment variable is not valid UTF-8".to_owned())
             }
@@ -337,35 +337,35 @@ impl BuildEdition {
     fn product_name(self) -> &'static str {
         match self {
             Self::Lite => "Feather Browser Lite",
-            Self::Full => "Feather Browser Full",
+            Self::Full => "Feather Browser",
         }
     }
 
     fn file_description(self) -> &'static str {
         match self {
             Self::Lite => "Feather Browser Lite Setup",
-            Self::Full => "Feather Browser Full Setup",
+            Self::Full => "Feather Browser Setup",
         }
     }
 
     fn original_filename(self) -> &'static str {
         match self {
             Self::Lite => "FeatherLiteSetup.exe",
-            Self::Full => "FeatherFullSetup.exe",
+            Self::Full => "FeatherSetup.exe",
         }
     }
 
     fn internal_name(self) -> &'static str {
         match self {
             Self::Lite => "FeatherLiteSetup",
-            Self::Full => "FeatherFullSetup",
+            Self::Full => "FeatherSetup",
         }
     }
 
     fn assembly_name(self) -> &'static str {
         match self {
             Self::Lite => "FeatherBrowser.Lite.Setup",
-            Self::Full => "FeatherBrowser.Full.Setup",
+            Self::Full => "FeatherBrowser.Setup",
         }
     }
 }
