@@ -24,18 +24,15 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - name: Run parent shell & installer unit tests
-        run: |
-          cargo test --manifest-path Cargo.toml -- --test-threads=2
-          cargo clippy --manifest-path installer/Cargo.toml --all-targets -- -D warnings
-
       - name: Build release binaries & package installer
         run: |
           .\tools\pack-release.ps1 -Build
 
-      - name: Run installer unit tests (against packaged payload)
+      - name: Run parent shell & installer clippy and unit tests
         run: |
+          cargo clippy --manifest-path installer/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path installer/Cargo.toml -- --nocapture
+          cargo test --manifest-path Cargo.toml -- --test-threads=2
 
       - name: Smoke-test FeatherSetup.exe install, wrong-build reinstall, and uninstall
         run: |
