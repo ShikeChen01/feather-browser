@@ -6,12 +6,14 @@
 
 #include <windows.h>
 #include <windowsx.h>
+#include <dwmapi.h>
 
 #include <deque>
 #include <new>
 
 struct FvWindow {
   HWND hwnd = nullptr;
+  HCURSOR cursor = nullptr;
   std::deque<FvEvent> events;
   bool closed = false;
 };
@@ -20,24 +22,41 @@ namespace {
 
 const wchar_t kClassName[] = L"FeatherViewerWindow";
 
-void push(FvWindow* window, uint32_t kind, int32_t a = 0, int32_t b = 0) {
-  // A burst of the same kind of event (resizing, wheel) keeps only the news:
-  // sizes replace each other, wheel movement adds up.
+int32_t key_modifiers() {
+  int32_t mods = 0;
+  if (GetKeyState(VK_SHIFT) & 0x8000) mods |= FV_MOD_SHIFT;
+  if (GetKeyState(VK_CONTROL) & 0x8000) mods |= FV_MOD_CTRL;
+  if (GetKeyState(VK_MENU) & 0x8000) mods |= FV_MOD_ALT;
+  if ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) mods |= FV_MOD_META;
+  return mods;
+}
+
+// A mouse button event's c: the button and the modifiers held.
+int32_t mouse_detail(int32_t button) { return button | (key_modifiers() << 8); }
+
+// The button of WM_XBUTTONDOWN / WM_XBUTTONUP: 3 back, 4 forward.
+int32_t x_button(WPARAM wparam) { return GET_XBUTTON_WPARAM(wparam) == XBUTTON2 ? 4 : 3; }
+
+void push(FvWindow* window, uint32_t kind, int32_t a = 0, int32_t b = 0, int32_t c = 0) {
+  // A burst of the same kind of event (resizing, wheel, mouse move) keeps only
+  // the latest news: sizes and pointer coords replace each other, wheel adds up.
   if (!window->events.empty() && window->events.back().kind == kind) {
     FvEvent& last = window->events.back();
-    if (kind == FV_EVENT_RESIZE) {
+    if (kind == FV_EVENT_RESIZE || kind == FV_EVENT_MOUSE_MOVE) {
       last.a = a;
       last.b = b;
       return;
     }
     if (kind == FV_EVENT_WHEEL) {
       last.a += a;
+      last.b = b;
+      last.c = c;
       return;
     }
     if (kind == FV_EVENT_PAINT) return;
   }
   try {
-    window->events.push_back(FvEvent{kind, a, b});
+    window->events.push_back(FvEvent{kind, a, b, c});
   } catch (const std::bad_alloc&) {
     // An event is lost; the window stays usable.
   }
@@ -57,12 +76,70 @@ LRESULT CALLBACK proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     case WM_SIZE:
       if (wparam != SIZE_MINIMIZED) push(window, FV_EVENT_RESIZE, LOWORD(lparam), HIWORD(lparam));
       return 0;
-    case WM_MOUSEWHEEL:
-      push(window, FV_EVENT_WHEEL, GET_WHEEL_DELTA_WPARAM(wparam));
+    case WM_MOUSEMOVE:
+      push(window, FV_EVENT_MOUSE_MOVE, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
       return 0;
+    case WM_LBUTTONDOWN:
+      // Keep the pointer's news while the button is held outside the
+      // window, so the release is seen.
+      SetCapture(hwnd);
+      push(window, FV_EVENT_MOUSE_DOWN, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), mouse_detail(0));
+      return 0;
+    case WM_LBUTTONUP:
+      ReleaseCapture();
+      push(window, FV_EVENT_MOUSE_UP, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), mouse_detail(0));
+      return 0;
+    case WM_MBUTTONUP:
+      push(window, FV_EVENT_MOUSE_UP, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), mouse_detail(1));
+      return 0;
+    case WM_RBUTTONUP:
+      push(window, FV_EVENT_MOUSE_UP, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), mouse_detail(2));
+      return 0;
+    case WM_XBUTTONDOWN:
+      push(window, FV_EVENT_MOUSE_DOWN, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam),
+           mouse_detail(x_button(wparam)));
+      return TRUE;
+    case WM_XBUTTONUP:
+      push(window, FV_EVENT_MOUSE_UP, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam),
+           mouse_detail(x_button(wparam)));
+      return TRUE;
+    case WM_CHAR:
+      push(window, FV_EVENT_CHAR, static_cast<int32_t>(wparam & 0xFFFF));
+      return 0;
+    case WM_MBUTTONDOWN:
+      push(window, FV_EVENT_MOUSE_DOWN, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), mouse_detail(1));
+      return 0;
+    case WM_RBUTTONDOWN:
+      push(window, FV_EVENT_MOUSE_DOWN, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), mouse_detail(2));
+      return 0;
+    case WM_MOUSEWHEEL: {
+      POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+      ScreenToClient(hwnd, &pt);
+      push(window, FV_EVENT_WHEEL, GET_WHEEL_DELTA_WPARAM(wparam), pt.x, pt.y);
+      return 0;
+    }
     case WM_KEYDOWN:
-      push(window, FV_EVENT_KEY, static_cast<int32_t>(wparam));
+      // Bit 30 of lparam: the key was already down (auto-repeat).
+      push(window, FV_EVENT_KEY, static_cast<int32_t>(wparam), key_modifiers(),
+           (lparam & (1 << 30)) ? 1 : 0);
       return 0;
+    case WM_KEYUP:
+      push(window, FV_EVENT_KEY_UP, static_cast<int32_t>(wparam), key_modifiers());
+      return 0;
+    case WM_SYSKEYDOWN:
+      // Forward Alt+Left / Alt+Right for Back/Forward navigation while letting
+      // Windows keep handling Alt+F4 and system menus via DefWindowProcW.
+      if (wparam == VK_LEFT || wparam == VK_RIGHT) {
+        push(window, FV_EVENT_KEY, static_cast<int32_t>(wparam), key_modifiers() | FV_MOD_ALT);
+        return 0;
+      }
+      return DefWindowProcW(hwnd, message, wparam, lparam);
+    case WM_SETCURSOR:
+      if (LOWORD(lparam) == HTCLIENT && window->cursor) {
+        SetCursor(window->cursor);
+        return TRUE;
+      }
+      return DefWindowProcW(hwnd, message, wparam, lparam);
     case WM_DPICHANGED: {
       const RECT* suggested = reinterpret_cast<const RECT*>(lparam);
       SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
@@ -113,6 +190,7 @@ extern "C" FvWindow* fv_window_open(const wchar_t* title, int x, int y, int widt
     return nullptr;
   }
   window->hwnd = hwnd;
+  window->cursor = LoadCursorW(nullptr, IDC_ARROW);
   const UINT dpi = GetDpiForWindow(hwnd);
   RECT frame = {0, 0, MulDiv(width, dpi, 96), MulDiv(height, dpi, 96)};
   AdjustWindowRectExForDpi(&frame, style, FALSE, 0, dpi);
@@ -145,6 +223,14 @@ extern "C" void fv_window_client_size(FvWindow* window, int* width, int* height)
   if (height) *height = client.bottom;
 }
 
+extern "C" int fv_window_hidden(FvWindow* window) {
+  if (!window || !window->hwnd) return 1;
+  if (IsIconic(window->hwnd) || !IsWindowVisible(window->hwnd)) return 1;
+  DWORD cloaked = 0;
+  if (SUCCEEDED(DwmGetWindowAttribute(window->hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return 1;
+  return 0;
+}
+
 extern "C" unsigned fv_window_dpi(FvWindow* window) {
   const UINT dpi = window && window->hwnd ? GetDpiForWindow(window->hwnd) : 0;
   return dpi ? dpi : 96;
@@ -152,6 +238,20 @@ extern "C" unsigned fv_window_dpi(FvWindow* window) {
 
 extern "C" void fv_window_set_title(FvWindow* window, const wchar_t* title) {
   if (window && window->hwnd && title) SetWindowTextW(window->hwnd, title);
+}
+
+extern "C" void fv_window_set_cursor(FvWindow* window, int cursor) {
+  if (!window || !window->hwnd) return;
+  HCURSOR next = LoadCursorW(nullptr, cursor == FV_CURSOR_HAND ? IDC_HAND : IDC_ARROW);
+  if (next && next != window->cursor) {
+    window->cursor = next;
+    POINT pt;
+    if (GetCursorPos(&pt) && ScreenToClient(window->hwnd, &pt)) {
+      RECT client = {};
+      GetClientRect(window->hwnd, &client);
+      if (PtInRect(&client, pt)) SetCursor(next);
+    }
+  }
 }
 
 extern "C" int fv_window_next_event(FvWindow* window, FvEvent* out, int wait_ms) {

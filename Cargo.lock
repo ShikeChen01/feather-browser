@@ -433,15 +433,243 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "feather"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cc",
+ "feather-canvas",
+ "feather-cdp",
+ "feather-fetch",
+ "feather-sandbox",
+ "feather-viewer",
  "serde",
  "serde_json",
  "tao",
  "webview2-com",
  "windows",
  "wry",
+]
+
+[[package]]
+name = "feather-bigint"
+version = "0.1.0"
+
+[[package]]
+name = "feather-canvas"
+version = "0.1.0"
+dependencies = [
+ "feather-css",
+ "feather-gfx",
+]
+
+[[package]]
+name = "feather-cdp"
+version = "0.1.0"
+dependencies = [
+ "feather-wincrypto",
+]
+
+[[package]]
+name = "feather-css"
+version = "0.1.0"
+
+[[package]]
+name = "feather-date"
+version = "0.1.0"
+
+[[package]]
+name = "feather-dom"
+version = "0.1.0"
+
+[[package]]
+name = "feather-encoding"
+version = "0.1.0"
+
+[[package]]
+name = "feather-fetch"
+version = "0.1.0"
+dependencies = [
+ "feather-net",
+ "feather-security",
+ "feather-url",
+]
+
+[[package]]
+name = "feather-forms"
+version = "0.1.0"
+dependencies = [
+ "feather-dom",
+ "feather-regexp",
+ "feather-url",
+]
+
+[[package]]
+name = "feather-gfx"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "feather-html"
+version = "0.1.0"
+dependencies = [
+ "feather-dom",
+]
+
+[[package]]
+name = "feather-icu"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "feather-js"
+version = "0.1.0"
+dependencies = [
+ "feather-bigint",
+ "feather-date",
+ "feather-icu",
+ "feather-regexp",
+ "unicode-id-start",
+]
+
+[[package]]
+name = "feather-layout"
+version = "0.1.0"
+dependencies = [
+ "feather-dom",
+ "feather-forms",
+ "feather-gfx",
+ "feather-style",
+]
+
+[[package]]
+name = "feather-media"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "feather-net"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "feather-regexp"
+version = "0.1.0"
+
+[[package]]
+name = "feather-runtime"
+version = "0.1.0"
+dependencies = [
+ "feather-canvas",
+ "feather-css",
+ "feather-dom",
+ "feather-encoding",
+ "feather-fetch",
+ "feather-forms",
+ "feather-gfx",
+ "feather-html",
+ "feather-js",
+ "feather-media",
+ "feather-security",
+ "feather-style",
+ "feather-url",
+ "feather-webcore",
+ "feather-wincrypto",
+ "feather-xml",
+]
+
+[[package]]
+name = "feather-sandbox"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "feather-security"
+version = "0.1.0"
+dependencies = [
+ "feather-url",
+ "feather-wincrypto",
+]
+
+[[package]]
+name = "feather-style"
+version = "0.1.0"
+dependencies = [
+ "feather-css",
+ "feather-dom",
+ "feather-url",
+]
+
+[[package]]
+name = "feather-svg"
+version = "0.1.0"
+dependencies = [
+ "feather-canvas",
+ "feather-css",
+ "feather-dom",
+ "feather-gfx",
+ "feather-style",
+ "feather-xml",
+]
+
+[[package]]
+name = "feather-url"
+version = "0.1.0"
+
+[[package]]
+name = "feather-viewer"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "feather-cdp",
+ "feather-css",
+ "feather-dom",
+ "feather-encoding",
+ "feather-fetch",
+ "feather-forms",
+ "feather-gfx",
+ "feather-html",
+ "feather-layout",
+ "feather-net",
+ "feather-runtime",
+ "feather-sandbox",
+ "feather-security",
+ "feather-style",
+ "feather-svg",
+ "feather-url",
+ "feather-webcore",
+ "feather-xml",
+]
+
+[[package]]
+name = "feather-webcore"
+version = "0.1.0"
+dependencies = [
+ "feather-dom",
+ "feather-url",
+]
+
+[[package]]
+name = "feather-wincrypto"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "feather-xml"
+version = "0.1.0"
+dependencies = [
+ "feather-dom",
+ "feather-html",
 ]
 
 [[package]]
@@ -2111,6 +2339,12 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "unicode-id-start"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0825d2e09dcae814a4273c1e1435979d414ede25b2ee235b1545da6682483765"
 
 [[package]]
 name = "unicode-ident"

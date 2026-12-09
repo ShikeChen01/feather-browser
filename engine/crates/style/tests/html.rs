@@ -92,6 +92,32 @@ fn ua_display() {
 }
 
 #[test]
+fn ua_noscript_hidden_when_scripting_enabled() {
+    let html = "<!doctype html><body><noscript id=ns>Please enable JS</noscript><p>ok</p></body>";
+    let author_css = feather_css::parse_stylesheet("noscript { display: block !important; }");
+    let doc = feather_html::parse_document(html);
+    let ns = feather_style::query_selector(&doc, doc.root(), "#ns")
+        .unwrap()
+        .unwrap();
+
+    // Default static viewport (`scripting = false`): `<noscript>` renders normally
+    // (UA rule inactive; author rule applies when present, UA inline when absent).
+    let off_vp = feather_style::Viewport::new(800.0, 600.0);
+    let styles_off = feather_style::compute(&doc, &[], &off_vp);
+    assert_eq!(styles_off.get(ns).display(), Display::Inline);
+
+    // Scripting enabled (`scripting = true`): UA `@media (scripting: enabled)`
+    // hides `<noscript>` with `display: none !important`, beating even author `!important`.
+    let on_vp = feather_style::Viewport::new(800.0, 600.0).with_scripting(true);
+    let styles_on = feather_style::compute(
+        &doc,
+        &[feather_style::SheetRef::new(&author_css)],
+        &on_vp,
+    );
+    assert_eq!(styles_on.get(ns).display(), Display::None);
+}
+
+#[test]
 fn ua_body_headings_paragraphs() {
     let page = bare(
         "<h1>1</h1><h2>2</h2><h3>3</h3><h4>4</h4><h5>5</h5><h6>6</h6><p>p</p><blockquote>q</blockquote>",

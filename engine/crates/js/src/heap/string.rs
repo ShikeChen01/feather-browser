@@ -11,6 +11,11 @@
 //!   the property key ([`super::Key`]). A string that has been used as a key
 //!   remembers the interned record, so the second use does not hash.
 
+use super::objtable::{Record, Table};
+
+/// Records per page of the string table (5 KiB of records).
+const STRING_PAGE: usize = 128;
+const PAGE_BITS: u32 = STRING_PAGE.trailing_zeros();
 use crate::value::StrRef;
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -80,8 +85,35 @@ impl StrView<'_> {
 /// Results shorter than this are copied; longer ones become ropes.
 const ROPE_MIN: u32 = 32;
 
+impl super::objtable::Record for StrRec {
+    fn free_record(generation: u16) -> StrRec {
+        StrRec {
+            data: StrData::Free,
+            len: 0,
+            hash: 0,
+            atom: 0,
+            generation,
+            interned: false,
+            permanent: false,
+            wide: false,
+        }
+    }
+
+    #[inline]
+    fn generation(&self) -> u16 {
+        self.generation
+    }
+
+    #[inline]
+    fn is_free(&self) -> bool {
+        matches!(self.data, StrData::Free) && !self.permanent
+    }
+}
+
 pub(crate) struct StringTable {
-    recs: Vec<StrRec>,
+    /// The records, in pages that are given back when all their records
+    /// are free (`objtable`).
+    recs: Table<StrRec, STRING_PAGE>,
     free: Vec<u32>,
     /// Open-addressing table of interned record indices (0: empty slot).
     intern: Vec<u32>,
@@ -90,7 +122,13 @@ pub(crate) struct StringTable {
     data_bytes: usize,
     /// The interned one-unit strings below 256, made on demand.
     single: Box<[u32; 256]>,
+    /// Live records per page, counted by the sweep for `trim`.
+    page_live: Vec<u32>,
     pub(crate) empty: u32,
+    /// Generation of records pushed anew: bumped whenever free records are
+    /// cut off the end, so that a stale reference to a cut record does not
+    /// match the record that later takes its index.
+    fresh_generation: u16,
 }
 
 #[inline]
@@ -146,32 +184,34 @@ fn data_size(data: &StrData) -> usize {
 impl StringTable {
     pub(crate) fn new() -> StringTable {
         let mut table = StringTable {
-            recs: Vec::new(),
+            recs: Table::new(),
             free: Vec::new(),
             intern: vec![0; 256],
             interned: 0,
             data_bytes: 0,
             single: Box::new([0; 256]),
+            page_live: Vec::new(),
             empty: 0,
+            fresh_generation: 0,
         };
         // Record 0 is never a string: 0 marks empty slots and unknown atoms.
-        table.recs.push(StrRec {
-            data: StrData::Free,
-            len: 0,
-            hash: 0,
-            atom: 0,
-            generation: 0,
-            interned: false,
+        let _ = table.recs.push(StrRec {
             permanent: true,
-            wide: false,
+            ..StrRec::free_record(0)
         });
         table.empty = table.intern_str("");
         table.recs[table.empty as usize].permanent = true;
         table
     }
 
+    /// The index space: every record has an index below this.
     pub(crate) fn len(&self) -> usize {
         self.recs.len()
+    }
+
+    /// Records held in memory, and the directory's bytes in records.
+    pub(crate) fn resident_records(&self) -> usize {
+        self.recs.resident_records() + self.recs.directory_bytes() / 40
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -206,6 +246,15 @@ impl StringTable {
 
     fn push(&mut self, data: StrData, len: u32, wide: bool) -> u32 {
         self.data_bytes += data_size(&data);
+        if self.free.is_empty()
+            && self.recs.has_absent_page()
+            && let Some(page) = self.recs.first_absent_page()
+            && self.recs.restore(page)
+            && let Some((start, end)) = self.recs.page_range(page)
+        {
+            // Lowest first, as `trim` orders them.
+            self.free.extend((start.max(1)..end).rev().map(|i| i as u32));
+        }
         if let Some(index) = self.free.pop() {
             let rec = &mut self.recs[index as usize];
             rec.data = data;
@@ -217,16 +266,18 @@ impl StringTable {
             rec.wide = wide;
             return index;
         }
-        self.recs.push(StrRec {
-            data,
-            len,
-            hash: 0,
-            atom: 0,
-            generation: 0,
-            interned: false,
-            permanent: false,
-            wide,
-        });
+        let pushed = self.recs.len() < u32::MAX as usize
+            && self.recs.push(StrRec {
+                data,
+                len,
+                wide,
+                ..StrRec::free_record(self.fresh_generation)
+            });
+        if !pushed {
+            // Out of memory: record 0 is no string, so the reference made
+            // from this is stale and stops the script.
+            return 0;
+        }
         (self.recs.len() - 1) as u32
     }
 
@@ -495,7 +546,7 @@ impl StringTable {
     fn rebuild_intern(&mut self, size: usize) {
         let mask = size - 1;
         let mut table = vec![0u32; size];
-        for (index, rec) in self.recs.iter().enumerate() {
+        for (index, rec) in self.recs.iter_present() {
             if rec.interned && !matches!(rec.data, StrData::Free) {
                 let mut slot = rec.hash as usize & mask;
                 while table[slot] != 0 {
@@ -600,33 +651,116 @@ impl StringTable {
 
     /// Frees every record `is_marked` rejects, except the permanent ones.
     /// Returns the number freed.
-    pub(crate) fn sweep(&mut self, is_marked: impl Fn(usize) -> bool) -> usize {
+    pub(crate) fn sweep(&mut self, is_marked: impl Fn(usize) -> bool, give_back: bool) -> usize {
+        // Allocation since the last sweep used the free records below the
+        // lowest one left (the list is lowest last).
+        let reach = if give_back {
+            0
+        } else {
+            self.free.last().map_or(self.recs.len(), |&index| index as usize)
+        };
         let mut freed = 0;
         let mut lost_interned = false;
-        for index in 1..self.recs.len() {
-            let rec = &mut self.recs[index];
-            if matches!(rec.data, StrData::Free) || rec.permanent || is_marked(index) {
+        let pages = self.recs.page_count();
+        let mut page_live = std::mem::take(&mut self.page_live);
+        page_live.clear();
+        page_live.resize(pages, 0);
+        // The free list is made again in the same pass, in address order
+        // (`trim` turns it round so that the lowest are reused first).
+        self.free.clear();
+        for (page, live) in page_live.iter_mut().enumerate() {
+            let Some((start, end)) = self.recs.page_range(page) else {
                 continue;
+            };
+            for index in start.max(1)..end {
+                let rec = &mut self.recs[index];
+                if matches!(rec.data, StrData::Free) {
+                    self.free.push(index as u32);
+                    continue;
+                }
+                if rec.permanent || is_marked(index) {
+                    *live += 1;
+                    continue;
+                }
+                self.data_bytes = self.data_bytes.saturating_sub(data_size(&rec.data));
+                if rec.interned {
+                    lost_interned = true;
+                    self.interned -= 1;
+                }
+                rec.data = StrData::Free;
+                rec.interned = false;
+                rec.atom = 0;
+                rec.hash = 0;
+                rec.len = 0;
+                rec.generation = rec.generation.wrapping_add(1);
+                self.free.push(index as u32);
+                freed += 1;
             }
-            self.data_bytes = self.data_bytes.saturating_sub(data_size(&rec.data));
-            if rec.interned {
-                lost_interned = true;
-                self.interned -= 1;
-            }
-            rec.data = StrData::Free;
-            rec.interned = false;
-            rec.atom = 0;
-            rec.hash = 0;
-            rec.len = 0;
-            rec.generation = rec.generation.wrapping_add(1);
-            self.free.push(index as u32);
-            freed += 1;
         }
+        self.page_live = page_live;
         if lost_interned {
             let size = (self.interned * 4).next_power_of_two().max(256);
             self.rebuild_intern(size);
         }
+        self.trim(freed > 0, reach);
         freed
+    }
+
+    /// Cuts free records off the end of the table, gives back the pages
+    /// whose records are all free (but for a few of the lowest), and orders
+    /// the free list so that the lowest records are reused first (which
+    /// keeps the live ones packed at the start, where the next trim can
+    /// cut behind them).
+    fn trim(&mut self, freed: bool, reach: usize) {
+        if !freed {
+            self.free.reverse();
+            return;
+        }
+        let mut end = self.recs.len();
+        while end > 1 {
+            let page = (end - 1) >> PAGE_BITS;
+            if !self.recs.page_present(page) {
+                end = (page << PAGE_BITS).max(1);
+                continue;
+            }
+            if !self.recs[end - 1].is_free() {
+                break;
+            }
+            end -= 1;
+        }
+        if end < self.recs.len() {
+            let highest = self.recs.highest_generation_from(end);
+            self.fresh_generation = self.fresh_generation.max(highest).wrapping_add(1);
+            self.recs.truncate(end);
+            while self.free.last().is_some_and(|&index| index as usize >= end) {
+                self.free.pop();
+            }
+        }
+        // The sweep counted the live records of each page.
+        let pages = self.recs.page_count();
+        if self.page_live.len() >= pages {
+            let live = &self.page_live;
+            let used = live.iter().take(pages).filter(|&&n| n > 0).count();
+            let release: Vec<usize> = (1..pages.saturating_sub(1))
+                .filter(|&page| {
+                    live[page] == 0 && page << PAGE_BITS >= reach && self.recs.page_present(page)
+                })
+                .skip(used / 8)
+                .collect();
+            if !release.is_empty() {
+                self.recs.release_pages(&release);
+                let recs = &self.recs;
+                self.free
+                    .retain(|&index| recs.page_present(index as usize >> PAGE_BITS));
+            }
+        }
+        self.free.reverse();
+        shrink_vec(&mut self.free);
+    }
+
+    /// Records in use after the last sweep (permanent ones included).
+    pub(crate) fn live_records(&self) -> usize {
+        self.page_live.iter().map(|&n| n as usize).sum()
     }
 
     #[inline]
@@ -639,6 +773,14 @@ impl StringTable {
     #[inline]
     pub(crate) fn generation_of(&self, index: usize) -> Option<u16> {
         self.recs.get(index).map(|rec| rec.generation)
+    }
+}
+
+/// Gives back the spare room of a vector that holds less than a quarter
+/// of its capacity (and more than a little).
+pub(crate) fn shrink_vec<T>(v: &mut Vec<T>) {
+    if v.capacity() > 256 && v.len() < v.capacity() / 4 {
+        v.shrink_to(v.len() + v.len() / 4);
     }
 }
 
@@ -769,7 +911,7 @@ mod tests {
         let lose = t.intern_str("lose");
         let (plain, _) = t.alloc_str("plain");
         let single = t.single(b'x');
-        let freed = t.sweep(|index| index == keep as usize);
+        let freed = t.sweep(|index| index == keep as usize, true);
         assert_eq!(freed, 2);
         assert!(t.is_live(keep as usize));
         assert!(!t.is_live(lose as usize));

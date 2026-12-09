@@ -40,7 +40,7 @@ mod value;
 pub mod vm;
 
 pub use bytecode::Script;
-pub use compile::{CompileError, compile_script};
+pub use compile::{CompileError, compile_module, compile_script};
 pub use heap::shape::{
     ATTR_CONFIGURABLE, ATTR_DEFAULT, ATTR_ENUMERABLE, ATTR_HIDDEN, ATTR_WRITABLE,
 };
@@ -49,8 +49,10 @@ pub use value::{ObjRef, StrRef, SymRef, Value};
 pub use vm::convert::Hint;
 pub use vm::native::{Args, NativeFn, NativeKind, NativeSpec};
 pub use vm::object::{Descriptor, Prop};
+pub use vm::host::{Liveness, MAX_HOST_DATA, WeakTracer};
+pub use vm::module::ModuleId;
 pub use vm::{
-    Agent, Cx, ErrorKind, Failure, GcStats, Host, Intrinsic, JsResult, Limits, NoHost, Persistent,
+    Agent, Cx, ErrorKind, Failure, GcStats, GcTime, Host, Intrinsic, JsResult, Limits, NoHost, Persistent,
     RealmId, Termination, Thrown,
 };
 
@@ -221,6 +223,18 @@ pub fn parse_eval(source: &str, context: EvalContext) -> Result<Program, Vec<Syn
     run(source, Goal::Eval(context))
 }
 
+/// Parses direct `eval` code with enclosing class private names in scope.
+pub(crate) fn parse_eval_with_private(
+    source: &str,
+    context: EvalContext,
+    private_names: &[String],
+) -> Result<Program, Vec<SyntaxError>> {
+    if private_names.is_empty() {
+        return run(source, Goal::Eval(context));
+    }
+    run_with_private(source, Goal::Eval(context), private_names)
+}
+
 const DYNAMIC_NAME: &str = " anonymous(";
 const DYNAMIC_MIDDLE: &str = "\n) {\n";
 const DYNAMIC_END: &str = "\n}";
@@ -335,6 +349,14 @@ fn too_large() -> Vec<SyntaxError> {
 /// caller's stack within a budget, and once more on a thread with a large
 /// stack if the budget was not enough.
 fn run(source: &str, goal: Goal) -> Result<Program, Vec<SyntaxError>> {
+    run_with_private(source, goal, &[])
+}
+
+fn run_with_private(
+    source: &str,
+    goal: Goal,
+    private_names: &[String],
+) -> Result<Program, Vec<SyntaxError>> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(too_large());
     }
@@ -342,10 +364,12 @@ fn run(source: &str, goal: Goal) -> Result<Program, Vec<SyntaxError>> {
         max_depth: MAX_NESTING_DEPTH,
         max_stack_bytes: INLINE_STACK_BYTES,
     };
-    match Parser::new(source, goal, inline).parse_program().0 {
+    let mut parser = Parser::new(source, goal, inline);
+    parser.seed_private_names(private_names);
+    match parser.parse_program().0 {
         Ok(program) => Ok(program),
         Err((error, false)) => Err(vec![error]),
-        Err((error, true)) => match parse_on_deep_stack(source, goal) {
+        Err((error, true)) => match parse_on_deep_stack_with_private(source, goal, private_names) {
             Some((result, _)) => result.map_err(|(error, _)| vec![error]),
             // The thread could not be started: report the nesting error.
             None => Err(vec![error]),
@@ -356,6 +380,14 @@ fn run(source: &str, goal: Goal) -> Result<Program, Vec<SyntaxError>> {
 type Outcome = (Result<Program, (SyntaxError, bool)>, NestingStats);
 
 fn parse_on_deep_stack(source: &str, goal: Goal) -> Option<Outcome> {
+    parse_on_deep_stack_with_private(source, goal, &[])
+}
+
+fn parse_on_deep_stack_with_private(
+    source: &str,
+    goal: Goal,
+    private_names: &[String],
+) -> Option<Outcome> {
     // Leave a margin for the frames below the first `enter` and above the last.
     let limits = ParserLimits {
         max_depth: MAX_NESTING_DEPTH,
@@ -366,7 +398,9 @@ fn parse_on_deep_stack(source: &str, goal: Goal) -> Option<Outcome> {
             .name("feather-js-parser".to_string())
             .stack_size(DEEP_STACK_BYTES)
             .spawn_scoped(scope, move || {
-                Parser::new(source, goal, limits).parse_program()
+                let mut parser = Parser::new(source, goal, limits);
+                parser.seed_private_names(private_names);
+                parser.parse_program()
             })
             .ok()?;
         handle.join().ok()

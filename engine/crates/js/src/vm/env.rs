@@ -58,14 +58,16 @@ impl Cx<'_> {
         for &(name, bits) in &desc.bindings {
             let key = keys.get(name as usize).copied().unwrap_or(Key(0));
             let mut attrs = 0;
-            if bits & BIND_MUTABLE != 0 {
-                attrs |= ENV_MUTABLE;
-            }
-            if bits & BIND_STRICT != 0 {
-                attrs |= ENV_STRICT;
-            }
-            if bits & BIND_VAR != 0 {
-                attrs |= ENV_VARLIKE;
+            if !desc.is_private_scope {
+                if bits & BIND_MUTABLE != 0 {
+                    attrs |= ENV_MUTABLE;
+                }
+                if bits & BIND_STRICT != 0 {
+                    attrs |= ENV_STRICT;
+                }
+                if bits & BIND_VAR != 0 {
+                    attrs |= ENV_VARLIKE;
+                }
             }
             shape = heap.shapes.add(shape, key, attrs);
         }
@@ -92,6 +94,80 @@ impl Cx<'_> {
         env
     }
 
+    /// A new private environment record (`Kind::PrivateEnv`) with fresh
+    /// unique `Kind::PrivateName` identities for each declared private name.
+    pub(crate) fn new_private_env(
+        &mut self,
+        shape: u32,
+        desc: &ScopeDesc,
+        keys: &[Key],
+        parent: Value,
+    ) -> ObjRef {
+        let count = desc.bindings.len();
+        let env = self
+            .agent
+            .heap
+            .alloc_object(Kind::PrivateEnv, shape, count + 1);
+        self.agent.heap.set_slot(env, 0, parent);
+        for (index, &(name_id, priv_kind)) in desc.bindings.iter().enumerate() {
+            let key = keys.get(name_id as usize).copied().unwrap_or(Key(0));
+            let s = self.agent.heap.strings.atom_ref(key.index());
+            let mut units = Vec::with_capacity(1 + self.agent.heap.str_len(s) as usize);
+            units.push(u16::from(b'#'));
+            units.extend_from_slice(&self.agent.heap.str_units(s));
+            let desc_val = self.string_from_units(&units);
+            let pn = self.new_object_of(Kind::PrivateName, Value::NULL, 4);
+            let heap = &mut self.agent.heap;
+            heap.set_slot(pn, 0, Value::int(i32::from(priv_kind)));
+            heap.set_slot(pn, 1, desc_val);
+            heap.set_slot(pn, 2, Value::UNDEFINED);
+            heap.set_slot(pn, 3, Value::UNDEFINED);
+            heap.set_slot(env, index + 1, Value::object(pn));
+        }
+        env
+    }
+
+    /// Resolves a private name dynamically through enclosing `Kind::PrivateEnv`
+    /// records (used by direct `eval`).
+    pub(crate) fn resolve_private_name_dynamic(&mut self, env: Value, key: Key) -> JsResult<Value> {
+        let mut current = env;
+        while let Some(e) = current.as_object() {
+            let heap = &self.agent.heap;
+            let i = heap.idx(e);
+            if heap.objects[i].kind() == Kind::PrivateEnv
+                && let Some((slot, _)) = heap.lookup(i, key)
+            {
+                return Ok(heap.slots.get(heap.objects[i].slots, slot as usize));
+            }
+            current = heap.slot(e, 0);
+        }
+        let name = self.key_display(PropKey::Key(key));
+        Err(self.syntax_error(&format!(
+            "Private field '#{name}' must be declared in an enclosing class"
+        )))
+    }
+
+    /// Collects all private identifier names (without `#`) visible from `env`
+    /// so direct `eval` can seed the parser's private-name table.
+    pub(crate) fn collect_private_names_in_env(&mut self, env: Value) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut props = Vec::new();
+        let mut current = env;
+        while let Some(e) = current.as_object() {
+            let i = self.agent.heap.idx(e);
+            if self.agent.heap.objects[i].kind() == Kind::PrivateEnv {
+                props.clear();
+                self.agent.heap.own_properties(i, &mut props);
+                for &(k, _, _) in &props {
+                    let s = self.agent.heap.strings.atom_ref(k.index());
+                    names.push(self.agent.heap.str_lossy(s));
+                }
+            }
+            current = self.agent.heap.slot(e, 0);
+        }
+        names
+    }
+
     /// 9.1.2.1 GetIdentifierReference, from `env` outwards.
     pub(crate) fn resolve_binding(&mut self, env: Value, key: Key) -> JsResult<Binding> {
         let mut env = env;
@@ -116,8 +192,11 @@ impl Cx<'_> {
                             self.get(object, WellKnown::Unscopables.key(), Value::object(object))?;
                         let blocked = match unscopables.as_object() {
                             Some(u) => {
-                                let flag = self.get(u, PropKey::Key(key), unscopables)?;
-                                self.to_boolean(flag)
+                                let mark = self.roots_mark();
+                                self.root(unscopables);
+                                let flag = self.get(u, PropKey::Key(key), unscopables);
+                                self.reset_roots(mark);
+                                self.to_boolean(flag?)
                             }
                             None => false,
                         };
@@ -126,6 +205,7 @@ impl Cx<'_> {
                         }
                     }
                 }
+                Kind::PrivateEnv => {}
                 _ => break,
             }
             env = self.agent.heap.slot(e, 0);
@@ -182,15 +262,24 @@ impl Cx<'_> {
                 if value.is_uninit() {
                     return Err(self.uninitialized(key));
                 }
+                // An import binding of a module, found by name (direct eval).
+                if let Some(o) = value.as_object()
+                    && self.agent.heap.kind(o) == Kind::List
+                {
+                    return Ok((self.import_deref(value, key)?, Value::UNDEFINED));
+                }
                 Ok((value, Value::UNDEFINED))
             }
             Binding::Object { object, with } => {
                 let receiver = Value::object(object);
-                // 9.1.1.2.6 GetBindingValue: the property may have gone
-                // since it was found (the `@@unscopables` getter ran in
-                // between); strict code then gets a ReferenceError.
-                if with && strict && !self.has_property(object, PropKey::Key(key))? {
-                    return Err(self.not_defined(key));
+                // 9.1.1.2.6 GetBindingValue: HasProperty is checked even in
+                // sloppy code (observable on Proxy binding objects and when
+                // `@@unscopables` deleted the property in between).
+                if with && !self.has_property(object, PropKey::Key(key))? {
+                    if strict {
+                        return Err(self.not_defined(key));
+                    }
+                    return Ok((Value::UNDEFINED, receiver));
                 }
                 let value = self.get(object, PropKey::Key(key), receiver)?;
                 Ok((value, if with { receiver } else { Value::UNDEFINED }))
@@ -242,10 +331,13 @@ impl Cx<'_> {
                 heap.set_slot(env, slot as usize, value);
                 Ok(())
             }
-            Binding::Object { object, .. } => {
+            Binding::Object { object, with } => {
                 let pk = PropKey::Key(key);
-                if strict && !self.has_property(object, pk)? {
-                    return Err(self.not_defined(key));
+                if with || strict {
+                    let still = self.has_property(object, pk)?;
+                    if !still && strict {
+                        return Err(self.not_defined(key));
+                    }
                 }
                 let ok = self.set(object, pk, value, Value::object(object))?;
                 if !ok && strict {
@@ -478,45 +570,43 @@ impl Cx<'_> {
     }
 
     /// 9.1.1.4.14 HasRestrictedGlobalProperty.
-    fn has_restricted_global_property(&mut self, key: Key) -> bool {
+    fn has_restricted_global_property(&mut self, key: Key) -> JsResult<bool> {
         let global = self.global_object();
-        match self.get_own_property(global, PropKey::Key(key)) {
+        Ok(match self.get_own_property(global, PropKey::Key(key))? {
             Some(prop) => !prop.configurable(),
             None => false,
-        }
+        })
     }
 
     /// 9.1.1.4.15 CanDeclareGlobalVar.
-    fn can_declare_global_var(&mut self, key: Key) -> bool {
+    fn can_declare_global_var(&mut self, key: Key) -> JsResult<bool> {
         let global = self.global_object();
-        if self.get_own_property(global, PropKey::Key(key)).is_some() {
-            return true;
+        if self.get_own_property(global, PropKey::Key(key))?.is_some() {
+            return Ok(true);
         }
-        !self.agent.heap.rec(global).has(crate::heap::F_NONEXT)
+        self.is_extensible(global)
     }
 
     /// 9.1.1.4.16 CanDeclareGlobalFunction.
-    fn can_declare_global_function(&mut self, key: Key) -> bool {
+    fn can_declare_global_function(&mut self, key: Key) -> JsResult<bool> {
         let global = self.global_object();
-        match self.get_own_property(global, PropKey::Key(key)) {
-            None => !self.agent.heap.rec(global).has(crate::heap::F_NONEXT),
+        Ok(match self.get_own_property(global, PropKey::Key(key))? {
+            None => self.is_extensible(global)?,
             Some(prop) => {
                 if prop.configurable() {
-                    return true;
+                    return Ok(true);
                 }
                 matches!(prop, Prop::Data { attrs, .. }
                     if attrs & (ATTR_WRITABLE | ATTR_ENUMERABLE) == ATTR_WRITABLE | ATTR_ENUMERABLE)
             }
-        }
+        })
     }
 
     /// 9.1.1.4.17 CreateGlobalVarBinding.
     fn create_global_var_binding(&mut self, key: Key, deletable: bool) -> JsResult<()> {
         let global = self.global_object();
         let pk = PropKey::Key(key);
-        if self.get_own_property(global, pk).is_none()
-            && !self.agent.heap.rec(global).has(crate::heap::F_NONEXT)
-        {
+        if self.get_own_property(global, pk)?.is_none() && self.is_extensible(global)? {
             let attrs = if deletable {
                 ATTR_DEFAULT
             } else {
@@ -536,7 +626,7 @@ impl Cx<'_> {
     ) -> JsResult<()> {
         let global = self.global_object();
         let pk = PropKey::Key(key);
-        let existing = self.get_own_property(global, pk);
+        let existing = self.get_own_property(global, pk)?;
         let desc = match existing {
             Some(prop) if !prop.configurable() => Descriptor::value_only(value),
             _ => Descriptor::data(
@@ -577,7 +667,7 @@ impl Cx<'_> {
         let key_of = |name: u32| keys.get(name as usize).copied().unwrap_or(Key(0));
         for &(name, _) in &decls.lexical {
             let key = key_of(name);
-            if self.has_lexical_declaration(key) || self.has_restricted_global_property(key) {
+            if self.has_lexical_declaration(key) || self.has_restricted_global_property(key)? {
                 return Err(self.redeclaration(key));
             }
         }
@@ -593,13 +683,13 @@ impl Cx<'_> {
         }
         for &(name, _) in &decls.functions {
             let key = key_of(name);
-            if !self.can_declare_global_function(key) {
+            if !self.can_declare_global_function(key)? {
                 return Err(self.cannot_declare(key));
             }
         }
         for &name in &decls.vars {
             let key = key_of(name);
-            if !self.can_declare_global_var(key) {
+            if !self.can_declare_global_var(key)? {
                 return Err(self.cannot_declare(key));
             }
         }
@@ -693,13 +783,13 @@ impl Cx<'_> {
         if var_env.is_undefined() {
             for &(name, _) in &decls.functions {
                 let key = key_of(name);
-                if !self.can_declare_global_function(key) {
+                if !self.can_declare_global_function(key)? {
                     return Err(self.cannot_declare(key));
                 }
             }
             for &name in &decls.vars {
                 let key = key_of(name);
-                if !self.can_declare_global_var(key) {
+                if !self.can_declare_global_var(key)? {
                     return Err(self.cannot_declare(key));
                 }
             }
@@ -740,7 +830,7 @@ impl Cx<'_> {
                 }
             }
             if var_env.is_undefined()
-                && (self.has_lexical_declaration(key) || !self.can_declare_global_function(key))
+                && (self.has_lexical_declaration(key) || !self.can_declare_global_function(key)?)
             {
                 return Ok(());
             }
@@ -775,7 +865,7 @@ impl Cx<'_> {
                     }
                     let global = self.global_object();
                     let pk = PropKey::Key(key);
-                    if self.get_own_property(global, pk).is_some() {
+                    if self.get_own_property(global, pk)?.is_some() {
                         self.set(global, pk, value, Value::object(global))?;
                     }
                     Ok(())

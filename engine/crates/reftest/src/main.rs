@@ -1,5 +1,15 @@
+//! Every command takes `--suite NAME` for a suite other than CSS2:
+//! `css-flexbox`, `css-grid`, `css-backgrounds`, `css-transforms` (fetched
+//! into `conformance/wpt-features`), and for `scan` and `census` also the
+//! folders whose tests need JavaScript in pages: `dom`, `canvas`, `forms`,
+//! `fetch`, `csp`, `sri`.
+//!
 //! `feather-reftest scan [folder]` lists the reference tests in a folder
 //! (default: the CSS2 tests fetched into `conformance/wpt-css2`).
+//!
+//! `feather-reftest census` counts the tests of every known suite by kind:
+//! reference tests that can be scored now, those that need JavaScript,
+//! testharness.js tests, crash tests.
 //!
 //! `feather-reftest load [path filter]` serves the suite and loads every
 //! scorable test and its references with the engine's loader, to show what
@@ -20,10 +30,12 @@
 //! Playwright keeps it) measure where it puts every element of the same
 //! pages, and `feather-reftest boxes` compares the engine with that.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use feather_reftest::{Test, conformance_dir, scan, summary};
+use feather_reftest::{NotRun, SUITES, Suite, Test, scan, summary};
 
 mod oracle;
 mod score;
@@ -32,39 +44,48 @@ fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.first().map(String::as_str) {
         Some("scan") => {
-            let root = arguments
-                .get(1)
+            let (suite, rest) = score::suite_and_arguments(&arguments[1..]);
+            let root = rest
+                .first()
                 .map(PathBuf::from)
-                .unwrap_or_else(|| conformance_dir("wpt-css2").join("css").join("CSS2"));
-            scan_folder(&root);
+                .unwrap_or_else(|| suite.root());
+            scan_folder(&root, &suite);
         }
-        Some("load") => load_all(arguments.get(1).map(String::as_str)),
+        Some("census") => census(),
+        Some("load") => {
+            let (suite, rest) = score::suite_and_arguments(&arguments[1..]);
+            load_all(&suite, rest.first().map(String::as_str));
+        }
         Some("run") => score::run_command(&arguments[1..]),
         Some("show") => score::show_command(&arguments[1..]),
         Some("chrome") => oracle::chrome_command(&arguments[1..]),
         Some("boxes") => oracle::boxes_command(&arguments[1..]),
         _ => {
             eprintln!(
-                "usage: feather-reftest scan [folder]
-                        feather-reftest load [path filter]
-                        feather-reftest run [path filter] [--threads N] [--compare status-file] [--name NAME] [--list]
-                        feather-reftest show <test path> [folder for the pictures]
-                        feather-reftest chrome [path filter]
-                        feather-reftest boxes [path filter]"
+                "usage: feather-reftest scan [folder] [--suite NAME]
+                        feather-reftest census
+                        feather-reftest load [path filter] [--suite NAME]
+                        feather-reftest run [path filter] [--suite NAME] [--threads N] [--compare status-file] [--name NAME] [--list]
+                        feather-reftest show <test path> [--suite NAME] [folder for the pictures]
+                        feather-reftest chrome [path filter] [--suite NAME]
+                        feather-reftest boxes [path filter] [--suite NAME]
+                 suites: {}",
+                SUITES.map(|suite| suite.name).join(", ")
             );
             std::process::exit(2);
         }
     }
 }
 
-fn scan_folder(root: &std::path::Path) {
+fn scan_folder(root: &std::path::Path, suite: &Suite) {
     let started = std::time::Instant::now();
     let manifest = scan(root);
     let tests = &manifest.tests;
-    if tests.is_empty() {
+    if tests.is_empty() && manifest.other_pages == 0 {
         eprintln!(
-            "no reference tests under {}; fetch them with `node conformance/fetch.mjs wpt-css2`",
-            root.display()
+            "no tests under {}; fetch them with `node conformance/fetch.mjs {}`",
+            root.display(),
+            suite.checkout
         );
         std::process::exit(1);
     }
@@ -85,6 +106,15 @@ fn scan_folder(root: &std::path::Path) {
         count(&|test| test.is_static())
     );
     println!("  need a script: {}", count(&|test| test.needs_script));
+    let other = &manifest.other_tests;
+    println!(
+        "  other tests: {} testharness.js pages, {} .any.js/.window.js/.worker.js scripts, {} crash tests ({} without a script), {} manual",
+        other.testharness_pages,
+        other.script_tests,
+        other.crashtests,
+        other.static_crashtests,
+        other.manual
+    );
     println!(
         "  XHTML files: {} (of the scorable ones: {})",
         count(&|test| test.xhtml),
@@ -119,9 +149,63 @@ fn scan_folder(root: &std::path::Path) {
     }
 }
 
-fn load_all(filter: Option<&str>) {
-    let suite = conformance_dir("wpt-css2");
-    let folder = suite.join("css").join("CSS2");
+/// Counts the tests of every known suite by kind, for the work that
+/// scores them: what can be scored now, and what waits for JavaScript.
+fn census() {
+    println!(
+        "{:<16} {:>8} {:>8} {:>8} {:>6} {:>11} {:>8} {:>13} {:>7}",
+        "suite",
+        "reftests",
+        "scorable",
+        "needs JS",
+        "other",
+        "testharness",
+        "scripts",
+        "crash (no JS)",
+        "manual"
+    );
+    for suite in SUITES {
+        let root = suite.root();
+        if !root.is_dir() {
+            println!(
+                "{:<16} not fetched: node conformance/fetch.mjs {}",
+                suite.name, suite.checkout
+            );
+            continue;
+        }
+        let manifest = scan(&root);
+        let tests = &manifest.tests;
+        let why = |reason| {
+            tests
+                .iter()
+                .filter(|test| NotRun::of(test) == Some(reason))
+                .count()
+        };
+        let other = &manifest.other_tests;
+        println!(
+            "{:<16} {:>8} {:>8} {:>8} {:>6} {:>11} {:>8} {:>13} {:>7}",
+            suite.name,
+            tests.len(),
+            tests.iter().filter(|test| test.is_static()).count(),
+            why(NotRun::NeedsScript),
+            why(NotRun::Unsuitable),
+            other.testharness_pages,
+            other.script_tests,
+            format!("{} ({})", other.crashtests, other.static_crashtests),
+            other.manual
+        );
+    }
+    println!(
+        "\nreftests: pages naming a reference; scorable: run by `run` now; needs JS: a <script> or reftest-wait;\n\
+         other: flagged as unsuitable (svg, interact, paged, ...); testharness: pages loading testharness.js;\n\
+         scripts: .any.js, .window.js and .worker.js tests the server wraps in a page; crash: pass by loading\n\
+         without a crash (in brackets: without a <script>). Files in resources/, support/ and tools/ are not tests."
+    );
+}
+
+fn load_all(chosen: &Suite, filter: Option<&str>) {
+    let suite = feather_reftest::conformance_dir(chosen.checkout);
+    let folder = chosen.root();
     let manifest = scan(&folder);
     let server = match feather_reftest::Server::start(&suite) {
         Ok(server) => server,
@@ -137,7 +221,7 @@ fn load_all(filter: Option<&str>) {
             std::process::exit(1);
         }
     };
-    let prefix = format!("{}/css/CSS2/", server.origin());
+    let prefix = format!("{}{}", server.origin(), chosen.server_prefix());
 
     let pages = feather_reftest::pages(&manifest, server.origin(), &prefix, filter);
 

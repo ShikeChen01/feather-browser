@@ -200,14 +200,18 @@ cargo run --release -p feather-date --target-dir target/date -j 4 --example benc
 ## Not done
 
 - **No OS clock or TZDB integration:** by design, `Date.now()` and system
-  IANA/OS time-zone lookups belong to the embedder / `crates/js` supplying a
-  `TimeZone` implementation.
+  IANA/OS time-zone lookups belong to the embedder. feather-js supplies the
+  `TimeZone` implementation over `feather-icu` (`builtins/timezone.rs`: the
+  host's zone, or `FEATHER_TZ`; `FEATHER_TZ=UTC` makes local time UTC, for
+  reproducible runs).
 - **No locale-aware formatting:** `toLocaleString`, `toLocaleDateString`, and
-  `toLocaleTimeString` belong to `Intl.DateTimeFormat` / `crates/js`.
+  `toLocaleTimeString` are `Intl.DateTimeFormat` in feather-js
+  (`builtins/intl/date_time_format.rs`).
 - **No JS `Date` object wrapper or `ToNumber` / `ToPrimitive` coercions:**
   argument coercion order, `Symbol.toPrimitive`, and `[[DateValue]]` slot checks
   belong to `crates/js` on top of these pure functions.
-- **No `Temporal` integration (`toTemporalInstant`).**
+- **No `Temporal` code here:** `Date.prototype.toTemporalInstant` and
+  Temporal are in feather-js (`builtins/temporal/`).
 - **Legacy `Date.parse` non-standard edge cases:** does not emulate V8's
   permissive acceptance of invalid seconds (`:60` -> `:00`), out-of-range
   `GMT+9900` / `GMT+0099` offsets, duplicate month/weekday tokens, or fallback

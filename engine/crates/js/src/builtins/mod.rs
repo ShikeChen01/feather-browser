@@ -8,18 +8,37 @@
 //! Everything here is written against the native interface described in
 //! `vm/native.rs`.
 
-mod array;
+pub(crate) mod array;
+mod array_async;
+mod array_buffer;
+mod atomics;
+mod async_function;
+mod async_generator;
 mod bigint;
+mod collections;
+mod disposable;
+pub(crate) use disposable::DisposeStep;
+pub(crate) use json::parse_text as json_parse;
+pub(crate) use object::{from_property_descriptor, to_property_descriptor};
 pub(crate) mod date;
 mod error;
 mod function;
+mod generator;
 mod global;
+pub(crate) mod intl;
+mod iterator;
 mod json;
 mod math;
-mod object;
+pub(crate) mod object;
 mod primitives;
+pub(crate) mod promise;
+mod proxy;
 pub(crate) mod regexp;
 mod string;
+pub(crate) mod temporal;
+pub(crate) mod timezone;
+mod typed_array;
+mod weak_ref;
 
 use crate::heap::shape::ATTR_HIDDEN;
 use crate::heap::{Kind, PropKey, WellKnown};
@@ -60,6 +79,37 @@ const GLOBALS: &[(&str, Intrinsic)] = &[
     ("unescape", Intrinsic::Unescape),
     ("RegExp", Intrinsic::RegExp),
     ("Date", Intrinsic::Date),
+    ("Map", Intrinsic::Map),
+    ("Set", Intrinsic::Set),
+    ("WeakMap", Intrinsic::WeakMap),
+    ("WeakSet", Intrinsic::WeakSet),
+    ("WeakRef", Intrinsic::WeakRef),
+    ("FinalizationRegistry", Intrinsic::FinalizationRegistry),
+    ("Proxy", Intrinsic::Proxy),
+    ("Iterator", Intrinsic::Iterator),
+    ("Promise", Intrinsic::Promise),
+    ("AggregateError", Intrinsic::AggregateError),
+    ("SuppressedError", Intrinsic::SuppressedError),
+    ("DisposableStack", Intrinsic::DisposableStack),
+    ("AsyncDisposableStack", Intrinsic::AsyncDisposableStack),
+    ("ArrayBuffer", Intrinsic::ArrayBuffer),
+    ("SharedArrayBuffer", Intrinsic::SharedArrayBuffer),
+    ("DataView", Intrinsic::DataView),
+    ("Atomics", Intrinsic::Atomics),
+    ("Int8Array", Intrinsic::Int8Array),
+    ("Uint8Array", Intrinsic::Uint8Array),
+    ("Uint8ClampedArray", Intrinsic::Uint8ClampedArray),
+    ("Int16Array", Intrinsic::Int16Array),
+    ("Uint16Array", Intrinsic::Uint16Array),
+    ("Int32Array", Intrinsic::Int32Array),
+    ("Uint32Array", Intrinsic::Uint32Array),
+    ("BigInt64Array", Intrinsic::BigInt64Array),
+    ("BigUint64Array", Intrinsic::BigUint64Array),
+    ("Float16Array", Intrinsic::Float16Array),
+    ("Float32Array", Intrinsic::Float32Array),
+    ("Float64Array", Intrinsic::Float64Array),
+    ("Intl", Intrinsic::Intl),
+    ("Temporal", Intrinsic::Temporal),
 ];
 
 fn function_prototype(_cx: &mut Cx<'_>, _this: Value, _args: Args) -> JsResult<Value> {
@@ -121,7 +171,10 @@ pub(crate) fn create(cx: &mut Cx<'_>, id: Intrinsic) {
             error::create(cx);
         }
         Array | ArrayPrototype | ArrayProtoValues => array::create(cx),
-        IteratorPrototype | ArrayIteratorPrototype | StringIteratorPrototype => {
+        Iterator | IteratorPrototype | WrapForValidIteratorPrototype | IteratorHelperPrototype => {
+            iterator::create(cx);
+        }
+        ArrayIteratorPrototype | ArrayIteratorNext | StringIteratorPrototype => {
             array::create_iterators(cx);
         }
         String | StringPrototype => string::create(cx),
@@ -136,6 +189,92 @@ pub(crate) fn create(cx: &mut Cx<'_>, id: Intrinsic) {
         | EncodeUri | EncodeUriComponent | Escape | Unescape => global::create(cx),
         RegExp | RegExpPrototype | RegExpStringIteratorPrototype => regexp::create(cx),
         Date | DatePrototype => date::create(cx),
+        GeneratorFunction | GeneratorFunctionPrototype | GeneratorPrototype => {
+            generator::create(cx);
+        }
+        Map | MapPrototype | MapIteratorPrototype => collections::create_map(cx),
+        Set | SetPrototype | SetIteratorPrototype => collections::create_set(cx),
+        WeakMap | WeakMapPrototype => collections::create_weak_map(cx),
+        WeakSet | WeakSetPrototype => collections::create_weak_set(cx),
+        WeakRef | WeakRefPrototype => weak_ref::create_weak_ref(cx),
+        FinalizationRegistry | FinalizationRegistryPrototype => weak_ref::create_registry(cx),
+        Proxy => proxy::create(cx),
+        Promise | PromisePrototype => promise::create(cx),
+        AggregateError | AggregateErrorPrototype => error::create_aggregate(cx),
+        AsyncFunction | AsyncFunctionPrototype => async_function::create(cx),
+        AsyncIteratorPrototype => async_function::create_async_iterator_prototype(cx),
+        AsyncFromSyncIteratorPrototype => promise::create_async_from_sync_iterator(cx),
+        AsyncGeneratorFunction | AsyncGeneratorFunctionPrototype | AsyncGeneratorPrototype => {
+            async_generator::create(cx);
+        }
+        SuppressedError | SuppressedErrorPrototype => disposable::create_suppressed_error(cx),
+        DisposableStack | DisposableStackPrototype => disposable::create_disposable_stack(cx),
+        AsyncDisposableStack | AsyncDisposableStackPrototype => {
+            disposable::create_async_disposable_stack(cx);
+        }
+        // Made by the first call of `Array.fromAsync` / `disposeAsync`,
+        // which run script.
+        ArrayFromAsyncBody | AsyncDisposeBody => {}
+        ModuleNamespaceHandler => crate::vm::module::create_namespace_handler(cx),
+        ArrayBuffer | ArrayBufferPrototype => array_buffer::create_array_buffer(cx),
+        SharedArrayBuffer | SharedArrayBufferPrototype => {
+            array_buffer::create_shared_array_buffer(cx);
+        }
+        DataView | DataViewPrototype => array_buffer::create_data_view(cx),
+        Intl
+        | IntlCollator
+        | IntlCollatorPrototype
+        | IntlNumberFormat
+        | IntlNumberFormatPrototype
+        | IntlDateTimeFormat
+        | IntlDateTimeFormatPrototype
+        | IntlPluralRules
+        | IntlPluralRulesPrototype
+        | IntlRelativeTimeFormat
+        | IntlRelativeTimeFormatPrototype
+        | IntlListFormat
+        | IntlListFormatPrototype
+        | IntlDisplayNames
+        | IntlDisplayNamesPrototype
+        | IntlSegmenter
+        | IntlSegmenterPrototype
+        | IntlSegmentsPrototype
+        | IntlSegmentIteratorPrototype
+        | IntlLocale
+        | IntlLocalePrototype
+        | IntlDurationFormat
+        | IntlDurationFormatPrototype
+        | IntlFallbackSymbol => intl::create(cx),
+        Temporal
+        | TemporalNow
+        | TemporalDuration
+        | TemporalDurationPrototype
+        | TemporalInstant
+        | TemporalInstantPrototype
+        | TemporalPlainDate
+        | TemporalPlainDatePrototype
+        | TemporalPlainTime
+        | TemporalPlainTimePrototype
+        | TemporalPlainDateTime
+        | TemporalPlainDateTimePrototype
+        | TemporalPlainYearMonth
+        | TemporalPlainYearMonthPrototype
+        | TemporalPlainMonthDay
+        | TemporalPlainMonthDayPrototype
+        | TemporalZonedDateTime
+        | TemporalZonedDateTimePrototype => temporal::create(cx),
+        Atomics => atomics::create(cx),
+        TypedArray | TypedArrayPrototype => typed_array::create_base(cx),
+        Int8Array | Int8ArrayPrototype | Uint8Array | Uint8ArrayPrototype | Uint8ClampedArray
+        | Uint8ClampedArrayPrototype | Int16Array | Int16ArrayPrototype | Uint16Array
+        | Uint16ArrayPrototype | Int32Array | Int32ArrayPrototype | Uint32Array
+        | Uint32ArrayPrototype | BigInt64Array | BigInt64ArrayPrototype | BigUint64Array
+        | BigUint64ArrayPrototype | Float16Array | Float16ArrayPrototype | Float32Array
+        | Float32ArrayPrototype | Float64Array | Float64ArrayPrototype => {
+            if let Some(ty) = typed_array::type_of(id) {
+                typed_array::create_concrete(cx, ty);
+            }
+        }
     }
 }
 
@@ -227,7 +366,9 @@ pub(crate) fn setter_that_ignores_prototype_properties(
         let name = cx.key_display(key);
         return Err(cx.type_error(&format!("Cannot assign to read only property '{name}'")));
     }
-    if cx.get_own_property(object, key).is_none() {
+    let kv = cx.key_value(key);
+    cx.root(kv);
+    if cx.get_own_property(object, key)?.is_none() {
         cx.create_data_property_or_throw(object, key, value)
     } else {
         cx.set_or_throw(object, key, value)

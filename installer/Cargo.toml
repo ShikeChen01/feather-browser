@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "feather-setup"
+version = "0.1.1"
+edition = "2024"
+rust-version = "1.88"
+description = "Native Windows installer and uninstaller for Feather Browser"
+
+[[bin]]
+name = "FeatherSetup"
+path = "src/main.rs"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

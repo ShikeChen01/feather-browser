@@ -1,0 +1,28 @@
+# A minimal WebView2 host for tools/memory-baseline.ps1: one window, one
+# WebView2 at a given size, JavaScript on or off, closes itself after a time.
+# Not a member of the engine's workspace: it is a measuring tool, and the
+# only place under engine/ that uses webview2-com. Same versions as the
+# Feather shell (Cargo.lock copied from it).
+#
+#   cargo build --release --manifest-path tools/webview2-host/Cargo.toml --target-dir target/webview2-host -j 2
+[package]
+name = "webview2-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+webview2-com = "=0.39.1"
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "=0.62.2"
+
+[profile.release]
+opt-level = "s"

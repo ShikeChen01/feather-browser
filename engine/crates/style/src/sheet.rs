@@ -3,12 +3,15 @@
 //! evaluated, cascade layers ordered, nested rules flattened.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use feather_css as css;
 use feather_css::{BlockKind, ComponentValue, CssArena, CvRange, StrId, Token};
 use feather_dom::Document;
 
 use crate::calc;
+use crate::easing::Easing;
+use crate::motion::MotionSpec;
 use crate::media::{self, Viewport};
 use crate::parse;
 use crate::properties::{self, PropertyId, PropertyName, Spec, Wide};
@@ -189,6 +192,8 @@ pub struct Stats {
     pub inactive_blocks: usize,
     /// Other at-rules skipped (`@font-face`, `@keyframes`, `@page`, ...).
     pub skipped_at_rules: usize,
+    /// `@keyframes` rules read.
+    pub keyframes_rules: usize,
     /// The declarations of the author style sheets that were read and of
     /// the `style` attributes. The user-agent sheet is not counted.
     pub declarations: DeclarationCounts,
@@ -216,6 +221,29 @@ pub struct Stats {
     /// Elements with a `::marker` style.
     pub marker_styles: usize,
 }
+
+/// One keyframe of an `@keyframes` rule.
+pub(crate) struct Keyframe {
+    /// Where in the iteration, 0 to 1.
+    pub offset: f32,
+    /// The keyframe's own `animation-timing-function`.
+    pub easing: Option<Easing>,
+    /// What it sets; `!important` declarations and the animation
+    /// properties are left out (CSS Animations 1, section 3).
+    pub decls: Vec<Decl>,
+}
+
+/// An `@keyframes` rule.
+pub(crate) struct KeyframesRule {
+    pub name: Arc<str>,
+    /// The cascade layer: an id while reading, its rank after `finish`.
+    pub layer: u32,
+    /// By offset; keyframes at the same offset keep their order.
+    pub frames: Vec<Keyframe>,
+}
+
+/// At most this many keyframes in one rule, and declarations in one.
+const MAX_KEYFRAMES: usize = 1024;
 
 /// A declaration with `var()` in it, kept to be parsed for each element
 /// once its custom properties are known.
@@ -253,6 +281,11 @@ pub(crate) struct StyleSet {
     /// Custom property names.
     pub custom_names: Names,
     pub selectors: Vec<SelectorEntry>,
+    /// `@keyframes` rules in the order read.
+    pub keyframes: Vec<KeyframesRule>,
+    /// After `finish`: the rule each name means (the last in the highest
+    /// layer).
+    pub keyframes_by_name: HashMap<Arc<str>, u32>,
     layers: Vec<Layer>,
     pub stats: Stats,
     scratch: Vec<(PropertyId, Spec)>,
@@ -272,6 +305,8 @@ impl StyleSet {
             arena: CssArena::new(),
             custom_names: Names::new(),
             selectors: Vec::new(),
+            keyframes: Vec::new(),
+            keyframes_by_name: HashMap::new(),
             layers: vec![Layer {
                 parent: 0,
                 name: "".into(),
@@ -555,6 +590,34 @@ impl StyleSet {
     /// own rules; layers rank in the order they were first named; rules
     /// outside any layer rank highest (CSS Cascade 5, section 6.4).
     pub(crate) fn finish(&mut self) {
+        self.finish_layers();
+        self.keyframes_by_name.clear();
+        for (index, rule) in self.keyframes.iter().enumerate() {
+            let Ok(index) = u32::try_from(index) else {
+                break;
+            };
+            let wins = match self.keyframes_by_name.get(&rule.name) {
+                Some(&known) => self
+                    .keyframes
+                    .get(known as usize)
+                    .is_none_or(|known| rule.layer >= known.layer),
+                None => true,
+            };
+            if wins {
+                self.keyframes_by_name.insert(rule.name.clone(), index);
+            }
+        }
+    }
+
+    /// The `@keyframes` rule called `name`.
+    pub(crate) fn keyframes_named(&self, name: &str) -> Option<u32> {
+        if self.keyframes_by_name.is_empty() {
+            return None;
+        }
+        self.keyframes_by_name.get(name).copied()
+    }
+
+    fn finish_layers(&mut self) {
         if self.layers.len() == 1 {
             return;
         }
@@ -581,6 +644,9 @@ impl StyleSet {
             if !rule.attached && rule.origin == Origin::Author {
                 rule.layer = rank.get(rule.layer as usize).copied().unwrap_or(0);
             }
+        }
+        for rule in &mut self.keyframes {
+            rule.layer = rank.get(rule.layer as usize).copied().unwrap_or(0);
         }
         // Rules added later (style attributes) are outside every layer.
         self.layers.truncate(1);
@@ -730,11 +796,110 @@ impl<'a> SheetReader<'a> {
                     }
                 }
             },
+            "keyframes" | "-webkit-keyframes" if parent.is_none() => {
+                if let Some(block) = block {
+                    self.keyframes(prelude, block, layer);
+                }
+            }
             // @import is reported by `imports()`; the loader fetches it.
             // Everything else has no effect on the cascade of a static
             // page, or is not supported (@container, @scope).
             _ => self.set.stats.skipped_at_rules += 1,
         }
+    }
+
+    /// An `@keyframes` rule (CSS Animations 1, section 3).
+    fn keyframes(&mut self, prelude: &[ComponentValue], block: CvRange, layer: u32) {
+        let name: Arc<str> = {
+            let mut c = parse::Cur::new(prelude, &self.arena);
+            let name = match c.string() {
+                Some("") => return,
+                Some(text) => text,
+                None => match c.ident() {
+                    Some(name)
+                        if !name.eq_ignore_ascii_case("none")
+                            && Wide::from_css(name).is_none()
+                            && !name.eq_ignore_ascii_case("default") =>
+                    {
+                        name
+                    }
+                    _ => return,
+                },
+            };
+            if !c.at_end() {
+                return;
+            }
+            name.into()
+        };
+        self.set.stats.keyframes_rules += 1;
+        let items = self.arena.values(block).to_vec();
+        let mut frames: Vec<Keyframe> = Vec::new();
+        let mut position = 0;
+        while let Some(item) = next_rule(&items, &mut position) {
+            let Item::Rule { prelude, block } = item else {
+                continue;
+            };
+            let Some(offsets) = keyframe_selectors(prelude, &self.arena) else {
+                continue;
+            };
+            let body = self.arena.values(block).to_vec();
+            let mut decls: Vec<Decl> = Vec::new();
+            let mut easing = None;
+            let mut at = 0;
+            let mut pending = Block::default();
+            while let Some(item) = next_block_item(&body, &mut at, &self.arena) {
+                let BlockItem::Declaration {
+                    name,
+                    value,
+                    important,
+                } = item
+                else {
+                    continue;
+                };
+                // `!important` in a keyframe makes the declaration invalid.
+                if important {
+                    continue;
+                }
+                let name = self.arena.str(name);
+                pending.normal.clear();
+                self.set
+                    .declaration(&self.arena, name, value, false, &mut pending);
+                for decl in pending.normal.drain(..) {
+                    if decl.id == PropertyId::AnimationTimingFunction {
+                        if let Spec::Motion(MotionSpec::Easings(list)) = &decl.value {
+                            easing = list.first().cloned();
+                        }
+                        continue;
+                    }
+                    if crate::motion::is_motion(decl.id) || decls.len() >= MAX_KEYFRAMES {
+                        continue;
+                    }
+                    decls.push(decl);
+                }
+            }
+            for offset in offsets {
+                if frames.len() >= MAX_KEYFRAMES {
+                    break;
+                }
+                frames.push(Keyframe {
+                    offset,
+                    easing: easing.clone(),
+                    decls: decls
+                        .iter()
+                        .map(|decl| Decl {
+                            id: decl.id,
+                            value: decl.value.clone(),
+                        })
+                        .collect(),
+                });
+            }
+        }
+        frames.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+        self.set.keyframes.push(KeyframesRule {
+            name,
+            layer,
+            frames,
+        });
     }
 
     /// The contents of a conditional group rule or layer block: a list of
@@ -870,7 +1035,41 @@ impl<'a> SheetReader<'a> {
 
 // ----- rules and declarations out of component values -----
 
-enum Item<'a> {
+/// A keyframe selector list: `from`, `to` and percentages from 0% to
+/// 100%, separated by commas. `None` if any part is invalid.
+fn keyframe_selectors(prelude: &[ComponentValue], arena: &CssArena) -> Option<Vec<f32>> {
+    let mut offsets = Vec::new();
+    for part in prelude.split(|value| *value == ComponentValue::Token(Token::Comma)) {
+        let part = var::trim(part);
+        let [value] = part else {
+            return None;
+        };
+        let offset = match value {
+            ComponentValue::Token(Token::Ident(name)) => {
+                let name = arena.str(*name);
+                if name.eq_ignore_ascii_case("from") {
+                    0.0
+                } else if name.eq_ignore_ascii_case("to") {
+                    1.0
+                } else {
+                    return None;
+                }
+            }
+            ComponentValue::Token(Token::Percentage(num)) => {
+                let percent = arena.number(*num).value;
+                if !(0.0..=100.0).contains(&percent) {
+                    return None;
+                }
+                (percent / 100.0) as f32
+            }
+            _ => return None,
+        };
+        offsets.push(offset);
+    }
+    (!offsets.is_empty()).then_some(offsets)
+}
+
+pub(crate) enum Item<'a> {
     Rule {
         prelude: &'a [ComponentValue],
         block: CvRange,
@@ -929,7 +1128,7 @@ fn at_rule_item<'a>(items: &'a [ComponentValue], position: &mut usize, name: Str
 
 /// CSS Syntax 3, "consume a list of rules", over the component values of a
 /// block.
-fn next_rule<'a>(items: &'a [ComponentValue], position: &mut usize) -> Option<Item<'a>> {
+pub(crate) fn next_rule<'a>(items: &'a [ComponentValue], position: &mut usize) -> Option<Item<'a>> {
     loop {
         match items.get(*position)? {
             ComponentValue::Token(Token::Whitespace | Token::Semicolon) => *position += 1,
@@ -952,7 +1151,7 @@ fn next_rule<'a>(items: &'a [ComponentValue], position: &mut usize) -> Option<It
     }
 }
 
-enum BlockItem<'a> {
+pub(crate) enum BlockItem<'a> {
     Declaration {
         name: StrId,
         value: &'a [ComponentValue],
@@ -973,7 +1172,7 @@ enum BlockItem<'a> {
 /// CSS Syntax 3, "consume a block's contents": declarations, at-rules and
 /// nested qualified rules, the way `feather_css::parse_block_contents`
 /// tells them apart.
-fn next_block_item<'a>(
+pub(crate) fn next_block_item<'a>(
     items: &'a [ComponentValue],
     position: &mut usize,
     arena: &CssArena,

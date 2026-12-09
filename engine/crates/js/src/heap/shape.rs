@@ -115,6 +115,35 @@ pub(crate) struct ShapeTable {
     shapes: Vec<Shape>,
     free: Vec<u32>,
     roots: IntMap<(u64, u8), u32>,
+    /// What `lookup` found for a (transition shape, key) pair, hits and
+    /// misses: `(shape << 32 | key, slot << 16 | attrs << 8 | found << 1 | 1)`.
+    /// A transition shape never changes while it lives, so entries stay
+    /// true until the shape is freed; `sweep` empties the cache when it
+    /// frees any. Dictionaries are not cached.
+    cache: Box<[std::cell::Cell<(u64, u64)>]>,
+    /// The inline caches of the interpreter (`vm::ic`) hold shape ids and
+    /// the indices of prototype objects; they are good while this is the
+    /// number they were filled under. Changed when a sweep frees shapes
+    /// (their ids are used again), when a dictionary-mode object loses a
+    /// property or one of its properties changes attributes (its shape id
+    /// stays), when any object's prototype is set, and when a prototype
+    /// gains an accessor or a read-only property (which an assignment to
+    /// an object inheriting from it must not pass by). Never 0, which a
+    /// new cache holds.
+    pub(crate) ic_epoch: u32,
+    /// Indices of the objects that are, or were, the prototype of some
+    /// shape (`root`, `new_dict`, `set_prototype`); dead ones are dropped
+    /// at each collection.
+    pub(crate) protos: IntMap<u32, ()>,
+}
+
+/// Entries of the lookup cache (16 bytes each).
+const LOOKUP_CACHE: usize = 1024;
+
+#[inline]
+fn cache_index(id: u32, key: Key) -> usize {
+    let h = id.wrapping_mul(0x9e37_79b1) ^ key.0.wrapping_mul(0x85eb_ca77);
+    (h >> 22) as usize & (LOOKUP_CACHE - 1)
 }
 
 impl ShapeTable {
@@ -123,6 +152,9 @@ impl ShapeTable {
             shapes: Vec::new(),
             free: Vec::new(),
             roots: IntMap::default(),
+            cache: (0..LOOKUP_CACHE).map(|_| std::cell::Cell::new((0, 0))).collect(),
+            ic_epoch: 1,
+            protos: IntMap::default(),
         };
         // Shape 0 is "no shape".
         table.shapes.push(Shape {
@@ -167,6 +199,7 @@ impl ShapeTable {
         if let Some(&id) = self.roots.get(&(proto.bits(), reserved)) {
             return id;
         }
+        self.note_proto(proto);
         let id = self.push(Shape {
             parent: 0,
             key: Key(0),
@@ -183,6 +216,19 @@ impl ShapeTable {
         id
     }
 
+    /// Remembers that `proto` is a prototype (`protos`).
+    pub(crate) fn note_proto(&mut self, proto: Value) {
+        if let Some(o) = proto.as_object() {
+            self.protos.insert(o.index, ());
+        }
+    }
+
+    /// Makes every inline cache miss once (`ic_epoch`).
+    #[inline]
+    pub(crate) fn bump_ic(&mut self) {
+        self.ic_epoch = self.ic_epoch.wrapping_add(1).max(1);
+    }
+
     #[inline]
     pub(crate) fn proto(&self, id: u32) -> Value {
         self.get(id).proto
@@ -193,6 +239,12 @@ impl ShapeTable {
         self.get(id).dict.is_some()
     }
 
+    /// Whether transition shape `child` is `parent` with `key` added.
+    pub(crate) fn is_child(&self, parent: u32, child: u32, key: Key) -> bool {
+        let shape = self.get(child);
+        child != 0 && shape.dict.is_none() && shape.parent == parent && shape.key == key
+    }
+
     /// Slot and attributes of the property `key`.
     #[inline]
     pub(crate) fn lookup(&self, id: u32, key: Key) -> Option<(u32, u8)> {
@@ -201,13 +253,36 @@ impl ShapeTable {
             let entry = dict.entries.get(*dict.index.get(&key.0)? as usize)?;
             return Some((entry.slot, entry.attrs));
         }
+        if shape.count < 4 {
+            // Short enough to walk.
+            while shape.count != 0 {
+                if shape.key == key {
+                    return Some((shape.slot, shape.attrs));
+                }
+                shape = self.get(shape.parent);
+            }
+            return None;
+        }
+        let tag = (u64::from(id) << 32) | u64::from(key.0);
+        let cell = &self.cache[cache_index(id, key)];
+        let (have, found) = cell.get();
+        if have == tag && found & 1 != 0 {
+            return (found & 2 != 0).then_some(((found >> 16) as u32, (found >> 8) as u8));
+        }
+        let mut result = None;
         while shape.count != 0 {
             if shape.key == key {
-                return Some((shape.slot, shape.attrs));
+                result = Some((shape.slot, shape.attrs));
+                break;
             }
             shape = self.get(shape.parent);
         }
-        None
+        let word = match result {
+            Some((slot, attrs)) => (u64::from(slot) << 16) | (u64::from(attrs) << 8) | 3,
+            None => 1,
+        };
+        cell.set((tag, word));
+        result
     }
 
     /// Number of slots an object of this shape uses.
@@ -321,6 +396,7 @@ impl ShapeTable {
 
     /// An empty dictionary-mode shape.
     pub(crate) fn new_dict(&mut self, proto: Value, reserved: u8) -> u32 {
+        self.note_proto(proto);
         self.push(Shape {
             parent: 0,
             key: Key(0),
@@ -419,6 +495,26 @@ impl ShapeTable {
             }
         }
         self.roots.retain(|_, id| is_marked(*id as usize));
+        if freed > 0 {
+            self.bump_ic();
+            for cell in self.cache.iter() {
+                cell.set((0, 0));
+            }
+            // Cut dead shapes off the end, and reuse the lowest ids first.
+            let mut end = self.shapes.len();
+            while end > 1 && !self.shapes[end - 1].live {
+                end -= 1;
+            }
+            self.shapes.truncate(end);
+            super::string::shrink_vec(&mut self.shapes);
+            self.free.clear();
+            for id in (1..end).rev() {
+                if !self.shapes[id].live {
+                    self.free.push(id as u32);
+                }
+            }
+            super::string::shrink_vec(&mut self.free);
+        }
         freed
     }
 }
@@ -452,6 +548,11 @@ impl Heap {
         if self.objects[i].kind() == super::Kind::Env {
             self.bump_epoch();
         }
+        if (attrs & ATTR_ACCESSOR != 0 || attrs & ATTR_WRITABLE == 0)
+            && self.shapes.protos.contains_key(&(i as u32))
+        {
+            self.shapes.bump_ic();
+        }
         let shape = self.objects[i].shape;
         let slot = if self.shapes.is_dict(shape) {
             self.shapes.dict_add(shape, key, attrs)
@@ -469,6 +570,10 @@ impl Heap {
             self.objects[i].shape = child;
             self.shapes.get(child).slot
         };
+        if self.marking {
+            self.shade_key(key);
+            self.shade_shape(self.objects[i].shape);
+        }
         self.set_slot_at(i, slot as usize, value);
     }
 
@@ -480,6 +585,7 @@ impl Heap {
         let shape = self.objects[i].shape;
         if !self.shapes.is_dict(shape) {
             self.objects[i].shape = self.shapes.make_dict(shape);
+            self.shade_shape(self.objects[i].shape);
             self.charge(64 + self.shapes.get(shape).count as usize * 24);
         }
     }
@@ -494,11 +600,16 @@ impl Heap {
             return;
         };
         self.bump_epoch();
+        if self.shapes.is_dict(shape) {
+            // In place: the shape id stays (`ShapeTable::ic_epoch`).
+            self.shapes.bump_ic();
+        }
         if !self.shapes.is_dict(shape) {
             let last = self.shapes.get(shape);
             if last.key == key {
                 // The last property added: step back to the parent.
                 self.objects[i].shape = last.parent;
+                self.shade_shape(last.parent);
                 self.set_slot_at(i, slot as usize, Value::UNDEFINED);
                 return;
             }
@@ -524,12 +635,16 @@ impl Heap {
             return;
         }
         self.bump_epoch();
+        if self.shapes.is_dict(shape) {
+            self.shapes.bump_ic();
+        }
         if !self.shapes.is_dict(shape) {
             let last = self.shapes.get(shape);
             if last.key == key {
                 // The last property added: take the sibling transition.
                 let parent = last.parent;
                 self.objects[i].shape = self.shapes.add(parent, key, attrs);
+                self.shade_shape(self.objects[i].shape);
                 return;
             }
             self.make_dictionary(i);
@@ -548,8 +663,11 @@ impl Heap {
         if self.shapes.proto(shape) == proto {
             return;
         }
+        self.shapes.bump_ic();
+        self.shapes.note_proto(proto);
         if self.shapes.is_dict(shape) {
             self.shapes.shapes[shape as usize].proto = proto;
+            self.shade(proto);
             return;
         }
         // Replay the properties from the root of the new prototype.
@@ -561,6 +679,7 @@ impl Heap {
             next = self.shapes.add(next, key, attrs);
         }
         self.objects[i].shape = next;
+        self.shade_shape(next);
     }
 
     /// The own string and symbol keys of the record at `i`, in the order

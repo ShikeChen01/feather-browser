@@ -1144,6 +1144,7 @@ fn value_of(style: &ComputedStyle, property: &str) -> String {
     let image = |image: &BackgroundImage| match image {
         BackgroundImage::None => "none".to_string(),
         BackgroundImage::Url(address) => url(address),
+        BackgroundImage::Gradient(_) => "gradient".to_string(),
         BackgroundImage::Other => "other".to_string(),
     };
     let bullet = |image: &ListStyleImage| match image {

@@ -1,0 +1,1494 @@
+#![forbid(unsafe_code)]
+//! Multi-process browser broker and typed IPC protocol for sandboxed content
+//! workers (`feather-viewer --content-worker`).
+//!
+//! Each [`SandboxedTab`] launches an isolated content process inside a Windows
+//! sandbox (AppContainer + Low-IL restricted token + private desktop + Kernel
+//! ACG + child-process blocking + strict handle checks + Job Object memory cap),
+//! shares a single brokered [`SharedFrameSlot`] for zero-copy RGBA8888 pixel
+//! transport, and proxies every HTTP/HTTPS fetch through the broker's
+//! [`BrowserSession`] (`CookieJar`, `HttpCache`, `DomainBlocklist`).
+
+use std::fmt;
+use std::path::Path;
+use std::time::Duration;
+
+use feather_cdp::JsonValue;
+use feather_fetch::{
+    CacheMode, CredentialsMode, FetchError, FetchRequest, RedirectMode, RequestMode,
+};
+use feather_sandbox::{
+    DEFAULT_CONTENT_MEMORY_LIMIT, FrameHeader, FrameReadyNotice, IpcError, SandboxPolicy,
+    SandboxedProcess, SharedFrameSlot, ShmAccess, ShmError, SpawnOptions,
+};
+use feather_security::{base64_decode, base64_encode};
+use feather_url::Url;
+
+use crate::{BrowserSession, Modifiers, PointerKind};
+
+/// Default maximum width (in device pixels) reserved in [`SharedFrameSlot`].
+pub const DEFAULT_MAX_FRAME_WIDTH: u32 = 1920;
+
+/// Default maximum height (in device pixels) reserved in [`SharedFrameSlot`].
+pub const DEFAULT_MAX_FRAME_HEIGHT: u32 = 1080;
+
+/// Maximum raw HTTP body bytes proxied in a single IPC fetch frame (8 MiB raw ->
+/// ~10.7 MiB base64 JSON, staying strictly under `MAX_IPC_MESSAGE_BYTES` = 16 MiB).
+pub const MAX_BROKER_FETCH_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum time [`SandboxedTab::shutdown`] waits for a worker to exit cleanly
+/// after `Shutdown` before forcefully terminating its Job Object.
+const SHUTDOWN_WAIT: Duration = Duration::from_millis(750);
+
+/// Errors returned by [`SandboxedTab`] broker operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrokerError {
+    /// Failed to spawn or manage the sandboxed content process.
+    Sandbox(feather_sandbox::Error),
+    /// Shared framebuffer allocation or validation failed.
+    Shm(ShmError),
+    /// Non-EOF IPC framing error.
+    Ipc(IpcError),
+    /// The sandboxed content worker died, crashed, or hit its Job Object memory cap.
+    WorkerCrashed,
+    /// Received malformed or unexpected protocol message from the content worker.
+    Protocol(String),
+    /// The content worker returned a structured command error.
+    WorkerError(String),
+    /// Caller supplied invalid configuration or command arguments.
+    InvalidArgument(&'static str),
+}
+
+impl fmt::Display for BrokerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BrokerError::Sandbox(err) => write!(f, "sandbox error: {err}"),
+            BrokerError::Shm(err) => write!(f, "shared framebuffer error: {err}"),
+            BrokerError::Ipc(err) => write!(f, "IPC error: {err}"),
+            BrokerError::WorkerCrashed => {
+                f.write_str("sandboxed content worker crashed or terminated unexpectedly")
+            }
+            BrokerError::Protocol(msg) => write!(f, "broker protocol error: {msg}"),
+            BrokerError::WorkerError(msg) => write!(f, "content worker error: {msg}"),
+            BrokerError::InvalidArgument(msg) => write!(f, "invalid broker argument: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for BrokerError {}
+
+impl From<feather_sandbox::Error> for BrokerError {
+    fn from(err: feather_sandbox::Error) -> Self {
+        BrokerError::Sandbox(err)
+    }
+}
+
+impl From<ShmError> for BrokerError {
+    fn from(err: ShmError) -> Self {
+        BrokerError::Shm(err)
+    }
+}
+
+/// Configuration for spawning a [`SandboxedTab`].
+#[derive(Debug, Clone)]
+pub struct SandboxedTabConfig {
+    /// Maximum framebuffer width in device pixels reserved in [`SharedFrameSlot`].
+    pub max_width: u32,
+    /// Maximum framebuffer height in device pixels reserved in [`SharedFrameSlot`].
+    pub max_height: u32,
+    /// Hard per-process private memory cap enforced by the Windows Job Object.
+    pub memory_limit_bytes: usize,
+    /// Kernel sandbox policy applied to the spawned content worker.
+    pub sandbox_policy: SandboxPolicy,
+}
+
+impl SandboxedTabConfig {
+    /// Returns the default Windows sandbox policy for a Direct2D/DirectWrite
+    /// content worker with the given private memory limit.
+    ///
+    /// Empirically verified on Windows 11: `feather-gfx` (and `feather-viewer`)
+    /// statically link `user32.dll` and `gdi32.dll` alongside Direct2D,
+    /// DirectWrite, and WIC. Under `win32k_lockdown = true`
+    /// (`PROCESS_CREATION_MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON`),
+    /// `user32.dll` initialization fails before `main()` with NTSTATUS
+    /// `0xC0000142` (`STATUS_DLL_INIT_FAILED`).
+    ///
+    /// Keeping `win32k_lockdown = false` allows Direct2D/DirectWrite/WIC to
+    /// initialize and paint cleanly while retaining every other kernel-enforced
+    /// sandbox layer: per-process AppContainer (zero capabilities), Low
+    /// Integrity Level restricted token, private window station & desktop,
+    /// Kernel Arbitrary Code Guard (ACG), child-process blocking, strict handle
+    /// checks, image-load/CFG/CET/ASLR/heap mitigations, and Job Object hard
+    /// memory cap + `KILL_ON_JOB_CLOSE`.
+    pub const fn default_policy(memory_limit_bytes: usize) -> SandboxPolicy {
+        SandboxPolicy::content_process(memory_limit_bytes).with_win32k_lockdown(false)
+    }
+
+    /// Creates a [`SandboxedTabConfig`] with a custom Job Object memory cap and
+    /// default maximum framebuffer dimensions (`1920x1080`).
+    pub const fn with_memory_limit(memory_limit_bytes: usize) -> Self {
+        Self {
+            max_width: DEFAULT_MAX_FRAME_WIDTH,
+            max_height: DEFAULT_MAX_FRAME_HEIGHT,
+            memory_limit_bytes,
+            sandbox_policy: Self::default_policy(memory_limit_bytes),
+        }
+    }
+}
+
+impl Default for SandboxedTabConfig {
+    fn default() -> Self {
+        Self::with_memory_limit(DEFAULT_CONTENT_MEMORY_LIMIT)
+    }
+}
+
+/// Mouse cursor hint reported by the content worker after hit-testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TabCursor {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+}
+
+impl TabCursor {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TabCursor::Default => "default",
+            TabCursor::Pointer => "pointer",
+            TabCursor::Text => "text",
+        }
+    }
+
+    pub fn from_str_name(name: &str) -> Self {
+        match name {
+            "pointer" => TabCursor::Pointer,
+            "text" => TabCursor::Text,
+            _ => TabCursor::Default,
+        }
+    }
+}
+
+/// Frame and page metadata returned by a content worker command after painting
+/// pixels directly into the brokered [`SharedFrameSlot`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabFrameMeta {
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub title: String,
+    pub url: String,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub content_height: f32,
+    pub cursor: TabCursor,
+    pub memory_bytes: u64,
+}
+
+impl TabFrameMeta {
+    /// Compact 16-byte [`FrameReadyNotice`] matching this frame's header.
+    pub const fn ready_notice(&self) -> FrameReadyNotice {
+        FrameReadyNotice::new(self.generation, self.width, self.height)
+    }
+}
+
+/// Result of [`SandboxedTab::evaluate_js`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsEvalResult {
+    pub ok: bool,
+    pub value_json: String,
+    pub exception: Option<String>,
+}
+
+/// Result of [`SandboxedTab::compact_memory`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactMemoryResult {
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+}
+
+/// Kernel-reported security state probed inside the sandboxed content worker
+/// immediately on startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerSecurityStatus {
+    pub is_app_container: bool,
+    pub is_low_integrity: bool,
+    pub acg_enforced: bool,
+    pub in_job: bool,
+    pub child_process_restricted: bool,
+    pub strict_handle_checks: bool,
+    pub win32k_disabled: bool,
+    pub integrity_rid: u32,
+    pub app_container_sid: String,
+}
+
+// =========================================================================
+// Shared Wire Protocol (JSON over length-prefixed IpcChannel)
+// =========================================================================
+
+#[derive(Debug, Clone)]
+pub(crate) struct BrokerFetchRequest {
+    pub id: u64,
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body_b64: String,
+    pub is_subresource: bool,
+    pub origin_url: Option<String>,
+    pub cache_mode: Option<String>,
+    pub manual_redirects: bool,
+    /// Non-`HttpOnly` cookies from the worker's cookie jar matching `url`
+    /// (serialized as RFC 6265 `Set-Cookie`-style entries) to merge into the
+    /// broker's `CookieJar` before sending the HTTP request.
+    pub document_cookies: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BrokerFetchResponse {
+    pub id: u64,
+    pub ok: bool,
+    pub status: u16,
+    pub status_text: String,
+    pub final_url: String,
+    pub headers: Vec<(String, String)>,
+    pub body_b64: String,
+    pub error: Option<String>,
+    /// Non-`HttpOnly` cookies from the broker's `CookieJar` matching
+    /// `final_url` after the fetch completes (covers profile cookies and
+    /// cookies set on intermediate HTTP redirect hops).
+    pub document_cookies: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum BrokerMessage {
+    Navigate {
+        url: String,
+        width: u32,
+        height: u32,
+        scale: f32,
+    },
+    Reload,
+    GoBack,
+    GoForward,
+    Resize {
+        width: u32,
+        height: u32,
+        scale: f32,
+    },
+    Pointer {
+        kind: PointerKind,
+        x: f32,
+        y: f32,
+        button: u16,
+        modifiers: Modifiers,
+    },
+    Wheel {
+        x: f32,
+        y: f32,
+        delta_x: f32,
+        delta_y: f32,
+        modifiers: Modifiers,
+    },
+    Key {
+        down: bool,
+        key: Option<String>,
+        code: Option<String>,
+        vk: u32,
+        modifiers: Modifiers,
+        repeat: bool,
+    },
+    TextInput {
+        text: String,
+    },
+    EvaluateJs {
+        expression: String,
+    },
+    CompactMemory,
+    Tick,
+    Shutdown,
+    FetchResponse(BrokerFetchResponse),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum WorkerMessage {
+    Ready(WorkerSecurityStatus),
+    FetchRequest(BrokerFetchRequest),
+    FrameResult(TabFrameMeta),
+    EvalResult(JsEvalResult),
+    CompactResult(CompactMemoryResult),
+    ShutdownAck,
+    Error { message: String },
+}
+
+fn modifiers_to_json(mods: Modifiers) -> JsonValue {
+    JsonValue::obj([
+        ("shift", JsonValue::Bool(mods.shift)),
+        ("ctrl", JsonValue::Bool(mods.ctrl)),
+        ("alt", JsonValue::Bool(mods.alt)),
+        ("meta", JsonValue::Bool(mods.meta)),
+    ])
+}
+
+fn modifiers_from_json(val: Option<&JsonValue>) -> Modifiers {
+    let Some(obj) = val else {
+        return Modifiers::default();
+    };
+    Modifiers {
+        shift: obj.get("shift").and_then(JsonValue::as_bool).unwrap_or(false),
+        ctrl: obj.get("ctrl").and_then(JsonValue::as_bool).unwrap_or(false),
+        alt: obj.get("alt").and_then(JsonValue::as_bool).unwrap_or(false),
+        meta: obj.get("meta").and_then(JsonValue::as_bool).unwrap_or(false),
+    }
+}
+
+const MAX_SYNCED_COOKIES: usize = 256;
+const MAX_SYNCED_COOKIE_LEN: usize = 8_192;
+
+fn string_list_to_json(items: &[String]) -> JsonValue {
+    JsonValue::Array(
+        items
+            .iter()
+            .take(MAX_SYNCED_COOKIES)
+            .map(|s| JsonValue::from(s.as_str()))
+            .collect(),
+    )
+}
+
+fn string_list_from_json(val: Option<&JsonValue>) -> Vec<String> {
+    let Some(arr) = val.and_then(JsonValue::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr.iter().take(MAX_SYNCED_COOKIES) {
+        if let Some(s) = item.as_str()
+            && s.len() <= MAX_SYNCED_COOKIE_LEN
+        {
+            out.push(s.to_owned());
+        }
+    }
+    out
+}
+
+fn cookie_domain_matches(req_host: &str, req_host_is_ip: bool, cookie_domain: &str) -> bool {
+    if req_host.eq_ignore_ascii_case(cookie_domain) {
+        return true;
+    }
+    if req_host_is_ip || cookie_domain.is_empty() || req_host.len() <= cookie_domain.len() {
+        return false;
+    }
+    let split = req_host.len() - cookie_domain.len();
+    req_host.as_bytes()[split - 1] == b'.'
+        && req_host[split..].eq_ignore_ascii_case(cookie_domain)
+}
+
+fn cookie_path_matches(req_path: &str, cookie_path: &str) -> bool {
+    if req_path == cookie_path {
+        return true;
+    }
+    if req_path.starts_with(cookie_path) {
+        if cookie_path.ends_with('/') {
+            return true;
+        }
+        if req_path.as_bytes().get(cookie_path.len()) == Some(&b'/') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Serializes non-`HttpOnly` cookies from `jar` matching `url` as RFC 6265
+/// `Set-Cookie`-style entries so they can be merged across the broker/worker
+/// IPC boundary while preserving `Path`, `Domain`, `Max-Age`, `Secure`, and
+/// `SameSite` attributes.
+pub(crate) fn export_document_cookies_for_url(
+    jar: &feather_fetch::CookieJar,
+    url: &Url,
+    now: u64,
+) -> Vec<String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Vec::new();
+    }
+    let req_host = url.hostname();
+    if req_host.is_empty() {
+        return Vec::new();
+    }
+    let req_host_is_ip = matches!(
+        url.host_kind(),
+        feather_url::HostKind::Ipv4 | feather_url::HostKind::Ipv6
+    );
+    let req_path = url.pathname();
+    let req_secure = url.scheme() == "https"
+        || req_host.eq_ignore_ascii_case("localhost")
+        || req_host == "127.0.0.1"
+        || req_host == "[::1]"
+        || req_host.to_ascii_lowercase().ends_with(".localhost");
+
+    let mut out = Vec::new();
+    for cookie in jar.cookies() {
+        if out.len() >= MAX_SYNCED_COOKIES {
+            break;
+        }
+        if cookie.http_only || cookie.is_expired(now) {
+            continue;
+        }
+        if cookie.secure && !req_secure {
+            continue;
+        }
+        let domain_ok = if cookie.host_only {
+            req_host.eq_ignore_ascii_case(&cookie.domain)
+        } else {
+            cookie_domain_matches(req_host, req_host_is_ip, &cookie.domain)
+        };
+        if !domain_ok || !cookie_path_matches(req_path, &cookie.path) {
+            continue;
+        }
+
+        let mut entry = format!("{}={}; Path={}", cookie.name, cookie.value, cookie.path);
+        if !cookie.host_only && !cookie.domain.is_empty() {
+            entry.push_str("; Domain=");
+            entry.push_str(&cookie.domain);
+        }
+        if let Some(exp) = cookie.expires {
+            let delta = exp.saturating_sub(now as i64);
+            if delta > 0 {
+                entry.push_str(&format!("; Max-Age={delta}"));
+            }
+        }
+        if cookie.secure {
+            entry.push_str("; Secure");
+        }
+        match cookie.same_site {
+            feather_fetch::SameSite::Strict => entry.push_str("; SameSite=Strict"),
+            feather_fetch::SameSite::Lax => entry.push_str("; SameSite=Lax"),
+            feather_fetch::SameSite::None => entry.push_str("; SameSite=None"),
+        }
+        if entry.len() <= MAX_SYNCED_COOKIE_LEN {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// Applies `Set-Cookie` headers and broker-synced non-`HttpOnly` cookies
+/// from a [`BrokerFetchResponse`] into `fetcher`'s cookie jar so worker-side
+/// `document.cookie` immediately observes server and session cookies.
+pub(crate) fn ingest_response_cookies(
+    fetcher: &feather_fetch::Fetcher,
+    final_url: &str,
+    headers: &[(String, String)],
+    document_cookies: &[String],
+) {
+    let Ok(url) = Url::parse(final_url, None) else {
+        return;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return;
+    }
+    let now = crate::current_unix_seconds();
+    let mut jar = fetcher.cookies();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("set-cookie") {
+            jar.set_cookie(&url, value, now);
+        }
+    }
+    for entry in document_cookies {
+        jar.set_document_cookie(&url, entry, now);
+    }
+}
+
+fn headers_to_json(headers: &[(String, String)]) -> JsonValue {
+    JsonValue::Array(
+        headers
+            .iter()
+            .map(|(k, v)| JsonValue::Array(vec![JsonValue::from(k.as_str()), JsonValue::from(v.as_str())]))
+            .collect(),
+    )
+}
+
+fn headers_from_json(val: Option<&JsonValue>) -> Vec<(String, String)> {
+    let Some(arr) = val.and_then(JsonValue::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for pair in arr {
+        if let Some(items) = pair.as_array()
+            && items.len() == 2
+            && let (Some(k), Some(v)) = (items[0].as_str(), items[1].as_str())
+        {
+            out.push((k.to_owned(), v.to_owned()));
+        }
+    }
+    out
+}
+
+fn req_str<'a>(obj: &'a JsonValue, field: &str) -> Result<&'a str, String> {
+    obj.get(field)
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| format!("missing string field '{field}'"))
+}
+
+fn req_u64(obj: &JsonValue, field: &str) -> Result<u64, String> {
+    obj.get(field)
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| format!("missing u64 field '{field}'"))
+}
+
+fn req_u32(obj: &JsonValue, field: &str) -> Result<u32, String> {
+    let v = req_u64(obj, field)?;
+    u32::try_from(v).map_err(|_| format!("field '{field}' overflows u32"))
+}
+
+fn req_u16(obj: &JsonValue, field: &str) -> Result<u16, String> {
+    let v = req_u64(obj, field)?;
+    u16::try_from(v).map_err(|_| format!("field '{field}' overflows u16"))
+}
+
+fn req_f32(obj: &JsonValue, field: &str) -> Result<f32, String> {
+    let v = obj
+        .get(field)
+        .and_then(JsonValue::as_f64)
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| format!("missing finite numeric field '{field}'"))?;
+    Ok(v as f32)
+}
+
+fn req_bool(obj: &JsonValue, field: &str) -> Result<bool, String> {
+    obj.get(field)
+        .and_then(JsonValue::as_bool)
+        .ok_or_else(|| format!("missing boolean field '{field}'"))
+}
+
+impl BrokerMessage {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let val = match self {
+            BrokerMessage::Navigate {
+                url,
+                width,
+                height,
+                scale,
+            } => JsonValue::obj([
+                ("type", JsonValue::from("Navigate")),
+                ("url", JsonValue::from(url.as_str())),
+                ("width", JsonValue::from(u64::from(*width))),
+                ("height", JsonValue::from(u64::from(*height))),
+                ("scale", JsonValue::from(f64::from(*scale))),
+            ]),
+            BrokerMessage::Reload => JsonValue::obj([("type", JsonValue::from("Reload"))]),
+            BrokerMessage::GoBack => JsonValue::obj([("type", JsonValue::from("GoBack"))]),
+            BrokerMessage::GoForward => JsonValue::obj([("type", JsonValue::from("GoForward"))]),
+            BrokerMessage::Resize {
+                width,
+                height,
+                scale,
+            } => JsonValue::obj([
+                ("type", JsonValue::from("Resize")),
+                ("width", JsonValue::from(u64::from(*width))),
+                ("height", JsonValue::from(u64::from(*height))),
+                ("scale", JsonValue::from(f64::from(*scale))),
+            ]),
+            BrokerMessage::Pointer {
+                kind,
+                x,
+                y,
+                button,
+                modifiers,
+            } => {
+                let kind_str = match kind {
+                    PointerKind::Move => "Move",
+                    PointerKind::Down => "Down",
+                    PointerKind::Up => "Up",
+                };
+                JsonValue::obj([
+                    ("type", JsonValue::from("Pointer")),
+                    ("kind", JsonValue::from(kind_str)),
+                    ("x", JsonValue::from(f64::from(*x))),
+                    ("y", JsonValue::from(f64::from(*y))),
+                    ("button", JsonValue::from(u64::from(*button))),
+                    ("modifiers", modifiers_to_json(*modifiers)),
+                ])
+            }
+            BrokerMessage::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+                modifiers,
+            } => JsonValue::obj([
+                ("type", JsonValue::from("Wheel")),
+                ("x", JsonValue::from(f64::from(*x))),
+                ("y", JsonValue::from(f64::from(*y))),
+                ("delta_x", JsonValue::from(f64::from(*delta_x))),
+                ("delta_y", JsonValue::from(f64::from(*delta_y))),
+                ("modifiers", modifiers_to_json(*modifiers)),
+            ]),
+            BrokerMessage::Key {
+                down,
+                key,
+                code,
+                vk,
+                modifiers,
+                repeat,
+            } => {
+                let mut obj = JsonValue::obj([
+                    ("type", JsonValue::from("Key")),
+                    ("down", JsonValue::Bool(*down)),
+                    ("vk", JsonValue::from(u64::from(*vk))),
+                    ("modifiers", modifiers_to_json(*modifiers)),
+                    ("repeat", JsonValue::Bool(*repeat)),
+                ]);
+                if let Some(k) = key {
+                    obj.set("key", JsonValue::from(k.as_str()));
+                }
+                if let Some(c) = code {
+                    obj.set("code", JsonValue::from(c.as_str()));
+                }
+                obj
+            }
+            BrokerMessage::TextInput { text } => JsonValue::obj([
+                ("type", JsonValue::from("TextInput")),
+                ("text", JsonValue::from(text.as_str())),
+            ]),
+            BrokerMessage::EvaluateJs { expression } => JsonValue::obj([
+                ("type", JsonValue::from("EvaluateJs")),
+                ("expression", JsonValue::from(expression.as_str())),
+            ]),
+            BrokerMessage::CompactMemory => {
+                JsonValue::obj([("type", JsonValue::from("CompactMemory"))])
+            }
+            BrokerMessage::Tick => JsonValue::obj([("type", JsonValue::from("Tick"))]),
+            BrokerMessage::Shutdown => JsonValue::obj([("type", JsonValue::from("Shutdown"))]),
+            BrokerMessage::FetchResponse(resp) => {
+                let mut obj = JsonValue::obj([
+                    ("type", JsonValue::from("FetchResponse")),
+                    ("id", JsonValue::from(resp.id)),
+                    ("ok", JsonValue::Bool(resp.ok)),
+                    ("status", JsonValue::from(u64::from(resp.status))),
+                    ("status_text", JsonValue::from(resp.status_text.as_str())),
+                    ("final_url", JsonValue::from(resp.final_url.as_str())),
+                    ("headers", headers_to_json(&resp.headers)),
+                    ("body_b64", JsonValue::from(resp.body_b64.as_str())),
+                ]);
+                if let Some(err) = &resp.error {
+                    obj.set("error", JsonValue::from(err.as_str()));
+                }
+                if !resp.document_cookies.is_empty() {
+                    obj.set("document_cookies", string_list_to_json(&resp.document_cookies));
+                }
+                obj
+            }
+        };
+        val.to_json_string().into_bytes()
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8: {e}"))?;
+        let obj = JsonValue::parse(text).map_err(|e| format!("invalid JSON: {e}"))?;
+        match req_str(&obj, "type")? {
+            "Navigate" => Ok(BrokerMessage::Navigate {
+                url: req_str(&obj, "url")?.to_owned(),
+                width: req_u32(&obj, "width")?,
+                height: req_u32(&obj, "height")?,
+                scale: req_f32(&obj, "scale")?,
+            }),
+            "Reload" => Ok(BrokerMessage::Reload),
+            "GoBack" => Ok(BrokerMessage::GoBack),
+            "GoForward" => Ok(BrokerMessage::GoForward),
+            "Resize" => Ok(BrokerMessage::Resize {
+                width: req_u32(&obj, "width")?,
+                height: req_u32(&obj, "height")?,
+                scale: req_f32(&obj, "scale")?,
+            }),
+            "Pointer" => {
+                let kind = match req_str(&obj, "kind")? {
+                    "Move" => PointerKind::Move,
+                    "Down" => PointerKind::Down,
+                    "Up" => PointerKind::Up,
+                    other => return Err(format!("unknown Pointer kind '{other}'")),
+                };
+                Ok(BrokerMessage::Pointer {
+                    kind,
+                    x: req_f32(&obj, "x")?,
+                    y: req_f32(&obj, "y")?,
+                    button: req_u16(&obj, "button")?,
+                    modifiers: modifiers_from_json(obj.get("modifiers")),
+                })
+            }
+            "Wheel" => Ok(BrokerMessage::Wheel {
+                x: req_f32(&obj, "x")?,
+                y: req_f32(&obj, "y")?,
+                delta_x: req_f32(&obj, "delta_x")?,
+                delta_y: req_f32(&obj, "delta_y")?,
+                modifiers: modifiers_from_json(obj.get("modifiers")),
+            }),
+            "Key" => Ok(BrokerMessage::Key {
+                down: req_bool(&obj, "down")?,
+                key: obj.get("key").and_then(JsonValue::as_str).map(str::to_owned),
+                code: obj.get("code").and_then(JsonValue::as_str).map(str::to_owned),
+                vk: req_u32(&obj, "vk")?,
+                modifiers: modifiers_from_json(obj.get("modifiers")),
+                repeat: obj.get("repeat").and_then(JsonValue::as_bool).unwrap_or(false),
+            }),
+            "TextInput" => Ok(BrokerMessage::TextInput {
+                text: req_str(&obj, "text")?.to_owned(),
+            }),
+            "EvaluateJs" => Ok(BrokerMessage::EvaluateJs {
+                expression: req_str(&obj, "expression")?.to_owned(),
+            }),
+            "CompactMemory" => Ok(BrokerMessage::CompactMemory),
+            "Tick" => Ok(BrokerMessage::Tick),
+            "Shutdown" => Ok(BrokerMessage::Shutdown),
+            "FetchResponse" => Ok(BrokerMessage::FetchResponse(BrokerFetchResponse {
+                id: req_u64(&obj, "id")?,
+                ok: req_bool(&obj, "ok")?,
+                status: req_u16(&obj, "status")?,
+                status_text: obj
+                    .get("status_text")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                final_url: obj
+                    .get("final_url")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                headers: headers_from_json(obj.get("headers")),
+                body_b64: obj
+                    .get("body_b64")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                error: obj.get("error").and_then(JsonValue::as_str).map(str::to_owned),
+                document_cookies: string_list_from_json(obj.get("document_cookies")),
+            })),
+            other => Err(format!("unknown broker message type '{other}'")),
+        }
+    }
+}
+
+impl WorkerMessage {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let val = match self {
+            WorkerMessage::Ready(sec) => JsonValue::obj([
+                ("type", JsonValue::from("Ready")),
+                ("is_app_container", JsonValue::Bool(sec.is_app_container)),
+                ("is_low_integrity", JsonValue::Bool(sec.is_low_integrity)),
+                ("acg_enforced", JsonValue::Bool(sec.acg_enforced)),
+                ("in_job", JsonValue::Bool(sec.in_job)),
+                (
+                    "child_process_restricted",
+                    JsonValue::Bool(sec.child_process_restricted),
+                ),
+                (
+                    "strict_handle_checks",
+                    JsonValue::Bool(sec.strict_handle_checks),
+                ),
+                ("win32k_disabled", JsonValue::Bool(sec.win32k_disabled)),
+                ("integrity_rid", JsonValue::from(u64::from(sec.integrity_rid))),
+                (
+                    "app_container_sid",
+                    JsonValue::from(sec.app_container_sid.as_str()),
+                ),
+            ]),
+            WorkerMessage::FetchRequest(req) => {
+                let mut obj = JsonValue::obj([
+                    ("type", JsonValue::from("FetchRequest")),
+                    ("id", JsonValue::from(req.id)),
+                    ("method", JsonValue::from(req.method.as_str())),
+                    ("url", JsonValue::from(req.url.as_str())),
+                    ("headers", headers_to_json(&req.headers)),
+                    ("body_b64", JsonValue::from(req.body_b64.as_str())),
+                    ("is_subresource", JsonValue::Bool(req.is_subresource)),
+                    ("manual_redirects", JsonValue::Bool(req.manual_redirects)),
+                ]);
+                if let Some(origin) = &req.origin_url {
+                    obj.set("origin_url", JsonValue::from(origin.as_str()));
+                }
+                if let Some(mode) = &req.cache_mode {
+                    obj.set("cache_mode", JsonValue::from(mode.as_str()));
+                }
+                if !req.document_cookies.is_empty() {
+                    obj.set("document_cookies", string_list_to_json(&req.document_cookies));
+                }
+                obj
+            }
+            WorkerMessage::FrameResult(meta) => JsonValue::obj([
+                ("type", JsonValue::from("FrameResult")),
+                ("generation", JsonValue::from(meta.generation)),
+                ("width", JsonValue::from(u64::from(meta.width))),
+                ("height", JsonValue::from(u64::from(meta.height))),
+                ("title", JsonValue::from(meta.title.as_str())),
+                ("url", JsonValue::from(meta.url.as_str())),
+                ("can_go_back", JsonValue::Bool(meta.can_go_back)),
+                ("can_go_forward", JsonValue::Bool(meta.can_go_forward)),
+                (
+                    "content_height",
+                    JsonValue::from(f64::from(meta.content_height)),
+                ),
+                ("cursor", JsonValue::from(meta.cursor.as_str())),
+                ("memory_bytes", JsonValue::from(meta.memory_bytes)),
+            ]),
+            WorkerMessage::EvalResult(eval) => {
+                let mut obj = JsonValue::obj([
+                    ("type", JsonValue::from("EvalResult")),
+                    ("ok", JsonValue::Bool(eval.ok)),
+                    ("value_json", JsonValue::from(eval.value_json.as_str())),
+                ]);
+                if let Some(ex) = &eval.exception {
+                    obj.set("exception", JsonValue::from(ex.as_str()));
+                }
+                obj
+            }
+            WorkerMessage::CompactResult(res) => JsonValue::obj([
+                ("type", JsonValue::from("CompactResult")),
+                ("before_bytes", JsonValue::from(res.before_bytes)),
+                ("after_bytes", JsonValue::from(res.after_bytes)),
+            ]),
+            WorkerMessage::ShutdownAck => {
+                JsonValue::obj([("type", JsonValue::from("ShutdownAck"))])
+            }
+            WorkerMessage::Error { message } => JsonValue::obj([
+                ("type", JsonValue::from("Error")),
+                ("message", JsonValue::from(message.as_str())),
+            ]),
+        };
+        val.to_json_string().into_bytes()
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8: {e}"))?;
+        let obj = JsonValue::parse(text).map_err(|e| format!("invalid JSON: {e}"))?;
+        match req_str(&obj, "type")? {
+            "Ready" => Ok(WorkerMessage::Ready(WorkerSecurityStatus {
+                is_app_container: req_bool(&obj, "is_app_container")?,
+                is_low_integrity: req_bool(&obj, "is_low_integrity")?,
+                acg_enforced: req_bool(&obj, "acg_enforced")?,
+                in_job: req_bool(&obj, "in_job")?,
+                child_process_restricted: req_bool(&obj, "child_process_restricted")?,
+                strict_handle_checks: req_bool(&obj, "strict_handle_checks")?,
+                win32k_disabled: req_bool(&obj, "win32k_disabled")?,
+                integrity_rid: req_u32(&obj, "integrity_rid")?,
+                app_container_sid: obj
+                    .get("app_container_sid")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+            })),
+            "FetchRequest" => Ok(WorkerMessage::FetchRequest(BrokerFetchRequest {
+                id: req_u64(&obj, "id")?,
+                method: req_str(&obj, "method")?.to_owned(),
+                url: req_str(&obj, "url")?.to_owned(),
+                headers: headers_from_json(obj.get("headers")),
+                body_b64: obj
+                    .get("body_b64")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                is_subresource: obj
+                    .get("is_subresource")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false),
+                origin_url: obj
+                    .get("origin_url")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned),
+                cache_mode: obj
+                    .get("cache_mode")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned),
+                manual_redirects: obj
+                    .get("manual_redirects")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false),
+                document_cookies: string_list_from_json(obj.get("document_cookies")),
+            })),
+            "FrameResult" => Ok(WorkerMessage::FrameResult(TabFrameMeta {
+                generation: req_u64(&obj, "generation")?,
+                width: req_u32(&obj, "width")?,
+                height: req_u32(&obj, "height")?,
+                title: obj
+                    .get("title")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                url: obj
+                    .get("url")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                can_go_back: req_bool(&obj, "can_go_back")?,
+                can_go_forward: req_bool(&obj, "can_go_forward")?,
+                content_height: req_f32(&obj, "content_height")?,
+                cursor: TabCursor::from_str_name(
+                    obj.get("cursor").and_then(JsonValue::as_str).unwrap_or("default"),
+                ),
+                memory_bytes: req_u64(&obj, "memory_bytes")?,
+            })),
+            "EvalResult" => Ok(WorkerMessage::EvalResult(JsEvalResult {
+                ok: req_bool(&obj, "ok")?,
+                value_json: obj
+                    .get("value_json")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("null")
+                    .to_owned(),
+                exception: obj
+                    .get("exception")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned),
+            })),
+            "CompactResult" => Ok(WorkerMessage::CompactResult(CompactMemoryResult {
+                before_bytes: req_u64(&obj, "before_bytes")?,
+                after_bytes: req_u64(&obj, "after_bytes")?,
+            })),
+            "ShutdownAck" => Ok(WorkerMessage::ShutdownAck),
+            "Error" => Ok(WorkerMessage::Error {
+                message: obj
+                    .get("message")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("unknown worker error")
+                    .to_owned(),
+            }),
+            other => Err(format!("unknown worker message type '{other}'")),
+        }
+    }
+}
+
+// =========================================================================
+// SandboxedTab Broker Handle
+// =========================================================================
+
+/// Broker handle to one isolated, OS-sandboxed content worker process
+/// (`feather-viewer --content-worker`) paired with a zero-copy
+/// [`SharedFrameSlot`] and a broker-side [`BrowserSession`].
+///
+/// Dropping [`SandboxedTab`] sends a graceful `Shutdown` message if the worker
+/// is still alive and closes the underlying Job Object (`KILL_ON_JOB_CLOSE`),
+/// guaranteeing zero leaked handles and zero orphaned worker processes.
+pub struct SandboxedTab {
+    process: SandboxedProcess,
+    frame_slot: SharedFrameSlot,
+    session: BrowserSession,
+    security: WorkerSecurityStatus,
+    crashed: bool,
+    shut_down: bool,
+}
+
+impl SandboxedTab {
+    /// Spawns `worker_exe` (`feather-viewer.exe`) with `--content-worker`
+    /// inside a Windows sandbox configured by `config`, brokered by `session`.
+    pub fn spawn(
+        worker_exe: &Path,
+        config: SandboxedTabConfig,
+        session: BrowserSession,
+    ) -> Result<Self, BrokerError> {
+        if config.max_width == 0 || config.max_height == 0 {
+            return Err(BrokerError::InvalidArgument(
+                "max_width and max_height must be non-zero",
+            ));
+        }
+        if config.memory_limit_bytes == 0 {
+            return Err(BrokerError::InvalidArgument(
+                "memory_limit_bytes must be non-zero",
+            ));
+        }
+
+        let mut policy = config.sandbox_policy;
+        if policy.job_memory_limit_bytes == Some(DEFAULT_CONTENT_MEMORY_LIMIT)
+            && config.memory_limit_bytes != DEFAULT_CONTENT_MEMORY_LIMIT
+        {
+            policy = policy.with_job_memory_limit_bytes(Some(config.memory_limit_bytes));
+        }
+
+        let frame_slot = SharedFrameSlot::create(config.max_width, config.max_height)?;
+        let spawn_options = SpawnOptions::new().with_frame_slot(&frame_slot, ShmAccess::ReadWrite);
+        let mut process = SandboxedProcess::spawn_with_options(
+            worker_exe,
+            &["--content-worker"],
+            &policy,
+            &spawn_options,
+        )?;
+
+        let ready_bytes = process
+            .ipc()
+            .recv()
+            .map_err(map_ipc_error)?;
+        let ready_msg = WorkerMessage::decode(&ready_bytes).map_err(BrokerError::Protocol)?;
+        let security = match ready_msg {
+            WorkerMessage::Ready(sec) => sec,
+            WorkerMessage::Error { message } => return Err(BrokerError::WorkerError(message)),
+            other => {
+                return Err(BrokerError::Protocol(format!(
+                    "expected Ready handshake from worker, got {other:?}"
+                )));
+            }
+        };
+
+        Ok(Self {
+            process,
+            frame_slot,
+            session,
+            security,
+            crashed: false,
+            shut_down: false,
+        })
+    }
+
+    /// Returns the OS process identifier (PID) of the sandboxed content worker.
+    pub fn child_pid(&self) -> u32 {
+        self.process.pid()
+    }
+
+    /// Returns the kernel security probe reported by the content worker on startup.
+    pub fn security_status(&self) -> &WorkerSecurityStatus {
+        &self.security
+    }
+
+    /// Returns the child's current private commit memory usage in bytes, as
+    /// reported by Windows and its Job Object.
+    pub fn memory_usage_bytes(&self) -> Option<u64> {
+        self.process
+            .memory_usage()
+            .map(|mem| mem.private_bytes as u64)
+    }
+
+    /// Borrows the broker-owned [`BrowserSession`] (`CookieJar`, `HttpCache`,
+    /// `DomainBlocklist`, `StorageManager`).
+    pub fn session(&self) -> &BrowserSession {
+        &self.session
+    }
+
+    /// Mutably borrows the broker-owned [`BrowserSession`].
+    pub fn session_mut(&mut self) -> &mut BrowserSession {
+        &mut self.session
+    }
+
+    /// Zero-copy read of the latest rendered RGBA8888 frame directly from the
+    /// brokered [`SharedFrameSlot`].
+    pub fn read_frame(&self) -> Result<(FrameHeader, &[u8]), BrokerError> {
+        Ok(self.frame_slot.read_frame()?)
+    }
+
+    /// Navigates the content worker to `url` at CSS viewport `(width, height)`
+    /// and DPI `scale`, proxying all HTTP/HTTPS requests through `self.session`.
+    pub fn navigate(
+        &mut self,
+        url: &str,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> Result<TabFrameMeta, BrokerError> {
+        validate_viewport(width, height, scale)?;
+        self.send_expect_frame(&BrokerMessage::Navigate {
+            url: url.to_owned(),
+            width,
+            height,
+            scale,
+        })
+    }
+
+    /// Reloads the current page (bypassing HTTP cache lookup).
+    pub fn reload(&mut self) -> Result<TabFrameMeta, BrokerError> {
+        self.send_expect_frame(&BrokerMessage::Reload)
+    }
+
+    /// Navigates one step back in the tab's history stack.
+    pub fn go_back(&mut self) -> Result<TabFrameMeta, BrokerError> {
+        self.send_expect_frame(&BrokerMessage::GoBack)
+    }
+
+    /// Navigates one step forward in the tab's history stack.
+    pub fn go_forward(&mut self) -> Result<TabFrameMeta, BrokerError> {
+        self.send_expect_frame(&BrokerMessage::GoForward)
+    }
+
+    /// Resizes the content worker's viewport to CSS `(width, height)` and DPI `scale`.
+    pub fn resize(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> Result<TabFrameMeta, BrokerError> {
+        validate_viewport(width, height, scale)?;
+        self.send_expect_frame(&BrokerMessage::Resize {
+            width,
+            height,
+            scale,
+        })
+    }
+
+    /// Dispatches a pointer move/down/up event at CSS coordinates `(x, y)`.
+    pub fn pointer(
+        &mut self,
+        kind: PointerKind,
+        x: f32,
+        y: f32,
+        button: u16,
+        modifiers: Modifiers,
+    ) -> Result<TabFrameMeta, BrokerError> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(BrokerError::InvalidArgument("pointer coordinates must be finite"));
+        }
+        self.send_expect_frame(&BrokerMessage::Pointer {
+            kind,
+            x,
+            y,
+            button,
+            modifiers,
+        })
+    }
+
+    /// Dispatches a mouse-wheel event at CSS coordinates `(x, y)` with CSS deltas.
+    pub fn wheel(
+        &mut self,
+        x: f32,
+        y: f32,
+        delta_x: f32,
+        delta_y: f32,
+        modifiers: Modifiers,
+    ) -> Result<TabFrameMeta, BrokerError> {
+        if !x.is_finite() || !y.is_finite() || !delta_x.is_finite() || !delta_y.is_finite() {
+            return Err(BrokerError::InvalidArgument("wheel coordinates and deltas must be finite"));
+        }
+        self.send_expect_frame(&BrokerMessage::Wheel {
+            x,
+            y,
+            delta_x,
+            delta_y,
+            modifiers,
+        })
+    }
+
+    /// Dispatches a keyboard press (`down = true`) or release (`down = false`).
+    pub fn key(
+        &mut self,
+        down: bool,
+        key: Option<&str>,
+        code: Option<&str>,
+        vk: u32,
+        modifiers: Modifiers,
+        repeat: bool,
+    ) -> Result<TabFrameMeta, BrokerError> {
+        self.send_expect_frame(&BrokerMessage::Key {
+            down,
+            key: key.map(str::to_owned),
+            code: code.map(str::to_owned),
+            vk,
+            modifiers,
+            repeat,
+        })
+    }
+
+    /// Dispatches committed text input to the focused editable control.
+    pub fn text_input(&mut self, text: &str) -> Result<TabFrameMeta, BrokerError> {
+        self.send_expect_frame(&BrokerMessage::TextInput {
+            text: text.to_owned(),
+        })
+    }
+
+    /// Evaluates a JavaScript `expression` inside the sandboxed page runtime.
+    pub fn evaluate_js(&mut self, expression: &str) -> Result<JsEvalResult, BrokerError> {
+        match self.send_and_pump(&BrokerMessage::EvaluateJs {
+            expression: expression.to_owned(),
+        })? {
+            WorkerMessage::EvalResult(res) => Ok(res),
+            WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
+            other => Err(BrokerError::Protocol(format!(
+                "expected EvalResult from worker, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Triggers JS GC, `Document::compact`, cache clearing, Direct2D/font cache
+    /// trimming, and heap compaction inside the content worker.
+    pub fn compact_memory(&mut self) -> Result<CompactMemoryResult, BrokerError> {
+        match self.send_and_pump(&BrokerMessage::CompactMemory)? {
+            WorkerMessage::CompactResult(res) => Ok(res),
+            WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
+            other => Err(BrokerError::Protocol(format!(
+                "expected CompactResult from worker, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Runs due timers, CSS animations, and `requestAnimationFrame` callbacks
+    /// in the content worker, repainting into [`SharedFrameSlot`] if dirty.
+    pub fn tick(&mut self) -> Result<TabFrameMeta, BrokerError> {
+        self.send_expect_frame(&BrokerMessage::Tick)
+    }
+
+    /// Immediately terminates the sandboxed worker's Job Object. Subsequent
+    /// commands cleanly return [`BrokerError::WorkerCrashed`].
+    pub fn terminate(&mut self) -> Result<(), BrokerError> {
+        self.crashed = true;
+        self.process.kill()?;
+        Ok(())
+    }
+
+    /// Gracefully shuts down the sandboxed content worker and releases all OS handles.
+    pub fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+
+    /// Gracefully shuts down the sandboxed content worker and returns the
+    /// broker-owned [`BrowserSession`] (for example so a host shell can persist
+    /// the profile to disk).
+    pub fn into_session(mut self) -> BrowserSession {
+        self.shutdown_inner();
+        let replacement = BrowserSession::from_shared(
+            self.session.fetcher().clone(),
+            std::sync::Arc::clone(self.session.local_storage()),
+        );
+        std::mem::replace(&mut self.session, replacement)
+    }
+
+    fn shutdown_inner(&mut self) {
+        if self.shut_down {
+            return;
+        }
+        self.shut_down = true;
+        if !self.crashed {
+            let encoded = BrokerMessage::Shutdown.encode();
+            if self.process.ipc().send(&encoded).is_ok() {
+                let _ = self.process.ipc().recv();
+            }
+            self.process.ipc().close_write();
+            if !matches!(self.process.wait_timeout(SHUTDOWN_WAIT), Ok(Some(_))) {
+                let _ = self.process.kill();
+            }
+        } else {
+            let _ = self.process.kill();
+        }
+    }
+
+    fn send_expect_frame(&mut self, msg: &BrokerMessage) -> Result<TabFrameMeta, BrokerError> {
+        match self.send_and_pump(msg)? {
+            WorkerMessage::FrameResult(meta) => Ok(meta),
+            WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
+            other => Err(BrokerError::Protocol(format!(
+                "expected FrameResult from worker, got {other:?}"
+            ))),
+        }
+    }
+
+    fn send_and_pump(&mut self, msg: &BrokerMessage) -> Result<WorkerMessage, BrokerError> {
+        if self.crashed || self.shut_down {
+            return Err(BrokerError::WorkerCrashed);
+        }
+        let encoded = msg.encode();
+        if let Err(err) = self.process.ipc().send(&encoded) {
+            return Err(self.handle_ipc_failure(err));
+        }
+
+        loop {
+            let raw = match self.process.ipc().recv() {
+                Ok(raw) => raw,
+                Err(err) => return Err(self.handle_ipc_failure(err)),
+            };
+            let decoded = WorkerMessage::decode(&raw).map_err(BrokerError::Protocol)?;
+            match decoded {
+                WorkerMessage::FetchRequest(fetch_req) => {
+                    let response = self.execute_broker_fetch(&fetch_req);
+                    let reply_bytes = BrokerMessage::FetchResponse(response).encode();
+                    if let Err(err) = self.process.ipc().send(&reply_bytes) {
+                        return Err(self.handle_ipc_failure(err));
+                    }
+                }
+                other => return Ok(other),
+            }
+        }
+    }
+
+    fn handle_ipc_failure(&mut self, err: IpcError) -> BrokerError {
+        let mapped = map_ipc_error(err);
+        if mapped == BrokerError::WorkerCrashed {
+            self.crashed = true;
+        }
+        mapped
+    }
+
+    fn execute_broker_fetch(&mut self, req: &BrokerFetchRequest) -> BrokerFetchResponse {
+        let fail = |id: u64, msg: String| BrokerFetchResponse {
+            id,
+            ok: false,
+            status: 0,
+            status_text: String::new(),
+            final_url: req.url.clone(),
+            headers: Vec::new(),
+            body_b64: String::new(),
+            error: Some(msg),
+            document_cookies: Vec::new(),
+        };
+
+        let Ok(url) = Url::parse(&req.url, None) else {
+            return fail(req.id, "invalid URL".into());
+        };
+
+        match url.scheme() {
+            "http" | "https" => {}
+            "file" => {
+                // Enforce the strict file-origin boundary in the broker so a
+                // compromised web content process can never exfiltrate local files.
+                if req.is_subresource {
+                    let from_file = req
+                        .origin_url
+                        .as_deref()
+                        .and_then(|o| Url::parse(o, None).ok())
+                        .is_some_and(|u| u.scheme() == "file");
+                    if !from_file {
+                        return fail(
+                            req.id,
+                            "only a page that is a file may read files of this machine".into(),
+                        );
+                    }
+                }
+                return match crate::resource::fetch_local(&url) {
+                    Ok(res) => {
+                        if res.body.len() > MAX_BROKER_FETCH_BODY_BYTES {
+                            return fail(req.id, "file exceeds broker IPC transfer limit".into());
+                        }
+                        let mut headers = Vec::new();
+                        if let Some(mt) = res.media_type {
+                            headers.push(("Content-Type".to_owned(), mt));
+                        }
+                        BrokerFetchResponse {
+                            id: req.id,
+                            ok: true,
+                            status: 200,
+                            status_text: "OK".to_owned(),
+                            final_url: res.url,
+                            headers,
+                            body_b64: base64_encode(&res.body),
+                            error: None,
+                            document_cookies: Vec::new(),
+                        }
+                    }
+                    Err(e) => fail(req.id, e),
+                };
+            }
+            other => {
+                return fail(req.id, format!("unsupported URL scheme '{other}'"));
+            }
+        }
+
+        // Enforce the session's ad/tracker blocklist for subresources before hitting
+        // the network (when `blocks_top_level()` is true, `Fetcher::fetch` checks it
+        // directly so we avoid double-counting).
+        if req.is_subresource
+            && let Some(blocklist) = self.session.fetcher().blocklist()
+            && !blocklist.blocks_top_level()
+            && blocklist.check_and_count_host(url.hostname())
+        {
+            return fail(
+                req.id,
+                FetchError::BlockedByTracker(url.href_without_fragment().to_owned()).to_string(),
+            );
+        }
+
+        let cache_mode = match req.cache_mode.as_deref() {
+            Some("no-store") => CacheMode::NoStore,
+            Some("reload") => CacheMode::Reload,
+            Some("no-cache") => CacheMode::NoCache,
+            Some("force-cache") => CacheMode::ForceCache,
+            _ => CacheMode::Default,
+        };
+
+        let mut fetch_req = FetchRequest::new(&req.method, url.href_without_fragment())
+            .mode(RequestMode::Navigate)
+            .credentials(CredentialsMode::SameOrigin)
+            .cache_mode(cache_mode)
+            .redirect(if req.manual_redirects {
+                RedirectMode::Manual
+            } else {
+                RedirectMode::Follow
+            });
+
+        if let Some(origin_str) = &req.origin_url
+            && let Ok(origin_url) = Url::parse(origin_str, None)
+        {
+            fetch_req = fetch_req.origin_url(&origin_url);
+        }
+
+        // Merge any non-`HttpOnly` JS `document.cookie` writes synced from the
+        // sandboxed worker into the broker's authoritative `CookieJar` before
+        // sending the HTTP request. `set_document_cookie` enforces RFC 6265
+        // domain/path rules and prevents overwriting `HttpOnly` cookies.
+        if !req.document_cookies.is_empty() {
+            let now = crate::current_unix_seconds();
+            let mut jar = self.session.fetcher().cookies();
+            for entry in &req.document_cookies {
+                jar.set_document_cookie(&url, entry, now);
+            }
+        }
+
+        for (k, v) in &req.headers {
+            if !k.eq_ignore_ascii_case("cookie") {
+                fetch_req = fetch_req.header(k.as_str(), v.as_str());
+            }
+        }
+
+        if !req.body_b64.is_empty() {
+            let Some(body) = base64_decode(&req.body_b64) else {
+                return fail(req.id, "invalid base64 request body".into());
+            };
+            if body.len() > MAX_BROKER_FETCH_BODY_BYTES {
+                return fail(req.id, "request body exceeds broker IPC transfer limit".into());
+            }
+            fetch_req = fetch_req.body(body);
+        }
+
+        match self.session.fetcher().fetch(&fetch_req) {
+            Ok(resp) => {
+                if resp.body.len() > MAX_BROKER_FETCH_BODY_BYTES {
+                    return fail(req.id, "response body exceeds broker IPC transfer limit".into());
+                }
+                let document_cookies = Url::parse(&resp.url, None)
+                    .map(|final_u| {
+                        let now = crate::current_unix_seconds();
+                        let jar = self.session.fetcher().cookies();
+                        export_document_cookies_for_url(&jar, &final_u, now)
+                    })
+                    .unwrap_or_default();
+                BrokerFetchResponse {
+                    id: req.id,
+                    ok: true,
+                    status: resp.status,
+                    status_text: resp.status_text,
+                    final_url: resp.url,
+                    headers: resp.headers,
+                    body_b64: base64_encode(&resp.body),
+                    error: None,
+                    document_cookies,
+                }
+            }
+            Err(err) => fail(req.id, err.to_string()),
+        }
+    }
+}
+
+impl Drop for SandboxedTab {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+fn validate_viewport(width: u32, height: u32, scale: f32) -> Result<(), BrokerError> {
+    if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
+        return Err(BrokerError::InvalidArgument(
+            "viewport width and height must be in 1..=8192",
+        ));
+    }
+    if !scale.is_finite() || !(0.25..=8.0).contains(&scale) {
+        return Err(BrokerError::InvalidArgument(
+            "scale must be finite and in 0.25..=8.0",
+        ));
+    }
+    Ok(())
+}
+
+fn map_ipc_error(err: IpcError) -> BrokerError {
+    match err {
+        IpcError::Closed | IpcError::UnexpectedEof | IpcError::Io { .. } => {
+            BrokerError::WorkerCrashed
+        }
+        other => BrokerError::Ipc(other),
+    }
+}

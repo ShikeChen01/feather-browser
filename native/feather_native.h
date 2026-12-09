@@ -39,6 +39,72 @@ size_t feather_blocker_count(void);
 // it over) or any parent domain of it is in the set. Never allocates.
 int feather_blocker_match_url(const wchar_t* url);
 
+// ---- Framebuffer surface host (Win32 child HWND) ---------------------------
+
+typedef struct FeatherSurfaceHost FeatherSurfaceHost;
+
+enum FeatherSurfaceEventKind {
+    FEATHER_SURFACE_MOUSE_MOVE = 1,
+    FEATHER_SURFACE_MOUSE_DOWN = 2,
+    FEATHER_SURFACE_MOUSE_UP = 3,
+    FEATHER_SURFACE_WHEEL = 4,
+    FEATHER_SURFACE_KEY_DOWN = 5,
+    FEATHER_SURFACE_KEY_UP = 6,
+    FEATHER_SURFACE_CHAR = 7,
+};
+
+enum FeatherSurfaceModifiers {
+    FEATHER_MOD_SHIFT = 1,
+    FEATHER_MOD_CTRL = 2,
+    FEATHER_MOD_ALT = 4,
+    FEATHER_MOD_META = 8,
+};
+
+enum FeatherSurfaceCursor {
+    FEATHER_CURSOR_DEFAULT = 0,
+    FEATHER_CURSOR_POINTER = 1,
+    FEATHER_CURSOR_TEXT = 2,
+};
+
+typedef struct FeatherSurfaceEvent {
+    uint32_t kind;
+    int32_t x;
+    int32_t y;
+    int32_t a;
+    int32_t b;
+    int32_t c;
+} FeatherSurfaceEvent;
+
+typedef void (*FeatherSurfaceCallback)(void* user_data, const FeatherSurfaceEvent* event);
+
+FeatherSurfaceHost* feather_surface_create(
+    void* parent_hwnd,
+    int32_t x,
+    int32_t y,
+    int32_t width,
+    int32_t height,
+    int visible,
+    FeatherSurfaceCallback callback,
+    void* user_data);
+
+void feather_surface_destroy(FeatherSurfaceHost* host);
+void feather_surface_set_bounds(
+    FeatherSurfaceHost* host,
+    int32_t x,
+    int32_t y,
+    int32_t width,
+    int32_t height);
+void feather_surface_set_visible(FeatherSurfaceHost* host, int visible);
+void feather_surface_focus(FeatherSurfaceHost* host);
+void feather_surface_set_cursor(FeatherSurfaceHost* host, int cursor);
+int feather_surface_upload_rgba(
+    FeatherSurfaceHost* host,
+    uint32_t width,
+    uint32_t height,
+    const uint8_t* rgba,
+    size_t rgba_len);
+void feather_surface_clear(FeatherSurfaceHost* host);
+
 #ifdef __cplusplus
 }
 #endif

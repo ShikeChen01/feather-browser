@@ -282,6 +282,31 @@ impl Font {
         Ok(TextMetrics { width, advances })
     }
 
+    /// The advance of each character of `text` set upright in vertical
+    /// writing (CSS Writing Modes 3 §5.1): the advance height of its glyph
+    /// from the face's `vmtx` table, or synthesized from the ascent and
+    /// descent when it has none, of its vertical form when the face has
+    /// one; 0 for the characters after the first of a cluster. One entry
+    /// per `char`; fallback fonts are used as [`Font::measure`] uses them.
+    pub fn upright_advances(&self, text: &str) -> Result<Vec<f32>> {
+        let count = text.chars().count();
+        let mut advances = vec![0.0f32; count];
+        let mut written = 0usize;
+        // SAFETY: `text` is readable for its length, `advances` writable for `count` floats.
+        check(unsafe {
+            ffi::fg_font_upright_advances(
+                self.raw(),
+                text.as_ptr(),
+                text.len(),
+                advances.as_mut_ptr(),
+                count,
+                &mut written,
+            )
+        })?;
+        debug_assert_eq!(written, count);
+        Ok(advances)
+    }
+
     /// The width of a run of text, as [`Font::measure`] reports it, without
     /// the per-character advances.
     pub fn width(&self, text: &str) -> Result<f32> {

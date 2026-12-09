@@ -1,0 +1,525 @@
+//! JavaScript in pages: the parser runs the page's scripts through
+//! `feather-runtime`, and a page keeps its runtime so timers, animation
+//! frames and DevTools' `Runtime.evaluate` go on running against it.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use feather_dom::{Document, NodeId};
+use feather_net::Client;
+use feather_forms::{FormState, FormSubmission};
+use feather_runtime::{
+    ConsoleMessage, Evaluation, InputOutcome, KeyInput, KeyModifiers, PointerInput, Runtime,
+    RuntimeOptions, ScriptLoader,
+};
+use feather_url::Url;
+
+/// How long [`load`](crate::load_scripted) lets a page's timers run before
+/// the page is drawn: a timer due within this time has run.
+pub const SETTLE_TIME: Duration = Duration::from_millis(250);
+
+/// The longest one script, task or callback of a page may run.
+pub const SCRIPT_TIME: Duration = Duration::from_secs(2);
+
+/// Whether the page text can run script at all: a `<script>` element, an
+/// event handler content attribute (`onclick=` and the like) or a
+/// `javascript:` address. A page with none gets no runtime: its realm and
+/// platform objects cost about a megabyte that nothing would use.
+/// It may say yes for text that only looks like those (an `on...=` in
+/// prose); that costs the runtime, never a missed script.
+pub(crate) fn needs_runtime(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    let starts = |at: usize, word: &[u8]| {
+        bytes
+            .get(at..at + word.len())
+            .is_some_and(|got| got.eq_ignore_ascii_case(word))
+    };
+    for (at, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'<' if starts(at + 1, b"script") => return true,
+            b':' if at >= 10 && starts(at - 10, b"javascript") => return true,
+            b'o' | b'O' if at > 0 && starts(at, b"on") => {
+                let before = bytes[at - 1];
+                if !(before.is_ascii_whitespace() || matches!(before, b'/' | b'"' | b'\'')) {
+                    continue;
+                }
+                let mut end = at + 2;
+                while bytes.get(end).is_some_and(u8::is_ascii_alphabetic) {
+                    end += 1;
+                }
+                if end == at + 2 {
+                    continue;
+                }
+                while bytes.get(end).is_some_and(u8::is_ascii_whitespace) {
+                    end += 1;
+                }
+                if bytes.get(end) == Some(&b'=') {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Fetches external scripts over a connection pool of its own, made when
+/// the first one is asked for.
+struct PageScriptLoader {
+    user_agent: String,
+    page: Url,
+    client: Option<Client>,
+}
+
+impl PageScriptLoader {
+    fn fetch_raw(&mut self, address: &str) -> Result<Vec<u8>, String> {
+        let url = Url::parse(address, None).map_err(|_| format!("not a valid address: {address}"))?;
+        if self.client.is_none() {
+            self.client = Some(Client::new(&self.user_agent).map_err(|e| e.to_string())?);
+        }
+        let Some(client) = self.client.as_ref() else {
+            return Err("no network".into());
+        };
+        let resource = crate::resource::fetch_from(client, &self.page, &url)?;
+        Ok(resource.body)
+    }
+}
+
+impl ScriptLoader for PageScriptLoader {
+    fn fetch(&mut self, address: &str) -> Result<String, String> {
+        let bytes = self.fetch_raw(address)?;
+        let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+        Ok(String::from_utf8_lossy(body).into_owned())
+    }
+
+    fn fetch_bytes(&mut self, address: &str) -> Option<Result<Vec<u8>, String>> {
+        Some(self.fetch_raw(address))
+    }
+}
+
+/// A page's script state.
+pub struct PageScript {
+    runtime: Runtime,
+    /// The document's mutation epoch, the form state epoch and the
+    /// canvas and video epoch when the page was last drawn.
+    drawn: (u64, u64, u64),
+}
+
+impl PageScript {
+    /// Parses `html` with scripting on: each script runs when the parser
+    /// reaches its end tag; then the deferred scripts, `DOMContentLoaded`,
+    /// `load`, and what is due within `settle`.
+    pub(crate) fn parse(
+        html: &str,
+        url: &Url,
+        user_agent: &str,
+        viewport: (u32, u32),
+        settle: Duration,
+        network: feather_runtime::Network,
+    ) -> Option<(Document, PageScript)> {
+        let loader = PageScriptLoader {
+            user_agent: user_agent.to_string(),
+            page: url.clone(),
+            client: None,
+        };
+        Self::parse_with_loader(
+            html,
+            url,
+            user_agent,
+            viewport,
+            settle,
+            network,
+            Box::new(loader),
+        )
+    }
+
+    /// Like [`parse`](Self::parse), using a caller-supplied [`ScriptLoader`]
+    /// (for example the sandboxed worker's broker IPC script loader).
+    pub(crate) fn parse_with_loader(
+        html: &str,
+        url: &Url,
+        user_agent: &str,
+        viewport: (u32, u32),
+        settle: Duration,
+        network: feather_runtime::Network,
+        loader: Box<dyn ScriptLoader>,
+    ) -> Option<(Document, PageScript)> {
+        let options = RuntimeOptions {
+            url: url.href().to_string(),
+            user_agent: user_agent.to_string(),
+            viewport,
+            task_time: SCRIPT_TIME,
+            ..RuntimeOptions::default()
+        };
+        let mut runtime = Runtime::new(options, Some(loader)).ok()?;
+        runtime.set_layout(Box::new(ScriptLayout::new()));
+        // The window runs the animations it draws and gives their events.
+        runtime.set_host_animations();
+        runtime.set_network(network);
+        let mut document = runtime.parse_document(html);
+        runtime.finish_parsing(&mut document);
+        let mut script = PageScript {
+            runtime,
+            drawn: (0, 0, 0),
+        };
+        script.settle(&mut document, settle);
+        Some((document, script))
+    }
+
+    /// A runtime for a page parsed without one ([`needs_runtime`] said no):
+    /// for DevTools' `Runtime.evaluate`, which runs script in any page,
+    /// optionally wired to a [`feather_runtime::Network`] so scripts share
+    /// the session's cookies, HTTP cache, and `localStorage`.
+    pub(crate) fn attach_with_network(
+        url: &Url,
+        scripting: &crate::Scripting,
+        forms: FormState,
+        network: Option<feather_runtime::Network>,
+    ) -> Option<PageScript> {
+        let loader = PageScriptLoader {
+            user_agent: scripting.user_agent.clone(),
+            page: url.clone(),
+            client: None,
+        };
+        Self::attach_with_loader(url, scripting, forms, Box::new(loader), network)
+    }
+
+    /// Like [`attach_with_network`](Self::attach_with_network), supplying a
+    /// custom [`ScriptLoader`] and optional [`feather_runtime::Network`].
+    pub(crate) fn attach_with_loader(
+        url: &Url,
+        scripting: &crate::Scripting,
+        forms: FormState,
+        loader: Box<dyn ScriptLoader>,
+        network: Option<feather_runtime::Network>,
+    ) -> Option<PageScript> {
+        let options = RuntimeOptions {
+            url: url.href().to_string(),
+            user_agent: scripting.user_agent.clone(),
+            viewport: scripting.viewport,
+            task_time: SCRIPT_TIME,
+            ..RuntimeOptions::default()
+        };
+        let mut runtime = Runtime::attach(options, Some(loader), forms).ok()?;
+        runtime.set_layout(Box::new(ScriptLayout::new()));
+        // The window runs the animations it draws and gives their events.
+        runtime.set_host_animations();
+        if let Some(net) = network {
+            runtime.set_network(net);
+        }
+        Some(PageScript {
+            runtime,
+            drawn: (0, 0, 0),
+        })
+    }
+
+    /// Runs the page's tasks, timers and animation frames that come due
+    /// within `time`.
+    pub fn settle(&mut self, document: &mut Document, time: Duration) {
+        let started = Instant::now();
+        loop {
+            self.runtime.run_until_idle(document, time);
+            if self.runtime.wants_animation_frame() {
+                self.runtime.run_animation_frame(document);
+            }
+            let left = time.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            match self.runtime.next_wakeup_ms() {
+                Some(0) => {}
+                Some(ms) if Duration::from_millis(ms) <= left => {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// Runs what is due now (and one animation frame if `frame` and script
+    /// asked for one). Returns whether the page changed since it was last
+    /// drawn.
+    pub fn run_due(&mut self, document: &mut Document, frame: bool) -> bool {
+        self.runtime.run_until_idle(document, Duration::from_millis(50));
+        if frame && self.runtime.wants_animation_frame() {
+            self.runtime.run_animation_frame(document);
+        }
+        self.changed(document)
+    }
+
+    /// How long until script has something to do (`None`: nothing is
+    /// pending). An animation frame asked for is due at the next frame.
+    pub fn wakeup(&self) -> Option<Duration> {
+        let timer = self.runtime.next_wakeup_ms().map(Duration::from_millis);
+        let frame = self.runtime.wants_animation_frame().then_some(Duration::from_millis(16));
+        match (timer, frame) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Whether the document or form state changed since [`mark_drawn`](Self::mark_drawn).
+    pub fn changed(&self, document: &Document) -> bool {
+        self.now(document) != self.drawn
+    }
+
+    fn now(&self, document: &Document) -> (u64, u64, u64) {
+        (document.mutation_epoch(), self.runtime.state_epoch(), self.runtime.paint_epoch())
+    }
+
+    /// What the page's canvases and videos show now, for painting.
+    pub fn bitmaps(&self) -> HashMap<NodeId, feather_runtime::CanvasFrame> {
+        let (canvases, videos) = self.runtime.bitmap_nodes();
+        let mut out = HashMap::new();
+        for node in canvases {
+            if let Some(frame) = self.runtime.canvas_frame(node) {
+                out.insert(node, frame);
+            }
+        }
+        for node in videos {
+            if let Some(frame) = self.runtime.video_frame(node) {
+                out.insert(node, frame);
+            }
+        }
+        out
+    }
+
+    /// What script did to the page's sheets through the CSSOM.
+    pub fn script_sheets(&mut self, document: &mut Document) -> Option<feather_runtime::ScriptSheets> {
+        self.runtime.script_sheets(document)
+    }
+
+    /// Bumps whenever script changes a sheet through the CSSOM (0 while
+    /// it never has).
+    pub fn script_sheets_epoch(&self) -> u64 {
+        self.runtime.script_sheets_epoch()
+    }
+
+    /// Dispatches the events the renderer's animation timeline made since
+    /// the last call (`animationstart`, `transitionend`, ...).
+    pub fn dispatch_animation_events(
+        &mut self,
+        document: &mut Document,
+        events: Vec<feather_style::AnimationEvent>,
+    ) {
+        self.runtime.dispatch_animation_events(document, events);
+    }
+
+    /// The page went into the background or came back: hidden pages
+    /// decode no video.
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.runtime.set_page_hidden(hidden);
+    }
+
+    /// The document's mutation epoch and the form state's epoch: what
+    /// changes when the page may look different.
+    pub fn epochs(&self, document: &Document) -> (u64, u64) {
+        (document.mutation_epoch(), self.runtime.state_epoch())
+    }
+
+    pub fn mark_drawn(&mut self, document: &Document) {
+        self.drawn = self.now(document);
+    }
+
+    /// Runs `source` as a script of the page.
+    pub fn evaluate(&mut self, document: &mut Document, source: &str) -> Evaluation {
+        self.runtime.evaluate(document, source)
+    }
+
+    /// A trusted `click` at `node` with its activation behavior (a link
+    /// followed, a checkbox ticked), as a keyboard press makes it.
+    pub fn click(&mut self, document: &mut Document, node: feather_dom::NodeId) {
+        self.runtime.click(document, node);
+    }
+
+    /// The pointer moved: boundary events, `pointermove`, `mousemove`.
+    pub fn pointer_move(&mut self, document: &mut Document, pointer: &PointerInput) -> InputOutcome {
+        self.runtime.pointer_move(document, pointer)
+    }
+
+    /// A button went down: `pointerdown`, `mousedown`, focus.
+    pub fn pointer_down(&mut self, document: &mut Document, pointer: &PointerInput) -> InputOutcome {
+        self.runtime.pointer_down(document, pointer)
+    }
+
+    /// A button came up: `pointerup`, `mouseup`, and the click events
+    /// with their default actions.
+    pub fn pointer_up(&mut self, document: &mut Document, pointer: &PointerInput) -> InputOutcome {
+        self.runtime.pointer_up(document, pointer)
+    }
+
+    /// The wheel turned by `delta` CSS pixels: `wheel`. `prevented`: do
+    /// not scroll.
+    pub fn wheel(&mut self, document: &mut Document, pointer: &PointerInput, delta: (f64, f64)) -> InputOutcome {
+        self.runtime.wheel(document, pointer, delta, 0)
+    }
+
+    /// A key went down: `keydown` and its default action.
+    pub fn key_down(&mut self, document: &mut Document, key: &KeyInput) -> InputOutcome {
+        self.runtime.key_down(document, key)
+    }
+
+    /// A key came up: `keyup`.
+    pub fn key_up(&mut self, document: &mut Document, key: &KeyInput) -> InputOutcome {
+        self.runtime.key_up(document, key)
+    }
+
+    /// Characters typed: `keypress`, `beforeinput`, the edit, `input`.
+    pub fn text_input(&mut self, document: &mut Document, text: &str, modifiers: KeyModifiers) -> InputOutcome {
+        self.runtime.text_input(document, text, modifiers)
+    }
+
+    /// The viewport (`element` `None`) or an element was scrolled to
+    /// `position` (CSS pixels): `scroll` follows in a task.
+    pub fn scrolled(&mut self, element: Option<feather_dom::NodeId>, position: (f64, f64)) {
+        self.runtime.scrolled(element, position);
+    }
+
+    /// What was typed, ticked and chosen, and focus, as the page's
+    /// scripts and the user left it.
+    pub fn forms(&self) -> &FormState {
+        self.runtime.forms()
+    }
+
+    /// A form the page submitted, to send.
+    pub fn take_submission(&mut self) -> Option<FormSubmission> {
+        self.runtime.take_submission()
+    }
+
+    /// What the page wrote to the console since the last call.
+    pub fn take_console(&mut self) -> Vec<ConsoleMessage> {
+        self.runtime.take_console()
+    }
+
+    /// Uncaught script errors, in order.
+    pub fn errors(&self) -> &[String] {
+        self.runtime.errors()
+    }
+
+    /// Where script asked to go (`location.href = ...`), if it did.
+    pub fn take_navigation_request(&mut self) -> Option<String> {
+        self.runtime.take_navigation_request()
+    }
+
+    pub fn stats(&self) -> feather_runtime::RuntimeStats {
+        self.runtime.stats()
+    }
+
+    /// Runs a full garbage collection pass on the page's JavaScript heap.
+    pub fn collect_garbage(&mut self, document: &mut Document) {
+        self.runtime.collect_garbage(document);
+    }
+
+    /// Drops the compiled scripts' re-parse state, for a page gone idle.
+    pub fn release_compile_state(&self) {
+        self.runtime.release_compile_state();
+    }
+
+    /// Where script scrolled the page to since the last call.
+    pub fn take_scroll_request(&mut self) -> Option<(f64, f64)> {
+        self.runtime.take_scroll_request()
+    }
+}
+
+/// The layout script reads geometry from (CSSOM View): the page laid out
+/// with the styles the runtime computed, made only when script asks and
+/// again only after the page changed. Fonts are the machine's.
+#[derive(Default)]
+pub struct ScriptLayout {
+    fonts: Option<feather_gfx::FontLibrary>,
+    page: Option<feather_layout::Page>,
+    generation: u64,
+}
+
+impl ScriptLayout {
+    pub fn new() -> ScriptLayout {
+        ScriptLayout::default()
+    }
+}
+
+impl feather_runtime::PageLayout for ScriptLayout {
+    fn update(&mut self, document: &Document, styles: &feather_style::Styles, viewport: (u32, u32), generation: u64) {
+        if self.page.is_some() && self.generation == generation {
+            return;
+        }
+        if self.fonts.is_none() {
+            self.fonts = feather_gfx::FontLibrary::new().ok();
+        }
+        let Some(fonts) = self.fonts.as_ref() else {
+            return;
+        };
+        let input = feather_layout::Input {
+            document,
+            styles,
+            viewport: (viewport.0 as f32, viewport.1 as f32),
+            fonts,
+            images: &feather_layout::NoImages,
+            forms: None,
+            focus: None,
+            keep_text: false,
+        };
+        self.page = Some(feather_layout::layout(&input));
+        self.generation = generation;
+    }
+
+    fn boxes(&self, node: feather_dom::NodeId) -> Vec<[f32; 4]> {
+        self.page.as_ref().map_or_else(Vec::new, |p| {
+            p.border_boxes(node).into_iter().map(|r| [r.x, r.y, r.width, r.height]).collect()
+        })
+    }
+
+    fn element_at(
+        &self,
+        x: f32,
+        y: f32,
+        scroll: (f32, f32),
+        scrolls: &[(feather_dom::NodeId, (f32, f32))],
+    ) -> Option<feather_dom::NodeId> {
+        self.page.as_ref()?.hit_test_with_scrolls(x, y, scroll, scrolls)
+    }
+
+    fn page_size(&self) -> (f32, f32) {
+        self.page.as_ref().map_or((0.0, 0.0), feather_layout::Page::size)
+    }
+
+    fn scroll_area(&self, node: feather_dom::NodeId) -> Option<([f32; 4], (f32, f32))> {
+        self.page
+            .as_ref()?
+            .scroll_containers()
+            .iter()
+            .find(|c| c.node == node)
+            .map(|c| (c.viewport, c.content_size))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_runtime;
+
+    #[test]
+    fn only_text_that_can_run_script_gets_a_runtime() {
+        for page in [
+            "<p>hi<script>x()</script>",
+            "<P>hi<SCRIPT SRC=a.js></SCRIPT>",
+            "<body onload=\"go()\">",
+            "<button\tONCLICK = go()>",
+            "<a href='JavaScript:go()'>",
+            "<svg><script href=a.js /></svg>",
+            "<div/onmouseover=go()>",
+        ] {
+            assert!(needs_runtime(page), "{page}");
+        }
+        for page in [
+            "",
+            "<!DOCTYPE html><title>blank</title>",
+            "<p>a description of scripts, on and off</p>",
+            "<p class=\"one\" data-on=\"x\">",
+            "<a href=\"https://example.com/?only=1\">",
+            "<noscript>no</noscript>",
+            "<p>javascript</p>",
+            "on=",
+        ] {
+            assert!(!needs_runtime(page), "{page}");
+        }
+    }
+}

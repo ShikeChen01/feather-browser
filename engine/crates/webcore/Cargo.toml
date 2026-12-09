@@ -1,0 +1,13 @@
+[package]
+name = "feather-webcore"
+description = "Feather engine: DOM events, event loop, MutationObserver, Range, traversal, serialization, URLSearchParams, EventSource parsing, WebStorage and AbortSignal"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "feather_webcore"
+
+[dependencies]
+feather-dom = { path = "../dom" }
+feather-url = { path = "../url" }

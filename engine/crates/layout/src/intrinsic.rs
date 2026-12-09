@@ -5,10 +5,10 @@
 //! them against. The result for each box is kept: it depends on nothing
 //! but the box.
 
-use feather_style::{BoxSizing, MaxSize, Size, WordBreak};
+use feather_style::{AlignItems, BoxSizing, FlexDirection, FlexWrap, MaxSize, Size, WordBreak};
 
 use crate::breaks;
-use crate::layout::{Layout, fin};
+use crate::layout::{Layout, fin, max_keyword, size_keyword};
 use crate::tree::{BoxId, ItemKind, Kind, LEFT, NIL, RIGHT, flag};
 
 #[derive(Clone, Copy)]
@@ -22,11 +22,44 @@ impl Layout<'_> {
     /// Preferred minimum and preferred width of the contents of a box
     /// (of its content box).
     pub(crate) fn content_intrinsic(&mut self, id: BoxId) -> [f32; 2] {
+        if self.v.is_some() {
+            if self.is_entered(id) {
+                // A boundary box's contents in its own frame.
+                if let Some(memo) = self.inner_intrinsic_memo(id) {
+                    return memo;
+                }
+                let result = self.content_intrinsic_of(id);
+                self.set_inner_intrinsic(id, result);
+                return result;
+            }
+            if self.is_boundary(id) {
+                if let Some(memo) = self.intrinsic.get(id as usize)
+                    && !memo[0].is_nan()
+                {
+                    return *memo;
+                }
+                let [min, max] = self.boundary_intrinsic(id);
+                let result = [fin(min).max(0.0), fin(max).max(fin(min)).max(0.0)];
+                if let Some(slot) = self.intrinsic.get_mut(id as usize) {
+                    *slot = result;
+                }
+                return result;
+            }
+        }
         if let Some(memo) = self.intrinsic.get(id as usize)
             && !memo[0].is_nan()
         {
             return *memo;
         }
+        let result = self.content_intrinsic_of(id);
+        if let Some(slot) = self.intrinsic.get_mut(id as usize) {
+            *slot = result;
+        }
+        result
+    }
+
+    /// [`content_intrinsic`](Self::content_intrinsic) without the memo.
+    fn content_intrinsic_of(&mut self, id: BoxId) -> [f32; 2] {
         let (kind, flags) = {
             let b = &self.t.boxes[id as usize];
             (b.kind, b.flags)
@@ -39,15 +72,13 @@ impl Layout<'_> {
                 [w, w]
             }
             Kind::TableWrapper => self.table_intrinsic(id),
+            Kind::Flex => self.flex_intrinsic(id),
+            Kind::Grid => self.grid_intrinsic(id),
             _ if flags & flag::INLINE_KIDS != 0 => self.inline_intrinsic(id),
             _ => self.block_intrinsic(id),
         };
         let result = [fin(result[0]).max(0.0), fin(result[1]).max(0.0)];
-        let result = [result[0], result[1].max(result[0])];
-        if let Some(slot) = self.intrinsic.get_mut(id as usize) {
-            *slot = result;
-        }
-        result
+        [result[0], result[1].max(result[0])]
     }
 
     /// What a box adds to the preferred widths of its container: its
@@ -81,11 +112,53 @@ impl Layout<'_> {
             };
             (width, min_width, max_width)
         };
+        let (w_kw, min_kw, max_kw) = {
+            let size = &self.t.style(id).size;
+            (
+                size_keyword(&size.width),
+                size_keyword(&size.min_width),
+                max_keyword(&size.max_width),
+            )
+        };
+        let ratio = if width.is_none() {
+            self.ratio_width(id)
+        } else {
+            None
+        };
         let [mut min, mut max] = match (kind, width) {
-            (Kind::Replaced | Kind::TableWrapper, _) | (_, None) => self.content_intrinsic(id),
+            (Kind::Replaced | Kind::TableWrapper, _) => self.content_intrinsic(id),
+            (_, None) => match ratio {
+                Some(w) => [w, w],
+                None => self.content_intrinsic(id),
+            },
             (_, Some(width)) => [width, width],
         };
+        if kind == Kind::Replaced && self.compressible_replaced(id) {
+            min = 0.0;
+        }
         if kind != Kind::Replaced {
+            // CSS Sizing 3 §5.1: `min-content` and `max-content` widths
+            // contribute that size to both; `fit-content` is as `auto`.
+            let mut max_width = max_width;
+            let mut min_width = min_width;
+            if w_kw.is_some() || min_kw.is_some() || max_kw.is_some() {
+                let [cmin, cmax] = match ratio {
+                    Some(w) => [w, w],
+                    None => self.content_intrinsic(id),
+                };
+                let kw = |keyword: u8| if keyword == 0 { cmin } else { cmax };
+                match w_kw {
+                    Some(0) => [min, max] = [cmin, cmin],
+                    Some(1) => [min, max] = [cmax, cmax],
+                    _ => {}
+                }
+                if let Some(keyword) = min_kw {
+                    min_width = min_width.max(kw(keyword));
+                }
+                if let Some(keyword) = max_kw {
+                    max_width = Some(kw(keyword));
+                }
+            }
             if let Some(limit) = max_width {
                 min = min.min(limit);
                 max = max.min(limit);
@@ -313,7 +386,7 @@ impl Layout<'_> {
     /// Definite pixel content height of the nearest non-anonymous block
     /// container ancestor, used when a replaced child has a percentage
     /// height and an aspect ratio.
-    fn definite_ancestor_height(&self, id: BoxId) -> Option<f32> {
+    pub(crate) fn definite_ancestor_height(&self, id: BoxId) -> Option<f32> {
         if self.t.boxes[id as usize].has(flag::ABS | flag::FIXED) {
             return None;
         }
@@ -324,33 +397,129 @@ impl Layout<'_> {
                 p = b.parent;
                 continue;
             }
-            if !matches!(b.kind, Kind::Block | Kind::Cell | Kind::Caption) {
+            if !matches!(
+                b.kind,
+                Kind::Block | Kind::Flex | Kind::Grid | Kind::Cell | Kind::Caption
+            ) {
                 return None;
             }
-            let style = self.t.style(p);
-            let Size::Px(px) = style.size.height else {
-                return None;
-            };
-            let edges = self.edges(p, 0.0);
-            let inset = edges.v_inset();
-            let border_box = style.size.box_sizing == BoxSizing::BorderBox;
-            let adjust = |value: f32| {
-                let v = fin(value);
-                if border_box {
-                    (v - inset).max(0.0)
-                } else {
-                    v.max(0.0)
-                }
-            };
-            let mut h = adjust(px);
-            if let MaxSize::Px(max) = style.size.max_height {
-                h = h.min(adjust(max));
-            }
-            if let Size::Px(min) = style.size.min_height {
-                h = h.max(adjust(min));
-            }
-            return Some(h);
+            return self.definite_content_height(p, 0);
         }
         None
+    }
+
+    /// CSS Sizing 4 §3.1 and §4.5: the content width a non-replaced box
+    /// with an `auto` (or intrinsic keyword) width takes from its
+    /// `aspect-ratio` and a definite height. With an automatic minimum
+    /// width (`min-width: auto`, contents not scrolled) it is never less
+    /// than its min-content width: that is both its min-content and its
+    /// max-content size, and what it contributes. `None` for every other
+    /// box, at the cost of one look at its style.
+    pub(crate) fn ratio_width(&mut self, id: BoxId) -> Option<f32> {
+        let kind = self.t.boxes[id as usize].kind;
+        if matches!(kind, Kind::Replaced | Kind::TableWrapper | Kind::Inline) {
+            return None;
+        }
+        let (r, border_box, min_auto) = {
+            let style = self.t.style(id);
+            let r = style
+                .size
+                .aspect_ratio
+                .ratio
+                .filter(|r| r.is_finite() && *r > 0.0)?;
+            if !(style.size.width.is_auto() || size_keyword(&style.size.width).is_some()) {
+                return None;
+            }
+            let border_box =
+                style.size.box_sizing == BoxSizing::BorderBox && !style.size.aspect_ratio.auto;
+            let min_auto = style.size.min_width.is_auto()
+                && matches!(
+                    style.layout.overflow_x,
+                    feather_style::Overflow::Visible | feather_style::Overflow::Clip
+                );
+            (r, border_box, min_auto)
+        };
+        let h = self.definite_content_height(id, 0)?;
+        let w = if border_box {
+            let edges = self.edges(id, 0.0);
+            ((h + edges.v_inset()) * r - edges.h_inset()).max(0.0)
+        } else {
+            h * r
+        };
+        let w = fin(w).max(0.0);
+        Some(if min_auto {
+            w.max(self.content_intrinsic(id)[0])
+        } else {
+            w
+        })
+    }
+
+    /// The content height of a box when it is definite without laying it
+    /// out: a pixel `height` (with its limits), or the stretched height of
+    /// an item of a single-line row flex container whose own height is
+    /// definite (CSS Flexbox §9.8). Looks through at most a few dozen
+    /// stretched ancestors.
+    pub(crate) fn definite_content_height(&self, id: BoxId, depth: u32) -> Option<f32> {
+        let style = self.t.style(id);
+        let edges = self.edges(id, 0.0);
+        let inset = edges.v_inset();
+        let border_box = style.size.box_sizing == BoxSizing::BorderBox;
+        let adjust = |value: f32| {
+            let v = fin(value);
+            if border_box {
+                (v - inset).max(0.0)
+            } else {
+                v.max(0.0)
+            }
+        };
+        let (area, stretched) = match self.grid_area {
+            Some((item, h, stretch)) if item == id => (Some(h), stretch),
+            _ => (None, false),
+        };
+        let h = match style.size.height {
+            Size::Px(px) => adjust(px),
+            ref size @ (Size::Percent(_) | Size::Calc(_)) => adjust(size.resolve(area?)?),
+            Size::Auto if stretched => {
+                let area = area?;
+                (area - edges.m(crate::tree::TOP) - edges.m(crate::tree::BOTTOM) - inset).max(0.0)
+            }
+            Size::Auto if depth < 32 => {
+                let parent = self.t.boxes[id as usize].parent;
+                if parent == NIL
+                    || self.t.boxes[parent as usize].kind != Kind::Flex
+                    || self.t.boxes[id as usize].has(flag::ABS | flag::FIXED)
+                    || edges.margin[crate::tree::TOP].is_none()
+                    || edges.margin[crate::tree::BOTTOM].is_none()
+                {
+                    return None;
+                }
+                let container = self.t.style(parent);
+                let row = matches!(
+                    container.flex.direction,
+                    FlexDirection::Row | FlexDirection::RowReverse
+                );
+                let align = match style.flex.align_self {
+                    AlignItems::Auto => container.flex.align_items,
+                    other => other,
+                };
+                if !row
+                    || container.flex.wrap != FlexWrap::Nowrap
+                    || !matches!(align, AlignItems::Stretch | AlignItems::Normal)
+                {
+                    return None;
+                }
+                let outer = self.definite_content_height(parent, depth + 1)?;
+                (outer - edges.m(crate::tree::TOP) - edges.m(crate::tree::BOTTOM) - inset).max(0.0)
+            }
+            _ => return None,
+        };
+        let mut h = h;
+        if let MaxSize::Px(max) = style.size.max_height {
+            h = h.min(adjust(max));
+        }
+        if let Size::Px(min) = style.size.min_height {
+            h = h.max(adjust(min));
+        }
+        Some(h)
     }
 }

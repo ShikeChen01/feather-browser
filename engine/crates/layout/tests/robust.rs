@@ -108,7 +108,9 @@ fn fifty_thousand_floats() {
     html.push_str("text after the floats");
     let started = Instant::now();
     assert!(boxes(&html) > 50_000);
-    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+    // Under a second in a debug build since float lookups stopped
+    // scanning every float (27 s before).
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     // Floats between words of one paragraph.
     let mut html =
         String::from("<!DOCTYPE html><style>i{float:left;width:7px;height:5px}</style><body><p>");

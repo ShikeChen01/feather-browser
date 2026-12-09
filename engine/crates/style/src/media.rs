@@ -7,18 +7,31 @@ use crate::calc::{self, LengthContext};
 use crate::computed::DEFAULT_FONT_SIZE;
 use crate::parse::{self, Cur};
 
-/// The viewport styles are computed for: its size in CSS pixels. It decides
-/// the `vw`/`vh` units and which `@media` rules apply. The medium is always
-/// `screen`, in a light colour scheme, with a mouse.
+/// The viewport styles are computed for: its size in CSS pixels and whether
+/// scripting is enabled. It decides the `vw`/`vh` units and which `@media`
+/// rules apply. The medium is always `screen`, in a light colour scheme, with
+/// a mouse.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Viewport {
     pub width: f32,
     pub height: f32,
+    /// Whether scripting is enabled in the document (`@media (scripting)`).
+    pub scripting: bool,
 }
 
 impl Viewport {
     pub fn new(width: f32, height: f32) -> Viewport {
-        Viewport { width, height }
+        Viewport {
+            width,
+            height,
+            scripting: false,
+        }
+    }
+
+    /// Returns this viewport with `@media (scripting)` enabled or disabled.
+    pub fn with_scripting(mut self, scripting: bool) -> Viewport {
+        self.scripting = scripting;
+        self
     }
 }
 
@@ -150,6 +163,12 @@ pub(crate) fn media_matches(
 pub(crate) fn media_attribute_matches(text: &str, viewport: &Viewport) -> bool {
     let list = feather_css::parse_component_value_list(text);
     media_matches(list.slice(), &list.arena, viewport)
+}
+
+/// Whether one media query parses (CSSOM serializes one that does not
+/// as "not all").
+pub(crate) fn media_query_valid(values: &[ComponentValue], arena: &CssArena, viewport: &Viewport) -> bool {
+    media_query(values, arena, viewport).is_some()
 }
 
 /// One media query; `None` for a syntax error (the query is then "not all").
@@ -298,6 +317,7 @@ fn feature_value<'a>(c: &mut Cur<'a>, viewport: &Viewport) -> Option<FeatureValu
             line_height: DEFAULT_FONT_SIZE * 1.2,
             viewport_width: viewport.width,
             viewport_height: viewport.height,
+            zoom: 1.0,
         };
         return Some(FeatureValue::Length(length.compute_px(&context, 0.0)));
     }
@@ -477,8 +497,11 @@ fn evaluate_feature(
                 "picture-in-picture",
             ],
         ),
-        // No script runs on the page.
-        "scripting" => keyword("none", "none", &["none", "initial-only", "enabled"]),
+        "scripting" => keyword(
+            if viewport.scripting { "enabled" } else { "none" },
+            "none",
+            &["none", "initial-only", "enabled"],
+        ),
         _ => Tri::Unknown,
     }
 }
@@ -681,6 +704,26 @@ mod tests {
         assert!(!media("(min-aspect-ratio: 16/9)", 800.0, 600.0));
         assert!(media("(color)", 800.0, 600.0));
         assert!(!media("(monochrome)", 800.0, 600.0));
+    }
+
+    #[test]
+    fn scripting_feature() {
+        let off = Viewport::new(800.0, 600.0);
+        assert!(!off.scripting);
+        assert!(!media_attribute_matches("(scripting)", &off));
+        assert!(media_attribute_matches("(scripting: none)", &off));
+        assert!(!media_attribute_matches("(scripting: enabled)", &off));
+        assert!(!media_attribute_matches("(scripting: initial-only)", &off));
+        assert!(!media_attribute_matches("(scripting: bogus)", &off));
+
+        let on = Viewport::new(800.0, 600.0).with_scripting(true);
+        assert!(on.scripting);
+        assert!(media_attribute_matches("(scripting)", &on));
+        assert!(media_attribute_matches("(scripting: enabled)", &on));
+        assert!(media_attribute_matches("(SCRIPTING: ENABLED)", &on));
+        assert!(!media_attribute_matches("(scripting: none)", &on));
+        assert!(!media_attribute_matches("(scripting: initial-only)", &on));
+        assert!(!media_attribute_matches("(scripting: bogus)", &on));
     }
 
     #[test]

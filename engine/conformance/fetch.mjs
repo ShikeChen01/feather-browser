@@ -3,6 +3,15 @@
 //
 //   node engine/conformance/fetch.mjs            # the small suites
 //   node engine/conformance/fetch.mjs test262    # also a named optional one
+//   node engine/conformance/fetch.mjs wpt-css2 wpt-features   # the reference tests
+//
+// A suite with `paths` is a sparse, blob-less checkout of one commit: only
+// those folders (or single files) of the repository reach the disk.
+// `wpt-features` holds css-flexbox, css-grid, css-backgrounds and
+// css-transforms for feather-reftest, and dom, html/canvas,
+// html/semantics/forms, uievents, fetch, content-security-policy and
+// subresource-integrity for the work on JavaScript in pages, at the commit
+// wpt-css2 uses.
 //
 // The suites are other projects' test data: read them, never edit them.
 

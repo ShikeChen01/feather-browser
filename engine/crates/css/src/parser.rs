@@ -3,6 +3,9 @@
 //! All trees are stored in a flat [`CssArena`] with compact `Copy` nodes and
 //! guarded recursion depth so arbitrarily nested inputs cannot overflow the stack.
 
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+
 use crate::arena::{CssArena, CvRange, StrId};
 use crate::encoding::{Encoding, decode_stylesheet_bytes};
 use crate::tokenizer::{Token, Tokenizer, preprocess};
@@ -36,7 +39,7 @@ impl BlockKind {
 }
 
 /// Compact CSS component value (16 bytes on 64-bit targets, `Copy`, zero per-node heap allocations).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ComponentValue {
     /// Preserved token.
     Token(Token),
@@ -158,6 +161,13 @@ pub struct Stylesheet {
     pub arena: CssArena,
 }
 
+impl Stylesheet {
+    /// Heap bytes held by the stylesheet: its rule list and its arena.
+    pub fn heap_bytes(&self) -> usize {
+        self.rules.capacity() * std::mem::size_of::<RuleItem>() + self.arena.heap_bytes()
+    }
+}
+
 /// Parsed CSS stylesheet decoded from raw bytes, including the detected encoding.
 #[derive(Debug, Clone)]
 pub struct DecodedStylesheet {
@@ -227,10 +237,11 @@ pub struct CommaSeparatedComponentValues {
 /// CSS Syntax Level 3 §5.3.3: **Parse a stylesheet** from a string.
 pub fn parse_stylesheet(input: &str) -> Stylesheet {
     let mut parser = Parser::new(input);
-    let rules = parser.consume_list_of_rules(true);
+    let mut rules = parser.consume_list_of_rules(true);
+    rules.shrink_to_fit();
     Stylesheet {
         rules,
-        arena: parser.arena,
+        arena: parser.finish(),
     }
 }
 
@@ -252,10 +263,11 @@ pub fn parse_stylesheet_bytes(
 /// CSS Syntax Level 3 §5.3.4: **Parse a list of rules** (non-top-level; CDO/CDC are not ignored).
 pub fn parse_rule_list(input: &str) -> RuleList {
     let mut parser = Parser::new(input);
-    let rules = parser.consume_list_of_rules(false);
+    let mut rules = parser.consume_list_of_rules(false);
+    rules.shrink_to_fit();
     RuleList {
         rules,
-        arena: parser.arena,
+        arena: parser.finish(),
     }
 }
 
@@ -288,7 +300,7 @@ pub fn parse_rule(input: &str) -> Parsed<Rule> {
     };
     Parsed {
         result,
-        arena: parser.arena,
+        arena: parser.finish(),
     }
 }
 
@@ -312,27 +324,29 @@ pub fn parse_declaration(input: &str) -> Parsed<Declaration> {
     };
     Parsed {
         result,
-        arena: parser.arena,
+        arena: parser.finish(),
     }
 }
 
 /// CSS Syntax Level 3 §5.3.7: **Parse a list of declarations**.
 pub fn parse_declaration_list(input: &str) -> DeclarationList {
     let mut parser = Parser::new(input);
-    let items = parser.consume_list_of_declarations();
+    let mut items = parser.consume_list_of_declarations();
+    items.shrink_to_fit();
     DeclarationList {
         items,
-        arena: parser.arena,
+        arena: parser.finish(),
     }
 }
 
 /// CSS Syntax Level 3: **Parse a block's contents** (declarations, at-rules, and nested qualified rules).
 pub fn parse_block_contents(input: &str) -> BlockContents {
     let mut parser = Parser::new(input);
-    let items = parser.consume_block_contents();
+    let mut items = parser.consume_block_contents();
+    items.shrink_to_fit();
     BlockContents {
         items,
-        arena: parser.arena,
+        arena: parser.finish(),
     }
 }
 
@@ -353,7 +367,7 @@ pub fn parse_component_value(input: &str) -> Parsed<ComponentValue> {
     };
     Parsed {
         result,
-        arena: parser.arena,
+        arena: parser.finish(),
     }
 }
 
@@ -376,7 +390,7 @@ pub(crate) fn parse_component_value_list_with_options(
     let values = parser.commit_scratch(mark);
     ComponentValueList {
         values,
-        arena: parser.arena,
+        arena: parser.finish(),
     }
 }
 
@@ -402,9 +416,10 @@ pub fn parse_comma_separated_component_values(input: &str) -> CommaSeparatedComp
             break;
         }
     }
+    items.shrink_to_fit();
     CommaSeparatedComponentValues {
         items,
-        arena: parser.arena,
+        arena: parser.finish(),
     }
 }
 
@@ -417,6 +432,12 @@ struct Parser {
     pos: usize,
     arena: CssArena,
     scratch: Vec<ComponentValue>,
+    /// The ranges committed so far, by the hash of their contents: a list
+    /// of component values equal to one already in the arena (the same
+    /// `var(--x)` arguments, the same declaration block) shares its range.
+    /// Children are committed before their parents, so equal subtrees
+    /// share all the way up.
+    shared: HashMap<u64, CvRange>,
 }
 
 impl Parser {
@@ -437,7 +458,15 @@ impl Parser {
             pos: 0,
             arena,
             scratch: Vec::with_capacity(64),
+            shared: HashMap::new(),
         }
+    }
+
+    /// The arena, trimmed to what it holds.
+    fn finish(self) -> CssArena {
+        let mut arena = self.arena;
+        arena.shrink_to_fit();
+        arena
     }
 
     #[inline]
@@ -459,9 +488,14 @@ impl Parser {
         }
     }
 
-    #[inline]
     fn commit_scratch(&mut self, mark: usize) -> CvRange {
-        self.arena.extend_values(self.scratch.drain(mark..))
+        let range = share_values(
+            &mut self.arena,
+            &mut self.shared,
+            self.scratch.get(mark..).unwrap_or(&[]),
+        );
+        self.scratch.truncate(mark);
+        range
     }
 
     fn consume_list_of_rules(&mut self, top_level: bool) -> Vec<RuleItem> {
@@ -660,7 +694,7 @@ impl Parser {
 
         let val_slice = &slice[idx..];
         let (val_end, important) = strip_important(val_slice, &self.arena);
-        let value = self.arena.push_values(&val_slice[..val_end]);
+        let value = share_values(&mut self.arena, &mut self.shared, &val_slice[..val_end]);
         Some(Declaration {
             name,
             value,
@@ -756,6 +790,69 @@ impl Parser {
                 }
             }
         }
+    }
+}
+
+/// Stores `values` in the arena, or returns the range of an equal list
+/// already stored (see [`Parser::shared`]).
+fn share_values(
+    arena: &mut CssArena,
+    shared: &mut HashMap<u64, CvRange>,
+    values: &[ComponentValue],
+) -> CvRange {
+    if values.is_empty() {
+        return CvRange::EMPTY;
+    }
+    let mut hasher = FxHasher(0);
+    values.hash(&mut hasher);
+    let hash = hasher.finish();
+    if let Some(&range) = shared.get(&hash)
+        && arena.values(range) == values
+    {
+        return range;
+    }
+    let range = arena.push_values(values);
+    if !range.is_empty() {
+        shared.insert(hash, range);
+    }
+    range
+}
+
+/// The multiply-rotate hash of rustc's `FxHasher`: fast on the small
+/// integers component values are made of.
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.write_u64(u64::from(value));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
     }
 }
 

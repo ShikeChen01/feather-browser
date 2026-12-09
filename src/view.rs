@@ -5,21 +5,25 @@
 //! touches its own small shared cells.
 
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::mpsc;
 
 use tao::event_loop::EventLoopProxy;
 use tao::window::Window;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, ContainsFullScreenElementChangedEventHandler,
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2EnvironmentCompletedHandler,
     FaviconChangedEventHandler, HistoryChangedEventHandler,
     IsDocumentPlayingAudioChangedEventHandler, NavigationStartingEventHandler,
     ProcessFailedEventHandler, SourceChangedEventHandler, TrySuspendCompletedHandler,
     WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler,
 };
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::Foundation::{E_POINTER, E_UNEXPECTED};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
-use windows::core::{BOOL, Interface, PWSTR, w};
+use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
 use wry::{
     MemoryUsageLevel, NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder,
     WebViewBuilderExtWindows, WebViewExtWindows,
@@ -36,12 +40,148 @@ pub struct BlockerShared {
     pub total: Rc<Cell<u64>>,
 }
 
+/// Lifecycle of a tab's WebView2 memory controls.
+///
+/// WebView2 advises against combining `MemoryUsageLevel::Low` with
+/// `TrySuspend`/`Resume` (`ICoreWebView2_19::SetMemoryUsageTargetLevel`).
+/// This state machine keeps them strictly mutually exclusive:
+/// - `Active`: visible tab; `MemoryUsageLevel::Normal`, not suspended.
+/// - `LowMemory`: hidden tab; `MemoryUsageLevel::Low`, not suspended.
+/// - `Suspending`: hidden tab restored to `Normal` with `TrySuspend` in flight.
+/// - `Waking`: tab brought back while `TrySuspend` is still in flight; stays at
+///   `Normal` and calls `Resume` if `TrySuspend` reports success.
+/// - `Suspended`: hidden tab frozen via `TrySuspend`; never in `Low`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryState {
+    Active,
+    LowMemory,
+    Suspending,
+    Waking,
+    Suspended,
+}
+
+/// WebView2 calls required to execute one [`MemoryState`] transition.
+///
+/// When both `set_level` and `call_try_suspend` are set, `set_level` must be
+/// applied first so `TrySuspend` never runs on a `Low`-memory webview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct MemoryTransition {
+    set_level: Option<MemoryUsageLevel>,
+    call_try_suspend: bool,
+    call_resume: bool,
+}
+
+impl MemoryState {
+    pub fn is_suspended(self) -> bool {
+        self == Self::Suspended
+    }
+
+    pub fn can_suspend(self) -> bool {
+        self == Self::LowMemory
+    }
+
+    fn on_background(&mut self) -> MemoryTransition {
+        match *self {
+            Self::Active => {
+                *self = Self::LowMemory;
+                MemoryTransition {
+                    set_level: Some(MemoryUsageLevel::Low),
+                    ..Default::default()
+                }
+            }
+            Self::Waking => {
+                // `TrySuspend` is still in flight at `Normal`; never apply `Low`.
+                *self = Self::Suspending;
+                MemoryTransition::default()
+            }
+            Self::LowMemory | Self::Suspending | Self::Suspended => MemoryTransition::default(),
+        }
+    }
+
+    fn on_wake(&mut self) -> MemoryTransition {
+        match *self {
+            Self::LowMemory => {
+                *self = Self::Active;
+                MemoryTransition {
+                    set_level: Some(MemoryUsageLevel::Normal),
+                    ..Default::default()
+                }
+            }
+            Self::Suspending => {
+                // Wait for the in-flight `TrySuspend` callback to know if `Resume` is needed.
+                *self = Self::Waking;
+                MemoryTransition::default()
+            }
+            Self::Suspended => {
+                *self = Self::Active;
+                MemoryTransition {
+                    call_resume: true,
+                    ..Default::default()
+                }
+            }
+            Self::Active | Self::Waking => MemoryTransition::default(),
+        }
+    }
+
+    fn begin_suspend(&mut self) -> MemoryTransition {
+        match *self {
+            Self::LowMemory => {
+                *self = Self::Suspending;
+                MemoryTransition {
+                    set_level: Some(MemoryUsageLevel::Normal),
+                    call_try_suspend: true,
+                    call_resume: false,
+                }
+            }
+            Self::Active | Self::Suspending | Self::Waking | Self::Suspended => {
+                MemoryTransition::default()
+            }
+        }
+    }
+
+    fn on_suspend_result(&mut self, succeeded: bool) -> MemoryTransition {
+        match (*self, succeeded) {
+            (Self::Suspending, true) => {
+                *self = Self::Suspended;
+                MemoryTransition::default()
+            }
+            (Self::Suspending, false) => {
+                // Refused while still hidden: return to low-memory trimming.
+                *self = Self::LowMemory;
+                MemoryTransition {
+                    set_level: Some(MemoryUsageLevel::Low),
+                    ..Default::default()
+                }
+            }
+            (Self::Waking, true) => {
+                // Suspended while the user returned to this tab: resume immediately.
+                *self = Self::Active;
+                MemoryTransition {
+                    call_resume: true,
+                    ..Default::default()
+                }
+            }
+            (Self::Waking, false) => {
+                *self = Self::Active;
+                MemoryTransition::default()
+            }
+            (Self::Active, true) => MemoryTransition {
+                call_resume: true,
+                ..Default::default()
+            },
+            (Self::Active, false) | (Self::LowMemory, _) | (Self::Suspended, _) => {
+                MemoryTransition::default()
+            }
+        }
+    }
+}
+
 pub struct TabView {
     pub webview: WebView,
     /// Requests blocked on the current page.
     pub blocked: Rc<Cell<u32>>,
-    /// Frozen by WebView2: scripts and timers are stopped, memory is released.
-    pub suspended: bool,
+    /// Tracks whether WebView2 is active, in low-memory mode, suspending, or frozen.
+    memory: MemoryState,
 }
 
 /// A string allocated by WebView2, freed when dropped.
@@ -80,6 +220,67 @@ pub fn browser_process_id(core: &ICoreWebView2) -> u32 {
     let mut pid = 0;
     let _ = unsafe { core.BrowserProcessId(&mut pid) };
     pid
+}
+
+/// Browser process PID for `env`, or `0` if its browser process is not running yet.
+pub fn environment_browser_process_id(env: &ICoreWebView2Environment) -> u32 {
+    let Ok(env8) = env.cast::<ICoreWebView2Environment8>() else {
+        return 0;
+    };
+    let Ok(infos) = (unsafe { env8.GetProcessInfos() }) else {
+        return 0;
+    };
+    let mut count = 0u32;
+    if unsafe { infos.Count(&mut count) }.is_err() {
+        return 0;
+    }
+    for index in 0..count {
+        let Ok(info) = (unsafe { infos.GetValueAtIndex(index) }) else {
+            continue;
+        };
+        let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
+        let mut pid = 0i32;
+        if unsafe { info.Kind(&mut kind) }.is_ok()
+            && kind == COREWEBVIEW2_PROCESS_KIND_BROWSER
+            && unsafe { info.ProcessId(&mut pid) }.is_ok()
+            && pid > 0
+        {
+            return pid as u32;
+        }
+    }
+    0
+}
+
+/// Creates a standalone WebView2 environment in `data_dir` with the given
+/// browser command-line arguments and extension setting.
+pub fn create_environment(
+    data_dir: &Path,
+    browser_args: &str,
+    extensions_enabled: bool,
+) -> Result<ICoreWebView2Environment, Error> {
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let data_dir = HSTRING::from(data_dir);
+    let options = CoreWebView2EnvironmentOptions::default();
+    let (tx, rx) = mpsc::channel();
+    unsafe {
+        options.set_additional_browser_arguments(browser_args.to_string());
+        options.set_are_browser_extensions_enabled(extensions_enabled);
+        CreateCoreWebView2EnvironmentWithOptions(
+            PCWSTR::null(),
+            &data_dir,
+            &ICoreWebView2EnvironmentOptions::from(options),
+            &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+                move |error_code, environment| {
+                    let result = error_code.and_then(|()| {
+                        environment.ok_or_else(|| windows::core::Error::from(E_POINTER))
+                    });
+                    tx.send(result)
+                        .map_err(|_| windows::core::Error::from(E_UNEXPECTED))
+                },
+            )),
+        )?;
+    }
+    Ok(webview2_com::wait_with_pump(rx)??)
 }
 
 impl TabView {
@@ -136,41 +337,72 @@ impl TabView {
         Ok(Self {
             webview,
             blocked,
-            suspended: false,
+            memory: MemoryState::Active,
         })
     }
 
-    /// The tab left the screen: hide it and let WebView2 give memory back.
-    pub fn background(&self) {
+    pub fn is_suspended(&self) -> bool {
+        self.memory.is_suspended()
+    }
+
+    pub fn can_suspend(&self) -> bool {
+        self.memory.can_suspend()
+    }
+
+    fn apply_memory_transition(&self, transition: MemoryTransition) {
+        if let Some(level) = transition.set_level {
+            let _ = self.webview.set_memory_usage_level(level);
+        }
+        if transition.call_resume
+            && let Ok(core) = self.webview.webview().cast::<ICoreWebView2_3>()
+        {
+            let _ = unsafe { core.Resume() };
+        }
+    }
+
+    /// The tab left the screen: hide it and let WebView2 give memory back
+    /// (unless a freeze is already active or in flight).
+    pub fn background(&mut self) {
         let _ = self.webview.set_visible(false);
-        let _ = self.webview.set_memory_usage_level(MemoryUsageLevel::Low);
+        let transition = self.memory.on_background();
+        self.apply_memory_transition(transition);
     }
 
     /// The tab is about to be shown again.
     pub fn wake(&mut self) {
-        if self.suspended {
-            if let Ok(core) = self.webview.webview().cast::<ICoreWebView2_3>() {
-                let _ = unsafe { core.Resume() };
-            }
-            self.suspended = false;
-        }
-        let _ = self
-            .webview
-            .set_memory_usage_level(MemoryUsageLevel::Normal);
+        let transition = self.memory.on_wake();
+        self.apply_memory_transition(transition);
     }
 
-    /// Asks WebView2 to freeze the (hidden) tab. The outcome arrives as
-    /// [`Ev::Suspended`]; WebView2 may refuse, for example during a download.
-    pub fn try_suspend(&self, proxy: &EventLoopProxy<Ev>, id: u32) {
+    /// Asks WebView2 to freeze the (hidden) tab. Restores normal memory usage
+    /// level first so `TrySuspend` never runs on a `Low`-memory webview.
+    /// The outcome arrives as [`Ev::Suspended`]; WebView2 may refuse, for
+    /// example during a download.
+    pub fn try_suspend(&mut self, proxy: &EventLoopProxy<Ev>, id: u32) {
         let Ok(core) = self.webview.webview().cast::<ICoreWebView2_3>() else {
             return;
         };
+        let transition = self.memory.begin_suspend();
+        if !transition.call_try_suspend {
+            return;
+        }
+        self.apply_memory_transition(transition);
         let proxy = proxy.clone();
         let handler = TrySuspendCompletedHandler::create(Box::new(move |result, suspended| {
             let _ = proxy.send_event(Ev::Suspended(id, result.is_ok() && suspended));
             Ok(())
         }));
-        let _ = unsafe { core.TrySuspend(&handler) };
+        if unsafe { core.TrySuspend(&handler) }.is_err() {
+            // The completion handler will not fire, so roll back immediately.
+            let rollback = self.memory.on_suspend_result(false);
+            self.apply_memory_transition(rollback);
+        }
+    }
+
+    /// Applies the outcome of an in-flight [`Self::try_suspend`].
+    pub fn on_suspend_result(&mut self, succeeded: bool) {
+        let transition = self.memory.on_suspend_result(succeeded);
+        self.apply_memory_transition(transition);
     }
 
     /// `(can go back, can go forward)`.
@@ -457,14 +689,14 @@ pub fn watch_keys(
 }
 
 #[derive(Clone, Copy, Default)]
-struct Modifiers {
-    ctrl: bool,
-    shift: bool,
-    alt: bool,
+pub(crate) struct Modifiers {
+    pub(crate) ctrl: bool,
+    pub(crate) shift: bool,
+    pub(crate) alt: bool,
 }
 
 /// Maps a Windows virtual-key code plus modifiers to a browser shortcut.
-fn shortcut(virtual_key: u32, modifiers: Modifiers, in_ui: bool) -> Option<Key> {
+pub(crate) fn shortcut(virtual_key: u32, modifiers: Modifiers, in_ui: bool) -> Option<Key> {
     const TAB: u32 = 0x09;
     const PAGE_UP: u32 = 0x21;
     const PAGE_DOWN: u32 = 0x22;
@@ -599,5 +831,245 @@ mod tests {
             "https://a.test/x?y"
         );
         assert_eq!(without_fragment("https://a.test/"), "https://a.test/");
+    }
+
+    #[test]
+    fn memory_state_never_mixes_low_memory_and_suspend() {
+        let mut state = MemoryState::Active;
+        assert!(!state.is_suspended());
+        assert!(!state.can_suspend());
+
+        // Background enters LowMemory immediately.
+        assert_eq!(
+            state.on_background(),
+            MemoryTransition {
+                set_level: Some(MemoryUsageLevel::Low),
+                call_try_suspend: false,
+                call_resume: false,
+            }
+        );
+        assert_eq!(state, MemoryState::LowMemory);
+        assert!(state.can_suspend());
+
+        // Starting TrySuspend restores Normal first, then calls TrySuspend.
+        assert_eq!(
+            state.begin_suspend(),
+            MemoryTransition {
+                set_level: Some(MemoryUsageLevel::Normal),
+                call_try_suspend: true,
+                call_resume: false,
+            }
+        );
+        assert_eq!(state, MemoryState::Suspending);
+        assert!(!state.can_suspend());
+        assert!(!state.is_suspended());
+
+        // Duplicate try_suspend while in flight is ignored.
+        assert_eq!(state.begin_suspend(), MemoryTransition::default());
+        assert_eq!(state, MemoryState::Suspending);
+
+        // Completion marks Suspended without touching MemoryUsageLevel.
+        assert_eq!(state.on_suspend_result(true), MemoryTransition::default());
+        assert_eq!(state, MemoryState::Suspended);
+        assert!(state.is_suspended());
+        assert!(!state.can_suspend());
+
+        // Waking a Suspended tab only calls Resume (never SetMemoryUsageLevel).
+        assert_eq!(
+            state.on_wake(),
+            MemoryTransition {
+                set_level: None,
+                call_try_suspend: false,
+                call_resume: true,
+            }
+        );
+        assert_eq!(state, MemoryState::Active);
+        assert!(!state.is_suspended());
+    }
+
+    #[test]
+    fn memory_state_wake_from_low_memory_restores_normal() {
+        let mut state = MemoryState::Active;
+        assert_eq!(state.on_wake(), MemoryTransition::default());
+        assert_eq!(state.begin_suspend(), MemoryTransition::default());
+
+        state.on_background();
+        assert_eq!(state, MemoryState::LowMemory);
+        assert_eq!(state.on_background(), MemoryTransition::default());
+
+        assert_eq!(
+            state.on_wake(),
+            MemoryTransition {
+                set_level: Some(MemoryUsageLevel::Normal),
+                call_try_suspend: false,
+                call_resume: false,
+            }
+        );
+        assert_eq!(state, MemoryState::Active);
+    }
+
+    #[test]
+    fn memory_state_suspend_refusal_returns_to_low_memory() {
+        let mut state = MemoryState::Active;
+        state.on_background();
+        state.begin_suspend();
+        assert_eq!(state, MemoryState::Suspending);
+
+        assert_eq!(
+            state.on_suspend_result(false),
+            MemoryTransition {
+                set_level: Some(MemoryUsageLevel::Low),
+                call_try_suspend: false,
+                call_resume: false,
+            }
+        );
+        assert_eq!(state, MemoryState::LowMemory);
+        assert!(state.can_suspend());
+        assert!(!state.is_suspended());
+    }
+
+    #[test]
+    fn memory_state_wake_while_suspend_in_flight() {
+        // Case 1: TrySuspend succeeds after user woke the tab -> must call Resume.
+        let mut state = MemoryState::Active;
+        state.on_background();
+        state.begin_suspend();
+        assert_eq!(state.on_wake(), MemoryTransition::default());
+        assert_eq!(state, MemoryState::Waking);
+        assert_eq!(
+            state.on_suspend_result(true),
+            MemoryTransition {
+                set_level: None,
+                call_try_suspend: false,
+                call_resume: true,
+            }
+        );
+        assert_eq!(state, MemoryState::Active);
+
+        // Case 2: TrySuspend refused after user woke the tab -> stay Active, no calls.
+        let mut state = MemoryState::Active;
+        state.on_background();
+        state.begin_suspend();
+        state.on_wake();
+        assert_eq!(state.on_suspend_result(false), MemoryTransition::default());
+        assert_eq!(state, MemoryState::Active);
+
+        // Case 3: User wakes then re-backgrounds before TrySuspend finishes ->
+        // never sets Low while TrySuspend is in flight.
+        let mut state = MemoryState::Active;
+        state.on_background();
+        state.begin_suspend();
+        state.on_wake();
+        assert_eq!(state.on_background(), MemoryTransition::default());
+        assert_eq!(state, MemoryState::Suspending);
+        assert_eq!(state.on_suspend_result(true), MemoryTransition::default());
+        assert_eq!(state, MemoryState::Suspended);
+
+        // Same, but TrySuspend fails -> cleanly enters LowMemory once finished.
+        let mut state = MemoryState::Active;
+        state.on_background();
+        state.begin_suspend();
+        state.on_wake();
+        assert_eq!(state.on_background(), MemoryTransition::default());
+        assert_eq!(
+            state.on_suspend_result(false),
+            MemoryTransition {
+                set_level: Some(MemoryUsageLevel::Low),
+                call_try_suspend: false,
+                call_resume: false,
+            }
+        );
+        assert_eq!(state, MemoryState::LowMemory);
+    }
+
+    #[test]
+    fn memory_state_exhaustive_invariant_check() {
+        #[derive(Clone, Copy)]
+        struct MockWebView {
+            level: MemoryUsageLevel,
+            in_flight: bool,
+            suspended: bool,
+        }
+
+        impl MockWebView {
+            fn apply(&mut self, transition: MemoryTransition) {
+                if let Some(level) = transition.set_level {
+                    assert!(
+                        !self.in_flight && !self.suspended,
+                        "must never set memory level while TrySuspend is in flight or suspended"
+                    );
+                    self.level = level;
+                }
+                if transition.call_try_suspend {
+                    assert_eq!(
+                        self.level,
+                        MemoryUsageLevel::Normal,
+                        "TrySuspend must never run while MemoryUsageLevel::Low"
+                    );
+                    assert!(!self.in_flight, "TrySuspend must never overlap");
+                    assert!(!self.suspended, "TrySuspend must never run when suspended");
+                    self.in_flight = true;
+                }
+                if transition.call_resume {
+                    assert!(self.suspended, "Resume must only run when suspended");
+                    assert!(
+                        !self.in_flight,
+                        "Resume must not run while TrySuspend is in flight"
+                    );
+                    self.suspended = false;
+                    self.level = MemoryUsageLevel::Normal;
+                }
+            }
+        }
+
+        fn explore(state: MemoryState, view: MockWebView, depth: usize) {
+            if depth == 0 {
+                return;
+            }
+            // Background
+            {
+                let (mut s, mut v) = (state, view);
+                let t = s.on_background();
+                v.apply(t);
+                explore(s, v, depth - 1);
+            }
+            // Wake
+            {
+                let (mut s, mut v) = (state, view);
+                let t = s.on_wake();
+                v.apply(t);
+                explore(s, v, depth - 1);
+            }
+            // Begin suspend
+            {
+                let (mut s, mut v) = (state, view);
+                let t = s.begin_suspend();
+                v.apply(t);
+                explore(s, v, depth - 1);
+            }
+            // Suspend result callbacks can only arrive when TrySuspend is in flight.
+            if view.in_flight {
+                for succeeded in [true, false] {
+                    let (mut s, mut v) = (state, view);
+                    v.in_flight = false;
+                    if succeeded {
+                        v.suspended = true;
+                    }
+                    let t = s.on_suspend_result(succeeded);
+                    v.apply(t);
+                    explore(s, v, depth - 1);
+                }
+            }
+        }
+
+        explore(
+            MemoryState::Active,
+            MockWebView {
+                level: MemoryUsageLevel::Normal,
+                in_flight: false,
+                suspended: false,
+            },
+            7,
+        );
     }
 }

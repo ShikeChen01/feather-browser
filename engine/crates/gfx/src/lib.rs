@@ -39,11 +39,14 @@
 //!
 //! # Threads
 //!
-//! Single-threaded. [`Font`], [`FontLibrary`], [`Surface`] and [`Image`] are
+//! [`Font`], [`FontLibrary`], [`Surface`] and [`Image`] are
 //! neither `Send` nor `Sync`: each belongs to the thread that created it. The
-//! first one made on a thread initialises COM there and creates the
-//! factories; they are released when the last one on that thread is dropped
-//! (see [`Context`]). Several threads may each use the crate independently.
+//! first one made on a thread initialises COM there and creates the thread's
+//! Direct2D and WIC factories; they are released when the last one on that
+//! thread is dropped (see [`Context`]). Several threads may each use the
+//! crate independently. They share one font cache for the process (the
+//! DirectWrite factory, installed fonts, loaded files, matched faces and
+//! sizes), which is guarded by a lock; see [`font_cache_stats`].
 //!
 //! Do not park these objects in a `thread_local!`: they would be dropped
 //! while the thread is exiting, when Windows holds its loader lock and COM
@@ -83,19 +86,36 @@
 //! # }
 //! ```
 
+mod cache;
 mod context;
 mod error;
 mod ffi;
+mod filter;
 mod image;
 mod library;
+mod outline;
 mod surface;
 mod text;
 
+pub use cache::{
+    DEFAULT_GLYPH_BUDGET, FontCacheStats, GlyphCacheStats, font_cache_stats,
+    set_default_glyph_budget, set_font_cache_budget, trim_font_cache,
+};
 pub use context::Context;
 pub use error::{Error, ErrorKind, Result};
-pub use image::Image;
+pub use filter::{
+    FilterOp, MAX_FILTER_OPS, MAX_FILTER_PIXELS, MAX_FILTER_SIGMA, apply_filters_rgba,
+};
+pub use image::{Image, MAX_ENCODE_SIDE, encode_rgba_jpeg, encode_rgba_png};
 pub use library::{FaceOverride, FontLibrary, FontSourceId, FontStyle, LoadedFace};
-pub use surface::{Color, DisplayItem, Rect, Sides, Surface};
+pub use outline::{
+    FontFeature, FontStretch, InkBounds, MAX_OUTLINE_COMMANDS, MAX_RUN_FEATURES, PathCommand,
+    RunOptions, ShapedRun,
+};
+pub use surface::{
+    Color, DisplayItem, FillRule, GradientStop, ImageInterpolation, LayerStats, MAX_CLIP_CMDS,
+    PathCmd, Rect, Sampling, Sides, Surface,
+};
 pub use text::{Font, FontDesc, FontMetrics, TextMetrics};
 
 /// Private bytes committed by this process, for memory measurements.

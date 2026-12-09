@@ -9,27 +9,63 @@ use super::engine::{Engine, Host, Outcome, Scenario};
 use super::meta::Phase;
 use feather_js::{
     ATTR_HIDDEN, Agent, Args, CompileError, Cx, Failure, JsResult, Limits, NativeSpec, Script,
-    SourceKind, Termination, Value, compile_script,
+    SourceKind, Termination, Value, compile_module, compile_script,
 };
 use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
 /// The interpreter. With `stress` the collector runs at every instruction
-/// boundary that follows an allocation.
+/// boundary that follows an allocation; with `incremental` too, each of
+/// those runs is a tiny slice of incremental marking (which tests the
+/// write barrier).
 pub struct Interp {
     pub stress: bool,
+    pub incremental: bool,
 }
 
-/// What the host functions need: what was printed.
+/// What the host functions need: what was printed; where the test file
+/// is, for the modules it imports.
 #[derive(Default)]
 struct TestHost {
     printed: Vec<String>,
+    file: PathBuf,
+}
+
+/// `path` without `.` and `..` components.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 impl feather_js::Host for TestHost {
     fn as_any(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+
+    /// A module key is the normalized path of its file; a specifier is a
+    /// path relative to the importing file (the test file for a script).
+    fn resolve_module(&mut self, referrer: Option<&str>, specifier: &str) -> Result<String, String> {
+        let from = match referrer {
+            Some(key) => PathBuf::from(key),
+            None => self.file.clone(),
+        };
+        let dir = from.parent().unwrap_or(Path::new("."));
+        Ok(normalize(&dir.join(specifier)).to_string_lossy().into_owned())
+    }
+
+    fn fetch_module(&mut self, key: &str) -> Result<String, String> {
+        std::fs::read_to_string(key).map_err(|e| format!("Cannot load module '{key}': {e}"))
     }
 }
 
@@ -74,8 +110,10 @@ fn gc(cx: &mut Cx<'_>, _this: Value, _args: Args) -> JsResult<Value> {
     Ok(Value::UNDEFINED)
 }
 
-fn detach_array_buffer(cx: &mut Cx<'_>, _this: Value, _args: Args) -> JsResult<Value> {
-    Err(cx.type_error("ArrayBuffer is not implemented"))
+fn detach_array_buffer(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    let buffer = args.get(cx, 0);
+    cx.detach_array_buffer(buffer)?;
+    Ok(Value::NULL)
 }
 
 static PRINT: NativeSpec = NativeSpec::function("print", 1, print);
@@ -121,7 +159,9 @@ fn failed(cx: &mut Cx<'_>, failure: Failure, context: &str) -> Outcome {
 
 impl Engine for Interp {
     fn name(&self) -> &'static str {
-        if self.stress {
+        if self.incremental {
+            "interp-istress"
+        } else if self.stress {
             "interp-stress"
         } else {
             "interp"
@@ -133,22 +173,14 @@ impl Engine for Interp {
     }
 
     fn run(&self, scenario: &Scenario<'_>, host: &mut dyn Host) -> Outcome {
-        if scenario.goal == SourceKind::Module {
-            // Modules are not executed yet; their syntax still counts.
-            return match feather_js::parse(scenario.source, scenario.goal) {
-                Ok(_) => Outcome::LimitExceeded("not supported yet: modules".to_string()),
-                Err(errors) => Outcome::Threw {
-                    phase: Phase::Parse,
-                    constructor: "SyntaxError".to_string(),
-                    message: errors
-                        .first()
-                        .map(|e| e.message.clone())
-                        .unwrap_or_default(),
-                },
-            };
-        }
+        let is_module = scenario.goal == SourceKind::Module;
         // Compile first: a syntax error is reported before anything runs.
-        let script = match compile_script(scenario.source) {
+        let compiled = if is_module {
+            compile_module(scenario.source)
+        } else {
+            compile_script(scenario.source)
+        };
+        let script = match compiled {
             Ok(script) => script,
             Err(CompileError::Syntax(error)) => {
                 return Outcome::Threw {
@@ -168,7 +200,15 @@ impl Engine for Interp {
         });
         agent.set_deadline(Some(Instant::now() + scenario.limits.time));
         agent.set_gc_stress(self.stress);
-        let mut test_host = TestHost::default();
+        if self.incremental {
+            agent.set_gc_stress_incremental(true);
+        }
+        agent.set_can_block(scenario.can_block);
+        let mut test_host = TestHost {
+            printed: Vec::new(),
+            file: normalize(scenario.file),
+        };
+        let key = test_host.file.to_string_lossy().into_owned();
         let outcome = {
             let mut cx = agent.cx(&mut test_host);
             let realm = cx.create_realm();
@@ -193,8 +233,40 @@ impl Engine for Interp {
             }
             match outcome {
                 Some(outcome) => outcome,
-                None => match cx.run_script(&script, realm) {
-                    Ok(_) => Outcome::Completed,
+                // A module is loaded and linked (errors of the resolution
+                // phase), then evaluated; the promise of its evaluation
+                // tells how that ended once the jobs have run.
+                None if is_module => match cx.load_module(&key, &script, realm) {
+                    Err(Failure::Thrown(value)) => {
+                        let (constructor, message) = cx.describe_exception(value);
+                        Outcome::Threw {
+                            phase: Phase::Resolution,
+                            constructor,
+                            message,
+                        }
+                    }
+                    Err(failure) => failed(&mut cx, failure, ""),
+                    Ok(module) => match cx.evaluate_module(module) {
+                        Err(failure) => failed(&mut cx, failure, ""),
+                        // The module record keeps the promise alive.
+                        Ok(promise) => {
+                            match cx.run_jobs() {
+                                Err(failure) => failed(&mut cx, failure, ""),
+                                Ok(()) => {
+                                    match cx.promise_settled(promise) {
+                                        Some(Err(reason)) => threw(&mut cx, reason, ""),
+                                        _ => Outcome::Completed,
+                                    }
+                                }
+                            }
+                        }
+                    },
+                },
+                // After the script, the jobs it queued (promise reactions,
+                // async continuations) run until none is left; an `async`
+                // test reports its result from one of them.
+                None => match cx.run_script(&script, realm).and_then(|_| cx.run_jobs()) {
+                    Ok(()) => Outcome::Completed,
                     Err(failure) => failed(&mut cx, failure, ""),
                 },
             }

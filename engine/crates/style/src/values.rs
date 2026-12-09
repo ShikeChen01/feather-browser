@@ -61,6 +61,12 @@ impl<T: HashBits + ?Sized> HashBits for Arc<T> {
     }
 }
 
+impl<T: HashBits + ?Sized> HashBits for Box<T> {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        (**self).hash_bits(state);
+    }
+}
+
 impl<T: HashBits> HashBits for [T] {
     fn hash_bits<H: Hasher>(&self, state: &mut H) {
         state.write_usize(self.len());
@@ -228,6 +234,136 @@ impl CalcNode {
         };
         if value.is_finite() { value } else { 0.0 }
     }
+
+    /// The same expression with every length multiplied by `factor`
+    /// (percentages unchanged): for a change of effective zoom.
+    pub fn scaled_lengths(&self, factor: f32) -> CalcNode {
+        let list = |items: &[CalcNode]| -> Box<[CalcNode]> {
+            items.iter().map(|item| item.scaled_lengths(factor)).collect()
+        };
+        match self {
+            CalcNode::Px(px) => CalcNode::Px(clean(px * factor)),
+            CalcNode::Percent(percent) => CalcNode::Percent(*percent),
+            CalcNode::Sum(terms) => CalcNode::Sum(list(terms)),
+            CalcNode::Scale(by, node) => CalcNode::Scale(*by, Box::new(node.scaled_lengths(factor))),
+            CalcNode::Min(items) => CalcNode::Min(list(items)),
+            CalcNode::Max(items) => CalcNode::Max(list(items)),
+            CalcNode::Clamp(parts) => {
+                let [min, value, max] = &**parts;
+                CalcNode::Clamp(Box::new([
+                    min.scaled_lengths(factor),
+                    value.scaled_lengths(factor),
+                    max.scaled_lengths(factor),
+                ]))
+            }
+        }
+    }
+}
+
+impl CalcNode {
+    /// The computed value as CSS text (CSS Values 4 §10.12): `calc(100% -
+    /// 16px)`, `min(320px, 100%)`; a lone length or percentage as itself.
+    pub fn to_css(&self) -> String {
+        let mut out = String::new();
+        match self {
+            CalcNode::Px(_) | CalcNode::Percent(_) | CalcNode::Min(_) | CalcNode::Max(_) | CalcNode::Clamp(_) => {
+                self.write_css(&mut out, 0)
+            }
+            _ => {
+                out.push_str("calc(");
+                self.write_css(&mut out, 0);
+                out.push(')');
+            }
+        }
+        out
+    }
+
+    fn write_css(&self, out: &mut String, depth: usize) {
+        if depth > 32 {
+            out.push_str("0px");
+            return;
+        }
+        match self {
+            CalcNode::Px(v) => {
+                out.push_str(&css_number(*v));
+                out.push_str("px");
+            }
+            CalcNode::Percent(v) => {
+                out.push_str(&css_number(*v));
+                out.push('%');
+            }
+            CalcNode::Sum(terms) => {
+                // Percentages first, then lengths, then the rest.
+                let mut sorted: Vec<&CalcNode> = terms.iter().filter(|t| matches!(t, CalcNode::Percent(_))).collect();
+                sorted.extend(terms.iter().filter(|t| matches!(t, CalcNode::Px(_))));
+                sorted.extend(terms.iter().filter(|t| !matches!(t, CalcNode::Percent(_) | CalcNode::Px(_))));
+                for (i, term) in sorted.into_iter().enumerate() {
+                    let negative = match term {
+                        CalcNode::Px(v) | CalcNode::Percent(v) => *v < 0.0,
+                        CalcNode::Scale(f, _) => *f < 0.0,
+                        _ => false,
+                    };
+                    if i > 0 {
+                        out.push_str(if negative { " - " } else { " + " });
+                        match term {
+                            CalcNode::Px(v) if negative => CalcNode::Px(-*v).write_css(out, depth + 1),
+                            CalcNode::Percent(v) if negative => CalcNode::Percent(-*v).write_css(out, depth + 1),
+                            CalcNode::Scale(f, n) if negative => CalcNode::Scale(-*f, n.clone()).write_css(out, depth + 1),
+                            other => other.write_css(out, depth + 1),
+                        }
+                    } else {
+                        term.write_css(out, depth + 1);
+                    }
+                }
+            }
+            CalcNode::Scale(f, node) => match &**node {
+                CalcNode::Px(v) => CalcNode::Px(f * v).write_css(out, depth + 1),
+                CalcNode::Percent(v) => CalcNode::Percent(f * v).write_css(out, depth + 1),
+                other => {
+                    out.push_str(&css_number(*f));
+                    out.push_str(" * ");
+                    let wrap = matches!(other, CalcNode::Sum(_));
+                    if wrap {
+                        out.push('(');
+                    }
+                    other.write_css(out, depth + 1);
+                    if wrap {
+                        out.push(')');
+                    }
+                }
+            },
+            CalcNode::Min(items) | CalcNode::Max(items) => {
+                out.push_str(if matches!(self, CalcNode::Min(_)) { "min(" } else { "max(" });
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    item.write_css(out, depth + 1);
+                }
+                out.push(')');
+            }
+            CalcNode::Clamp(parts) => {
+                out.push_str("clamp(");
+                for (i, item) in parts.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    item.write_css(out, depth + 1);
+                }
+                out.push(')');
+            }
+        }
+    }
+}
+
+/// A number as CSS serializes it: up to six decimals, no trailing zeros.
+fn css_number(v: f32) -> String {
+    if !v.is_finite() {
+        return "0".into();
+    }
+    let rounded = (f64::from(v) * 1e6).round() / 1e6;
+    let s = format!("{rounded}");
+    if s == "-0" { "0".into() } else { s }
 }
 
 impl HashBits for CalcNode {
@@ -926,6 +1062,79 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// `writing-mode` (CSS Writing Modes 3 and 4).
+    WritingMode {
+        HorizontalTb = "horizontal-tb",
+        VerticalRl = "vertical-rl",
+        VerticalLr = "vertical-lr",
+        SidewaysRl = "sideways-rl",
+        SidewaysLr = "sideways-lr",
+    }
+}
+
+impl WritingMode {
+    /// Lines run from top to bottom (every mode but `horizontal-tb`).
+    pub fn is_vertical(self) -> bool {
+        self != WritingMode::HorizontalTb
+    }
+
+    /// Blocks and lines progress from left to right.
+    pub fn is_lr(self) -> bool {
+        matches!(self, WritingMode::VerticalLr | WritingMode::SidewaysLr)
+    }
+
+    /// The SVG 1.1 spellings (`lr`, `tb-rl`, ...) browsers still accept,
+    /// and the CSS ones.
+    pub fn from_css_or_svg(keyword: &str) -> Option<WritingMode> {
+        const SVG: [(&str, WritingMode); 6] = [
+            ("lr", WritingMode::HorizontalTb),
+            ("lr-tb", WritingMode::HorizontalTb),
+            ("rl", WritingMode::HorizontalTb),
+            ("rl-tb", WritingMode::HorizontalTb),
+            ("tb", WritingMode::VerticalRl),
+            ("tb-rl", WritingMode::VerticalRl),
+        ];
+        WritingMode::from_css(keyword).or_else(|| {
+            SVG.iter()
+                .find(|entry| entry.0.eq_ignore_ascii_case(keyword))
+                .map(|entry| entry.1)
+        })
+    }
+}
+
+keyword_enum! {
+    /// `text-orientation`.
+    TextOrientation {
+        Mixed = "mixed",
+        Upright = "upright",
+        Sideways = "sideways",
+    }
+}
+
+keyword_enum! {
+    /// `text-combine-upright`. `digits` alone is `digits 2`.
+    TextCombineUpright {
+        None = "none",
+        All = "all",
+        Digits2 = "digits 2",
+        Digits3 = "digits 3",
+        Digits4 = "digits 4",
+    }
+}
+
+impl TextCombineUpright {
+    /// For `digits <n>`: the longest run of ASCII digits combined.
+    pub fn digits(self) -> Option<usize> {
+        match self {
+            TextCombineUpright::Digits2 => Some(2),
+            TextCombineUpright::Digits3 => Some(3),
+            TextCombineUpright::Digits4 => Some(4),
+            _ => None,
+        }
+    }
+}
+
+keyword_enum! {
     /// `unicode-bidi`.
     UnicodeBidi {
         Normal = "normal",
@@ -1016,6 +1225,25 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// `image-rendering`: how a scaled picture is filtered.
+    ImageRendering {
+        Auto = "auto",
+        Smooth = "smooth",
+        HighQuality = "high-quality",
+        Pixelated = "pixelated",
+        CrispEdges = "crisp-edges",
+    }
+}
+
+impl ImageRendering {
+    /// Whether the picture is scaled without filtering (each pixel a
+    /// sharp-edged block).
+    pub fn is_sharp(self) -> bool {
+        matches!(self, ImageRendering::Pixelated | ImageRendering::CrispEdges)
+    }
+}
+
+keyword_enum! {
     /// `object-fit` (kept for images).
     ObjectFit {
         Fill = "fill",
@@ -1047,7 +1275,7 @@ keyword_enum! {
 
 keyword_enum! {
     /// `justify-content` (and `justify-items` / `justify-self`, which reuse
-    /// the alignment keywords that apply to them).
+    /// the alignment keywords that apply to them, and add the last five).
     JustifyContent {
         Normal = "normal",
         FlexStart = "flex-start",
@@ -1061,6 +1289,32 @@ keyword_enum! {
         End = "end",
         Left = "left",
         Right = "right",
+        /// `justify-self` only: the parent's `justify-items` (`normal`
+        /// for an absolutely positioned box).
+        Auto = "auto",
+        /// `justify-items` and `justify-self` only.
+        Baseline = "baseline",
+        /// `justify-items` and `justify-self` only.
+        LastBaseline = "last baseline",
+        /// `justify-items` and `justify-self` only.
+        SelfStart = "self-start",
+        /// `justify-items` and `justify-self` only.
+        SelfEnd = "self-end",
+    }
+}
+
+impl JustifyContent {
+    /// Whether this is one of the values only `justify-items` and
+    /// `justify-self` take.
+    pub fn is_self_only(self) -> bool {
+        matches!(
+            self,
+            JustifyContent::Auto
+                | JustifyContent::Baseline
+                | JustifyContent::LastBaseline
+                | JustifyContent::SelfStart
+                | JustifyContent::SelfEnd
+        )
     }
 }
 
@@ -1343,22 +1597,383 @@ impl HashBits for Content {
     }
 }
 
+/// Direction of a `linear-gradient()`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GradientDirection {
+    /// CSS bearing angle in degrees: `0deg` = `to top`, `90deg` = `to right`,
+    /// `180deg` = `to bottom` (default), `270deg` = `to left`.
+    Angle(f32),
+    /// Diagonal corner keyword (`to top right`, etc.) whose angle depends on
+    /// the box aspect ratio: `x` in `{-1, 1}` (left/right), `y` in `{-1, 1}`
+    /// (top/bottom).
+    ToCorner { x: i8, y: i8 },
+}
+
+impl HashBits for GradientDirection {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            GradientDirection::Angle(deg) => {
+                state.write_u8(0);
+                deg.hash_bits(state);
+            }
+            GradientDirection::ToCorner { x, y } => {
+                state.write_u8(1);
+                state.write_i8(*x);
+                state.write_i8(*y);
+            }
+        }
+    }
+}
+
+keyword_enum! {
+    /// Ending shape of a `radial-gradient()`.
+    RadialShape {
+        Circle = "circle",
+        Ellipse = "ellipse",
+    }
+}
+
+keyword_enum! {
+    /// Extent sizing keyword of a `radial-gradient()`.
+    RadialExtent {
+        ClosestSide = "closest-side",
+        FarthestSide = "farthest-side",
+        ClosestCorner = "closest-corner",
+        FarthestCorner = "farthest-corner",
+    }
+}
+
+/// Ending shape size of a `radial-gradient()`.
+#[derive(Clone, PartialEq, Debug)]
+pub enum RadialSize {
+    Extent(RadialExtent),
+    /// Explicit circle radius in CSS pixels (non-negative).
+    CircleRadius(f32),
+    /// Explicit ellipse semi-axes `(rx, ry)` (non-negative).
+    EllipseRadii(LengthPercentage, LengthPercentage),
+}
+
+impl HashBits for RadialSize {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            RadialSize::Extent(extent) => {
+                state.write_u8(0);
+                extent.hash_bits(state);
+            }
+            RadialSize::CircleRadius(r) => {
+                state.write_u8(1);
+                r.hash_bits(state);
+            }
+            RadialSize::EllipseRadii(rx, ry) => {
+                state.write_u8(2);
+                rx.hash_bits(state);
+                ry.hash_bits(state);
+            }
+        }
+    }
+}
+
+/// One colour stop in a linear or radial gradient.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ColorStop {
+    pub color: Color,
+    pub position: Option<LengthPercentage>,
+}
+
+hash_struct!(ColorStop { color, position });
+
+/// Computed `linear-gradient()` or `repeating-linear-gradient()`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct LinearGradient {
+    pub direction: GradientDirection,
+    pub stops: Box<[ColorStop]>,
+    pub repeating: bool,
+}
+
+hash_struct!(LinearGradient {
+    direction,
+    stops,
+    repeating
+});
+
+/// Computed `radial-gradient()` or `repeating-radial-gradient()`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct RadialGradient {
+    pub shape: RadialShape,
+    pub size: RadialSize,
+    pub position: BackgroundPosition,
+    pub stops: Box<[ColorStop]>,
+    pub repeating: bool,
+}
+
+hash_struct!(RadialGradient {
+    shape,
+    size,
+    position,
+    stops,
+    repeating
+});
+
+/// A CSS gradient image (`linear-gradient` / `radial-gradient` and their
+/// repeating counterparts).
+#[derive(Clone, PartialEq, Debug)]
+pub enum Gradient {
+    Linear(LinearGradient),
+    Radial(RadialGradient),
+}
+
+impl HashBits for Gradient {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Gradient::Linear(g) => {
+                state.write_u8(0);
+                g.hash_bits(state);
+            }
+            Gradient::Radial(g) => {
+                state.write_u8(1);
+                g.hash_bits(state);
+            }
+        }
+    }
+}
+
 /// `background-image`, first layer only, kept for the painter.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum BackgroundImage {
     None,
     /// `url(...)`. The address is as written, or absolute when a base
     /// address was given (see [`SheetRef::with_base`](crate::SheetRef::with_base)).
     Url(Arc<str>),
-    /// A gradient or another image function; not interpreted yet.
+    /// A linear or radial gradient.
+    Gradient(Arc<Gradient>),
+    /// Another image function; not interpreted yet.
     Other,
 }
 
 impl HashBits for BackgroundImage {
     fn hash_bits<H: Hasher>(&self, state: &mut H) {
-        std::hash::Hash::hash(self, state);
+        match self {
+            BackgroundImage::None => state.write_u8(0),
+            BackgroundImage::Url(url) => {
+                state.write_u8(1);
+                url.hash_bits(state);
+            }
+            BackgroundImage::Gradient(grad) => {
+                state.write_u8(2);
+                grad.hash_bits(state);
+            }
+            BackgroundImage::Other => state.write_u8(3),
+        }
     }
 }
+
+keyword_enum! {
+    /// `background-origin` and `background-clip` box.
+    BackgroundBox {
+        BorderBox = "border-box",
+        PaddingBox = "padding-box",
+        ContentBox = "content-box",
+    }
+}
+
+/// `background-size` (first layer).
+#[derive(Clone, PartialEq, Debug)]
+pub enum BackgroundSize {
+    Cover,
+    Contain,
+    /// Explicit `(width, height)`. Initial value is `(auto, auto)`.
+    Size(LengthPercentageAuto, LengthPercentageAuto),
+}
+
+impl BackgroundSize {
+    /// The initial value: `auto auto`.
+    pub const AUTO: BackgroundSize =
+        BackgroundSize::Size(LengthPercentageAuto::Auto, LengthPercentageAuto::Auto);
+}
+
+impl HashBits for BackgroundSize {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            BackgroundSize::Cover => state.write_u8(0),
+            BackgroundSize::Contain => state.write_u8(1),
+            BackgroundSize::Size(w, h) => {
+                state.write_u8(2);
+                w.hash_bits(state);
+                h.hash_bits(state);
+            }
+        }
+    }
+}
+
+/// One shadow entry in `box-shadow`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct BoxShadow {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub blur: f32,
+    pub spread: f32,
+    pub color: Color,
+    pub inset: bool,
+}
+
+hash_struct!(BoxShadow {
+    offset_x,
+    offset_y,
+    blur,
+    spread,
+    color,
+    inset
+});
+
+/// `box-shadow`: empty (`None`) for `none`.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct BoxShadowList(Option<Arc<[BoxShadow]>>);
+
+impl BoxShadowList {
+    pub const NONE: BoxShadowList = BoxShadowList(None);
+
+    pub fn new(shadows: Vec<BoxShadow>) -> BoxShadowList {
+        if shadows.is_empty() {
+            BoxShadowList(None)
+        } else {
+            BoxShadowList(Some(Arc::from(shadows)))
+        }
+    }
+
+    pub fn as_slice(&self) -> &[BoxShadow] {
+        match &self.0 {
+            Some(list) => list,
+            None => &[],
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    pub(crate) fn allocation(&self) -> Option<&Arc<[BoxShadow]>> {
+        self.0.as_ref()
+    }
+}
+
+impl std::ops::Deref for BoxShadowList {
+    type Target = [BoxShadow];
+
+    fn deref(&self) -> &[BoxShadow] {
+        self.as_slice()
+    }
+}
+
+impl HashBits for BoxShadowList {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash_bits(state);
+    }
+}
+
+/// One 2D transform function in `transform`.
+#[derive(Clone, PartialEq, Debug)]
+pub enum TransformOp {
+    Translate(LengthPercentage, LengthPercentage),
+    Scale(f32, f32),
+    /// Clockwise rotation angle in radians.
+    Rotate(f32),
+    /// Skew angles `(ax, ay)` in radians.
+    Skew(f32, f32),
+    /// 2D affine matrix `[a, b, c, d, e, f]`.
+    Matrix([f32; 6]),
+}
+
+impl HashBits for TransformOp {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            TransformOp::Translate(x, y) => {
+                state.write_u8(0);
+                x.hash_bits(state);
+                y.hash_bits(state);
+            }
+            TransformOp::Scale(sx, sy) => {
+                state.write_u8(1);
+                sx.hash_bits(state);
+                sy.hash_bits(state);
+            }
+            TransformOp::Rotate(rad) => {
+                state.write_u8(2);
+                rad.hash_bits(state);
+            }
+            TransformOp::Skew(ax, ay) => {
+                state.write_u8(3);
+                ax.hash_bits(state);
+                ay.hash_bits(state);
+            }
+            TransformOp::Matrix(m) => {
+                state.write_u8(4);
+                m[..].hash_bits(state);
+            }
+        }
+    }
+}
+
+/// `transform`: `None` for `none`.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct TransformList(Option<Arc<[TransformOp]>>);
+
+impl TransformList {
+    pub const NONE: TransformList = TransformList(None);
+
+    pub fn new(ops: Vec<TransformOp>) -> TransformList {
+        if ops.is_empty() {
+            TransformList(None)
+        } else {
+            TransformList(Some(Arc::from(ops)))
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    pub fn as_slice(&self) -> &[TransformOp] {
+        match &self.0 {
+            Some(list) => list,
+            None => &[],
+        }
+    }
+
+    pub(crate) fn allocation(&self) -> Option<&Arc<[TransformOp]>> {
+        self.0.as_ref()
+    }
+}
+
+impl std::ops::Deref for TransformList {
+    type Target = [TransformOp];
+
+    fn deref(&self) -> &[TransformOp] {
+        self.as_slice()
+    }
+}
+
+impl HashBits for TransformList {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash_bits(state);
+    }
+}
+
+/// `transform-origin`. Percentages refer to the element's border box width
+/// and height; the initial value is `50% 50%`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct TransformOrigin {
+    pub x: LengthPercentage,
+    pub y: LengthPercentage,
+}
+
+impl TransformOrigin {
+    pub const INITIAL: TransformOrigin = TransformOrigin {
+        x: LengthPercentage::Percent(50.0),
+        y: LengthPercentage::Percent(50.0),
+    };
+}
+
+hash_struct!(TransformOrigin { x, y });
 
 /// `list-style-image`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -1435,6 +2050,14 @@ impl BackgroundPosition {
 }
 
 hash_struct!(BackgroundPosition { x, y });
+
+impl BackgroundPosition {
+    /// `50% 50%`: the initial `object-position`.
+    pub const CENTER: BackgroundPosition = BackgroundPosition {
+        x: LengthPercentage::Percent(50.0),
+        y: LengthPercentage::Percent(50.0),
+    };
+}
 
 /// The four edges of `clip: rect(top, right, bottom, left)`, in pixels
 /// from the top left corner of the element's border box (so `right` and
@@ -1605,11 +2228,759 @@ keyword_enum! {
     }
 }
 
+// ----- CSS Containment -----
+
+/// `contain` (CSS Containment 2 §2): which containments the element asks
+/// for, as bits. `strict` and `content` are kept as the bits they stand for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Containment(pub u8);
+
+impl Containment {
+    /// `none`.
+    pub const NONE: Containment = Containment(0);
+    /// `size`.
+    pub const SIZE: u8 = 1;
+    /// `inline-size`.
+    pub const INLINE_SIZE: u8 = 2;
+    /// `layout`.
+    pub const LAYOUT: u8 = 4;
+    /// `style`.
+    pub const STYLE: u8 = 8;
+    /// `paint`.
+    pub const PAINT: u8 = 16;
+
+    /// Has every containment of `bits`.
+    pub fn has(self, bits: u8) -> bool {
+        self.0 & bits == bits
+    }
+
+    /// Layout or paint containment: the element establishes an independent
+    /// formatting context (§3.2, §3.3), and the body's `writing-mode`,
+    /// `direction` and `overflow` do not propagate past it.
+    pub fn is_independent(self) -> bool {
+        self.0 & (Containment::LAYOUT | Containment::PAINT) != 0
+    }
+}
+
+hash_bits_via_hash!(Containment);
+
+keyword_enum! {
+    /// `container-type` (CSS Containment 3 §6.1). `size` and `inline-size`
+    /// apply size (or inline-size), layout and style containment.
+    ContainerType {
+        Normal = "normal",
+        Size = "size",
+        InlineSize = "inline-size",
+    }
+}
+
 keyword_enum! {
     /// `page-break-inside`. Parsed and kept; nothing paginates yet.
     PageBreakInside {
         Auto = "auto",
         Avoid = "avoid",
+    }
+}
+
+// ----- CSS Grid Level 1 -----
+
+/// Maximum repetition count kept for `repeat(N, ...)` so hostile stylesheets
+/// cannot exhaust memory.
+pub const MAX_GRID_REPEAT: u32 = 10_000;
+
+/// One sizing bound of a CSS Grid track (`<track-breadth>`).
+#[derive(Clone, PartialEq, Debug)]
+pub enum TrackBreadth {
+    /// `<length-percentage>` (non-negative).
+    Length(LengthPercentage),
+    /// `<flex>` (`fr` unit, non-negative).
+    Fr(f32),
+    /// `min-content`.
+    MinContent,
+    /// `max-content`.
+    MaxContent,
+    /// `auto`.
+    Auto,
+}
+
+impl HashBits for TrackBreadth {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            TrackBreadth::Length(lp) => {
+                state.write_u8(0);
+                lp.hash_bits(state);
+            }
+            TrackBreadth::Fr(fr) => {
+                state.write_u8(1);
+                fr.hash_bits(state);
+            }
+            TrackBreadth::MinContent => state.write_u8(2),
+            TrackBreadth::MaxContent => state.write_u8(3),
+            TrackBreadth::Auto => state.write_u8(4),
+        }
+    }
+}
+
+/// The size specification of a single CSS Grid track (`<track-size>`).
+#[derive(Clone, PartialEq, Debug)]
+pub enum TrackSize {
+    Breadth(TrackBreadth),
+    /// `minmax(min, max)`. `min` is never `TrackBreadth::Fr`.
+    MinMax(TrackBreadth, TrackBreadth),
+    /// `fit-content(<length-percentage>)`.
+    FitContent(LengthPercentage),
+}
+
+impl TrackSize {
+    /// The initial track size: `auto`.
+    pub const AUTO: TrackSize = TrackSize::Breadth(TrackBreadth::Auto);
+
+    /// True if this track size satisfies CSS Grid `<fixed-size>` (valid inside
+    /// `repeat(auto-fill | auto-fit, ...)`).
+    pub fn is_fixed(&self) -> bool {
+        matches!(
+            self,
+            TrackSize::Breadth(TrackBreadth::Length(_))
+                | TrackSize::MinMax(TrackBreadth::Length(_), _)
+                | TrackSize::MinMax(_, TrackBreadth::Length(_))
+        )
+    }
+}
+
+impl HashBits for TrackSize {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            TrackSize::Breadth(b) => {
+                state.write_u8(0);
+                b.hash_bits(state);
+            }
+            TrackSize::MinMax(min, max) => {
+                state.write_u8(1);
+                min.hash_bits(state);
+                max.hash_bits(state);
+            }
+            TrackSize::FitContent(lp) => {
+                state.write_u8(2);
+                lp.hash_bits(state);
+            }
+        }
+    }
+}
+
+/// Repetition kind in `repeat(...)`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum RepeatCount {
+    /// `repeat(N, ...)` (`1..=MAX_GRID_REPEAT`).
+    Count(u32),
+    /// `repeat(auto-fill, ...)`.
+    AutoFill,
+    /// `repeat(auto-fit, ...)`.
+    AutoFit,
+}
+
+impl HashBits for RepeatCount {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self, state);
+    }
+}
+
+/// A `repeat(...)` track list segment.
+#[derive(Clone, PartialEq, Debug)]
+pub struct TrackRepeat {
+    pub count: RepeatCount,
+    pub tracks: Box<[TrackSize]>,
+    /// Line names: length is `tracks.len() + 1` (before each track and after
+    /// the last track in one repetition).
+    pub line_names: Box<[Box<[Arc<str>]>]>,
+}
+
+hash_struct!(TrackRepeat {
+    count,
+    tracks,
+    line_names
+});
+
+/// One entry in a grid track list: either a single track or a `repeat(...)`.
+#[derive(Clone, PartialEq, Debug)]
+pub enum TrackListItem {
+    Track(TrackSize),
+    Repeat(TrackRepeat),
+}
+
+impl HashBits for TrackListItem {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            TrackListItem::Track(size) => {
+                state.write_u8(0);
+                size.hash_bits(state);
+            }
+            TrackListItem::Repeat(rep) => {
+                state.write_u8(1);
+                rep.hash_bits(state);
+            }
+        }
+    }
+}
+
+/// Explicit track list (`grid-template-columns` or `grid-template-rows`).
+#[derive(Clone, PartialEq, Debug)]
+pub struct GridTrackTemplate {
+    pub items: Box<[TrackListItem]>,
+    /// Line names between items: length is `items.len() + 1`.
+    /// `line_names[i]` precedes `items[i]`; `line_names[items.len()]` trails
+    /// the last item.
+    pub line_names: Box<[Box<[Arc<str>]>]>,
+}
+
+hash_struct!(GridTrackTemplate { items, line_names });
+
+/// Lists of line names, one per line.
+pub type LineNameLists = Box<[Box<[Arc<str>]>]>;
+
+/// `subgrid <line-name-list>?` (CSS Grid Level 2 §9): the line names a
+/// subgrid gives its lines, in order, `repeat(N, ...)` expanded.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct SubgridNames {
+    /// One list of names per line, from the first line on.
+    pub names: LineNameLists,
+    /// `repeat(auto-fill, ...)`: the index in `names` it stands at and the
+    /// lists it repeats (as often as whole repetitions fit the lines left).
+    pub fill: Option<(u32, LineNameLists)>,
+}
+
+impl SubgridNames {
+    /// The names of each of the `lines` lines of a subgrid (CSS Grid 2 §9:
+    /// names past the last line are ignored; `auto-fill` repeats its lists
+    /// in whole repetitions over the lines the other lists leave).
+    pub fn expand(&self, lines: usize) -> Vec<Vec<Arc<str>>> {
+        let mut out: Vec<Vec<Arc<str>>> = Vec::with_capacity(lines);
+        let mut push = |names: &[Arc<str>]| {
+            if out.len() < lines {
+                out.push(names.to_vec());
+            }
+        };
+        match &self.fill {
+            Some((at, unit)) if !unit.is_empty() => {
+                let at = (*at as usize).min(self.names.len());
+                let reps = lines.saturating_sub(self.names.len()) / unit.len();
+                for names in &self.names[..at] {
+                    push(names);
+                }
+                for _ in 0..reps {
+                    for names in unit.iter() {
+                        push(names);
+                    }
+                }
+                for names in &self.names[at..] {
+                    push(names);
+                }
+            }
+            _ => {
+                for names in self.names.iter() {
+                    push(names);
+                }
+            }
+        }
+        out.resize(lines, Vec::new());
+        out
+    }
+}
+
+impl HashBits for SubgridNames {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        self.names.hash_bits(state);
+        match &self.fill {
+            None => state.write_u8(0),
+            Some((at, unit)) => {
+                state.write_u8(1);
+                state.write_u32(*at);
+                unit.hash_bits(state);
+            }
+        }
+    }
+}
+
+/// `grid-template-columns` and `grid-template-rows`.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub enum GridTrackList {
+    #[default]
+    None,
+    Tracks(Arc<GridTrackTemplate>),
+    /// `subgrid` (CSS Grid Level 2 §9), with the names it gives its lines.
+    Subgrid(Arc<SubgridNames>),
+}
+
+impl GridTrackList {
+    pub fn is_none(&self) -> bool {
+        matches!(self, GridTrackList::None)
+    }
+
+    pub fn template(&self) -> Option<&GridTrackTemplate> {
+        match self {
+            GridTrackList::None | GridTrackList::Subgrid(_) => None,
+            GridTrackList::Tracks(t) => Some(t),
+        }
+    }
+
+    /// The line names of a `subgrid` value.
+    pub fn subgrid(&self) -> Option<&SubgridNames> {
+        match self {
+            GridTrackList::Subgrid(names) => Some(names),
+            _ => None,
+        }
+    }
+}
+
+impl HashBits for GridTrackList {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            GridTrackList::None => state.write_u8(0),
+            GridTrackList::Tracks(t) => {
+                state.write_u8(1);
+                t.hash_bits(state);
+            }
+            GridTrackList::Subgrid(names) => {
+                state.write_u8(2);
+                names.hash_bits(state);
+            }
+        }
+    }
+}
+
+/// `grid-auto-columns` and `grid-auto-rows`: cycling track sizes for implicit
+/// tracks. `None` stands for the initial single `auto` track.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct GridAutoTracks(Option<Arc<[TrackSize]>>);
+
+impl GridAutoTracks {
+    /// Initial value: a single `auto` track.
+    pub const AUTO: GridAutoTracks = GridAutoTracks(None);
+
+    pub fn new(tracks: Vec<TrackSize>) -> GridAutoTracks {
+        if tracks.is_empty() || tracks.as_slice() == [TrackSize::AUTO] {
+            GridAutoTracks(None)
+        } else {
+            GridAutoTracks(Some(Arc::from(tracks)))
+        }
+    }
+
+    pub fn as_slice(&self) -> &[TrackSize] {
+        static SINGLE_AUTO: [TrackSize; 1] = [TrackSize::AUTO];
+        match &self.0 {
+            Some(list) => list,
+            None => &SINGLE_AUTO,
+        }
+    }
+
+    pub(crate) fn allocation(&self) -> Option<&Arc<[TrackSize]>> {
+        self.0.as_ref()
+    }
+}
+
+impl HashBits for GridAutoTracks {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash_bits(state);
+    }
+}
+
+/// One named rectangular area from `grid-template-areas` (0-based track
+/// indices, half-open `start..end`).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct GridArea {
+    pub name: Arc<str>,
+    pub row_start: u32,
+    pub row_end: u32,
+    pub col_start: u32,
+    pub col_end: u32,
+}
+
+impl HashBits for GridArea {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self, state);
+    }
+}
+
+/// Validated `grid-template-areas` grid dimensions and named areas.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct GridAreasData {
+    pub rows: u32,
+    pub cols: u32,
+    pub areas: Box<[GridArea]>,
+}
+
+impl HashBits for GridAreasData {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self, state);
+    }
+}
+
+/// `grid-template-areas`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub enum GridTemplateAreas {
+    #[default]
+    None,
+    Areas(Arc<GridAreasData>),
+}
+
+impl GridTemplateAreas {
+    pub fn data(&self) -> Option<&GridAreasData> {
+        match self {
+            GridTemplateAreas::None => None,
+            GridTemplateAreas::Areas(a) => Some(a),
+        }
+    }
+}
+
+impl HashBits for GridTemplateAreas {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self, state);
+    }
+}
+
+/// `grid-auto-flow`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[repr(u8)]
+pub enum GridAutoFlow {
+    #[default]
+    Row = 0,
+    Column = 1,
+    RowDense = 2,
+    ColumnDense = 3,
+}
+
+impl GridAutoFlow {
+    pub fn is_column(self) -> bool {
+        matches!(self, GridAutoFlow::Column | GridAutoFlow::ColumnDense)
+    }
+
+    pub fn is_dense(self) -> bool {
+        matches!(self, GridAutoFlow::RowDense | GridAutoFlow::ColumnDense)
+    }
+
+    pub(crate) fn from_index(index: u8) -> GridAutoFlow {
+        match index {
+            1 => GridAutoFlow::Column,
+            2 => GridAutoFlow::RowDense,
+            3 => GridAutoFlow::ColumnDense,
+            _ => GridAutoFlow::Row,
+        }
+    }
+}
+
+impl HashBits for GridAutoFlow {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        state.write_u8(*self as u8);
+    }
+}
+
+/// A grid line placement value (`grid-column-start`, `grid-column-end`,
+/// `grid-row-start`, `grid-row-end`).
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub enum GridLine {
+    #[default]
+    Auto,
+    /// Bare `<custom-ident>` (checks `<name>-start`/`<name>-end` first, else
+    /// 1st line named `<name>`).
+    Area(Arc<str>),
+    /// Non-zero `<integer>` with optional `<custom-ident>`.
+    Line {
+        index: i32,
+        name: Option<Arc<str>>,
+    },
+    /// `span <positive-integer>` (`count >= 1`) with optional `<custom-ident>`.
+    Span {
+        count: u32,
+        name: Option<Arc<str>>,
+    },
+}
+
+impl GridLine {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, GridLine::Auto)
+    }
+}
+
+impl HashBits for GridLine {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self, state);
+    }
+}
+
+/// One filter function of CSS `filter` (CSS Filter Effects 1).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum FilterFunction {
+    /// `blur(<length>)`: Gaussian blur radius in CSS pixels (`>= 0`).
+    Blur(f32),
+    /// `brightness(<number-percentage>)`: multiplier (`>= 0`; `1.0` unchanged).
+    Brightness(f32),
+    /// `contrast(<number-percentage>)`: multiplier (`>= 0`; `1.0` unchanged).
+    Contrast(f32),
+    /// `grayscale(<number-percentage>)`: amount in `[0.0, 1.0]`.
+    Grayscale(f32),
+    /// `hue-rotate(<angle>)`: rotation in degrees.
+    HueRotate(f32),
+    /// `invert(<number-percentage>)`: amount in `[0.0, 1.0]`.
+    Invert(f32),
+    /// `opacity(<number-percentage>)`: amount in `[0.0, 1.0]`.
+    Opacity(f32),
+    /// `saturate(<number-percentage>)`: multiplier (`>= 0`; `1.0` unchanged).
+    Saturate(f32),
+    /// `sepia(<number-percentage>)`: amount in `[0.0, 1.0]`.
+    Sepia(f32),
+    /// `drop-shadow(<offset-x> <offset-y> <blur-radius>? <color>?)`.
+    DropShadow {
+        dx: f32,
+        dy: f32,
+        blur: f32,
+        color: Color,
+    },
+}
+
+impl HashBits for FilterFunction {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            FilterFunction::Blur(r) => {
+                state.write_u8(0);
+                r.hash_bits(state);
+            }
+            FilterFunction::Brightness(v) => {
+                state.write_u8(1);
+                v.hash_bits(state);
+            }
+            FilterFunction::Contrast(v) => {
+                state.write_u8(2);
+                v.hash_bits(state);
+            }
+            FilterFunction::Grayscale(v) => {
+                state.write_u8(3);
+                v.hash_bits(state);
+            }
+            FilterFunction::HueRotate(deg) => {
+                state.write_u8(4);
+                deg.hash_bits(state);
+            }
+            FilterFunction::Invert(v) => {
+                state.write_u8(5);
+                v.hash_bits(state);
+            }
+            FilterFunction::Opacity(v) => {
+                state.write_u8(6);
+                v.hash_bits(state);
+            }
+            FilterFunction::Saturate(v) => {
+                state.write_u8(7);
+                v.hash_bits(state);
+            }
+            FilterFunction::Sepia(v) => {
+                state.write_u8(8);
+                v.hash_bits(state);
+            }
+            FilterFunction::DropShadow {
+                dx,
+                dy,
+                blur,
+                color,
+            } => {
+                state.write_u8(9);
+                dx.hash_bits(state);
+                dy.hash_bits(state);
+                blur.hash_bits(state);
+                color.hash_bits(state);
+            }
+        }
+    }
+}
+
+/// `filter`: `none` (empty) or an ordered list of [`FilterFunction`]s.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct FilterList(Option<Arc<[FilterFunction]>>);
+
+impl FilterList {
+    pub const NONE: FilterList = FilterList(None);
+
+    pub fn new(ops: Vec<FilterFunction>) -> FilterList {
+        if ops.is_empty() {
+            FilterList(None)
+        } else {
+            FilterList(Some(Arc::from(ops)))
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub fn as_slice(&self) -> &[FilterFunction] {
+        match &self.0 {
+            Some(list) => list,
+            None => &[],
+        }
+    }
+
+    pub(crate) fn allocation(&self) -> Option<&Arc<[FilterFunction]>> {
+        self.0.as_ref()
+    }
+}
+
+impl std::ops::Deref for FilterList {
+    type Target = [FilterFunction];
+
+    fn deref(&self) -> &[FilterFunction] {
+        self.as_slice()
+    }
+}
+
+impl HashBits for FilterList {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash_bits(state);
+    }
+}
+
+/// Fill rule of `clip-path: polygon(...)`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[repr(u8)]
+pub enum ClipFillRule {
+    #[default]
+    NonZero = 0,
+    EvenOdd = 1,
+}
+
+impl HashBits for ClipFillRule {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        state.write_u8(*self as u8);
+    }
+}
+
+/// Shape radius for `circle()` and `ellipse()` in `clip-path`.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub enum ClipRadius {
+    #[default]
+    ClosestSide,
+    FarthestSide,
+    Length(LengthPercentage),
+}
+
+impl HashBits for ClipRadius {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            ClipRadius::ClosestSide => state.write_u8(0),
+            ClipRadius::FarthestSide => state.write_u8(1),
+            ClipRadius::Length(lp) => {
+                state.write_u8(2);
+                lp.hash_bits(state);
+            }
+        }
+    }
+}
+
+/// A `<basic-shape>` for `clip-path` (CSS Shapes 1 / CSS Masking 1).
+#[derive(Clone, PartialEq, Debug)]
+pub enum BasicShape {
+    Inset {
+        top: LengthPercentage,
+        right: LengthPercentage,
+        bottom: LengthPercentage,
+        left: LengthPercentage,
+        round: Option<[crate::computed::CornerRadius; 4]>,
+    },
+    Circle {
+        radius: ClipRadius,
+        cx: LengthPercentage,
+        cy: LengthPercentage,
+    },
+    Ellipse {
+        rx: ClipRadius,
+        ry: ClipRadius,
+        cx: LengthPercentage,
+        cy: LengthPercentage,
+    },
+    Polygon {
+        fill_rule: ClipFillRule,
+        points: Box<[(LengthPercentage, LengthPercentage)]>,
+    },
+}
+
+impl HashBits for BasicShape {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            BasicShape::Inset {
+                top,
+                right,
+                bottom,
+                left,
+                round,
+            } => {
+                state.write_u8(0);
+                top.hash_bits(state);
+                right.hash_bits(state);
+                bottom.hash_bits(state);
+                left.hash_bits(state);
+                match round {
+                    None => state.write_u8(0),
+                    Some(corners) => {
+                        state.write_u8(1);
+                        for corner in corners {
+                            corner.hash_bits(state);
+                        }
+                    }
+                }
+            }
+            BasicShape::Circle { radius, cx, cy } => {
+                state.write_u8(1);
+                radius.hash_bits(state);
+                cx.hash_bits(state);
+                cy.hash_bits(state);
+            }
+            BasicShape::Ellipse { rx, ry, cx, cy } => {
+                state.write_u8(2);
+                rx.hash_bits(state);
+                ry.hash_bits(state);
+                cx.hash_bits(state);
+                cy.hash_bits(state);
+            }
+            BasicShape::Polygon { fill_rule, points } => {
+                state.write_u8(3);
+                fill_rule.hash_bits(state);
+                state.write_usize(points.len());
+                for (x, y) in points.iter() {
+                    x.hash_bits(state);
+                    y.hash_bits(state);
+                }
+            }
+        }
+    }
+}
+
+/// `clip-path`: `none` or a [`BasicShape`].
+#[derive(Clone, PartialEq, Debug, Default)]
+pub enum ClipPath {
+    #[default]
+    None,
+    Shape(Box<BasicShape>),
+}
+
+impl ClipPath {
+    pub fn is_none(&self) -> bool {
+        matches!(self, ClipPath::None)
+    }
+
+    pub fn shape(&self) -> Option<&BasicShape> {
+        match self {
+            ClipPath::None => None,
+            ClipPath::Shape(shape) => Some(shape),
+        }
+    }
+}
+
+impl HashBits for ClipPath {
+    fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        match self {
+            ClipPath::None => state.write_u8(0),
+            ClipPath::Shape(shape) => {
+                state.write_u8(1);
+                shape.hash_bits(state);
+            }
+        }
     }
 }
 

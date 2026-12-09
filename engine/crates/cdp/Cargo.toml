@@ -1,0 +1,12 @@
+[package]
+name = "feather-cdp"
+description = "Feather engine: Chrome DevTools Protocol (CDP) HTTP and RFC 6455 WebSocket server"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "feather_cdp"
+
+[dependencies]
+feather-wincrypto = { path = "../wincrypto" }

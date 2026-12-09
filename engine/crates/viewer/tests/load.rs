@@ -23,6 +23,19 @@ fn png() -> &'static [u8] {
     })
 }
 
+/// A real 1200 by 900 PNG file (4.12 MB uncompressed RGBA), made once by the
+/// drawing layer.
+fn large_png() -> &'static [u8] {
+    static LARGE_PNG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    LARGE_PNG.get_or_init(|| {
+        let mut surface = feather_gfx::Surface::new(1200, 900, 1.0).unwrap();
+        surface.clear(feather_gfx::Color::rgb(20, 140, 220)).unwrap();
+        let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("large-1200x900.png");
+        surface.save_png(&file).unwrap();
+        std::fs::read(file).unwrap()
+    })
+}
+
 fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -111,6 +124,18 @@ fn answer(mut stream: TcpStream) {
                 .to_vec(),
         ),
         "/assets/img.png" | "/assets/bg.png" => ("200 OK", "image/png", png().to_vec()),
+        "/assets/large.png" | "/assets/hidden.png" | "/assets/invisible.png" => {
+            ("200 OK", "image/png", large_png().to_vec())
+        }
+        "/scaled-images" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            b"<!doctype html><style>body { margin: 0 }</style>\
+              <img src=/assets/large.png style='display: block; width: 120px; height: 90px'>\
+              <img src=/assets/hidden.png style='display: none'>\
+              <img src=/assets/invisible.png style='visibility: hidden; width: 120px; height: 90px'>"
+                .to_vec(),
+        ),
         "/assets/broken.png" => ("200 OK", "image/png", b"not a picture".to_vec()),
         "/imports" => (
             "200 OK",
@@ -493,4 +518,222 @@ fn stylesheet_encoding_order() {
         decode_css(b"@charset \"utf-16\";a", None, latin2),
         "@charset \"utf-16\";a"
     );
+}
+
+#[test]
+fn scaled_image_decoding_and_hidden_images() {
+    use feather_layout::Images;
+
+    // Build the 1200x900 fixture on this thread before the server serves it.
+    assert!(large_png().starts_with(&[0x89, b'P', b'N', b'G']));
+    let origin = serve();
+    let client = feather_net::Client::new("FeatherViewerTest/1.0").unwrap();
+    let page = load(&client, &format!("{origin}/scaled-images")).unwrap();
+
+    // Scale 1.0: 120x90 CSS px -> decoded at 120x90 (43 KB instead of 4.12 MB).
+    let options = feather_viewer::RenderOptions {
+        width: 200,
+        height: 150,
+        scale: 1.0,
+    };
+    let drawn = feather_viewer::render(&page, &client, &options).unwrap();
+    assert_eq!(drawn.images.len(), 3, "{:?}", drawn.images.failed);
+    assert_eq!(
+        drawn.images.image_size("/assets/large.png"),
+        Some((1200, 900))
+    );
+    assert_eq!(
+        drawn.images.decoded_dimensions("/assets/large.png"),
+        Some((120, 90)),
+        "1200x900 PNG drawn in 120x90 <img> must decode at 120x90"
+    );
+    assert_eq!(
+        drawn.images.decoded_dimensions("/assets/hidden.png"),
+        None,
+        "display: none image must never be decoded into pixels"
+    );
+    assert_eq!(
+        drawn.images.decoded_dimensions("/assets/invisible.png"),
+        None,
+        "visibility: hidden image must never be decoded into pixels"
+    );
+    assert_eq!(drawn.images.decoded_count(), 1);
+    assert_eq!(drawn.images.decoded_pixel_bytes(), 120 * 90 * 4);
+
+    // Verify the scaled image actually painted its colour onto the surface.
+    let pixels = drawn.surface.read_pixels().unwrap();
+    let at = |x: usize, y: usize| {
+        let i = (y * drawn.surface.width() as usize + x) * 4;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+    let center = at(60, 45);
+    assert!(
+        center[0].abs_diff(20) <= 2
+            && center[1].abs_diff(140) <= 2
+            && center[2].abs_diff(220) <= 2,
+        "unexpected painted colour at (60, 45): {center:?}"
+    );
+    assert_eq!(at(180, 130), [255, 255, 255]);
+
+    // Scale 2.0 (HiDPI): 120x90 CSS px -> decoded at 240x180 device pixels.
+    let options_2x = feather_viewer::RenderOptions {
+        width: 400,
+        height: 300,
+        scale: 2.0,
+    };
+    let drawn_2x = feather_viewer::render(&page, &client, &options_2x).unwrap();
+    assert_eq!(
+        drawn_2x.images.decoded_dimensions("/assets/large.png"),
+        Some((240, 180))
+    );
+    assert_eq!(drawn_2x.images.decoded_dimensions("/assets/hidden.png"), None);
+    assert_eq!(
+        drawn_2x.images.decoded_dimensions("/assets/invisible.png"),
+        None
+    );
+    assert_eq!(drawn_2x.images.decoded_pixel_bytes(), 240 * 180 * 4);
+}
+
+#[test]
+fn resize_cache_avoids_refetching_images() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    assert!(png().starts_with(&[0x89, b'P', b'N', b'G']));
+    assert!(large_png().starts_with(&[0x89, b'P', b'N', b'G']));
+
+    let counts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server_counts = Arc::clone(&counts);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let counts = Arc::clone(&server_counts);
+            thread::spawn(move || {
+                let mut stream = stream;
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => request.extend_from_slice(&buffer[..read]),
+                    }
+                }
+                let request = String::from_utf8_lossy(&request).into_owned();
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                *counts.lock().unwrap().entry(path.clone()).or_default() += 1;
+                let (status, kind, body): (&str, &str, Vec<u8>) = match path.as_str() {
+                    "/page" => (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        b"<!doctype html>\
+                          <style>body { margin: 0; background: url(/bg.png) no-repeat } \
+                          img { display: block; width: 50% }</style>\
+                          <img src=/hero.png><img src=/missing.png>"
+                            .to_vec(),
+                    ),
+                    "/hero.png" => ("200 OK", "image/png", large_png().to_vec()),
+                    "/bg.png" => ("200 OK", "image/png", png().to_vec()),
+                    _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+
+    let client = feather_net::Client::new("FeatherViewerTest/1.0").unwrap();
+    let page = load(&client, &format!("{origin}/page")).unwrap();
+    let bg_url = format!("{origin}/bg.png");
+    let mut cache = feather_viewer::RenderCache::new();
+
+    // First render at 800x600: fetches each image once; hero.png (50% of 800px) decodes at 400x300.
+    let first = feather_viewer::render_with_cache(
+        &page,
+        &client,
+        &feather_viewer::RenderOptions {
+            width: 800,
+            height: 600,
+            scale: 1.0,
+        },
+        &mut cache,
+    )
+    .unwrap();
+    assert_eq!(first.images.decoded_dimensions("/hero.png"), Some((400, 300)));
+    assert_eq!(first.images.decoded_dimensions(&bg_url), Some((3, 2)));
+    assert_eq!(first.images.failed.len(), 1);
+    {
+        let c = counts.lock().unwrap();
+        assert_eq!(c.get("/hero.png"), Some(&1));
+        assert_eq!(c.get("/bg.png"), Some(&1));
+        assert_eq!(c.get("/missing.png"), Some(&1));
+    }
+
+    // Second render at 400x300: ZERO additional HTTP fetches; hero.png re-decodes smaller (200x150).
+    let second = feather_viewer::render_with_cache(
+        &page,
+        &client,
+        &feather_viewer::RenderOptions {
+            width: 400,
+            height: 300,
+            scale: 1.0,
+        },
+        &mut cache,
+    )
+    .unwrap();
+    assert_eq!(
+        second.images.decoded_dimensions("/hero.png"),
+        Some((200, 150))
+    );
+    assert_eq!(second.images.decoded_dimensions(&bg_url), Some((3, 2)));
+    assert_eq!(
+        second.images.decoded_pixel_bytes(),
+        200 * 150 * 4 + 3 * 2 * 4
+    );
+    assert_eq!(second.images.failed.len(), 1);
+    {
+        let c = counts.lock().unwrap();
+        assert_eq!(
+            c.get("/hero.png"),
+            Some(&1),
+            "resize must make 0 additional HTTP fetches for /hero.png"
+        );
+        assert_eq!(
+            c.get("/bg.png"),
+            Some(&1),
+            "resize must make 0 additional HTTP fetches for /bg.png"
+        );
+        assert_eq!(
+            c.get("/missing.png"),
+            Some(&1),
+            "resize must make 0 additional HTTP fetches for /missing.png"
+        );
+    }
+
+    // Third render at 400x300 @ scale 2.0: still ZERO additional HTTP fetches; hero.png decodes at 400x300.
+    let third = feather_viewer::render_with_cache(
+        &page,
+        &client,
+        &feather_viewer::RenderOptions {
+            width: 400,
+            height: 300,
+            scale: 2.0,
+        },
+        &mut cache,
+    )
+    .unwrap();
+    assert_eq!(
+        third.images.decoded_dimensions("/hero.png"),
+        Some((400, 300))
+    );
+    {
+        let c = counts.lock().unwrap();
+        assert_eq!(c.get("/hero.png"), Some(&1));
+        assert_eq!(c.get("/bg.png"), Some(&1));
+        assert_eq!(c.get("/missing.png"), Some(&1));
+    }
 }

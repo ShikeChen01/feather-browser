@@ -11,5 +11,6 @@ name = "feather_js"
 [dependencies]
 feather-bigint = { path = "../bigint" }
 feather-date = { path = "../date" }
+feather-icu = { path = "../icu" }
 feather-regexp = { path = "../regexp" }
 unicode-id-start = "1"

@@ -1,0 +1,155 @@
+[
+ {
+  "name": "blank",
+  "kind": "empty page",
+  "path": "conformance-local/memory-pages/blank.html"
+ },
+ {
+  "name": "wikipedia-article",
+  "kind": "encyclopedia article with pictures",
+  "address": "https://en.wikipedia.org/wiki/Web_browser",
+  "saved": "2026-11-29T22:46:11.367Z",
+  "path": "conformance-local/memory-pages/wikipedia-article/index.html",
+  "html_bytes": 417921,
+  "resources": 143,
+  "resource_bytes": 549543,
+  "by_kind": {
+   "css-resource": 59031,
+   "css": 188307,
+   "script": 71269,
+   "image": 230936
+  },
+  "failed": 0
+ },
+ {
+  "name": "wikipedia-table",
+  "kind": "table-heavy list",
+  "address": "https://en.wikipedia.org/wiki/List_of_countries_and_dependencies_by_population",
+  "saved": "2026-11-29T22:46:35.063Z",
+  "path": "conformance-local/memory-pages/wikipedia-table/index.html",
+  "html_bytes": 1317966,
+  "resources": 372,
+  "resource_bytes": 865812,
+  "by_kind": {
+   "css-resource": 59031,
+   "css": 187398,
+   "script": 71269,
+   "image": 548114
+  },
+  "failed": 0
+ },
+ {
+  "name": "mdn-css-display",
+  "kind": "documentation page",
+  "address": "https://developer.mozilla.org/en-US/docs/Web/CSS/display",
+  "saved": "2026-11-29T22:46:39.466Z",
+  "path": "conformance-local/memory-pages/mdn-css-display/index.html",
+  "html_bytes": 372342,
+  "resources": 87,
+  "resource_bytes": 1063406,
+  "by_kind": {
+   "css-resource": 809624,
+   "css": 81139,
+   "script": 172643
+  },
+  "failed": 0
+ },
+ {
+  "name": "novel-single-page",
+  "kind": "long plain text (a novel)",
+  "address": "https://standardebooks.org/ebooks/jane-austen/pride-and-prejudice/text/single-page",
+  "saved": "2026-11-29T22:46:39.889Z",
+  "path": "conformance-local/memory-pages/novel-single-page/index.html",
+  "html_bytes": 861849,
+  "resources": 2,
+  "resource_bytes": 15168,
+  "by_kind": {
+   "css-resource": 15168
+  },
+  "failed": 0
+ },
+ {
+  "name": "whatwg-parsing",
+  "kind": "very long specification text",
+  "address": "https://html.spec.whatwg.org/multipage/parsing.html",
+  "saved": "2026-11-29T22:46:42.438Z",
+  "path": "conformance-local/memory-pages/whatwg-parsing/index.html",
+  "html_bytes": 873083,
+  "resources": 23,
+  "resource_bytes": 96781,
+  "by_kind": {
+   "script": 9869,
+   "css-resource": 34726,
+   "css": 48368,
+   "image": 3818
+  },
+  "failed": 0
+ },
+ {
+  "name": "bbc-news",
+  "kind": "image-heavy news front page",
+  "address": "https://www.bbc.com/news",
+  "saved": "2026-11-29T22:46:50.543Z",
+  "path": "conformance-local/memory-pages/bbc-news/index.html",
+  "html_bytes": 356684,
+  "resources": 92,
+  "resource_bytes": 4660773,
+  "by_kind": {
+   "script": 3074882,
+   "image": 311179,
+   "css-resource": 1274712
+  },
+  "failed": 1
+ },
+ {
+  "name": "bootstrap-home",
+  "kind": "CSS-heavy landing page",
+  "address": "https://getbootstrap.com/",
+  "saved": "2026-11-29T22:46:52.096Z",
+  "path": "conformance-local/memory-pages/bootstrap-home/index.html",
+  "html_bytes": 47179,
+  "resources": 19,
+  "resource_bytes": 832167,
+  "by_kind": {
+   "css-resource": 146868,
+   "css": 471583,
+   "script": 213716
+  },
+  "failed": 0
+ },
+ {
+  "name": "hacker-news",
+  "kind": "small table-laid-out page",
+  "address": "https://news.ycombinator.com/",
+  "saved": "2026-11-29T22:46:52.998Z",
+  "path": "conformance-local/memory-pages/hacker-news/index.html",
+  "html_bytes": 32606,
+  "resources": 5,
+  "resource_bytes": 13339,
+  "by_kind": {
+   "css-resource": 131,
+   "css": 7472,
+   "image": 358,
+   "script": 5378
+  },
+  "failed": 0
+ },
+ {
+  "name": "css2-section-index",
+  "kind": "CSS2 test: long index",
+  "path": "conformance/wpt-css2/css/CSS2/section-index.xht",
+  "html_bytes": 74354
+ },
+ {
+  "name": "css2-table-borders",
+  "kind": "CSS2 test: table border conflicts",
+  "path": "conformance/wpt-css2/css/CSS2/tables/border-conflict-element-001d.xht",
+  "html_bytes": 8635
+ },
+ {
+  "name": "css2-background-position",
+  "kind": "CSS2 test: background pictures",
+  "path": "conformance/wpt-css2/css/CSS2/backgrounds/background-position-203.xht",
+  "html_bytes": 9202
+ }
+]

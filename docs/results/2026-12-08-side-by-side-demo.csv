@@ -1,0 +1,390 @@
+t_sec,phase,open_tabs,active_site,feather_private_ws_mb,feather_commit_mb,feather_procs,chrome_private_ws_mb,chrome_commit_mb,chrome_procs
+0.0,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,111.36,211.78,8,170.38,378.01,13
+0.227,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,111.39,211.82,8,168.54,375.02,13
+0.459,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,111.89,212.53,8,172.07,376.45,12
+0.691,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,112.04,212.69,8,177.84,371.17,11
+0.922,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,112.06,212.7,8,177.32,371.14,11
+1.156,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,112.11,212.75,8,177.52,370.88,11
+1.389,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,111.67,212.21,8,177.85,371.42,11
+1.62,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,111.57,212.08,8,178.07,371.41,11
+1.854,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,111.59,212.11,8,178.26,371.53,11
+2.072,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,111.68,212.15,8,178.78,372.47,11
+2.305,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,111.72,212.17,8,178.98,372.59,11
+2.537,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,112.13,212.59,8,179.11,372.66,11
+2.769,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,112.15,212.59,8,179.4,372.84,11
+3.0,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,112.17,212.61,8,178.23,376.8,12
+3.23,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,112.19,212.55,8,175.58,369.03,11
+3.461,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,112.18,212.52,8,175.58,369.04,11
+3.694,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,112.18,212.52,8,175.58,369.04,11
+3.928,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,112.21,212.57,8,175.58,369.04,11
+4.16,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,112.23,212.57,8,175.58,369.04,11
+4.393,Phase 1 · Launch (Tab 1/10),1,DuckDuckGo Search,112.25,212.61,8,175.58,369.04,11
+4.626,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,112.1,213.35,9,188.79,411.79,13
+4.858,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,101.98,201.82,9,188.82,414.75,12
+5.096,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,102.05,201.86,9,188.89,414.79,12
+5.323,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,102.06,201.87,9,193.36,418.84,12
+5.556,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,107.66,207.72,9,231.51,458.7,12
+5.802,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,109.75,212.66,9,260.57,510.43,12
+6.048,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,109.82,212.87,9,273.27,523.22,12
+6.284,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,110.79,214.06,9,272.03,522.18,12
+6.517,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,111.06,214.22,9,272.25,522.36,12
+6.749,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,111.36,214.34,9,273.01,522.98,12
+6.981,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,111.88,214.46,9,273.09,523.06,12
+7.212,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,112.6,215.09,9,273.09,523.07,12
+7.447,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,112.95,215.61,9,273.11,523.08,12
+7.674,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,111.71,205.52,9,279.86,529.89,12
+7.903,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,126.89,222.62,9,278.27,528.22,12
+8.132,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,142.18,239.6,9,278.28,528.23,12
+8.37,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,144.1,242.44,9,277.75,527.38,12
+8.605,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,145.52,243.64,9,277.83,527.46,12
+8.839,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,147.39,245.27,9,277.83,526.96,12
+9.07,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,149.45,247.79,9,277.83,525.15,12
+9.301,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,153.78,254.88,9,277.85,525.16,12
+9.532,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,157.27,262.9,9,278.03,525.61,12
+9.765,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,160.03,262.93,9,278.05,525.61,12
+9.999,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,163.33,262.5,9,278.11,525.61,12
+10.232,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,166.67,278.6,9,278.13,525.62,12
+10.465,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,170.05,278.78,9,278.18,525.62,12
+10.696,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,173.5,278.72,9,281.68,530.79,12
+10.927,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,176.67,278.5,9,279.99,527.42,12
+11.158,Phase 1 · Opening Tab 2/10 (Encyclopedia),2,Wikipedia,180.43,281.54,9,279.0,525.95,12
+11.389,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,180.28,311.62,10,291.93,546.9,13
+11.622,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,183.58,311.39,10,292.55,547.48,13
+11.854,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,186.69,311.15,10,292.52,547.45,13
+12.086,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,189.99,311.16,10,292.52,547.45,13
+12.317,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,193.29,311.23,10,298.31,553.24,13
+12.551,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,196.72,311.45,10,302.48,557.32,13
+12.782,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,199.84,311.67,10,305.99,563.1,13
+13.014,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,203.64,311.72,10,310.57,568.94,13
+13.248,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,209.19,314.32,10,317.26,577.62,13
+13.482,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,212.08,313.95,10,342.29,603.5,13
+13.716,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,148.02,246.86,10,348.46,620.48,13
+13.947,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,151.33,250.32,10,352.49,630.11,13
+14.181,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,133.18,229.64,10,364.79,640.2,13
+14.413,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,133.54,230.02,10,372.8,646.17,13
+14.645,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,134.61,231.06,10,374.12,667.21,13
+14.877,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,148.98,245.27,10,386.25,690.52,13
+15.114,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,141.13,237.89,10,383.12,688.18,13
+15.347,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,140.97,237.11,10,383.38,688.42,13
+15.579,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,140.98,237.07,10,383.4,688.44,13
+15.797,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,162.38,279.82,10,383.47,688.45,13
+16.03,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,224.86,472.22,10,383.47,688.45,13
+16.264,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,274.06,472.23,10,383.48,688.45,13
+16.495,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,324.03,472.07,10,383.51,688.45,13
+16.729,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,357.39,459.4,10,383.57,688.52,13
+16.961,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,368.16,466.85,10,383.61,688.56,13
+17.195,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,369.89,470.3,10,383.61,688.56,13
+17.426,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,376.02,475.9,10,386.08,695.9,14
+17.663,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,376.26,476.06,10,352.47,633.19,14
+17.891,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,375.61,478.85,10,351.74,631.4,14
+18.123,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,363.84,463.87,10,346.01,618.85,10
+18.343,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,370.72,468.63,10,344.86,617.52,10
+18.576,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,373.07,472.61,10,344.86,617.52,10
+18.81,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,378.02,478.05,10,343.52,615.31,10
+19.043,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,378.12,478.16,10,343.52,615.31,10
+19.276,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,376.98,480.32,10,343.52,615.31,10
+19.507,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,371.99,470.25,10,343.52,615.31,10
+19.741,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,373.83,474.74,10,341.98,613.62,10
+19.976,Phase 1 · Opening Tab 3/10 (Developer),3,GitHub,378.84,478.84,10,341.99,613.62,10
+20.207,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,375.77,476.43,11,349.46,633.96,11
+20.445,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,375.83,476.71,11,350.16,634.24,11
+20.672,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,376.93,480.37,11,379.93,671.54,11
+20.906,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,381.76,486.52,11,380.42,672.02,11
+21.14,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,372.54,473.61,11,380.44,671.04,11
+21.37,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,372.56,473.62,11,374.56,665.11,11
+21.602,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,372.57,473.62,11,373.83,664.45,11
+21.835,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,372.58,473.62,11,373.95,664.57,11
+22.068,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,372.58,473.62,11,374.0,664.66,11
+22.301,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,372.25,473.21,11,372.96,653.85,11
+22.534,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,373.04,473.93,11,372.98,653.86,11
+22.767,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,373.11,473.93,11,373.01,653.9,11
+22.998,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,372.98,473.8,11,373.03,653.91,11
+23.23,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,372.68,471.93,11,373.79,654.98,11
+23.465,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,372.7,471.95,11,375.11,640.95,11
+23.699,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,264.43,363.46,11,406.41,707.27,13
+23.932,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,264.37,363.39,11,456.09,839.13,16
+24.181,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,169.9,268.21,11,474.84,867.75,17
+24.413,Phase 1 · Opening Tab 4/10 (Social / Jobs),4,LinkedIn,169.9,268.21,11,510.71,923.98,19
+24.645,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,153.2,251.54,12,534.17,961.73,20
+24.877,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,153.5,251.8,12,565.74,993.75,20
+25.127,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,157.2,256.27,12,578.78,1008.07,20
+25.358,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,160.93,260.39,12,604.71,1095.62,20
+25.593,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,161.77,260.96,12,610.79,1115.47,20
+25.826,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,161.92,261.26,12,613.68,1118.56,20
+26.057,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,164.71,264.67,12,613.78,1119.38,20
+26.29,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,166.39,266.74,12,613.99,1119.46,20
+26.523,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,167.3,268.86,12,614.0,1119.46,20
+26.757,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,168.09,269.16,12,609.56,1104.97,20
+26.989,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,169.67,270.09,12,609.57,1104.97,20
+27.222,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,169.9,270.29,12,609.66,1105.07,20
+27.456,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,183.6,285.94,12,609.74,1105.15,20
+27.687,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,193.17,294.85,12,609.74,1105.08,20
+27.919,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,198.09,303.21,12,610.31,1105.88,20
+28.151,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,198.07,303.19,12,610.31,1105.88,20
+28.384,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,198.08,303.2,12,609.64,1103.46,20
+28.616,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,198.13,303.24,12,609.64,1103.46,20
+28.849,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,198.09,303.2,12,609.67,1103.48,20
+29.081,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,198.06,303.18,12,609.67,1103.48,20
+29.313,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,198.09,303.2,12,609.7,1103.49,20
+29.544,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,198.16,303.2,12,609.7,1103.49,20
+29.776,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,198.18,303.22,12,608.87,1087.3,20
+30.008,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,198.18,303.22,12,608.87,1087.3,20
+30.241,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,198.12,303.16,12,604.04,1082.39,20
+30.474,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,198.21,303.26,12,604.02,1081.54,20
+30.708,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,198.17,303.21,12,603.98,1081.51,20
+30.94,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,190.05,295.08,12,603.19,1080.16,20
+31.176,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,190.15,295.06,12,603.19,1080.16,20
+31.41,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,190.16,295.07,12,603.19,1080.16,20
+31.643,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,190.17,295.08,12,603.18,1080.18,20
+31.877,Phase 1 · Opening Tab 5/10 (Tech / Media),5,Python.org,190.12,295.15,12,602.98,1079.98,20
+32.11,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,172.74,274.04,13,611.39,1103.89,22
+32.341,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,172.64,273.81,13,615.94,1106.21,21
+32.575,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,175.64,277.36,13,627.3,1117.09,21
+32.808,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,176.12,278.06,13,626.86,1114.96,21
+33.041,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,176.18,278.06,13,626.87,1114.09,21
+33.277,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,176.44,278.31,13,627.45,1114.71,21
+33.522,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,176.52,278.43,13,629.69,1116.95,21
+33.754,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,176.79,278.69,13,627.34,1114.28,21
+33.986,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,176.79,278.69,13,625.06,1112.31,21
+34.217,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,176.52,278.67,13,622.96,1110.07,21
+34.451,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,176.57,278.68,13,619.62,1106.73,21
+34.683,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,177.25,279.28,13,614.31,1101.08,21
+34.916,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,178.34,280.39,13,614.36,1101.1,21
+35.149,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,178.26,278.99,13,614.01,1096.43,21
+35.382,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,191.71,296.36,13,613.52,1084.47,21
+35.614,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,191.79,296.38,13,604.43,1030.22,21
+35.847,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,191.85,296.43,13,604.24,1022.29,21
+36.066,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,191.86,296.44,13,604.24,1022.29,21
+36.297,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,191.86,296.45,13,603.42,1021.15,21
+36.53,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,194.62,307.55,13,603.42,1021.15,21
+36.761,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,194.64,307.59,13,603.52,1021.3,21
+36.994,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,194.71,307.84,13,585.27,993.82,21
+37.228,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,194.71,307.84,13,585.19,993.68,20
+37.461,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,192.62,305.76,13,585.2,993.75,20
+37.694,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,191.78,303.43,13,585.21,993.76,20
+37.926,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,191.78,303.43,13,585.21,993.76,20
+38.158,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,191.79,303.44,13,585.21,993.76,20
+38.391,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,191.59,302.73,13,585.12,993.68,20
+38.61,Phase 1 · Opening Tab 6/10 (Modern CSS),6,Rust-lang.org,191.67,302.75,13,585.0,993.49,20
+38.842,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,179.2,289.5,14,592.0,1015.55,21
+39.075,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,179.21,289.5,14,593.87,1017.2,21
+39.308,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,181.4,292.02,14,598.98,1022.64,21
+39.556,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,181.83,292.47,14,599.19,1022.81,21
+39.79,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,194.86,307.4,14,599.21,1022.83,21
+40.021,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,194.86,307.4,14,599.21,1022.83,21
+40.253,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,194.86,307.4,14,599.29,1022.91,21
+40.472,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,194.85,307.39,14,601.82,1025.3,21
+40.705,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,194.8,307.28,14,601.82,1025.3,21
+40.936,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,194.75,307.23,14,601.84,1025.31,21
+41.172,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,194.75,307.23,14,601.84,1025.31,21
+41.406,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,194.75,307.23,14,601.84,1025.31,21
+41.637,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,194.75,305.42,14,601.84,1024.14,21
+41.869,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,194.27,304.77,14,600.81,1021.18,21
+42.101,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,194.34,304.77,14,600.08,1020.36,21
+42.334,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,194.34,304.77,14,596.51,1011.76,21
+42.568,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,194.8,305.13,14,596.51,1011.77,21
+42.802,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,194.75,304.51,14,596.51,1011.77,21
+43.034,Phase 1 · Opening Tab 7/10 (Tech News),7,Hacker News,194.75,304.52,14,596.51,1011.77,21
+43.268,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,184.05,293.62,15,607.25,1036.84,22
+43.502,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,187.65,297.74,15,613.29,1043.01,22
+43.734,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,187.67,297.77,15,624.64,1075.27,22
+43.965,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,187.68,297.78,15,625.14,1075.86,22
+44.197,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,187.62,297.71,15,628.63,1084.84,22
+44.432,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,188.1,298.44,15,628.66,1084.87,22
+44.664,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,188.44,298.8,15,628.66,1084.87,22
+44.897,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,188.34,294.23,15,632.8,1091.27,22
+45.126,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,188.35,293.91,15,633.13,1091.71,22
+45.357,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,189.64,296.15,15,633.01,1091.48,22
+45.593,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,205.02,310.43,15,633.02,1091.49,22
+45.826,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,205.04,310.45,15,635.87,1113.11,22
+46.057,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,205.06,310.47,15,637.72,1114.75,22
+46.289,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,205.05,310.38,15,642.55,1120.56,22
+46.521,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,206.05,311.71,15,642.55,1120.56,22
+46.753,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,206.07,311.73,15,645.38,1130.19,22
+46.987,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,206.07,311.73,15,645.39,1130.21,22
+47.222,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,206.07,311.73,15,645.39,1130.21,22
+47.454,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,204.01,309.24,15,638.23,1122.74,22
+47.688,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,202.23,307.14,15,636.96,1120.99,22
+47.935,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,202.48,307.42,15,638.43,1122.54,22
+48.168,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,202.48,307.43,15,638.43,1122.54,22
+48.4,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,202.3,307.24,15,638.43,1122.54,22
+48.632,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,202.33,306.82,15,638.45,1122.55,22
+48.865,Phase 1 · Opening Tab 8/10 (Documentation),8,MDN Web Docs,202.33,306.82,15,634.66,1118.59,22
+49.097,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,189.19,295.3,16,644.76,1143.41,23
+49.329,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,193.46,300.45,16,668.04,1168.17,23
+49.561,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,193.64,300.79,16,687.92,1196.64,23
+49.807,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,194.23,301.03,16,713.42,1223.11,23
+50.056,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,194.75,301.35,16,729.92,1259.81,23
+50.286,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,195.84,302.6,16,737.61,1268.52,23
+50.517,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,197.3,303.88,16,744.59,1276.56,23
+50.751,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,200.95,307.52,16,741.12,1277.27,24
+50.997,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,203.06,310.77,16,768.83,1316.38,25
+51.244,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,205.13,312.41,16,819.57,1377.99,26
+51.492,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,205.45,312.28,16,849.12,1417.49,27
+51.726,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,207.03,313.48,16,853.02,1420.39,27
+51.957,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,209.96,317.98,17,869.41,1450.84,29
+52.204,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,209.64,316.01,16,872.59,1456.04,29
+52.434,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,209.93,316.25,16,905.79,1513.82,32
+52.666,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,209.8,317.04,16,914.93,1514.76,31
+52.899,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,210.45,317.7,16,937.75,1539.87,31
+53.131,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,212.12,318.84,16,932.64,1533.92,31
+53.364,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,212.12,318.84,16,939.54,1541.8,31
+53.597,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,212.11,318.82,16,950.57,1554.05,31
+53.826,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,212.18,318.82,16,964.59,1569.22,31
+54.059,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,212.32,319.07,16,995.88,1613.08,31
+54.292,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,228.0,336.04,16,993.19,1608.44,31
+54.525,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,229.04,337.21,16,998.66,1613.07,31
+54.759,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,231.16,340.06,16,1010.45,1631.78,32
+54.994,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,231.17,340.06,16,1012.44,1632.76,32
+55.226,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,231.24,340.32,16,1017.27,1637.93,32
+55.459,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,231.18,340.27,16,1012.51,1633.59,32
+55.691,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,230.96,340.0,16,1010.52,1631.0,32
+55.922,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,231.06,340.32,16,1019.41,1647.38,33
+56.153,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,231.07,340.32,16,1031.17,1667.74,34
+56.386,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,230.93,340.05,16,1034.06,1671.23,34
+56.617,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,230.38,338.57,16,1034.28,1670.56,34
+56.853,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,230.32,338.48,16,1047.05,1690.77,35
+57.084,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,230.34,338.49,16,1050.57,1688.33,36
+57.317,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,230.18,337.68,16,1083.93,1740.02,41
+57.563,Phase 1 · Opening Tab 9/10 (News Portal),9,BBC News,230.22,337.72,16,1186.49,1911.84,50
+57.808,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,213.54,322.03,17,1165.18,1860.71,44
+58.042,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,214.21,322.69,17,1160.06,1837.93,41
+58.273,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,223.3,333.79,17,1283.46,1975.42,41
+58.525,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,223.88,334.04,17,1354.32,2095.79,47
+58.786,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,234.19,344.44,17,1328.75,2048.81,46
+59.048,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,238.67,349.89,17,1401.83,2162.43,51
+59.301,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,239.43,350.08,17,1410.46,2156.87,48
+59.547,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,244.48,355.2,17,1552.75,2357.74,58
+59.842,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,244.1,354.71,17,1735.96,2626.04,65
+60.15,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,244.3,355.06,17,1736.62,2604.03,60
+60.398,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,244.29,355.1,17,1610.95,2409.86,55
+60.662,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,259.42,372.81,17,1591.36,2389.57,55
+60.909,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,259.38,372.75,17,1613.63,2442.56,59
+61.141,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,259.39,372.77,17,1587.58,2391.32,57
+61.373,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,259.4,372.77,17,1576.11,2371.73,55
+61.606,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,259.37,372.73,17,1576.11,2371.76,55
+61.839,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,259.34,372.71,17,1575.35,2369.54,55
+62.073,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,259.36,372.72,17,1587.28,2375.51,55
+62.305,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,259.36,372.73,17,1592.73,2379.44,55
+62.538,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,259.39,372.76,17,1590.96,2377.71,55
+62.768,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,259.52,372.51,17,1591.21,2377.9,55
+63.018,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,259.43,372.42,17,1583.26,2361.96,54
+63.25,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,259.43,372.42,17,1583.26,2361.96,54
+63.485,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,259.16,372.14,17,1567.26,2345.31,54
+63.72,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,258.65,371.5,17,1567.36,2345.4,54
+63.95,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,258.0,370.66,17,1584.28,2378.73,56
+64.184,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,258.01,370.67,17,1574.83,2361.68,55
+64.416,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,258.02,370.69,17,1567.48,2346.89,54
+64.648,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,258.15,370.71,17,1567.49,2346.9,54
+64.882,Phase 1 · Opening Tab 10/10 (Video SPA),10,YouTube,258.13,370.69,17,1567.04,2346.34,54
+65.112,Phase 2 · Switching Live Tabs (10 Open),10,Wikipedia,248.15,359.12,17,1567.51,2354.07,54
+65.344,Phase 2 · Switching Live Tabs (10 Open),10,Wikipedia,249.11,361.38,17,1567.71,2354.27,54
+65.578,Phase 2 · Switching Live Tabs (10 Open),10,Wikipedia,259.3,373.26,17,1567.72,2354.28,54
+65.812,Phase 2 · Switching Live Tabs (10 Open),10,Wikipedia,272.29,390.66,17,1567.2,2353.75,54
+66.044,Phase 2 · Switching Live Tabs (10 Open),10,Wikipedia,281.73,400.34,17,1565.12,2351.84,54
+66.277,Phase 2 · Switching Live Tabs (10 Open),10,Wikipedia,282.04,400.87,17,1565.2,2351.9,54
+66.51,Phase 2 · Switching Live Tabs (10 Open),10,Wikipedia,279.91,397.6,17,1565.22,2347.57,54
+66.744,Phase 2 · Switching Live Tabs (10 Open),10,Wikipedia,287.24,404.01,17,1564.78,2347.16,54
+66.977,Phase 2 · Switching Live Tabs (10 Open),10,Wikipedia,280.91,398.96,17,1564.79,2347.18,54
+67.209,Phase 2 · Switching Live Tabs (10 Open),10,Wikipedia,279.04,396.29,17,1564.8,2347.18,54
+67.441,Phase 2 · Switching Live Tabs (10 Open),10,GitHub,289.19,407.06,17,1555.62,2338.82,54
+67.673,Phase 2 · Switching Live Tabs (10 Open),10,GitHub,269.71,382.93,17,1549.54,2332.46,54
+67.909,Phase 2 · Switching Live Tabs (10 Open),10,GitHub,300.64,416.36,17,1532.94,2315.13,54
+68.14,Phase 2 · Switching Live Tabs (10 Open),10,GitHub,359.48,606.36,17,1529.95,2308.77,54
+68.373,Phase 2 · Switching Live Tabs (10 Open),10,GitHub,409.93,606.5,17,1529.03,2295.39,54
+68.606,Phase 2 · Switching Live Tabs (10 Open),10,GitHub,459.05,606.59,17,1529.04,2295.4,54
+68.838,Phase 2 · Switching Live Tabs (10 Open),10,GitHub,481.91,596.46,17,1528.41,2294.58,54
+69.069,Phase 2 · Switching Live Tabs (10 Open),10,GitHub,483.14,597.94,17,1526.45,2292.67,54
+69.318,Phase 2 · Switching Live Tabs (10 Open),10,GitHub,490.18,605.96,17,1525.83,2292.08,54
+69.552,Phase 2 · Switching Live Tabs (10 Open),10,LinkedIn,490.23,606.02,17,1527.59,2299.25,54
+69.8,Phase 2 · Switching Live Tabs (10 Open),10,LinkedIn,490.3,606.05,17,1526.7,2298.48,54
+70.034,Phase 2 · Switching Live Tabs (10 Open),10,LinkedIn,489.26,608.7,17,1526.77,2298.82,54
+70.267,Phase 2 · Switching Live Tabs (10 Open),10,LinkedIn,482.41,596.2,17,1529.54,2301.91,54
+70.516,Phase 2 · Switching Live Tabs (10 Open),10,LinkedIn,483.57,597.11,17,1530.51,2302.23,54
+70.753,Phase 2 · Switching Live Tabs (10 Open),10,LinkedIn,485.06,600.29,17,1532.91,2305.82,54
+71.001,Phase 2 · Switching Live Tabs (10 Open),10,LinkedIn,490.0,605.59,17,1533.34,2306.14,54
+71.234,Phase 2 · Switching Live Tabs (10 Open),10,LinkedIn,490.0,605.58,17,1533.46,2306.5,54
+71.466,Phase 2 · Switching Live Tabs (10 Open),10,LinkedIn,488.73,607.27,17,1527.93,2300.46,54
+71.713,Phase 2 · Switching Live Tabs (10 Open),10,LinkedIn,458.52,570.32,17,1528.95,2301.79,54
+71.945,Phase 2 · Switching Live Tabs (10 Open),10,Python.org,472.95,591.94,17,1534.0,2335.44,54
+72.178,Phase 2 · Switching Live Tabs (10 Open),10,Python.org,485.52,599.39,17,1534.0,2335.44,54
+72.411,Phase 2 · Switching Live Tabs (10 Open),10,Python.org,490.86,607.24,17,1534.05,2335.48,54
+72.643,Phase 2 · Switching Live Tabs (10 Open),10,Python.org,486.29,602.21,17,1534.05,2335.48,54
+72.876,Phase 2 · Switching Live Tabs (10 Open),10,Python.org,486.3,602.21,17,1534.29,2335.58,54
+73.11,Phase 2 · Switching Live Tabs (10 Open),10,Python.org,486.29,602.2,17,1534.31,2335.59,54
+73.343,Phase 2 · Switching Live Tabs (10 Open),10,Python.org,486.44,602.75,17,1533.64,2338.09,54
+73.593,Phase 2 · Switching Live Tabs (10 Open),10,Python.org,486.46,602.75,17,1533.77,2338.21,54
+73.82,Phase 2 · Switching Live Tabs (10 Open),10,Python.org,486.54,602.77,17,1533.84,2338.22,54
+74.052,Phase 2 · Switching Live Tabs (10 Open),10,Rust-lang.org,471.43,583.45,17,1534.24,2344.19,54
+74.285,Phase 2 · Switching Live Tabs (10 Open),10,Rust-lang.org,471.37,583.39,17,1533.7,2343.81,54
+74.517,Phase 2 · Switching Live Tabs (10 Open),10,Rust-lang.org,471.37,583.39,17,1533.77,2343.9,54
+74.75,Phase 2 · Switching Live Tabs (10 Open),10,Rust-lang.org,269.46,380.75,17,1533.89,2343.91,54
+74.981,Phase 2 · Switching Live Tabs (10 Open),10,Rust-lang.org,269.53,380.75,17,1533.59,2343.23,54
+75.212,Phase 2 · Switching Live Tabs (10 Open),10,Rust-lang.org,269.53,380.75,17,1529.57,2336.8,54
+75.448,Phase 2 · Switching Live Tabs (10 Open),10,Rust-lang.org,269.53,380.75,17,1528.23,2334.68,54
+75.679,Phase 2 · Switching Live Tabs (10 Open),10,Rust-lang.org,269.5,379.97,17,1528.36,2334.81,54
+75.912,Phase 2 · Switching Live Tabs (10 Open),10,Rust-lang.org,269.46,379.91,17,1526.79,2332.98,54
+76.147,Phase 2 · Switching Live Tabs (10 Open),10,Rust-lang.org,269.39,379.82,17,1527.78,2334.14,54
+76.392,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,269.41,379.83,17,1527.65,2333.89,54
+76.624,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,269.39,379.82,17,1527.65,2333.89,54
+76.855,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,269.4,379.7,17,1528.03,2334.2,54
+77.087,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.53,367.79,17,1528.03,2332.76,54
+77.318,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.51,367.78,17,1526.56,2331.28,54
+77.55,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.64,367.95,17,1526.57,2331.3,54
+77.78,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.66,367.97,17,1533.59,2339.05,54
+78.012,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.67,367.98,17,1498.37,2302.23,54
+78.247,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.59,367.9,17,1498.37,2302.26,54
+78.479,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.46,367.77,17,1498.37,2302.26,54
+78.714,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.52,367.82,17,1498.25,2295.63,54
+78.934,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.54,367.84,17,1496.29,2293.78,54
+79.165,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.57,367.62,17,1494.46,2291.85,54
+79.398,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.54,367.6,17,1492.57,2289.91,54
+79.633,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.54,367.6,17,1490.75,2287.78,54
+79.867,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.56,367.62,17,1490.48,2286.88,54
+80.102,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.57,367.62,17,1490.14,2286.55,54
+80.333,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.74,367.79,17,1490.14,2286.55,54
+80.567,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.76,367.81,17,1490.07,2286.46,54
+80.799,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.95,367.93,17,1490.62,2286.71,54
+81.031,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,258.02,367.93,17,1490.63,2286.74,54
+81.261,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.7,367.43,17,1482.86,2277.53,54
+81.496,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.69,367.42,17,1479.2,2274.11,54
+81.728,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.7,367.42,17,1478.16,2272.32,54
+81.959,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.71,367.43,17,1472.86,2265.3,54
+82.193,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.71,367.43,17,1471.67,2263.09,54
+82.424,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.64,367.37,17,1471.67,2263.09,54
+82.658,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.64,367.37,17,1471.67,2263.09,54
+82.891,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.65,367.38,17,1470.26,2261.16,54
+83.125,Phase 3 · Settled (10 Tabs Open),10,Rust-lang.org,257.65,367.38,17,1454.53,2243.07,54
+83.357,Phase 4 · Closing 9 Tabs -> 1 Tab,10,DuckDuckGo Search,164.09,260.36,9,1453.7,2242.18,55
+83.59,Phase 4 · Closing 9 Tabs -> 1 Tab,10,DuckDuckGo Search,133.86,233.63,8,1365.47,2106.82,55
+83.822,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,133.71,233.97,8,861.58,1363.78,26
+84.069,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,133.71,233.97,8,814.32,1288.43,26
+84.3,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,133.72,233.98,8,553.8,977.54,13
+84.531,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,147.34,248.93,8,553.8,977.54,13
+84.748,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,147.51,249.09,8,553.8,977.54,13
+84.982,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,147.51,249.09,8,550.87,974.5,11
+85.216,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,147.52,249.1,8,550.87,974.5,11
+85.447,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,147.5,249.08,8,550.87,974.5,11
+85.679,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,147.52,249.1,8,545.12,966.88,11
+85.915,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,147.43,249.0,8,544.53,966.25,11
+86.149,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,147.43,249.01,8,542.95,963.86,11
+86.38,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,147.01,248.5,8,542.95,963.86,11
+86.598,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,146.92,248.41,8,542.93,963.84,11
+86.829,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,146.93,248.41,8,539.11,959.96,11
+87.062,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,146.93,248.42,8,538.65,949.49,11
+87.295,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,147.0,248.67,8,538.65,949.49,11
+87.526,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,141.04,242.16,8,534.3,944.82,11
+87.758,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,141.05,242.17,8,534.3,944.82,11
+87.991,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,141.05,242.17,8,534.3,944.82,11
+88.224,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,141.06,242.18,8,538.13,956.68,12
+88.456,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,141.06,242.18,8,534.31,944.83,11
+88.69,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,141.45,242.51,8,530.15,863.71,11
+88.924,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,141.45,242.51,8,530.15,863.71,11
+89.155,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,141.45,241.73,8,530.16,863.72,11
+89.389,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,141.45,241.73,8,530.47,864.15,11
+89.625,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,141.53,242.0,8,530.47,864.15,11
+89.857,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,141.27,241.57,8,526.54,859.0,11
+90.091,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,141.28,241.58,8,525.71,857.62,11
+90.326,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,141.29,241.59,8,525.71,857.62,11
+90.556,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,141.27,241.56,8,525.71,857.62,11
+90.79,Phase 4 · Closing 9 Tabs -> 1 Tab,1,DuckDuckGo Search,141.27,241.56,8,525.71,857.62,11

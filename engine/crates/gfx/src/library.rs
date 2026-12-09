@@ -144,6 +144,21 @@ impl FontLibrary {
         Ok(FontLibrary { raw, _ctx: ctx })
     }
 
+    /// Shares the files added from now on only with libraries of the same
+    /// partition, not with every library: give each origin (or each
+    /// top-level site) its own, so that what one page loaded cannot be seen
+    /// by another through the cache. The default is the empty partition,
+    /// shared by all libraries that set none. At most 256 bytes; longer
+    /// fails with [`ErrorKind::InvalidArgument`].
+    pub fn set_partition(&mut self, partition: &str) -> Result<()> {
+        let raw = ffi::FgStr {
+            ptr: partition.as_ptr(),
+            len: partition.len(),
+        };
+        // SAFETY: the library is alive and of this thread; `partition` outlives the call.
+        check(unsafe { ffi::fg_font_library_set_partition(self.raw.as_ptr(), raw) })
+    }
+
     /// Adds a font file held in memory, every face in it under its own
     /// family name, weight and style.
     ///

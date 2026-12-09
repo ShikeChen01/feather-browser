@@ -30,8 +30,9 @@ embed[hidden] { display: inline; height: 0; width: 0; }
 
 input[type=hidden i] { display: none !important; }
 
-/* "@media (scripting) { noscript { display: none !important } }": no
-   script runs here, so noscript is shown. */
+@media (scripting: enabled) {
+  noscript { display: none !important; }
+}
 
 /* 15.3.2 The page */
 
@@ -583,3 +584,14 @@ input:is([type=checkbox i], [type=radio i]) {
   cursor: default;
 }
 select { cursor: default; }
+input[type=range i] {
+  border: none;
+  padding: 0;
+  margin: 2px;
+  background-color: transparent;
+  cursor: default;
+}
+
+/* The focus ring. Only a page somebody is using has a focused element
+   (compute_with_state); a text field shows it however it got focus. */
+:focus-visible { outline: 2px solid #005fcc; }

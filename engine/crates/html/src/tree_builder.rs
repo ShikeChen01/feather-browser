@@ -9,18 +9,18 @@
 //! of open elements is a vector and "reprocess the token" is a loop, so
 //! nesting depth is bounded by memory, not by the call stack.
 //!
-//! Three things in the current standard are deliberately left out because
-//! nothing in this engine can use them yet: the sanitizer configuration,
-//! declarative shadow roots (a `template` with `shadowrootmode` stays an
-//! ordinary template, as when "allow declarative shadow roots" is false),
-//! and content patching (`<template for>`). Scripts are never run.
+//! Two things in the current standard are deliberately left out because
+//! nothing in this engine can use them yet: the sanitizer configuration and
+//! content patching (`<template for>`). Declarative shadow roots
+//! (`<template shadowrootmode="open|closed">`) follow WHATWG HTML §13.2.6.4.4.
+//! Scripts are never run directly by the parser.
 
 mod modes;
 mod select;
 
 use feather_dom::{
     Atom, AttrNamespace, AttrPrefix, Document, ElementName, Namespace, NodeId, QuirksMode,
-    atom as a,
+    ShadowRootInit, ShadowRootMode, SlotAssignmentMode, atom as a,
 };
 
 use crate::error::{ErrorCode, ParseError};
@@ -482,8 +482,14 @@ fn quirks_mode_for(doctype: &tokenizer::Doctype) -> QuirksMode {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct BuilderOptions {
     pub scripting: bool,
+    /// Stop after the end tag of each HTML `script` element
+    /// ([`TreeBuilder::take_pending_script`]).
+    pub pause_at_scripts: bool,
     pub iframe_srcdoc: bool,
     pub collect_errors: bool,
+    /// Allow `<template shadowrootmode="open|closed">` to attach declarative
+    /// shadow roots (WHATWG HTML §13.2.6.4.4).
+    pub allow_declarative_shadow_roots: bool,
 }
 
 /// The tree construction stage. See the [module documentation](self).
@@ -495,6 +501,11 @@ pub(crate) struct TreeBuilder<'d> {
     template_modes: Vec<Mode>,
     /// The stack of open elements; the last entry is the current node.
     open: Vec<NodeId>,
+    /// Scaffolding `<template>` elements on `open` that stand in for an
+    /// attached declarative shadow root: `(template_node, shadow_root)`.
+    /// They are never inserted into the document tree and are destroyed when
+    /// popped (or when parsing finishes).
+    declarative_shadows: Vec<(NodeId, NodeId)>,
     /// How many HTML elements with each static name are on the stack, so a
     /// scope check for a name that is not open at all costs nothing.
     open_counts: Vec<u32>,
@@ -523,6 +534,9 @@ pub(crate) struct TreeBuilder<'d> {
     /// The `select` elements with `selectedcontent` descendants; see
     /// [`select`].
     selects: select::Selects,
+    /// A `script` element whose end tag was just processed, waiting for
+    /// the embedder to run it.
+    pending_script: Option<NodeId>,
 }
 
 impl<'d> TreeBuilder<'d> {
@@ -534,6 +548,7 @@ impl<'d> TreeBuilder<'d> {
             original_mode: Mode::Initial,
             template_modes: Vec::new(),
             open: Vec::new(),
+            declarative_shadows: Vec::new(),
             open_counts: vec![0; Atom::STATIC_COUNT as usize],
             formatting: Vec::new(),
             head: None,
@@ -550,7 +565,18 @@ impl<'d> TreeBuilder<'d> {
             offset: 0,
             errors: Vec::new(),
             selects: select::Selects::new(),
+            pending_script: None,
         }
+    }
+
+    /// The script element the parser stopped for, if any.
+    pub(crate) fn take_pending_script(&mut self) -> Option<NodeId> {
+        self.pending_script.take()
+    }
+
+    /// The document being built.
+    pub(crate) fn document_mut(&mut self) -> &mut Document {
+        self.doc
     }
 
     /// Sets the parser up for the fragment case (13.4, "initialize an HTML
@@ -594,9 +620,93 @@ impl<'d> TreeBuilder<'d> {
 
     /// Ends the fragment case: the root `html` element was only scaffolding.
     pub(crate) fn finish_fragment(&mut self) {
+        self.cleanup_all_declarative_shadows();
         if let Some((root, _)) = self.redirect.take() {
             self.open.clear();
             self.doc.destroy_node(root);
+        }
+    }
+
+    // ----- declarative shadow roots (13.2.6.4.4) -----
+
+    /// Parses declarative shadow DOM attributes on a `<template>` start tag
+    /// token, returning `Some(ShadowRootInit)` when declarative shadow roots
+    /// are enabled and `shadowrootmode` is ASCII case-insensitively `"open"`
+    /// or `"closed"`.
+    fn declarative_shadow_init(&self, tag: &TagTok<'_>) -> Option<ShadowRootInit> {
+        if !self.options.allow_declarative_shadow_roots {
+            return None;
+        }
+        let mode_attr = tag.attr("shadowrootmode")?;
+        let mode = if mode_attr.eq_ignore_ascii_case("open") {
+            ShadowRootMode::Open
+        } else if mode_attr.eq_ignore_ascii_case("closed") {
+            ShadowRootMode::Closed
+        } else {
+            return None;
+        };
+        let delegates_focus = tag.attr("shadowrootdelegatesfocus").is_some();
+        let clonable = tag.attr("shadowrootclonable").is_some();
+        let serializable = tag.attr("shadowrootserializable").is_some();
+        let slot_assignment = if tag
+            .attr("shadowrootslotassignment")
+            .is_some_and(|v| v.eq_ignore_ascii_case("manual"))
+        {
+            SlotAssignmentMode::Manual
+        } else {
+            SlotAssignmentMode::Named
+        };
+        Some(ShadowRootInit {
+            mode,
+            delegates_focus,
+            slot_assignment,
+            clonable,
+            serializable,
+        })
+    }
+
+    /// The `ShadowRoot` routed to by a declarative `<template>` scaffolding
+    /// node currently on the stack of open elements, if any.
+    fn declarative_shadow_root(&self, template: NodeId) -> Option<NodeId> {
+        self.declarative_shadows
+            .iter()
+            .rev()
+            .find_map(|&(t, sr)| (t == template).then_some(sr))
+    }
+
+    /// Destroys a declarative `<template>` scaffolding node when it leaves
+    /// the stack of open elements.
+    fn cleanup_declarative_shadow(&mut self, element: NodeId) {
+        if self.declarative_shadows.is_empty() {
+            return;
+        }
+        let removed = if self
+            .declarative_shadows
+            .last()
+            .is_some_and(|&(t, _)| t == element)
+        {
+            self.declarative_shadows.pop();
+            true
+        } else if let Some(idx) = self
+            .declarative_shadows
+            .iter()
+            .rposition(|&(t, _)| t == element)
+        {
+            self.declarative_shadows.remove(idx);
+            true
+        } else {
+            false
+        };
+        if removed {
+            self.doc.destroy_node(element);
+        }
+    }
+
+    /// Destroys any remaining declarative `<template>` scaffolding nodes at
+    /// end of parse.
+    pub(super) fn cleanup_all_declarative_shadows(&mut self) {
+        for (template, _) in std::mem::take(&mut self.declarative_shadows) {
+            self.doc.destroy_node(template);
         }
     }
 
@@ -653,6 +763,7 @@ impl<'d> TreeBuilder<'d> {
         let element = self.open.pop()?;
         self.note_closed(element);
         self.children_parsed(element);
+        self.cleanup_declarative_shadow(element);
         Some(element)
     }
 
@@ -663,6 +774,7 @@ impl<'d> TreeBuilder<'d> {
         let element = self.open.remove(index);
         self.note_closed(element);
         self.children_parsed(element);
+        self.cleanup_declarative_shadow(element);
     }
 
     fn remove_from_stack(&mut self, element: NodeId) {
@@ -758,8 +870,9 @@ impl<'d> TreeBuilder<'d> {
 
     /// Pops until an HTML element called `name` has been popped.
     fn pop_until(&mut self, name: Atom) {
-        while let Some(element) = self.pop() {
-            if self.doc.is_html_element(element, name) {
+        while let Some(&element) = self.open.last() {
+            let done = self.doc.is_html_element(element, name);
+            if self.pop().is_none() || done {
                 break;
             }
         }
@@ -768,8 +881,9 @@ impl<'d> TreeBuilder<'d> {
     /// Pops until an HTML element whose name satisfies `wanted` has been
     /// popped.
     fn pop_until_by(&mut self, wanted: impl Fn(Atom) -> bool) {
-        while let Some(element) = self.pop() {
-            if self.html_name(element).is_some_and(&wanted) {
+        while let Some(&element) = self.open.last() {
+            let done = self.html_name(element).is_some_and(&wanted);
+            if self.pop().is_none() || done {
                 break;
             }
         }
@@ -1055,10 +1169,12 @@ impl<'d> TreeBuilder<'d> {
                 }
             };
         }
-        if self.doc.is_html_element(location.0, a::TEMPLATE)
-            && let Some(contents) = self.doc.template_contents(location.0)
-        {
-            location = (contents, None);
+        if self.doc.is_html_element(location.0, a::TEMPLATE) {
+            if let Some(shadow_root) = self.declarative_shadow_root(location.0) {
+                location = (shadow_root, None);
+            } else if let Some(contents) = self.doc.template_contents(location.0) {
+                location = (contents, None);
+            }
         }
         self.redirected(location)
     }
@@ -1322,6 +1438,11 @@ impl<'d> TreeBuilder<'d> {
 }
 
 impl TokenSink for TreeBuilder<'_> {
+    #[inline]
+    fn pause_requested(&self) -> bool {
+        self.pending_script.is_some()
+    }
+
     fn process_token(&mut self, token: Token<'_>, offset: usize) -> SinkResult {
         self.offset = offset;
         self.switch_to = None;

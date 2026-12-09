@@ -11,6 +11,8 @@ use feather_css as css;
 use feather_css::CssArena;
 use feather_dom::{Atom, AttrNamespace, Document, Namespace, NodeId, NodeKind, QuirksMode, atom};
 
+use crate::interaction::{Dynamic, ElementState, InteractionState};
+
 /// An interned id or class name. 0 is "no name".
 pub(crate) type Sym = u32;
 
@@ -67,10 +69,13 @@ pub(crate) struct ElementTable {
     child_index: Vec<u32>,
     /// Number of element children.
     child_count: Vec<u32>,
+    /// All shadow roots discovered in the document (empty on shadow-free docs).
+    pub(crate) shadow_roots: Vec<NodeId>,
 }
 
 impl ElementTable {
-    /// Scans the document, interning every id and class into `names`.
+    /// Scans the document (and any attached shadow trees), interning every id
+    /// and class into `names`.
     pub(crate) fn build(doc: &Document, names: &mut Names) -> ElementTable {
         let slots = doc.node_count() + 1;
         let mut table = ElementTable {
@@ -79,6 +84,7 @@ impl ElementTable {
             classes: Vec::new(),
             child_index: vec![0; slots],
             child_count: vec![0; slots],
+            shadow_roots: Vec::new(),
         };
         let quirks = doc.quirks_mode() == QuirksMode::Quirks;
         let mut lowered = String::new();
@@ -92,45 +98,60 @@ impl ElementTable {
                 names.intern(name)
             }
         };
-        let mut next = Some(doc.root());
-        while let Some(node) = next {
-            let slot = node.get() as usize;
-            if slot < slots && doc.kind(node) == NodeKind::Element {
-                if let Some(id) = doc.attribute(node, atom::ID)
-                    && !id.is_empty()
-                {
-                    table.ids[slot] = intern(names, id);
-                }
-                if let Some(class) = doc.attribute(node, atom::CLASS) {
-                    let start = table.classes.len();
-                    for name in class.split_ascii_whitespace() {
-                        let sym = intern(names, name);
-                        table.classes.push(sym);
-                    }
-                    let (Ok(start), Ok(len)) = (
-                        u32::try_from(start),
-                        u32::try_from(table.classes.len() - start),
-                    ) else {
-                        break;
-                    };
-                    table.class_ranges[slot] = (start, len);
-                }
+        let mut roots = vec![doc.root()];
+        let max_roots = slots;
+        let mut seen_roots = 0usize;
+        while let Some(tree_root) = roots.pop() {
+            seen_roots += 1;
+            if seen_roots > max_roots {
+                break;
             }
-            if slot < slots {
-                let mut count = 0;
-                let mut child = doc.first_child(node);
-                while let Some(c) = child {
-                    if doc.kind(c) == NodeKind::Element {
-                        count += 1;
-                        if let Some(index) = table.child_index.get_mut(c.get() as usize) {
-                            *index = count;
+            let mut next = Some(tree_root);
+            while let Some(node) = next {
+                let slot = node.get() as usize;
+                if slot < slots && doc.kind(node) == NodeKind::Element {
+                    if let Some(id) = doc.attribute(node, atom::ID)
+                        && !id.is_empty()
+                    {
+                        table.ids[slot] = intern(names, id);
+                    }
+                    if let Some(class) = doc.attribute(node, atom::CLASS) {
+                        let start = table.classes.len();
+                        for name in class.split_ascii_whitespace() {
+                            let sym = intern(names, name);
+                            table.classes.push(sym);
                         }
+                        let (Ok(start), Ok(len)) = (
+                            u32::try_from(start),
+                            u32::try_from(table.classes.len() - start),
+                        ) else {
+                            break;
+                        };
+                        table.class_ranges[slot] = (start, len);
                     }
-                    child = doc.next_sibling(c);
+                    if let Some(sr) = doc.shadow_root(node)
+                        && table.shadow_roots.len() < max_roots
+                    {
+                        table.shadow_roots.push(sr);
+                        roots.push(sr);
+                    }
                 }
-                table.child_count[slot] = count;
+                if slot < slots {
+                    let mut count = 0;
+                    let mut child = doc.first_child(node);
+                    while let Some(c) = child {
+                        if doc.kind(c) == NodeKind::Element {
+                            count += 1;
+                            if let Some(index) = table.child_index.get_mut(c.get() as usize) {
+                                *index = count;
+                            }
+                        }
+                        child = doc.next_sibling(c);
+                    }
+                    table.child_count[slot] = count;
+                }
+                next = next_in_subtree(doc, tree_root, node);
             }
-            next = next_in_tree(doc, node);
         }
         table
     }
@@ -257,18 +278,36 @@ impl Pseudo {
     }
 }
 
+/// Shadow-DOM scoping target of a complex selector (CSS Scoping 1 / CSS Shadow Parts).
+#[derive(Debug)]
+pub(crate) enum ScopeTarget {
+    /// Regular element selector (or `::before`/`::after`/`::first-line`/`::first-letter`/`::marker`).
+    Normal,
+    /// `::slotted(S)`: `compounds` matches the `<slot>` in the shadow tree,
+    /// and the inner compound matches the light-DOM element assigned to it.
+    Slotted(Box<Compound>),
+    /// `::part(name...)`: `compounds` matches the shadow host in the outer scope,
+    /// `names` must all be exposed by the inner shadow element, and `pseudos`
+    /// (such as `:hover`) must match the inner shadow element.
+    Part {
+        names: Box<[Box<str>]>,
+        pseudos: Box<[Simple]>,
+    },
+}
+
 #[derive(Debug)]
 pub(crate) struct Complex {
     /// The compound selectors from the subject (rightmost) leftwards.
     compounds: Box<[Compound]>,
     pub(crate) specificity: u32,
     pub(crate) pseudo: Pseudo,
+    pub(crate) target: ScopeTarget,
     /// The selector cannot match anything in this document.
     pub(crate) never: bool,
 }
 
 #[derive(Debug)]
-struct Compound {
+pub(crate) struct Compound {
     simples: Box<[Simple]>,
     /// How this compound relates to the one on its left (the next in
     /// `Complex::compounds`).
@@ -298,7 +337,7 @@ enum AttrCase {
 }
 
 #[derive(Debug)]
-struct AttrSelector {
+pub(crate) struct AttrSelector {
     /// The name as an atom for HTML elements (lowercased) and for other
     /// elements (as written). `None` if the document has no such name.
     html_name: Option<Atom>,
@@ -312,7 +351,7 @@ struct AttrSelector {
 }
 
 #[derive(Debug)]
-enum Simple {
+pub(crate) enum Simple {
     Type {
         html: Option<Atom>,
         other: Option<Atom>,
@@ -342,8 +381,22 @@ enum Simple {
     Is(Box<[Complex]>),
     Not(Box<[Complex]>),
     Has(Box<[Relative]>),
+    /// `:host` (`None`) or `:host(S)` (`Some(S)`) (CSS Scoping 1).
+    Host(Option<Box<Compound>>),
+    /// `:host-context(S)` (CSS Scoping 1).
+    HostContext(Box<Compound>),
     Link,
+    /// The pseudo-classes of user action: they match only against an
+    /// [`InteractionState`](crate::InteractionState).
+    Hover,
+    Active,
+    Focus,
+    FocusWithin,
+    FocusVisible,
     Checked,
+    Indeterminate,
+    Valid,
+    Invalid,
     Disabled,
     Enabled,
     Required,
@@ -364,7 +417,7 @@ enum Simple {
 }
 
 #[derive(Debug)]
-struct Relative {
+pub(crate) struct Relative {
     /// The relative selector with an extra leftmost compound that only
     /// matches the anchor.
     selector: Complex,
@@ -400,9 +453,45 @@ impl Complex {
             None => out.push(Key::Universal),
         }
     }
+
+    /// True if the rightmost compound can match a shadow host via `:host`,
+    /// `:host(S)`, or `:host-context(S)`.
+    pub(crate) fn matches_shadow_host(&self) -> bool {
+        self.compounds
+            .first()
+            .is_some_and(|c| c.matches_shadow_host(0))
+    }
+
+    /// True if the rightmost compound requires a shadow host (contains a
+    /// top-level `:host` / `:host(S)` / `:host-context(S)`), so it can never
+    /// match an inner element directly.
+    pub(crate) fn host_only(&self) -> bool {
+        self.compounds.first().is_some_and(Compound::is_host_only)
+    }
 }
 
 impl Compound {
+    fn is_host_only(&self) -> bool {
+        self.simples
+            .iter()
+            .any(|s| matches!(s, Simple::Host(_) | Simple::HostContext(_)))
+    }
+
+    fn matches_shadow_host(&self, depth: usize) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        self.simples.iter().any(|s| match s {
+            Simple::Host(_) | Simple::HostContext(_) => true,
+            Simple::Is(list) => list.iter().any(|alt| {
+                alt.compounds
+                    .first()
+                    .is_some_and(|c| c.matches_shadow_host(depth + 1))
+            }),
+            _ => false,
+        })
+    }
+
     fn keys(&self, out: &mut Vec<Key>, depth: usize) {
         for simple in &*self.simples {
             if let Simple::Id(sym) = simple {
@@ -530,6 +619,7 @@ impl Compiler<'_> {
         // Source order is left to right; store right to left.
         let mut compounds: Vec<Compound> = Vec::with_capacity(selector.rest.len() + 1);
         let mut pseudo = Pseudo::None;
+        let mut target = ScopeTarget::Normal;
         let mut never = false;
         let count = selector.rest.len() + 1;
         for index in (0..count).rev() {
@@ -550,40 +640,111 @@ impl Compiler<'_> {
                 if index + 1 != count {
                     return None;
                 }
-                pseudo = match source.pseudo_elements.as_slice() {
+                match source.pseudo_elements.as_slice() {
                     [segment] if segment.pseudo_classes.is_empty() => {
                         match &segment.pseudo_element {
-                            css::PseudoElement::Simple(name) => match arena.str(*name) {
-                                "before" => Pseudo::Before,
-                                "after" => Pseudo::After,
-                                "first-line" => Pseudo::FirstLine,
-                                "first-letter" => Pseudo::FirstLetter,
-                                "marker" => Pseudo::Marker,
-                                _ => {
+                            css::PseudoElement::Simple(name) => {
+                                if let Some(p) = simple_pseudo_element(arena.str(*name)) {
+                                    pseudo = p;
+                                } else {
                                     never = true;
-                                    Pseudo::None
                                 }
-                            },
+                            }
+                            css::PseudoElement::Slotted(inner) => {
+                                if depth + 1 > MAX_NESTING {
+                                    return None;
+                                }
+                                let slotted = self.compound(inner, arena, depth + 1)?;
+                                never |= simples_never(&slotted);
+                                target = ScopeTarget::Slotted(Box::new(Compound {
+                                    simples: slotted.into_boxed_slice(),
+                                    combinator: Combinator::Descendant,
+                                }));
+                            }
+                            css::PseudoElement::Part(part_names) => {
+                                let names: Box<[Box<str>]> = part_names
+                                    .iter()
+                                    .map(|id| Box::from(arena.str(*id)))
+                                    .collect();
+                                never |= names.is_empty();
+                                target = ScopeTarget::Part {
+                                    names,
+                                    pseudos: Box::new([]),
+                                };
+                            }
                             _ => {
                                 never = true;
-                                Pseudo::None
                             }
                         }
                     }
-                    _ => {
-                        never = true;
-                        Pseudo::None
-                    }
-                };
+                    [first, rest @ ..] => match &first.pseudo_element {
+                        css::PseudoElement::Slotted(inner) => {
+                            if !first.pseudo_classes.is_empty() {
+                                never = true;
+                            }
+                            if depth + 1 > MAX_NESTING {
+                                return None;
+                            }
+                            let slotted = self.compound(inner, arena, depth + 1)?;
+                            never |= simples_never(&slotted);
+                            match rest {
+                                [] => {}
+                                [tail] if tail.pseudo_classes.is_empty() => {
+                                    if let css::PseudoElement::Simple(name) = &tail.pseudo_element
+                                        && let Some(p) = simple_pseudo_element(arena.str(*name))
+                                    {
+                                        pseudo = p;
+                                    } else {
+                                        never = true;
+                                    }
+                                }
+                                _ => never = true,
+                            }
+                            target = ScopeTarget::Slotted(Box::new(Compound {
+                                simples: slotted.into_boxed_slice(),
+                                combinator: Combinator::Descendant,
+                            }));
+                        }
+                        css::PseudoElement::Part(part_names) => {
+                            if depth + 1 > MAX_NESTING {
+                                return None;
+                            }
+                            let mut pseudos = Vec::with_capacity(first.pseudo_classes.len());
+                            for pc in &first.pseudo_classes {
+                                pseudos.push(self.pseudo_class(pc, arena, depth + 1)?);
+                            }
+                            match rest {
+                                [] => {}
+                                [tail] if tail.pseudo_classes.is_empty() => {
+                                    if let css::PseudoElement::Simple(name) = &tail.pseudo_element
+                                        && let Some(p) = simple_pseudo_element(arena.str(*name))
+                                    {
+                                        pseudo = p;
+                                    } else {
+                                        never = true;
+                                    }
+                                }
+                                _ => never = true,
+                            }
+                            let names: Box<[Box<str>]> = part_names
+                                .iter()
+                                .map(|id| Box::from(arena.str(*id)))
+                                .collect();
+                            never |= names.is_empty() || simples_never(&pseudos);
+                            target = ScopeTarget::Part {
+                                names,
+                                pseudos: pseudos.into_boxed_slice(),
+                            };
+                        }
+                        _ => {
+                            never = true;
+                        }
+                    },
+                    [] => {}
+                }
             }
             let simples = self.compound(source, arena, depth)?;
-            never |= simples.iter().any(|simple| match simple {
-                Simple::Never => true,
-                Simple::Is(list) => list.iter().all(|alternative| alternative.never),
-                Simple::Type { html, other } => html.is_none() && other.is_none(),
-                Simple::Attr(attr) => attr.html_name.is_none() && attr.other_name.is_none(),
-                _ => false,
-            });
+            never |= simples_never(&simples);
             compounds.push(Compound {
                 simples: simples.into_boxed_slice(),
                 combinator,
@@ -595,6 +756,7 @@ impl Compiler<'_> {
             compounds: compounds.into_boxed_slice(),
             specificity,
             pseudo,
+            target,
             never,
         })
     }
@@ -693,7 +855,7 @@ impl Compiler<'_> {
             let compiled = self.complex(selector, arena, depth + 1)?;
             // Pseudo-elements cannot appear inside these lists (the parser
             // refuses them); be safe anyway.
-            if compiled.pseudo != Pseudo::None {
+            if compiled.pseudo != Pseudo::None || !matches!(compiled.target, ScopeTarget::Normal) {
                 return None;
             }
             out.push(compiled);
@@ -718,7 +880,15 @@ impl Compiler<'_> {
                 "last-of-type" => Simple::LastOfType,
                 "only-of-type" => Simple::OnlyOfType,
                 "link" | "any-link" => Simple::Link,
+                "hover" => Simple::Hover,
+                "active" => Simple::Active,
+                "focus" => Simple::Focus,
+                "focus-within" => Simple::FocusWithin,
+                "focus-visible" => Simple::FocusVisible,
                 "checked" => Simple::Checked,
+                "indeterminate" => Simple::Indeterminate,
+                "valid" => Simple::Valid,
+                "invalid" => Simple::Invalid,
                 "disabled" => Simple::Disabled,
                 "enabled" => Simple::Enabled,
                 "required" => Simple::Required,
@@ -730,9 +900,9 @@ impl Compiler<'_> {
                 "open" => Simple::Open,
                 "scope" => Simple::Scope,
                 "heading" => Simple::Heading(None),
+                "host" => Simple::Host(None),
                 // Everything that depends on the user, on navigation, on
-                // media playback, on scripts or on shadow trees: a static
-                // page has none of it.
+                // media playback or on scripts: a static page has none of it.
                 _ => Simple::Never,
             },
             css::PseudoClass::Is(list) | css::PseudoClass::Where(list) => {
@@ -746,6 +916,7 @@ impl Compiler<'_> {
                     }
                     if let Some(compiled) = self.complex(selector, arena, depth + 1)
                         && compiled.pseudo == Pseudo::None
+                        && matches!(compiled.target, ScopeTarget::Normal)
                     {
                         alternatives.push(compiled);
                     }
@@ -807,11 +978,29 @@ impl Compiler<'_> {
             css::PseudoClass::Heading(levels) => {
                 Simple::Heading(Some(levels.clone().into_boxed_slice()))
             }
+            css::PseudoClass::Host(inner) => {
+                if depth + 1 > MAX_NESTING {
+                    return None;
+                }
+                let simples = self.compound(inner, arena, depth + 1)?;
+                Simple::Host(Some(Box::new(Compound {
+                    simples: simples.into_boxed_slice(),
+                    combinator: Combinator::Descendant,
+                })))
+            }
+            css::PseudoClass::HostContext(inner) => {
+                if depth + 1 > MAX_NESTING {
+                    return None;
+                }
+                let simples = self.compound(inner, arena, depth + 1)?;
+                Simple::HostContext(Box::new(Compound {
+                    simples: simples.into_boxed_slice(),
+                    combinator: Combinator::Descendant,
+                }))
+            }
             css::PseudoClass::NthCol(_)
             | css::PseudoClass::NthLastCol(_)
-            | css::PseudoClass::State(_)
-            | css::PseudoClass::Host(_)
-            | css::PseudoClass::HostContext(_) => Simple::Never,
+            | css::PseudoClass::State(_) => Simple::Never,
         })
     }
 
@@ -822,7 +1011,7 @@ impl Compiler<'_> {
         depth: usize,
     ) -> Option<Relative> {
         let mut selector = self.complex(&relative.selector, arena, depth + 1)?;
-        if selector.pseudo != Pseudo::None {
+        if selector.pseudo != Pseudo::None || !matches!(selector.target, ScopeTarget::Normal) {
             return None;
         }
         let leading = match relative.combinator {
@@ -861,6 +1050,28 @@ impl Compiler<'_> {
 pub(crate) fn pack_specificity(specificity: css::Specificity) -> u32 {
     let part = |count: u32| count.min(1023);
     part(specificity.ids) << 20 | part(specificity.classes) << 10 | part(specificity.types)
+}
+
+fn simple_pseudo_element(name: &str) -> Option<Pseudo> {
+    match name {
+        "before" => Some(Pseudo::Before),
+        "after" => Some(Pseudo::After),
+        "first-line" => Some(Pseudo::FirstLine),
+        "first-letter" => Some(Pseudo::FirstLetter),
+        "marker" => Some(Pseudo::Marker),
+        _ => None,
+    }
+}
+
+fn simples_never(simples: &[Simple]) -> bool {
+    simples.iter().any(|simple| match simple {
+        Simple::Never => true,
+        Simple::Is(list) => list.iter().all(|alternative| alternative.never),
+        Simple::Type { html, other } => html.is_none() && other.is_none(),
+        Simple::Attr(attr) => attr.html_name.is_none() && attr.other_name.is_none(),
+        Simple::Host(Some(inner)) | Simple::HostContext(inner) => simples_never(&inner.simples),
+        _ => false,
+    })
 }
 
 /// HTML, section 4.16.2: attributes whose values match ASCII
@@ -923,6 +1134,16 @@ pub(crate) struct MatchContext<'a> {
     pub table: Option<&'a ElementTable>,
     /// What `:scope` matches; `None` means the root element.
     pub scope: Option<NodeId>,
+    /// The user's hover, press, focus and form state; `None`: a page
+    /// nobody touches.
+    pub dynamic: Option<&'a Dynamic<'a>>,
+    /// The shadow root whose stylesheet is currently being matched, if any.
+    pub shadow_root: Option<NodeId>,
+    /// The shadow host of `shadow_root`, if any.
+    pub shadow_host: Option<NodeId>,
+    /// True while matching a compound against the shadow host as a featureless
+    /// element (CSS Scoping 1 §3.1.1).
+    featureless_host: bool,
     anchor: Option<NodeId>,
     quirks: bool,
 }
@@ -938,8 +1159,25 @@ impl<'a> MatchContext<'a> {
             names,
             table,
             scope: None,
+            dynamic: None,
+            shadow_root: None,
+            shadow_host: None,
+            featureless_host: false,
             anchor: None,
             quirks: doc.quirks_mode() == QuirksMode::Quirks,
+        }
+    }
+
+    /// The live form state, if any.
+    fn elements(&self) -> Option<&'a dyn ElementState> {
+        self.dynamic.and_then(|dynamic| dynamic.elements)
+    }
+
+    /// HTML's "actually disabled", with the live state's answer first.
+    fn disabled(&self, node: NodeId) -> bool {
+        match self.elements().and_then(|elements| elements.is_disabled(node)) {
+            Some(disabled) => disabled,
+            None => is_disabled(self.doc, node),
         }
     }
 }
@@ -961,6 +1199,85 @@ pub(crate) fn matches_complex(selector: &Complex, node: NodeId, cx: &mut MatchCo
     matches_from(selector, 0, node, cx) == Outcome::Matched
 }
 
+/// Whether shadow host `host` is matched by a `:host` / `:host(S)` /
+/// `:host-context(S)` selector from `sr`'s stylesheet.
+pub(crate) fn matches_host(
+    selector: &Complex,
+    host: NodeId,
+    sr: NodeId,
+    cx: &mut MatchContext,
+) -> bool {
+    let saved = (cx.shadow_root, cx.shadow_host, cx.featureless_host);
+    cx.shadow_root = Some(sr);
+    cx.shadow_host = Some(host);
+    cx.featureless_host = true;
+    let ok = matches_from(selector, 0, host, cx) == Outcome::Matched;
+    (cx.shadow_root, cx.shadow_host, cx.featureless_host) = saved;
+    ok
+}
+
+/// Whether light-DOM element `slotted` assigned to `slot` (inside shadow root
+/// `sr` with host `host`) matches a `::slotted(S)` selector from `sr`'s sheet.
+pub(crate) fn matches_slotted(
+    selector: &Complex,
+    slotted: NodeId,
+    slot: NodeId,
+    sr: NodeId,
+    host: Option<NodeId>,
+    cx: &mut MatchContext,
+) -> bool {
+    let ScopeTarget::Slotted(inner) = &selector.target else {
+        return false;
+    };
+    let saved = (cx.shadow_root, cx.shadow_host, cx.featureless_host);
+    cx.shadow_root = None;
+    cx.shadow_host = None;
+    cx.featureless_host = false;
+    let slotted_ok = matches_compound(inner, slotted, cx);
+    let ok = if slotted_ok {
+        cx.shadow_root = Some(sr);
+        cx.shadow_host = host;
+        matches_from(selector, 0, slot, cx) == Outcome::Matched
+    } else {
+        false
+    };
+    (cx.shadow_root, cx.shadow_host, cx.featureless_host) = saved;
+    ok
+}
+
+/// Whether shadow element `node` exposing `exposed` part names via shadow host
+/// `host` matches a `::part(...)` selector in the outer scope.
+pub(crate) fn matches_part(
+    selector: &Complex,
+    node: NodeId,
+    host: NodeId,
+    exposed: &[Box<str>],
+    outer_sr: Option<NodeId>,
+    outer_host: Option<NodeId>,
+    cx: &mut MatchContext,
+) -> bool {
+    let ScopeTarget::Part { names, pseudos } = &selector.target else {
+        return false;
+    };
+    if !names.iter().all(|req| exposed.iter().any(|p| p == req)) {
+        return false;
+    }
+    let saved = (cx.shadow_root, cx.shadow_host, cx.featureless_host);
+    cx.shadow_root = None;
+    cx.shadow_host = None;
+    cx.featureless_host = false;
+    let pseudos_ok = pseudos.iter().all(|s| matches_simple(s, node, cx));
+    let ok = if pseudos_ok {
+        cx.shadow_root = outer_sr;
+        cx.shadow_host = outer_host;
+        matches_from(selector, 0, host, cx) == Outcome::Matched
+    } else {
+        false
+    };
+    (cx.shadow_root, cx.shadow_host, cx.featureless_host) = saved;
+    ok
+}
+
 fn matches_any(list: &[Complex], node: NodeId, cx: &mut MatchContext) -> bool {
     list.iter()
         .any(|selector| !selector.never && matches_complex(selector, node, cx))
@@ -978,6 +1295,11 @@ fn matches_from(selector: &Complex, index: usize, node: NodeId, cx: &mut MatchCo
     if index + 1 == selector.compounds.len() {
         return Outcome::Matched;
     }
+    // A shadow host is featureless and has no ancestors or siblings inside its
+    // own shadow tree.
+    if cx.featureless_host {
+        return Outcome::Fail;
+    }
     let combinator = compound.combinator;
     let sideways = matches!(
         combinator,
@@ -991,6 +1313,24 @@ fn matches_from(selector: &Complex, index: usize, node: NodeId, cx: &mut MatchCo
             parent_element(cx.doc, current)
         };
         let Some(next) = next else {
+            if !sideways
+                && let (Some(sr), Some(host)) = (cx.shadow_root, cx.shadow_host)
+                && cx.doc.parent(current) == Some(sr)
+                && selector
+                    .compounds
+                    .get(index + 1)
+                    .is_some_and(|next_c| next_c.matches_shadow_host(0))
+            {
+                let saved = cx.featureless_host;
+                cx.featureless_host = true;
+                let outcome = matches_from(selector, index + 1, host, cx);
+                cx.featureless_host = saved;
+                return if outcome == Outcome::Matched {
+                    Outcome::Matched
+                } else {
+                    Outcome::Fail
+                };
+            }
             return if sideways {
                 Outcome::RestartFromDescendant
             } else {
@@ -1029,6 +1369,22 @@ pub(crate) fn html_name(doc: &Document, node: NodeId) -> Option<Atom> {
 
 fn matches_simple(simple: &Simple, node: NodeId, cx: &mut MatchContext) -> bool {
     let doc = cx.doc;
+    if cx.featureless_host
+        && !matches!(
+            simple,
+            Simple::Host(_)
+                | Simple::HostContext(_)
+                | Simple::Is(_)
+                | Simple::Not(_)
+                | Simple::Hover
+                | Simple::Active
+                | Simple::Focus
+                | Simple::FocusWithin
+                | Simple::FocusVisible
+        )
+    {
+        return false;
+    }
     match simple {
         Simple::Type { html, other } => match doc.element_name(node) {
             Some(name) if name.ns == Namespace::Html => Some(name.local) == *html,
@@ -1103,22 +1459,96 @@ fn matches_simple(simple: &Simple, node: NodeId, cx: &mut MatchContext) -> bool 
         Simple::Has(relatives) => relatives
             .iter()
             .any(|relative| matches_relative(relative, node, cx)),
+        Simple::Host(inner) => {
+            if cx.shadow_host != Some(node) {
+                return false;
+            }
+            match inner {
+                None => true,
+                Some(compound) => {
+                    let saved = cx.featureless_host;
+                    cx.featureless_host = false;
+                    let ok = matches_compound(compound, node, cx);
+                    cx.featureless_host = saved;
+                    ok
+                }
+            }
+        }
+        Simple::HostContext(compound) => {
+            if cx.shadow_host != Some(node) {
+                return false;
+            }
+            let saved = cx.featureless_host;
+            cx.featureless_host = false;
+            let mut cur = Some(node);
+            let max_steps = doc.node_count().saturating_add(1);
+            let mut steps = 0usize;
+            let mut matched = false;
+            while let Some(anc) = cur {
+                steps += 1;
+                if steps > max_steps {
+                    break;
+                }
+                if doc.kind(anc) == NodeKind::Element && matches_compound(compound, anc, cx) {
+                    matched = true;
+                    break;
+                }
+                cur = doc.parent(anc).or_else(|| doc.shadow_host(anc));
+            }
+            cx.featureless_host = saved;
+            matched
+        }
         Simple::Link => {
             matches!(html_name(doc, node), Some(atom::A | atom::AREA))
                 && doc.has_attribute(node, atom::HREF)
         }
-        Simple::Checked => match html_name(doc, node) {
-            Some(atom::INPUT) => {
-                doc.has_attribute(node, atom::CHECKED)
-                    && doc.attribute(node, atom::TYPE).is_some_and(|ty| {
-                        ty.eq_ignore_ascii_case("checkbox") || ty.eq_ignore_ascii_case("radio")
-                    })
+        Simple::Hover => cx.dynamic.is_some_and(|dynamic| dynamic.is_hovered(node)),
+        Simple::Active => cx.dynamic.is_some_and(|dynamic| dynamic.is_active(node)),
+        Simple::Focus => cx
+            .dynamic
+            .is_some_and(|dynamic| dynamic.focused() == Some(node)),
+        Simple::FocusWithin => cx
+            .dynamic
+            .is_some_and(|dynamic| dynamic.has_focus_within(node)),
+        Simple::FocusVisible => cx.dynamic.is_some_and(|dynamic| {
+            dynamic.focused() == Some(node) && (dynamic.focus_visible || is_text_field(doc, node))
+        }),
+        Simple::Checked => {
+            if let Some(checked) = cx.elements().and_then(|elements| elements.is_checked(node)) {
+                return checked;
             }
-            Some(atom::OPTION) => doc.has_attribute(node, atom::SELECTED),
-            _ => false,
-        },
-        Simple::Disabled => is_disabled(doc, node),
-        Simple::Enabled => can_be_disabled(doc, node) && !is_disabled(doc, node),
+            match html_name(doc, node) {
+                Some(atom::INPUT) => {
+                    doc.has_attribute(node, atom::CHECKED)
+                        && doc.attribute(node, atom::TYPE).is_some_and(|ty| {
+                            ty.eq_ignore_ascii_case("checkbox") || ty.eq_ignore_ascii_case("radio")
+                        })
+                }
+                Some(atom::OPTION) => doc.has_attribute(node, atom::SELECTED),
+                _ => false,
+            }
+        }
+        Simple::Indeterminate => {
+            if let Some(indeterminate) = cx
+                .elements()
+                .and_then(|elements| elements.is_indeterminate(node))
+            {
+                return indeterminate;
+            }
+            // The one case attributes decide: a progress bar without a
+            // value.
+            html_name(doc, node) == Some(atom::PROGRESS) && !doc.has_attribute(node, atom::VALUE)
+        }
+        Simple::Valid => cx
+            .elements()
+            .and_then(|elements| elements.is_valid(node))
+            .is_some_and(|valid| valid),
+        Simple::Invalid => cx
+            .elements()
+            .and_then(|elements| elements.is_valid(node))
+            .is_some_and(|valid| !valid),
+        Simple::Disabled => cx.disabled(node),
+        Simple::Enabled => can_be_disabled(doc, node) && !cx.disabled(node),
         Simple::Required => {
             matches!(
                 html_name(doc, node),
@@ -1131,21 +1561,29 @@ fn matches_simple(simple: &Simple, node: NodeId, cx: &mut MatchContext) -> bool 
                 Some(atom::INPUT | atom::SELECT | atom::TEXTAREA)
             ) && !doc.has_attribute(node, atom::REQUIRED)
         }
-        Simple::ReadWrite => is_read_write(doc, node),
-        Simple::ReadOnly => !is_read_write(doc, node),
-        Simple::PlaceholderShown => match html_name(doc, node) {
-            Some(atom::INPUT) => {
-                doc.has_attribute(node, atom::PLACEHOLDER)
-                    && doc.attribute(node, atom::VALUE).is_none_or(str::is_empty)
+        Simple::ReadWrite => is_read_write(doc, node, cx.disabled(node)),
+        Simple::ReadOnly => !is_read_write(doc, node, cx.disabled(node)),
+        Simple::PlaceholderShown => {
+            if let Some(shown) = cx
+                .elements()
+                .and_then(|elements| elements.is_placeholder_shown(node))
+            {
+                return shown;
             }
-            Some(atom::TEXTAREA) => {
-                doc.has_attribute(node, atom::PLACEHOLDER)
-                    && doc
-                        .children(node)
-                        .all(|child| doc.text(child).is_none_or(str::is_empty))
+            match html_name(doc, node) {
+                Some(atom::INPUT) => {
+                    doc.has_attribute(node, atom::PLACEHOLDER)
+                        && doc.attribute(node, atom::VALUE).is_none_or(str::is_empty)
+                }
+                Some(atom::TEXTAREA) => {
+                    doc.has_attribute(node, atom::PLACEHOLDER)
+                        && doc
+                            .children(node)
+                            .all(|child| doc.text(child).is_none_or(str::is_empty))
+                }
+                _ => false,
             }
-            _ => false,
-        },
+        }
         Simple::Defined => true,
         Simple::Open => {
             matches!(html_name(doc, node), Some(atom::DETAILS | atom::DIALOG))
@@ -1460,7 +1898,36 @@ fn is_disabled(doc: &Document, node: NodeId) -> bool {
     }
 }
 
-fn is_read_write(doc: &Document, node: NodeId) -> bool {
+/// A text field: `textarea`, or an `input` of a type that edits text (an
+/// unknown type is a text field). These match `:focus-visible` whenever
+/// they have focus, however it came.
+fn is_text_field(doc: &Document, node: NodeId) -> bool {
+    match html_name(doc, node) {
+        Some(atom::TEXTAREA) => true,
+        Some(atom::INPUT) => {
+            let ty = doc.attribute(node, atom::TYPE).unwrap_or("text");
+            let mut buffer = [0u8; 16];
+            !matches!(
+                crate::calc::lowercase(ty, &mut buffer),
+                Some(
+                    "hidden"
+                        | "checkbox"
+                        | "radio"
+                        | "file"
+                        | "button"
+                        | "submit"
+                        | "reset"
+                        | "image"
+                        | "range"
+                        | "color"
+                )
+            )
+        }
+        _ => false,
+    }
+}
+
+fn is_read_write(doc: &Document, node: NodeId, disabled: bool) -> bool {
     match html_name(doc, node) {
         Some(atom::INPUT) => {
             let ty = doc.attribute(node, atom::TYPE).unwrap_or("text");
@@ -1482,9 +1949,9 @@ fn is_read_write(doc: &Document, node: NodeId) -> bool {
                         | "color"
                 )
             );
-            applies && !doc.has_attribute(node, atom::READONLY) && !is_disabled(doc, node)
+            applies && !doc.has_attribute(node, atom::READONLY) && !disabled
         }
-        Some(atom::TEXTAREA) => !doc.has_attribute(node, atom::READONLY) && !is_disabled(doc, node),
+        Some(atom::TEXTAREA) => !doc.has_attribute(node, atom::READONLY) && !disabled,
         Some(_) => {
             // An editing host, or inside one.
             let mut at = Some(node);
@@ -1684,6 +2151,7 @@ impl Selector {
             // A selector with a pseudo-element matches no element.
             !selector.never
                 && selector.pseudo == Pseudo::None
+                && matches!(selector.target, ScopeTarget::Normal)
                 && matches_complex(selector, node, cx)
         })
     }
@@ -1699,11 +2167,45 @@ impl Selector {
         self.matches_in(&mut cx, element)
     }
 
+    /// As [`matches`](Self::matches), with the user's hover, press, focus
+    /// and form state.
+    pub fn matches_with_state(
+        &self,
+        document: &Document,
+        element: NodeId,
+        state: &InteractionState<'_>,
+    ) -> bool {
+        if document.kind(element) != NodeKind::Element {
+            return false;
+        }
+        let dynamic = Dynamic::new(document, state);
+        let mut cx = MatchContext::new(document, &self.names, None);
+        cx.scope = Some(element);
+        cx.dynamic = Some(&dynamic);
+        self.matches_in(&mut cx, element)
+    }
+
     /// `querySelectorAll()`: the elements below `root` that match, in tree
     /// order. `:scope` stands for `root` when `root` is an element.
     pub fn query_all(&self, document: &Document, root: NodeId) -> Vec<NodeId> {
         let mut found = Vec::new();
-        self.query(document, root, |node| {
+        self.query(document, root, None, |node| {
+            found.push(node);
+            false
+        });
+        found
+    }
+
+    /// As [`query_all`](Self::query_all), with the user's state.
+    pub fn query_all_with_state(
+        &self,
+        document: &Document,
+        root: NodeId,
+        state: &InteractionState<'_>,
+    ) -> Vec<NodeId> {
+        let dynamic = Dynamic::new(document, state);
+        let mut found = Vec::new();
+        self.query(document, root, Some(&dynamic), |node| {
             found.push(node);
             false
         });
@@ -1713,17 +2215,43 @@ impl Selector {
     /// `querySelector()`: the first element below `root` that matches.
     pub fn query_first(&self, document: &Document, root: NodeId) -> Option<NodeId> {
         let mut first = None;
-        self.query(document, root, |node| {
+        self.query(document, root, None, |node| {
             first = Some(node);
             true
         });
         first
     }
 
-    fn query(&self, document: &Document, root: NodeId, mut visit: impl FnMut(NodeId) -> bool) {
+    /// As [`query_first`](Self::query_first), with the user's state.
+    pub fn query_first_with_state(
+        &self,
+        document: &Document,
+        root: NodeId,
+        state: &InteractionState<'_>,
+    ) -> Option<NodeId> {
+        let dynamic = Dynamic::new(document, state);
+        let mut first = None;
+        self.query(document, root, Some(&dynamic), |node| {
+            first = Some(node);
+            true
+        });
+        first
+    }
+
+    fn query(
+        &self,
+        document: &Document,
+        root: NodeId,
+        dynamic: Option<&Dynamic<'_>>,
+        mut visit: impl FnMut(NodeId) -> bool,
+    ) {
         let mut cx = MatchContext::new(document, &self.names, None);
+        cx.dynamic = dynamic;
         if document.kind(root) == NodeKind::Element {
             cx.scope = Some(root);
+        } else if document.is_shadow_root(root) {
+            cx.shadow_root = Some(root);
+            cx.shadow_host = document.shadow_host(root);
         }
         let mut at = next_in_subtree(document, root, root);
         while let Some(node) = at {
@@ -1764,6 +2292,38 @@ pub fn matches(
     selector: &str,
 ) -> Result<bool, SelectorError> {
     Ok(Selector::parse(document, selector)?.matches(document, element))
+}
+
+/// `element.matches(selector)` on a page being used: `:hover`, `:focus`
+/// and the like match against `state`, and the form pseudo-classes take
+/// its live form state first.
+pub fn matches_with_state(
+    document: &Document,
+    element: NodeId,
+    selector: &str,
+    state: &InteractionState<'_>,
+) -> Result<bool, SelectorError> {
+    Ok(Selector::parse(document, selector)?.matches_with_state(document, element, state))
+}
+
+/// `root.querySelector(selector)` on a page being used.
+pub fn query_selector_with_state(
+    document: &Document,
+    root: NodeId,
+    selector: &str,
+    state: &InteractionState<'_>,
+) -> Result<Option<NodeId>, SelectorError> {
+    Ok(Selector::parse(document, selector)?.query_first_with_state(document, root, state))
+}
+
+/// `root.querySelectorAll(selector)` on a page being used.
+pub fn query_selector_all_with_state(
+    document: &Document,
+    root: NodeId,
+    selector: &str,
+    state: &InteractionState<'_>,
+) -> Result<Vec<NodeId>, SelectorError> {
+    Ok(Selector::parse(document, selector)?.query_all_with_state(document, root, state))
 }
 
 #[cfg(test)]

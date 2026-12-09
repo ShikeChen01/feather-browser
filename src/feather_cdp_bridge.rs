@@ -1,0 +1,2218 @@
+//! Live Chrome DevTools Protocol (CDP) bridge for `--engine feather`.
+//!
+//! Serves `127.0.0.1:<port>` via [`feather_cdp::CdpServer`] in both:
+//! - **Windowed mode** (`--engine feather --remote-debugging-port <port>`):
+//!   drives Feather's live sandboxed tabs without ever exposing the WebView2
+//!   toolbar (`is_exposed() == false`), and without passing
+//!   `--remote-debugging-port` to WebView2.
+//! - **Headless mode** (`--engine feather --headless --remote-debugging-port <port>`):
+//!   runs sandboxed `feather-viewer.exe --content-worker` tabs with no GUI
+//!   window, exiting cleanly on `Browser.close` or `--close-after-ms`.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::Instant;
+
+use feather_cdp::{
+    BrowserVersion, CdpBackend, CdpError, CdpServer, CdpServerConfig, EventSink, JsonValue,
+    ServerHandle, TargetInfo, base64_encode, random_target_id,
+};
+use feather_viewer::{BrokerError, JsEvalResult, Modifiers, PointerKind, key};
+use tao::event_loop::EventLoopProxy;
+
+use crate::Ev;
+use crate::feather_tab::{
+    FEATHER_USER_AGENT, FeatherProfile, FeatherTab, FeatherTabHandle, NoopObserver,
+};
+
+const MAX_CDP_TABS: usize = 64;
+const MAX_NEW_DOC_SCRIPTS: usize = 128;
+const DEFAULT_VIEWPORT_WIDTH: u32 = 1024;
+const DEFAULT_VIEWPORT_HEIGHT: u32 = 768;
+
+/// Default `browserContextId` advertised on page targets so Playwright's
+/// `CRBrowser._onAttachedToTarget` attaches pages to its default context.
+pub const DEFAULT_BROWSER_CONTEXT_ID: &str = "00000000000000000000000000000001";
+
+fn page_target_info(
+    target_id: impl Into<String>,
+    title: impl Into<String>,
+    url: impl Into<String>,
+) -> TargetInfo {
+    let mut info = TargetInfo::page(target_id, title, url);
+    info.browser_context_id = Some(DEFAULT_BROWSER_CONTEXT_ID.to_owned());
+    info
+}
+
+/// Requests sent from the CDP server threads to the windowed `App` event loop
+/// for tab-strip structural operations (never used for per-tab page commands).
+#[derive(Debug)]
+pub enum CdpUiRequest {
+    CreateTarget {
+        url: String,
+        reply: mpsc::SyncSender<Result<(TargetInfo, FeatherTabHandle), CdpError>>,
+    },
+    CloseTarget {
+        target_id: String,
+        reply: mpsc::SyncSender<Result<bool, CdpError>>,
+    },
+    ActivateTarget {
+        target_id: String,
+        reply: mpsc::SyncSender<Result<(), CdpError>>,
+    },
+    EnsureLoaded {
+        target_id: String,
+        reply: mpsc::SyncSender<Result<FeatherTabHandle, CdpError>>,
+    },
+    BrowserClose,
+}
+
+/// Entry registered by windowed `App` for each user tab (NEVER the toolbar!).
+#[derive(Clone)]
+pub struct WindowedTargetEntry {
+    pub info: TargetInfo,
+    pub handle: Option<FeatherTabHandle>,
+}
+
+/// Shared tab snapshot table kept in sync by windowed `App` so `list_targets`
+/// and page-level CDP commands never block on the Win32 UI thread.
+#[derive(Default)]
+pub struct WindowedTargetRegistry {
+    entries: Mutex<Vec<WindowedTargetEntry>>,
+}
+
+impl WindowedTargetRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn sync_entries(&self, next: Vec<WindowedTargetEntry>) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = next;
+    }
+
+    fn list_targets(&self) -> Vec<TargetInfo> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|e| e.info.clone())
+            .collect()
+    }
+
+    fn find(&self, target_id: &str) -> Option<WindowedTargetEntry> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|e| e.info.target_id == target_id)
+            .cloned()
+    }
+}
+
+trait TargetStore: Send + Sync + 'static {
+    fn list_targets(&self) -> Vec<TargetInfo>;
+    fn create_target(&self, url: &str) -> Result<(TargetInfo, FeatherTabHandle), CdpError>;
+    fn close_target(&self, target_id: &str) -> Result<bool, CdpError>;
+    fn activate_target(&self, target_id: &str) -> Result<(), CdpError>;
+    fn resolve_tab(&self, target_id: &str) -> Result<FeatherTabHandle, CdpError>;
+    fn target_info(&self, target_id: &str) -> Option<TargetInfo>;
+    fn worker_pids(&self) -> Vec<u32>;
+    fn on_browser_close(&self) {}
+    fn shutdown_all(&self) {}
+}
+
+struct WindowedTargetStore {
+    proxy: EventLoopProxy<Ev>,
+    registry: Arc<WindowedTargetRegistry>,
+}
+
+impl TargetStore for WindowedTargetStore {
+    fn list_targets(&self) -> Vec<TargetInfo> {
+        self.registry.list_targets()
+    }
+
+    fn create_target(&self, url: &str) -> Result<(TargetInfo, FeatherTabHandle), CdpError> {
+        let target_url = if url.trim().is_empty() {
+            "about:blank"
+        } else {
+            url.trim()
+        };
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.proxy
+            .send_event(Ev::Cdp(CdpUiRequest::CreateTarget {
+                url: target_url.to_owned(),
+                reply,
+            }))
+            .map_err(|_| CdpError::server_error("browser window event loop closed"))?;
+        let (mut info, handle) = rx
+            .recv()
+            .map_err(|_| CdpError::internal_error("browser window dropped CreateTarget reply"))??;
+        let snap = handle.snapshot();
+        let meta = handle
+            .navigate_sync(
+                target_url,
+                snap.width.max(1),
+                snap.height.max(1),
+                snap.scale,
+            )
+            .map_err(map_broker_err)?;
+        info.url = meta.url;
+        info.title = meta.title;
+        Ok((info, handle))
+    }
+
+    fn close_target(&self, target_id: &str) -> Result<bool, CdpError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.proxy
+            .send_event(Ev::Cdp(CdpUiRequest::CloseTarget {
+                target_id: target_id.to_owned(),
+                reply,
+            }))
+            .map_err(|_| CdpError::server_error("browser window event loop closed"))?;
+        rx.recv()
+            .map_err(|_| CdpError::internal_error("browser window dropped CloseTarget reply"))?
+    }
+
+    fn activate_target(&self, target_id: &str) -> Result<(), CdpError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.proxy
+            .send_event(Ev::Cdp(CdpUiRequest::ActivateTarget {
+                target_id: target_id.to_owned(),
+                reply,
+            }))
+            .map_err(|_| CdpError::server_error("browser window event loop closed"))?;
+        rx.recv()
+            .map_err(|_| CdpError::internal_error("browser window dropped ActivateTarget reply"))?
+    }
+
+    fn resolve_tab(&self, target_id: &str) -> Result<FeatherTabHandle, CdpError> {
+        if let Some(entry) = self.registry.find(target_id)
+            && let Some(handle) = entry.handle
+        {
+            return Ok(handle);
+        }
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.proxy
+            .send_event(Ev::Cdp(CdpUiRequest::EnsureLoaded {
+                target_id: target_id.to_owned(),
+                reply,
+            }))
+            .map_err(|_| CdpError::server_error("browser window event loop closed"))?;
+        rx.recv()
+            .map_err(|_| CdpError::internal_error("browser window dropped EnsureLoaded reply"))?
+    }
+
+    fn target_info(&self, target_id: &str) -> Option<TargetInfo> {
+        self.registry.find(target_id).map(|e| e.info)
+    }
+
+    fn worker_pids(&self) -> Vec<u32> {
+        self.registry
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|e| e.handle.as_ref().map(FeatherTabHandle::pid))
+            .filter(|&pid| pid != 0)
+            .collect()
+    }
+
+    fn on_browser_close(&self) {
+        let _ = self.proxy.send_event(Ev::Cdp(CdpUiRequest::BrowserClose));
+    }
+}
+
+struct HeadlessTabEntry {
+    id: String,
+    tab: FeatherTab,
+}
+
+struct HeadlessState {
+    tabs: Vec<HeadlessTabEntry>,
+    active_id: Option<String>,
+    next_tab_num: u32,
+}
+
+struct HeadlessTargetStore {
+    profile: Arc<FeatherProfile>,
+    state: Mutex<HeadlessState>,
+}
+
+impl HeadlessTargetStore {
+    fn new(profile: Arc<FeatherProfile>) -> Self {
+        Self {
+            profile,
+            state: Mutex::new(HeadlessState {
+                tabs: Vec::new(),
+                active_id: None,
+                next_tab_num: 1,
+            }),
+        }
+    }
+
+    fn info_for(entry: &HeadlessTabEntry) -> TargetInfo {
+        let snap = entry.tab.snapshot();
+        let url = if snap.url.is_empty() {
+            "about:blank".to_owned()
+        } else {
+            snap.url
+        };
+        page_target_info(entry.id.clone(), snap.title, url)
+    }
+}
+
+impl TargetStore for HeadlessTargetStore {
+    fn list_targets(&self) -> Vec<TargetInfo> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.tabs.iter().map(Self::info_for).collect()
+    }
+
+    fn create_target(&self, url: &str) -> Result<(TargetInfo, FeatherTabHandle), CdpError> {
+        let (tab_num, target_id) = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.tabs.len() >= MAX_CDP_TABS {
+                return Err(CdpError::server_error(
+                    "maximum number of open targets reached",
+                ));
+            }
+            let id = loop {
+                let candidate = random_target_id()?;
+                if !guard.tabs.iter().any(|t| t.id == candidate) {
+                    break candidate;
+                }
+            };
+            let num = guard.next_tab_num;
+            guard.next_tab_num = guard.next_tab_num.saturating_add(1);
+            (num, id)
+        };
+
+        let tab = FeatherTab::spawn(
+            tab_num,
+            &self.profile,
+            (DEFAULT_VIEWPORT_WIDTH, DEFAULT_VIEWPORT_HEIGHT, 1.0),
+            Arc::new(NoopObserver),
+        )
+        .map_err(|err| CdpError::internal_error(format!("failed to spawn sandboxed tab: {err}")))?;
+
+        let target_url = if url.trim().is_empty() {
+            "about:blank"
+        } else {
+            url.trim()
+        };
+        let meta = tab
+            .handle()
+            .navigate_sync(
+                target_url,
+                DEFAULT_VIEWPORT_WIDTH,
+                DEFAULT_VIEWPORT_HEIGHT,
+                1.0,
+            )
+            .map_err(|err| CdpError::server_error(format!("initial navigation failed: {err}")))?;
+
+        let handle = tab.handle();
+        let info = page_target_info(target_id.clone(), meta.title, meta.url);
+
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Compact previously active headless tab to keep multi-tab RAM low.
+        if let Some(prev_id) = guard.active_id.as_deref()
+            && let Some(prev) = guard.tabs.iter().find(|t| t.id == prev_id)
+        {
+            prev.tab.on_background();
+        }
+        guard.active_id = Some(target_id.clone());
+        guard.tabs.push(HeadlessTabEntry { id: target_id, tab });
+        Ok((info, handle))
+    }
+
+    fn close_target(&self, target_id: &str) -> Result<bool, CdpError> {
+        let removed = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pos = guard.tabs.iter().position(|t| t.id == target_id);
+            let entry = pos.map(|idx| guard.tabs.remove(idx));
+            if entry.is_some() && guard.active_id.as_deref() == Some(target_id) {
+                guard.active_id = guard.tabs.last().map(|t| t.id.clone());
+            }
+            entry
+        };
+        // Drop outside lock so shutting down the worker never holds the mutex.
+        let closed = removed.is_some();
+        drop(removed);
+        Ok(closed)
+    }
+
+    fn activate_target(&self, target_id: &str) -> Result<(), CdpError> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.tabs.iter().any(|t| t.id == target_id) {
+            return Err(CdpError::server_error(format!(
+                "No target with given id found: {target_id}"
+            )));
+        }
+        if let Some(prev_id) = guard.active_id.as_deref()
+            && prev_id != target_id
+            && let Some(prev) = guard.tabs.iter().find(|t| t.id == prev_id)
+        {
+            prev.tab.on_background();
+        }
+        if let Some(next) = guard.tabs.iter().find(|t| t.id == target_id) {
+            next.tab.wake();
+        }
+        guard.active_id = Some(target_id.to_owned());
+        Ok(())
+    }
+
+    fn resolve_tab(&self, target_id: &str) -> Result<FeatherTabHandle, CdpError> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .tabs
+            .iter()
+            .find(|t| t.id == target_id)
+            .map(|t| t.tab.handle())
+            .ok_or_else(|| {
+                CdpError::server_error(format!("No target with given id found: {target_id}"))
+            })
+    }
+
+    fn target_info(&self, target_id: &str) -> Option<TargetInfo> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .tabs
+            .iter()
+            .find(|t| t.id == target_id)
+            .map(Self::info_for)
+    }
+
+    fn worker_pids(&self) -> Vec<u32> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .tabs
+            .iter()
+            .map(|t| t.tab.pid())
+            .filter(|&pid| pid != 0)
+            .collect()
+    }
+
+    fn shutdown_all(&self) {
+        let drained: Vec<HeadlessTabEntry> = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.active_id = None;
+            std::mem::take(&mut guard.tabs)
+        };
+        drop(drained);
+    }
+}
+
+#[derive(Clone)]
+struct HistoryRecord {
+    id: u64,
+    url: String,
+    title: String,
+}
+
+#[derive(Clone)]
+struct TargetProtocolState {
+    page_events_enabled: bool,
+    lifecycle_events_enabled: bool,
+    runtime_events_enabled: bool,
+    execution_context_id: i64,
+    loader_seq: u64,
+    scripts_on_new_document: Vec<(String, String)>,
+    next_script_id: u64,
+    history: Vec<HistoryRecord>,
+    history_index: Option<usize>,
+    next_history_id: u64,
+    viewport: (u32, u32, f32),
+}
+
+impl TargetProtocolState {
+    fn new(initial_url: &str, initial_title: &str) -> Self {
+        let url = if initial_url.is_empty() {
+            "about:blank".to_owned()
+        } else {
+            initial_url.to_owned()
+        };
+        Self {
+            page_events_enabled: false,
+            lifecycle_events_enabled: false,
+            runtime_events_enabled: false,
+            execution_context_id: 1,
+            loader_seq: 1,
+            scripts_on_new_document: Vec::new(),
+            next_script_id: 1,
+            history: vec![HistoryRecord {
+                id: 1,
+                url,
+                title: initial_title.to_owned(),
+            }],
+            history_index: Some(0),
+            next_history_id: 2,
+            viewport: (DEFAULT_VIEWPORT_WIDTH, DEFAULT_VIEWPORT_HEIGHT, 1.0),
+        }
+    }
+
+    fn record_navigation(&mut self, url: &str, title: &str, is_reload: bool) {
+        self.loader_seq = self.loader_seq.saturating_add(1);
+        self.execution_context_id = self.execution_context_id.saturating_add(1);
+        if is_reload {
+            if let Some(idx) = self.history_index
+                && let Some(entry) = self.history.get_mut(idx)
+            {
+                entry.url = url.to_owned();
+                entry.title = title.to_owned();
+            }
+            return;
+        }
+        if let Some(idx) = self.history_index {
+            self.history.truncate(idx + 1);
+        }
+        if self.history.len() >= 1024 {
+            self.history.remove(0);
+        }
+        let id = self.next_history_id;
+        self.next_history_id = self.next_history_id.saturating_add(1);
+        self.history.push(HistoryRecord {
+            id,
+            url: url.to_owned(),
+            title: title.to_owned(),
+        });
+        self.history_index = Some(self.history.len() - 1);
+    }
+}
+
+struct FeatherCdpBackend<S: TargetStore> {
+    store: S,
+    profile: Arc<FeatherProfile>,
+    protocol_states: Mutex<HashMap<String, TargetProtocolState>>,
+    event_sink: Arc<OnceLock<EventSink>>,
+    closed: AtomicBool,
+    started_at: Instant,
+}
+
+impl<S: TargetStore> FeatherCdpBackend<S> {
+    fn new(store: S, profile: Arc<FeatherProfile>, event_sink: Arc<OnceLock<EventSink>>) -> Self {
+        Self {
+            store,
+            profile,
+            protocol_states: Mutex::new(HashMap::new()),
+            event_sink,
+            closed: AtomicBool::new(false),
+            started_at: Instant::now(),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn shutdown_store(&self) {
+        self.store.shutdown_all();
+    }
+
+    fn with_state<R>(
+        &self,
+        target_id: &str,
+        fallback_url: &str,
+        fallback_title: &str,
+        f: impl FnOnce(&mut TargetProtocolState) -> R,
+    ) -> R {
+        let mut map = self
+            .protocol_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map
+            .entry(target_id.to_owned())
+            .or_insert_with(|| TargetProtocolState::new(fallback_url, fallback_title));
+        f(entry)
+    }
+
+    fn execution_context_params(target_id: &str, ctx_id: i64, url: &str) -> JsonValue {
+        Self::execution_context_params_for(target_id, ctx_id, url, "", true, target_id)
+    }
+
+    fn execution_context_params_for(
+        target_id: &str,
+        ctx_id: i64,
+        url: &str,
+        world_name: &str,
+        is_default: bool,
+        frame_id: &str,
+    ) -> JsonValue {
+        let origin = security_origin(url);
+        let unique_id = format!("{target_id}.{ctx_id}");
+        let ctx_type = if is_default { "default" } else { "isolated" };
+        JsonValue::obj([(
+            "context",
+            JsonValue::obj([
+                ("id", JsonValue::from(ctx_id)),
+                ("origin", JsonValue::from(origin)),
+                ("name", JsonValue::from(world_name)),
+                ("uniqueId", JsonValue::from(unique_id)),
+                (
+                    "auxData",
+                    JsonValue::obj([
+                        ("isDefault", JsonValue::Bool(is_default)),
+                        ("type", JsonValue::from(ctx_type)),
+                        ("frameId", JsonValue::from(frame_id)),
+                    ]),
+                ),
+            ]),
+        )])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_after_navigation(
+        &self,
+        info: &TargetInfo,
+        loader_id: &str,
+        page_events: bool,
+        lifecycle_events: bool,
+        runtime_transition: Option<(i64, i64)>,
+    ) {
+        let Some(sink) = self.event_sink.get() else {
+            return;
+        };
+        sink.notify_target_info_changed(info);
+
+        if let Some((old_ctx, new_ctx)) = runtime_transition {
+            sink.emit_event(
+                Some(&info.target_id),
+                "Runtime.executionContextDestroyed",
+                JsonValue::obj([("executionContextId", JsonValue::from(old_ctx))]),
+            );
+            sink.emit_event(
+                Some(&info.target_id),
+                "Runtime.executionContextCreated",
+                Self::execution_context_params(&info.target_id, new_ctx, &info.url),
+            );
+        }
+
+        let ts = self.started_at.elapsed().as_secs_f64();
+        if page_events {
+            let frame = JsonValue::obj([
+                ("id", JsonValue::from(info.target_id.as_str())),
+                ("loaderId", JsonValue::from(loader_id)),
+                ("url", JsonValue::from(info.url.as_str())),
+                (
+                    "securityOrigin",
+                    JsonValue::from(security_origin(&info.url)),
+                ),
+                ("mimeType", JsonValue::from("text/html")),
+            ]);
+            sink.emit_event(
+                Some(&info.target_id),
+                "Page.frameNavigated",
+                JsonValue::obj([("frame", frame)]),
+            );
+            sink.emit_event(
+                Some(&info.target_id),
+                "Page.domContentEventFired",
+                JsonValue::obj([("timestamp", JsonValue::from(ts))]),
+            );
+            sink.emit_event(
+                Some(&info.target_id),
+                "Page.loadEventFired",
+                JsonValue::obj([("timestamp", JsonValue::from(ts))]),
+            );
+        }
+        if lifecycle_events {
+            for name in ["DOMContentLoaded", "load", "networkIdle"] {
+                sink.emit_event(
+                    Some(&info.target_id),
+                    "Page.lifecycleEvent",
+                    JsonValue::obj([
+                        ("frameId", JsonValue::from(info.target_id.as_str())),
+                        ("loaderId", JsonValue::from(loader_id)),
+                        ("name", JsonValue::from(name)),
+                        ("timestamp", JsonValue::from(ts)),
+                    ]),
+                );
+            }
+        }
+    }
+
+    fn require_target<'a>(&self, target_id: Option<&'a str>) -> Result<&'a str, CdpError> {
+        target_id.ok_or_else(|| CdpError::invalid_request("command requires a page target session"))
+    }
+
+    fn run_dom_js(&self, tab: &FeatherTabHandle, script: &str) -> Result<JsonValue, CdpError> {
+        let eval = tab.evaluate_js_sync(script).map_err(map_broker_err)?;
+        if !eval.ok {
+            let msg = eval
+                .exception
+                .unwrap_or_else(|| "DOM helper script threw an exception".to_owned());
+            return Err(CdpError::server_error(msg));
+        }
+        let outer = JsonValue::parse(&eval.value_json)
+            .map_err(|e| CdpError::internal_error(format!("invalid DOM helper JSON: {e}")))?;
+        let Some(encoded) = outer.as_str() else {
+            return Err(CdpError::internal_error(
+                "DOM helper did not return a JSON string",
+            ));
+        };
+        let payload = JsonValue::parse(encoded)
+            .map_err(|e| CdpError::internal_error(format!("invalid DOM payload JSON: {e}")))?;
+        if let Some(err_msg) = payload.get("error").and_then(JsonValue::as_str) {
+            return Err(CdpError::server_error(err_msg));
+        }
+        Ok(payload)
+    }
+}
+
+impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
+    fn browser_version(&self) -> BrowserVersion {
+        BrowserVersion {
+            protocol_version: "1.3".to_owned(),
+            product: "Feather/0.1.0".to_owned(),
+            revision: "@feather-engine".to_owned(),
+            user_agent: FEATHER_USER_AGENT.to_owned(),
+            js_version: "feather-js/0.1.0".to_owned(),
+            webkit_version: "537.36 (@feather-engine)".to_owned(),
+        }
+    }
+
+    fn list_targets(&self) -> Vec<TargetInfo> {
+        self.store
+            .list_targets()
+            .into_iter()
+            .filter(TargetInfo::is_exposed)
+            .collect()
+    }
+
+    fn create_target(&self, url: &str) -> Result<TargetInfo, CdpError> {
+        let (info, _handle) = self.store.create_target(url)?;
+        self.with_state(&info.target_id, &info.url, &info.title, |_| {});
+        Ok(info)
+    }
+
+    fn close_target(&self, target_id: &str) -> Result<bool, CdpError> {
+        let closed = self.store.close_target(target_id)?;
+        if closed {
+            let mut map = self
+                .protocol_states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(target_id);
+        }
+        Ok(closed)
+    }
+
+    fn activate_target(&self, target_id: &str) -> Result<(), CdpError> {
+        self.store.activate_target(target_id)
+    }
+
+    fn dispatch_command(
+        &self,
+        target_id: Option<&str>,
+        method: &str,
+        params: &JsonValue,
+    ) -> Result<JsonValue, CdpError> {
+        match method {
+            "SystemInfo.getProcessInfo" => {
+                let mut procs = vec![JsonValue::obj([
+                    ("type", JsonValue::from("browser")),
+                    ("id", JsonValue::from(i64::from(std::process::id()))),
+                    ("cpuTime", JsonValue::Number(0.0)),
+                ])];
+                for pid in self.store.worker_pids() {
+                    procs.push(JsonValue::obj([
+                        ("type", JsonValue::from("renderer")),
+                        ("id", JsonValue::from(i64::from(pid))),
+                        ("cpuTime", JsonValue::Number(0.0)),
+                    ]));
+                }
+                Ok(JsonValue::obj([("processInfo", JsonValue::Array(procs))]))
+            }
+            "Network.clearBrowserCookies" => {
+                if let Some(tid) = target_id {
+                    let _ = self.store.resolve_tab(tid)?;
+                }
+                self.profile.clear_cookies();
+                Ok(JsonValue::empty_object())
+            }
+            "Network.getCookies" => {
+                if let Some(tid) = target_id {
+                    let _ = self.store.resolve_tab(tid)?;
+                }
+                let cookies_json: Vec<JsonValue> = {
+                    let jar = self.profile.fetcher().cookies();
+                    jar.cookies()
+                        .iter()
+                        .map(|c| {
+                            JsonValue::obj([
+                                ("name", JsonValue::from(c.name.as_str())),
+                                ("value", JsonValue::from(c.value.as_str())),
+                                ("domain", JsonValue::from(c.domain.as_str())),
+                                ("path", JsonValue::from(c.path.as_str())),
+                                ("secure", JsonValue::Bool(c.secure)),
+                                ("httpOnly", JsonValue::Bool(c.http_only)),
+                            ])
+                        })
+                        .collect()
+                };
+                Ok(JsonValue::obj([(
+                    "cookies",
+                    JsonValue::Array(cookies_json),
+                )]))
+            }
+            "Network.enable"
+            | "Network.disable"
+            | "Network.setExtraHTTPHeaders"
+            | "Network.setCacheDisabled"
+            | "Network.setUserAgentOverride"
+            | "Network.setBypassServiceWorker"
+            | "Network.emulateNetworkConditions"
+            | "Network.clearBrowserCache"
+            | "Accessibility.enable"
+            | "Accessibility.disable"
+            | "DOMSnapshot.enable"
+            | "DOMSnapshot.disable"
+            | "Page.setInterceptFileChooserDialog"
+            | "Page.setFontFamilies"
+            | "Page.setFontSizes"
+            | "Page.setAdBlockingEnabled"
+            | "Emulation.setFocusEmulationEnabled"
+            | "Emulation.setEmulatedMedia"
+            | "Emulation.setDefaultBackgroundColorOverride"
+            | "Emulation.setTouchEmulationEnabled"
+            | "Emulation.setEmitTouchEventsForMouse"
+            | "Emulation.setLocaleOverride"
+            | "Emulation.setTimezoneOverride"
+            | "Emulation.setGeolocationOverride"
+            | "Emulation.setUserAgentOverride"
+            | "Emulation.setScriptExecutionDisabled"
+            | "Overlay.setInspectMode"
+            | "CSS.enable"
+            | "CSS.disable"
+            | "Debugger.enable"
+            | "Debugger.disable"
+            | "Inspector.enable"
+            | "Inspector.disable"
+            | "Log.enable"
+            | "Log.disable"
+            | "Security.enable"
+            | "Security.disable"
+            | "Security.setIgnoreCertificateErrors"
+            | "Performance.enable"
+            | "Performance.disable"
+            | "HeapProfiler.collectGarbage"
+            | "Runtime.runIfWaitingForDebugger" => {
+                if let Some(tid) = target_id {
+                    let _ = self.store.resolve_tab(tid)?;
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Performance.getMetrics" => {
+                let mem = target_id
+                    .and_then(|tid| self.store.resolve_tab(tid).ok())
+                    .map_or(0, |tab| tab.snapshot().memory_bytes);
+                Ok(JsonValue::obj([(
+                    "metrics",
+                    JsonValue::Array(vec![JsonValue::obj([
+                        ("name", JsonValue::from("JSHeapUsedSize")),
+                        ("value", JsonValue::from(mem as f64)),
+                    ])]),
+                )]))
+            }
+            "Page.enable" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let snap = tab.snapshot();
+                self.with_state(tid, &snap.url, &snap.title, |st| {
+                    st.page_events_enabled = true;
+                });
+                Ok(JsonValue::empty_object())
+            }
+            "Page.disable" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let snap = tab.snapshot();
+                self.with_state(tid, &snap.url, &snap.title, |st| {
+                    st.page_events_enabled = false;
+                });
+                Ok(JsonValue::empty_object())
+            }
+            "Page.setLifecycleEventsEnabled" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let snap = tab.snapshot();
+                let enabled = params
+                    .get("enabled")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                self.with_state(tid, &snap.url, &snap.title, |st| {
+                    st.lifecycle_events_enabled = enabled;
+                });
+                Ok(JsonValue::empty_object())
+            }
+            "Page.setBypassCSP" => {
+                let tid = self.require_target(target_id)?;
+                let _ = self.store.resolve_tab(tid)?;
+                Ok(JsonValue::empty_object())
+            }
+            "Page.getFrameTree" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let snap = tab.snapshot();
+                let url = if snap.url.is_empty() {
+                    "about:blank"
+                } else {
+                    snap.url.as_str()
+                };
+                let loader_id = self.with_state(tid, url, &snap.title, |st| {
+                    format!("loader-{}", st.loader_seq)
+                });
+                let frame = JsonValue::obj([
+                    ("id", JsonValue::from(tid)),
+                    ("loaderId", JsonValue::from(loader_id)),
+                    ("url", JsonValue::from(url)),
+                    ("securityOrigin", JsonValue::from(security_origin(url))),
+                    ("mimeType", JsonValue::from("text/html")),
+                ]);
+                Ok(JsonValue::obj([(
+                    "frameTree",
+                    JsonValue::obj([("frame", frame)]),
+                )]))
+            }
+            "Page.addScriptToEvaluateOnNewDocument" => {
+                let tid = self.require_target(target_id)?;
+                let source = params
+                    .get("source")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing or invalid 'source' string parameter")
+                    })?;
+                let tab = self.store.resolve_tab(tid)?;
+                let snap = tab.snapshot();
+                let identifier = self.with_state(tid, &snap.url, &snap.title, |st| {
+                    if st.scripts_on_new_document.len() >= MAX_NEW_DOC_SCRIPTS {
+                        return Err(CdpError::server_error(
+                            "maximum number of new-document scripts reached",
+                        ));
+                    }
+                    let id = st.next_script_id.to_string();
+                    st.next_script_id = st.next_script_id.saturating_add(1);
+                    st.scripts_on_new_document
+                        .push((id.clone(), source.to_owned()));
+                    Ok(id)
+                })?;
+                Ok(JsonValue::obj([(
+                    "identifier",
+                    JsonValue::from(identifier),
+                )]))
+            }
+            "Page.removeScriptToEvaluateOnNewDocument" => {
+                let tid = self.require_target(target_id)?;
+                let identifier = params
+                    .get("identifier")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing or invalid 'identifier' string parameter")
+                    })?;
+                let tab = self.store.resolve_tab(tid)?;
+                let snap = tab.snapshot();
+                self.with_state(tid, &snap.url, &snap.title, |st| {
+                    st.scripts_on_new_document
+                        .retain(|(id, _)| id != identifier);
+                });
+                Ok(JsonValue::empty_object())
+            }
+            "Page.navigate" => {
+                let tid = self.require_target(target_id)?;
+                let url = params
+                    .get("url")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing or invalid 'url' parameter")
+                    })?;
+                let tab = self.store.resolve_tab(tid)?;
+                let snap = tab.snapshot();
+                let (w, h, scale, scripts) = self.with_state(tid, &snap.url, &snap.title, |st| {
+                    (
+                        st.viewport.0,
+                        st.viewport.1,
+                        st.viewport.2,
+                        st.scripts_on_new_document.clone(),
+                    )
+                });
+                let mut meta = tab
+                    .navigate_sync(url, w, h, scale)
+                    .map_err(map_broker_err)?;
+                let mut ran_script = false;
+                for (_, source) in &scripts {
+                    if !source.trim().is_empty() {
+                        let _ = tab.evaluate_js_sync(source);
+                        ran_script = true;
+                    }
+                }
+                if ran_script {
+                    let after = tab.snapshot();
+                    if !after.title.is_empty() {
+                        meta.title = after.title;
+                    }
+                }
+                let info = page_target_info(tid, meta.title.clone(), meta.url.clone());
+                let (loader_id, page_ev, lifecycle_ev, rt_transition) =
+                    self.with_state(tid, &meta.url, &meta.title, |st| {
+                        let old_ctx = st.execution_context_id;
+                        st.record_navigation(&meta.url, &meta.title, false);
+                        let transition = st
+                            .runtime_events_enabled
+                            .then_some((old_ctx, st.execution_context_id));
+                        (
+                            format!("loader-{}", st.loader_seq),
+                            st.page_events_enabled,
+                            st.lifecycle_events_enabled,
+                            transition,
+                        )
+                    });
+                self.emit_after_navigation(&info, &loader_id, page_ev, lifecycle_ev, rt_transition);
+                Ok(JsonValue::obj([
+                    ("frameId", JsonValue::from(tid)),
+                    ("loaderId", JsonValue::from(loader_id)),
+                ]))
+            }
+            "Page.reload" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let snap = tab.snapshot();
+                let scripts = self.with_state(tid, &snap.url, &snap.title, |st| {
+                    st.scripts_on_new_document.clone()
+                });
+                let meta = tab.reload_sync().map_err(map_broker_err)?;
+                for (_, source) in &scripts {
+                    if !source.trim().is_empty() {
+                        let _ = tab.evaluate_js_sync(source);
+                    }
+                }
+                let info = page_target_info(tid, meta.title.clone(), meta.url.clone());
+                let (loader_id, page_ev, lifecycle_ev, rt_transition) =
+                    self.with_state(tid, &meta.url, &meta.title, |st| {
+                        let old_ctx = st.execution_context_id;
+                        st.record_navigation(&meta.url, &meta.title, true);
+                        let transition = st
+                            .runtime_events_enabled
+                            .then_some((old_ctx, st.execution_context_id));
+                        (
+                            format!("loader-{}", st.loader_seq),
+                            st.page_events_enabled,
+                            st.lifecycle_events_enabled,
+                            transition,
+                        )
+                    });
+                self.emit_after_navigation(&info, &loader_id, page_ev, lifecycle_ev, rt_transition);
+                Ok(JsonValue::empty_object())
+            }
+            "Page.getNavigationHistory" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let snap = tab.snapshot();
+                let (current_index, entries) = self.with_state(tid, &snap.url, &snap.title, |st| {
+                    let idx = st.history_index.map_or(-1_i64, |i| i as i64);
+                    let entries: Vec<JsonValue> = st
+                        .history
+                        .iter()
+                        .map(|entry| {
+                            JsonValue::obj([
+                                ("id", JsonValue::from(entry.id)),
+                                ("url", JsonValue::from(entry.url.as_str())),
+                                ("userTypedURL", JsonValue::from(entry.url.as_str())),
+                                ("title", JsonValue::from(entry.title.as_str())),
+                                ("transitionType", JsonValue::from("typed")),
+                            ])
+                        })
+                        .collect();
+                    (idx, entries)
+                });
+                Ok(JsonValue::obj([
+                    ("currentIndex", JsonValue::from(current_index)),
+                    ("entries", JsonValue::Array(entries)),
+                ]))
+            }
+            "Page.captureScreenshot" => {
+                if let Some(format) = params.get("format").and_then(JsonValue::as_str)
+                    && !format.eq_ignore_ascii_case("png")
+                {
+                    return Err(CdpError::invalid_params(
+                        "only 'png' screenshot format is supported",
+                    ));
+                }
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let png_bytes = tab.capture_png_sync().map_err(CdpError::server_error)?;
+                let data = base64_encode(&png_bytes);
+                Ok(JsonValue::obj([("data", JsonValue::from(data))]))
+            }
+            "Runtime.enable" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let snap = tab.snapshot();
+                let url = if snap.url.is_empty() {
+                    "about:blank"
+                } else {
+                    snap.url.as_str()
+                };
+                let ctx_id = self.with_state(tid, url, &snap.title, |st| {
+                    st.runtime_events_enabled = true;
+                    st.execution_context_id
+                });
+                if let Some(sink) = self.event_sink.get() {
+                    sink.emit_event(
+                        Some(tid),
+                        "Runtime.executionContextCreated",
+                        Self::execution_context_params(tid, ctx_id, url),
+                    );
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Runtime.disable" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let snap = tab.snapshot();
+                self.with_state(tid, &snap.url, &snap.title, |st| {
+                    st.runtime_events_enabled = false;
+                });
+                Ok(JsonValue::empty_object())
+            }
+            "Runtime.evaluate" => {
+                let tid = self.require_target(target_id)?;
+                let expr = params
+                    .get("expression")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing or invalid 'expression' parameter")
+                    })?;
+                let tab = self.store.resolve_tab(tid)?;
+                let before_title = tab.snapshot().title;
+                let eval = tab.evaluate_js_sync(expr).map_err(map_broker_err)?;
+                let after = tab.snapshot();
+                if after.title != before_title
+                    && let Some(sink) = self.event_sink.get()
+                    && let Some(info) = self.store.target_info(tid)
+                {
+                    sink.notify_target_info_changed(&info);
+                }
+                Ok(js_eval_to_cdp_json(&eval))
+            }
+            "DOM.enable" | "DOM.disable" => {
+                let tid = self.require_target(target_id)?;
+                let _ = self.store.resolve_tab(tid)?;
+                Ok(JsonValue::empty_object())
+            }
+            "DOM.getDocument" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let max_depth = match params.get("depth") {
+                    None | Some(JsonValue::Null) => 48_usize,
+                    Some(v) => match v.as_i64() {
+                        Some(d) if d < 0 => 48_usize,
+                        Some(d) => (d as usize).min(48),
+                        None => {
+                            return Err(CdpError::invalid_params("'depth' must be an integer"));
+                        }
+                    },
+                };
+                let script = build_dom_get_document_js(max_depth);
+                self.run_dom_js(&tab, &script)
+            }
+            "DOM.querySelector" => {
+                let tid = self.require_target(target_id)?;
+                let selector = params
+                    .get("selector")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing or invalid 'selector' parameter")
+                    })?;
+                let scope_id = match params.get("nodeId") {
+                    None | Some(JsonValue::Null) => 0_i64,
+                    Some(v) => v
+                        .as_i64()
+                        .ok_or_else(|| CdpError::invalid_params("'nodeId' must be an integer"))?,
+                };
+                let tab = self.store.resolve_tab(tid)?;
+                let script = build_dom_query_selector_js(scope_id, selector, false);
+                self.run_dom_js(&tab, &script)
+            }
+            "DOM.querySelectorAll" => {
+                let tid = self.require_target(target_id)?;
+                let selector = params
+                    .get("selector")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing or invalid 'selector' parameter")
+                    })?;
+                let scope_id = match params.get("nodeId") {
+                    None | Some(JsonValue::Null) => 0_i64,
+                    Some(v) => v
+                        .as_i64()
+                        .ok_or_else(|| CdpError::invalid_params("'nodeId' must be an integer"))?,
+                };
+                let tab = self.store.resolve_tab(tid)?;
+                let script = build_dom_query_selector_js(scope_id, selector, true);
+                self.run_dom_js(&tab, &script)
+            }
+            "DOM.getOuterHTML" => {
+                let tid = self.require_target(target_id)?;
+                let node_id = params
+                    .get("nodeId")
+                    .or_else(|| params.get("backendNodeId"))
+                    .and_then(JsonValue::as_i64)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing integer 'nodeId' parameter")
+                    })?;
+                let tab = self.store.resolve_tab(tid)?;
+                let script = build_dom_outer_html_js(node_id);
+                self.run_dom_js(&tab, &script)
+            }
+            "DOM.getBoxModel" => {
+                let tid = self.require_target(target_id)?;
+                let node_id = params
+                    .get("nodeId")
+                    .or_else(|| params.get("backendNodeId"))
+                    .and_then(JsonValue::as_i64)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing integer 'nodeId' parameter")
+                    })?;
+                let tab = self.store.resolve_tab(tid)?;
+                let script = build_dom_box_model_js(node_id);
+                self.run_dom_js(&tab, &script)
+            }
+            "Input.dispatchMouseEvent" => {
+                let tid = self.require_target(target_id)?;
+                let event_type = params
+                    .get("type")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| CdpError::invalid_params("missing 'type' parameter"))?;
+                let x = params
+                    .get("x")
+                    .and_then(JsonValue::as_f64)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| CdpError::invalid_params("missing numeric 'x' parameter"))?
+                    as f32;
+                let y = params
+                    .get("y")
+                    .and_then(JsonValue::as_f64)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| CdpError::invalid_params("missing numeric 'y' parameter"))?
+                    as f32;
+                let button = match params.get("button").and_then(JsonValue::as_str) {
+                    Some("middle") => 1,
+                    Some("right") => 2,
+                    Some("back") => 3,
+                    Some("forward") => 4,
+                    _ => 0,
+                };
+                let modifiers = cdp_modifiers(params);
+                let tab = self.store.resolve_tab(tid)?;
+                let before_url = tab.snapshot().url;
+                let meta = match event_type {
+                    "mousePressed" => tab
+                        .pointer_sync(PointerKind::Down, x, y, button, modifiers)
+                        .map_err(map_broker_err)?,
+                    "mouseReleased" => tab
+                        .pointer_sync(PointerKind::Up, x, y, button, modifiers)
+                        .map_err(map_broker_err)?,
+                    "mouseMoved" => tab
+                        .pointer_sync(PointerKind::Move, x, y, button, modifiers)
+                        .map_err(map_broker_err)?,
+                    "mouseWheel" => {
+                        let dx = params
+                            .get("deltaX")
+                            .and_then(JsonValue::as_f64)
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0) as f32;
+                        let dy = params
+                            .get("deltaY")
+                            .and_then(JsonValue::as_f64)
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0) as f32;
+                        tab.wheel_sync(x, y, dx, dy, modifiers)
+                            .map_err(map_broker_err)?
+                    }
+                    other => {
+                        return Err(CdpError::invalid_params(format!(
+                            "unsupported mouse event type '{other}'"
+                        )));
+                    }
+                };
+                if meta.url != before_url {
+                    let info = page_target_info(tid, meta.title.clone(), meta.url.clone());
+                    let (loader_id, page_ev, lifecycle_ev, rt_transition) =
+                        self.with_state(tid, &meta.url, &meta.title, |st| {
+                            let old_ctx = st.execution_context_id;
+                            st.record_navigation(&meta.url, &meta.title, false);
+                            let transition = st
+                                .runtime_events_enabled
+                                .then_some((old_ctx, st.execution_context_id));
+                            (
+                                format!("loader-{}", st.loader_seq),
+                                st.page_events_enabled,
+                                st.lifecycle_events_enabled,
+                                transition,
+                            )
+                        });
+                    self.emit_after_navigation(
+                        &info,
+                        &loader_id,
+                        page_ev,
+                        lifecycle_ev,
+                        rt_transition,
+                    );
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Input.dispatchKeyEvent" => {
+                let tid = self.require_target(target_id)?;
+                let event_type = params
+                    .get("type")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| CdpError::invalid_params("missing 'type' parameter"))?;
+                if !matches!(event_type, "keyDown" | "rawKeyDown" | "keyUp" | "char") {
+                    return Err(CdpError::invalid_params(format!(
+                        "unsupported key event type '{event_type}'"
+                    )));
+                }
+                let mods = cdp_modifiers(params);
+                let vk = params
+                    .get("windowsVirtualKeyCode")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|c| u32::try_from(c).ok())
+                    .filter(|&c| c != 0)
+                    .or_else(|| {
+                        params
+                            .get("key")
+                            .and_then(JsonValue::as_str)
+                            .and_then(virtual_key_from_dom_name)
+                    })
+                    .unwrap_or(0);
+                let dom_key = params
+                    .get("key")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                let code = params
+                    .get("code")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                let repeat = params
+                    .get("autoRepeat")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let text = params.get("text").and_then(JsonValue::as_str).unwrap_or("");
+                let tab = self.store.resolve_tab(tid)?;
+                if matches!(event_type, "keyDown" | "rawKeyDown") && (vk != 0 || dom_key.is_some())
+                {
+                    let _ = tab
+                        .key_sync(true, dom_key.clone(), code.clone(), vk, mods, repeat)
+                        .map_err(map_broker_err)?;
+                }
+                if matches!(event_type, "keyDown" | "char")
+                    && !text.is_empty()
+                    && !mods.ctrl
+                    && !mods.alt
+                {
+                    let _ = tab.text_input_sync(text).map_err(map_broker_err)?;
+                }
+                if event_type == "keyUp" {
+                    let _ = tab
+                        .key_sync(false, dom_key, code, vk, mods, false)
+                        .map_err(map_broker_err)?;
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Input.insertText" => {
+                let tid = self.require_target(target_id)?;
+                let text = params
+                    .get("text")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| CdpError::invalid_params("missing 'text' parameter"))?;
+                let tab = self.store.resolve_tab(tid)?;
+                let _ = tab.text_input_sync(text).map_err(map_broker_err)?;
+                Ok(JsonValue::empty_object())
+            }
+            "Emulation.setDeviceMetricsOverride" => {
+                let tid = self.require_target(target_id)?;
+                let raw_width = params
+                    .get("width")
+                    .and_then(JsonValue::as_i64)
+                    .ok_or_else(|| CdpError::invalid_params("missing integer 'width' parameter"))?;
+                let raw_height = params
+                    .get("height")
+                    .and_then(JsonValue::as_i64)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing integer 'height' parameter")
+                    })?;
+                let raw_scale = params
+                    .get("deviceScaleFactor")
+                    .and_then(JsonValue::as_f64)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing numeric 'deviceScaleFactor' parameter")
+                    })?;
+                let tab = self.store.resolve_tab(tid)?;
+                let snap = tab.snapshot();
+                let (cur_w, cur_h, _) =
+                    self.with_state(tid, &snap.url, &snap.title, |st| st.viewport);
+                let width = if raw_width == 0 {
+                    cur_w
+                } else if (1..=16384).contains(&raw_width) {
+                    raw_width as u32
+                } else {
+                    return Err(CdpError::invalid_params("'width' must be in 0..=16384"));
+                };
+                let height = if raw_height == 0 {
+                    cur_h
+                } else if (1..=16384).contains(&raw_height) {
+                    raw_height as u32
+                } else {
+                    return Err(CdpError::invalid_params("'height' must be in 0..=16384"));
+                };
+                let scale = if !raw_scale.is_finite() || !(0.0..=8.0).contains(&raw_scale) {
+                    return Err(CdpError::invalid_params(
+                        "'deviceScaleFactor' must be finite and in 0.0..=8.0",
+                    ));
+                } else if raw_scale == 0.0 {
+                    1.0
+                } else {
+                    (raw_scale as f32).max(0.25)
+                };
+                self.with_state(tid, &snap.url, &snap.title, |st| {
+                    st.viewport = (width, height, scale);
+                });
+                let _ = tab
+                    .resize_sync(width, height, scale)
+                    .map_err(map_broker_err)?;
+                Ok(JsonValue::empty_object())
+            }
+            "Page.createIsolatedWorld" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let snap = tab.snapshot();
+                let url = if snap.url.is_empty() {
+                    "about:blank"
+                } else {
+                    snap.url.as_str()
+                };
+                let frame_id = params
+                    .get("frameId")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or(tid);
+                let world_name = params
+                    .get("worldName")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let ctx_id = self.with_state(tid, url, &snap.title, |st| {
+                    st.execution_context_id = st.execution_context_id.saturating_add(1);
+                    st.execution_context_id
+                });
+                if let Some(sink) = self.event_sink.get() {
+                    sink.emit_event(
+                        Some(tid),
+                        "Runtime.executionContextCreated",
+                        Self::execution_context_params_for(
+                            tid, ctx_id, url, world_name, false, frame_id,
+                        ),
+                    );
+                }
+                Ok(JsonValue::obj([(
+                    "executionContextId",
+                    JsonValue::from(ctx_id),
+                )]))
+            }
+            "Page.bringToFront" => {
+                let tid = self.require_target(target_id)?;
+                self.store.activate_target(tid)?;
+                Ok(JsonValue::empty_object())
+            }
+            "Runtime.addBinding" => {
+                let tid = self.require_target(target_id)?;
+                let name = params
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing or invalid 'name' string parameter")
+                    })?;
+                let tab = self.store.resolve_tab(tid)?;
+                let lit = js_string_literal(name);
+                let stub = format!(
+                    "if (typeof window[{lit}] !== 'function') {{ window[{lit}] = function() {{}}; }}"
+                );
+                let _ = tab.evaluate_js_sync(&stub);
+                Ok(JsonValue::empty_object())
+            }
+            "Accessibility.getFullAXTree" => {
+                let tid = self.require_target(target_id)?;
+                let max_depth = match params.get("depth") {
+                    None | Some(JsonValue::Null) => 48_usize,
+                    Some(v) => match v.as_i64() {
+                        Some(d) if d < 0 => 48_usize,
+                        Some(d) => (d as usize).min(48),
+                        None => {
+                            return Err(CdpError::invalid_params("'depth' must be an integer"));
+                        }
+                    },
+                };
+                let tab = self.store.resolve_tab(tid)?;
+                let script = build_ax_tree_js(max_depth);
+                self.run_dom_js(&tab, &script)
+            }
+            "DOMSnapshot.captureSnapshot" => {
+                let tid = self.require_target(target_id)?;
+                let computed_styles: Vec<String> = match params.get("computedStyles") {
+                    None | Some(JsonValue::Null) => Vec::new(),
+                    Some(JsonValue::Array(items)) => items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .take(64)
+                        .collect(),
+                    Some(_) => {
+                        return Err(CdpError::invalid_params(
+                            "'computedStyles' must be an array of strings",
+                        ));
+                    }
+                };
+                let tab = self.store.resolve_tab(tid)?;
+                let script = build_dom_snapshot_js(tid, &computed_styles);
+                self.run_dom_js(&tab, &script)
+            }
+            "Emulation.clearDeviceMetricsOverride" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let snap = tab.snapshot();
+                self.with_state(tid, &snap.url, &snap.title, |st| {
+                    st.viewport = (DEFAULT_VIEWPORT_WIDTH, DEFAULT_VIEWPORT_HEIGHT, 1.0);
+                });
+                let _ = tab
+                    .resize_sync(DEFAULT_VIEWPORT_WIDTH, DEFAULT_VIEWPORT_HEIGHT, 1.0)
+                    .map_err(map_broker_err)?;
+                Ok(JsonValue::empty_object())
+            }
+            _ => Err(CdpError::method_not_found(method)),
+        }
+    }
+
+    fn on_browser_close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.store.on_browser_close();
+    }
+}
+
+/// Running CDP server handle for either windowed or headless `--engine feather`.
+pub struct FeatherCdpServer {
+    server: Option<ServerHandle>,
+    event_sink: EventSink,
+    addr: SocketAddr,
+    browser_id: String,
+    is_closed_fn: Box<dyn Fn() -> bool + Send + Sync>,
+    shutdown_store_fn: Box<dyn Fn() + Send + Sync>,
+}
+
+impl FeatherCdpServer {
+    /// Starts a live CDP server driving windowed Feather tabs.
+    pub fn start_windowed(
+        profile: Arc<FeatherProfile>,
+        config: CdpServerConfig,
+        proxy: EventLoopProxy<Ev>,
+        registry: Arc<WindowedTargetRegistry>,
+    ) -> Result<Self, String> {
+        let event_sink_cell = Arc::new(OnceLock::new());
+        let backend = Arc::new(FeatherCdpBackend::new(
+            WindowedTargetStore { proxy, registry },
+            profile,
+            Arc::clone(&event_sink_cell),
+        ));
+        Self::start_with_backend(backend, event_sink_cell, config)
+    }
+
+    /// Starts a live CDP server driving headless sandboxed Feather tabs
+    /// (with no Win32 or WebView2 GUI window).
+    pub fn start_headless(
+        profile: Arc<FeatherProfile>,
+        config: CdpServerConfig,
+        initial_urls: &[String],
+    ) -> Result<Self, String> {
+        let event_sink_cell = Arc::new(OnceLock::new());
+        let backend = Arc::new(FeatherCdpBackend::new(
+            HeadlessTargetStore::new(Arc::clone(&profile)),
+            profile,
+            Arc::clone(&event_sink_cell),
+        ));
+
+        if initial_urls.is_empty() {
+            backend
+                .create_target("about:blank")
+                .map_err(|err| format!("failed to open initial headless tab: {err}"))?;
+        } else {
+            for url in initial_urls {
+                backend
+                    .create_target(url)
+                    .map_err(|err| format!("failed to open headless tab '{url}': {err}"))?;
+            }
+        }
+
+        Self::start_with_backend(backend, event_sink_cell, config)
+    }
+
+    fn start_with_backend<S: TargetStore>(
+        backend: Arc<FeatherCdpBackend<S>>,
+        event_sink_cell: Arc<OnceLock<EventSink>>,
+        config: CdpServerConfig,
+    ) -> Result<Self, String> {
+        let port = config.port;
+        let backend_dyn: Arc<dyn CdpBackend> = backend.clone();
+        let server = CdpServer::start(backend_dyn, config)
+            .map_err(|err| format!("failed to start feather-cdp on 127.0.0.1:{port}: {err}"))?;
+        let event_sink = server.event_sink();
+        let _ = event_sink_cell.set(event_sink.clone());
+        let addr = server.addr();
+        let browser_id = server.browser_id().to_owned();
+
+        let closed_backend = Arc::clone(&backend);
+        let shutdown_backend = Arc::clone(&backend);
+        Ok(Self {
+            server: Some(server),
+            event_sink,
+            addr,
+            browser_id,
+            is_closed_fn: Box::new(move || closed_backend.is_closed()),
+            shutdown_store_fn: Box::new(move || shutdown_backend.shutdown_store()),
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn http_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.addr().port())
+    }
+
+    pub fn ws_browser_url(&self) -> String {
+        format!(
+            "ws://127.0.0.1:{}/devtools/browser/{}",
+            self.addr().port(),
+            self.browser_id
+        )
+    }
+
+    pub fn event_sink(&self) -> &EventSink {
+        &self.event_sink
+    }
+
+    pub fn is_closed(&self) -> bool {
+        (self.is_closed_fn)()
+    }
+
+    pub fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.shutdown();
+        }
+        (self.shutdown_store_fn)();
+    }
+}
+
+impl Drop for FeatherCdpServer {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+// =========================================================================
+// Helpers
+// =========================================================================
+
+fn map_broker_err(err: BrokerError) -> CdpError {
+    match err {
+        BrokerError::WorkerCrashed => CdpError::server_error("target content worker crashed"),
+        BrokerError::InvalidArgument(msg) => CdpError::invalid_params(msg),
+        other => CdpError::server_error(other.to_string()),
+    }
+}
+
+fn security_origin(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return "null".to_owned();
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return "null".to_owned();
+    };
+    let lower_scheme = scheme.to_ascii_lowercase();
+    if !matches!(lower_scheme.as_str(), "http" | "https" | "ws" | "wss") {
+        return "null".to_owned();
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return "null".to_owned();
+    }
+    format!("{lower_scheme}://{authority}")
+}
+
+fn cdp_modifiers(params: &JsonValue) -> Modifiers {
+    let bits = params
+        .get("modifiers")
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(0);
+    Modifiers {
+        alt: bits & 1 != 0,
+        ctrl: bits & 2 != 0,
+        meta: bits & 4 != 0,
+        shift: bits & 8 != 0,
+    }
+}
+
+fn virtual_key_from_dom_name(name: &str) -> Option<u32> {
+    Some(match name {
+        "Backspace" => key::BACKSPACE,
+        "Tab" => key::TAB,
+        "Enter" => key::ENTER,
+        "Escape" => key::ESCAPE,
+        " " => key::SPACE,
+        "End" => key::END,
+        "Home" => key::HOME,
+        "ArrowLeft" => key::LEFT,
+        "ArrowUp" => key::UP,
+        "ArrowRight" => key::RIGHT,
+        "ArrowDown" => key::DOWN,
+        "Delete" => key::DELETE,
+        "a" | "A" => key::A,
+        _ => return None,
+    })
+}
+
+fn js_eval_to_cdp_json(eval: &JsEvalResult) -> JsonValue {
+    if !eval.ok {
+        let ex = eval.exception.as_deref().unwrap_or("Error");
+        let thrown = JsonValue::obj([
+            ("type", JsonValue::from("object")),
+            ("subtype", JsonValue::from("error")),
+            ("description", JsonValue::from(ex)),
+        ]);
+        return JsonValue::obj([
+            ("result", thrown.clone()),
+            (
+                "exceptionDetails",
+                JsonValue::obj([
+                    ("exceptionId", JsonValue::from(1_i64)),
+                    ("text", JsonValue::from(format!("Uncaught {ex}"))),
+                    ("lineNumber", JsonValue::from(0_i64)),
+                    ("columnNumber", JsonValue::from(0_i64)),
+                    ("exception", thrown),
+                ]),
+            ),
+        ]);
+    }
+
+    let result = match JsonValue::parse(&eval.value_json) {
+        Ok(JsonValue::String(s)) => JsonValue::obj([
+            ("type", JsonValue::from("string")),
+            ("value", JsonValue::from(s)),
+        ]),
+        Ok(JsonValue::Number(n)) => JsonValue::obj([
+            ("type", JsonValue::from("number")),
+            ("value", JsonValue::Number(n)),
+            ("description", JsonValue::from(eval.value_json.as_str())),
+        ]),
+        Ok(JsonValue::Bool(b)) => JsonValue::obj([
+            ("type", JsonValue::from("boolean")),
+            ("value", JsonValue::Bool(b)),
+        ]),
+        Ok(JsonValue::Null) => JsonValue::obj([
+            ("type", JsonValue::from("object")),
+            ("subtype", JsonValue::from("null")),
+            ("value", JsonValue::Null),
+        ]),
+        Ok(other) => JsonValue::obj([("type", JsonValue::from("object")), ("value", other)]),
+        Err(_) => JsonValue::obj([
+            ("type", JsonValue::from("string")),
+            ("value", JsonValue::from(eval.value_json.as_str())),
+        ]),
+    };
+    JsonValue::obj([("result", result)])
+}
+
+fn js_string_literal(s: &str) -> String {
+    serde_json::to_string(s)
+        .unwrap_or_else(|_| "\"\"".to_owned())
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+const DOM_REGISTRY_PREAMBLE: &str = r#"
+var __fNodes = window.__featherCdpNodes;
+if (!__fNodes) { __fNodes = [null, document]; window.__featherCdpNodes = __fNodes; }
+if (__fNodes[1] !== document) { __fNodes = [null, document]; window.__featherCdpNodes = __fNodes; }
+function __fReg(n) {
+  if (!n) return 0;
+  for (var i = 1; i < __fNodes.length; i++) {
+    if (__fNodes[i] === n) return i;
+  }
+  __fNodes.push(n);
+  return __fNodes.length - 1;
+}
+"#;
+
+fn build_dom_get_document_js(max_depth: usize) -> String {
+    format!(
+        r#"(function() {{
+  window.__featherCdpNodes = [null, document];
+  var __fNodes = window.__featherCdpNodes;
+  var maxDepth = {max_depth};
+  var maxNodes = 10000;
+  var count = 1;
+  function reg(n) {{
+    if (n === document) return 1;
+    __fNodes.push(n);
+    return __fNodes.length - 1;
+  }}
+  function serialize(node, depth) {{
+    var id = reg(node);
+    var t = node.nodeType || 0;
+    var obj = {{
+      nodeId: id,
+      backendNodeId: id,
+      nodeType: t,
+      nodeName: node.nodeName || '',
+      localName: node.localName || '',
+      nodeValue: node.nodeValue || ''
+    }};
+    var kids = node.childNodes;
+    var kidLen = kids ? kids.length : 0;
+    if (t === 9) {{
+      obj.documentURL = String(location.href || 'about:blank');
+      obj.baseURL = String(document.baseURI || location.href || 'about:blank');
+      obj.xmlVersion = '';
+      obj.childNodeCount = kidLen;
+    }} else if (t === 1) {{
+      var attrs = [];
+      var list = node.attributes;
+      if (list) {{
+        for (var a = 0; a < list.length; a++) {{
+          attrs.push(String(list[a].name || ''));
+          attrs.push(String(list[a].value || ''));
+        }}
+      }}
+      obj.attributes = attrs;
+      obj.childNodeCount = kidLen;
+    }} else if (t === 11) {{
+      obj.childNodeCount = kidLen;
+    }}
+    if ((t === 9 || t === 1 || t === 11) && depth < maxDepth) {{
+      var outKids = [];
+      for (var i = 0; i < kidLen && count < maxNodes; i++) {{
+        count++;
+        outKids.push(serialize(kids[i], depth + 1));
+      }}
+      obj.children = outKids;
+    }}
+    return obj;
+  }}
+  return JSON.stringify({{ root: serialize(document, 0) }});
+}})()"#
+    )
+}
+
+fn build_dom_query_selector_js(scope_id: i64, selector: &str, all: bool) -> String {
+    let sel = js_string_literal(selector);
+    if all {
+        format!(
+            r#"(function() {{
+  {DOM_REGISTRY_PREAMBLE}
+  var scope = {scope_id} > 0 ? __fNodes[{scope_id}] : document;
+  if (!scope || !scope.querySelectorAll) return JSON.stringify({{ error: 'Could not find node with given id' }});
+  try {{
+    var list = scope.querySelectorAll({sel});
+    var ids = [];
+    for (var i = 0; i < list.length; i++) ids.push(__fReg(list[i]));
+    return JSON.stringify({{ nodeIds: ids }});
+  }} catch (e) {{
+    return JSON.stringify({{ error: String(e) }});
+  }}
+}})()"#
+        )
+    } else {
+        format!(
+            r#"(function() {{
+  {DOM_REGISTRY_PREAMBLE}
+  var scope = {scope_id} > 0 ? __fNodes[{scope_id}] : document;
+  if (!scope || !scope.querySelector) return JSON.stringify({{ error: 'Could not find node with given id' }});
+  try {{
+    var found = scope.querySelector({sel});
+    return JSON.stringify({{ nodeId: found ? __fReg(found) : 0 }});
+  }} catch (e) {{
+    return JSON.stringify({{ error: String(e) }});
+  }}
+}})()"#
+        )
+    }
+}
+
+fn build_dom_outer_html_js(node_id: i64) -> String {
+    format!(
+        r#"(function() {{
+  {DOM_REGISTRY_PREAMBLE}
+  var node = {node_id} > 0 ? __fNodes[{node_id}] : null;
+  if (!node) return JSON.stringify({{ error: 'Could not find node with given id' }});
+  var html = '';
+  if (node.nodeType === 9) {{
+    html = document.documentElement ? String(document.documentElement.outerHTML || '') : '';
+  }} else if (typeof node.outerHTML === 'string') {{
+    html = node.outerHTML;
+  }} else if (node.nodeValue != null) {{
+    html = String(node.nodeValue);
+  }}
+  return JSON.stringify({{ outerHTML: html }});
+}})()"#
+    )
+}
+
+fn build_dom_box_model_js(node_id: i64) -> String {
+    format!(
+        r#"(function() {{
+  {DOM_REGISTRY_PREAMBLE}
+  var node = {node_id} > 0 ? __fNodes[{node_id}] : null;
+  if (!node || !node.getBoundingClientRect) return JSON.stringify({{ error: 'Could not compute box model.' }});
+  var r = node.getBoundingClientRect();
+  var bx0 = Number(r.left || 0), by0 = Number(r.top || 0);
+  var bx1 = Number(r.right || (bx0 + Number(r.width || 0)));
+  var by1 = Number(r.bottom || (by0 + Number(r.height || 0)));
+  var quad = function(x0, y0, x1, y1) {{ return [x0, y0, x1, y0, x1, y1, x0, y1]; }};
+  var bq = quad(bx0, by0, bx1, by1);
+  return JSON.stringify({{
+    model: {{
+      content: bq,
+      padding: bq,
+      border: bq,
+      margin: bq,
+      width: Math.round(bx1 - bx0),
+      height: Math.round(by1 - by0)
+    }}
+  }});
+}})()"#
+    )
+}
+
+fn build_ax_tree_js(max_depth: usize) -> String {
+    format!(
+        r#"(function() {{
+  {DOM_REGISTRY_PREAMBLE}
+  var maxDepth = {max_depth};
+  var maxNodes = 4096;
+  var skipTags = {{ HEAD:1, META:1, LINK:1, STYLE:1, SCRIPT:1, NOSCRIPT:1, TITLE:1, TEMPLATE:1 }};
+  function roleFor(el, tag) {{
+    var explicit = el.getAttribute ? el.getAttribute('role') : null;
+    if (explicit && String(explicit).trim()) return {{ role: String(explicit).trim(), level: 0 }};
+    if (tag === 'H1') return {{ role: 'heading', level: 1 }};
+    if (tag === 'H2') return {{ role: 'heading', level: 2 }};
+    if (tag === 'H3') return {{ role: 'heading', level: 3 }};
+    if (tag === 'H4') return {{ role: 'heading', level: 4 }};
+    if (tag === 'H5') return {{ role: 'heading', level: 5 }};
+    if (tag === 'H6') return {{ role: 'heading', level: 6 }};
+    if (tag === 'A' && el.hasAttribute && el.hasAttribute('href')) return {{ role: 'link', level: 0 }};
+    if (tag === 'BUTTON') return {{ role: 'button', level: 0 }};
+    if (tag === 'INPUT') {{
+      var tp = String((el.getAttribute && el.getAttribute('type')) || 'text').trim().toLowerCase();
+      if (tp === 'button' || tp === 'submit' || tp === 'reset') return {{ role: 'button', level: 0 }};
+      if (tp === 'checkbox') return {{ role: 'checkbox', level: 0 }};
+      if (tp === 'radio') return {{ role: 'radio', level: 0 }};
+      return {{ role: 'textbox', level: 0 }};
+    }}
+    if (tag === 'TEXTAREA') return {{ role: 'textbox', level: 0 }};
+    if (tag === 'SELECT') return {{ role: 'combobox', level: 0 }};
+    if (tag === 'IMG') return {{ role: 'image', level: 0 }};
+    if (tag === 'NAV') return {{ role: 'navigation', level: 0 }};
+    if (tag === 'MAIN') return {{ role: 'main', level: 0 }};
+    if (tag === 'HEADER') return {{ role: 'banner', level: 0 }};
+    if (tag === 'FOOTER') return {{ role: 'contentinfo', level: 0 }};
+    if (tag === 'FORM') return {{ role: 'form', level: 0 }};
+    if (tag === 'UL' || tag === 'OL') return {{ role: 'list', level: 0 }};
+    if (tag === 'LI') return {{ role: 'listitem', level: 0 }};
+    if (tag === 'P') return {{ role: 'paragraph', level: 0 }};
+    if (tag === 'TABLE') return {{ role: 'table', level: 0 }};
+    if (tag === 'TR') return {{ role: 'row', level: 0 }};
+    if (tag === 'TH') return {{ role: 'columnheader', level: 0 }};
+    if (tag === 'TD') return {{ role: 'cell', level: 0 }};
+    if (tag === 'ARTICLE') return {{ role: 'article', level: 0 }};
+    if (tag === 'SECTION') return {{ role: 'region', level: 0 }};
+    return {{ role: 'generic', level: 0 }};
+  }}
+  function nameFor(el, tag) {{
+    var aria = el.getAttribute ? el.getAttribute('aria-label') : null;
+    if (aria && String(aria).trim()) return String(aria).trim().slice(0, 256);
+    if (tag === 'IMG') return String((el.getAttribute && el.getAttribute('alt')) || '').trim().slice(0, 256);
+    if (tag === 'INPUT') {{
+      var v = el.value || (el.getAttribute && (el.getAttribute('value') || el.getAttribute('placeholder') || el.getAttribute('title'))) || '';
+      return String(v).trim().slice(0, 256);
+    }}
+    if (tag === 'H1' || tag === 'H2' || tag === 'H3' || tag === 'H4' || tag === 'H5' || tag === 'H6' || tag === 'A' || tag === 'BUTTON' || tag === 'LABEL') {{
+      return String(el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 256);
+    }}
+    return String((el.getAttribute && el.getAttribute('title')) || '').trim().slice(0, 256);
+  }}
+  var nodes = [];
+  var stack = [{{ node: document, parentIdx: -1, depth: 0 }}];
+  while (stack.length > 0 && nodes.length < maxNodes) {{
+    var item = stack.pop();
+    var cur = item.node;
+    var nt = cur.nodeType || 0;
+    if (nt === 9) {{
+      var idx = nodes.length;
+      nodes.push({{
+        nodeId: String(idx + 1),
+        ignored: false,
+        role: {{ type: 'role', value: 'RootWebArea' }},
+        name: {{ type: 'computedString', value: String(document.title || '').trim().slice(0, 256) }},
+        backendDOMNodeId: __fReg(cur),
+        childIds: []
+      }});
+      if (item.depth < maxDepth && cur.childNodes) {{
+        for (var i = cur.childNodes.length - 1; i >= 0; i--) {{
+          stack.push({{ node: cur.childNodes[i], parentIdx: idx, depth: item.depth + 1 }});
+        }}
+      }}
+    }} else if (nt === 1) {{
+      var tag = String(cur.tagName || cur.nodeName || '').toUpperCase();
+      if (skipTags[tag]) continue;
+      if (cur.hasAttribute && cur.hasAttribute('hidden')) continue;
+      if (cur.getAttribute && String(cur.getAttribute('aria-hidden') || '').toLowerCase() === 'true') continue;
+      if (tag === 'INPUT' && cur.getAttribute && String(cur.getAttribute('type') || '').trim().toLowerCase() === 'hidden') continue;
+      var info = roleFor(cur, tag);
+      var idx = nodes.length;
+      var entry = {{
+        nodeId: String(idx + 1),
+        ignored: false,
+        role: {{ type: 'role', value: info.role }},
+        name: {{ type: 'computedString', value: nameFor(cur, tag) }},
+        backendDOMNodeId: __fReg(cur),
+        childIds: []
+      }};
+      if (item.parentIdx >= 0) {{
+        entry.parentId = String(item.parentIdx + 1);
+        nodes[item.parentIdx].childIds.push(entry.nodeId);
+      }}
+      if (info.level > 0) {{
+        entry.properties = [{{ name: 'level', value: {{ type: 'integer', value: info.level }} }}];
+      }}
+      nodes.push(entry);
+      if (item.depth < maxDepth && cur.childNodes) {{
+        for (var j = cur.childNodes.length - 1; j >= 0; j--) {{
+          stack.push({{ node: cur.childNodes[j], parentIdx: idx, depth: item.depth + 1 }});
+        }}
+      }}
+    }} else if (nt === 3) {{
+      var txt = String(cur.nodeValue || '').trim();
+      if (!txt) continue;
+      var idx = nodes.length;
+      var entry = {{
+        nodeId: String(idx + 1),
+        ignored: false,
+        role: {{ type: 'role', value: 'StaticText' }},
+        name: {{ type: 'computedString', value: txt.slice(0, 512) }},
+        backendDOMNodeId: __fReg(cur),
+        childIds: []
+      }};
+      if (item.parentIdx >= 0) {{
+        entry.parentId = String(item.parentIdx + 1);
+        nodes[item.parentIdx].childIds.push(entry.nodeId);
+      }}
+      nodes.push(entry);
+    }} else if (nt === 11 && item.depth < maxDepth && cur.childNodes) {{
+      for (var k = cur.childNodes.length - 1; k >= 0; k--) {{
+        stack.push({{ node: cur.childNodes[k], parentIdx: item.parentIdx, depth: item.depth + 1 }});
+      }}
+    }}
+  }}
+  return JSON.stringify({{ nodes: nodes }});
+}})()"#
+    )
+}
+
+fn build_dom_snapshot_js(frame_id: &str, computed_styles: &[String]) -> String {
+    let frame_lit = js_string_literal(frame_id);
+    let styles_lit = serde_json::to_string(computed_styles).unwrap_or_else(|_| "[]".to_owned());
+    format!(
+        r#"(function() {{
+  {DOM_REGISTRY_PREAMBLE}
+  var maxDepth = 48;
+  var maxNodes = 4096;
+  var styleProps = {styles_lit};
+  var strings = [];
+  var strMap = Object.create(null);
+  function intern(s) {{
+    var key = String(s == null ? '' : s);
+    if (strMap[key] !== undefined) return strMap[key];
+    var idx = strings.length;
+    strings.push(key);
+    strMap[key] = idx;
+    return idx;
+  }}
+  var docUrlIdx = intern(String(location.href || 'about:blank'));
+  var titleIdx = intern(String(document.title || ''));
+  var emptyIdx = intern('');
+  var encIdx = intern('UTF-8');
+  var frameIdIdx = intern({frame_lit});
+  var baseUrlIdx = intern(String(document.baseURI || location.href || 'about:blank'));
+
+  var parentIndex = [];
+  var nodeType = [];
+  var nodeName = [];
+  var nodeValue = [];
+  var backendNodeId = [];
+  var attributes = [];
+
+  var layoutNodeIndex = [];
+  var layoutBounds = [];
+  var layoutText = [];
+  var layoutStyles = [];
+
+  var stack = [{{ node: document, parentIdx: -1, depth: 0 }}];
+  while (stack.length > 0 && parentIndex.length < maxNodes) {{
+    var item = stack.pop();
+    var cur = item.node;
+    var curIdx = parentIndex.length;
+    var nt = cur.nodeType || 0;
+    var nameStr = cur.nodeName || '';
+    var valStr = (nt === 3 || nt === 8 || nt === 7) ? String(cur.nodeValue || '') : '';
+    var valIdx = intern(valStr);
+
+    parentIndex.push(item.parentIdx);
+    nodeType.push(nt);
+    nodeName.push(intern(nameStr));
+    nodeValue.push(valIdx);
+    backendNodeId.push(__fReg(cur));
+
+    var attrs = [];
+    if (nt === 1 && cur.attributes) {{
+      for (var a = 0; a < cur.attributes.length; a++) {{
+        attrs.push(intern(cur.attributes[a].name || ''));
+        attrs.push(intern(cur.attributes[a].value || ''));
+      }}
+    }}
+    attributes.push(attrs);
+
+    if (nt === 1 && cur.getBoundingClientRect) {{
+      var r = cur.getBoundingClientRect();
+      var w = Number(r.width || 0);
+      var h = Number(r.height || 0);
+      if (w > 0 || h > 0) {{
+        layoutNodeIndex.push(curIdx);
+        layoutBounds.push([Number(r.left || 0), Number(r.top || 0), w, h]);
+        layoutText.push(emptyIdx);
+        var sRow = [];
+        if (styleProps.length > 0 && typeof getComputedStyle === 'function') {{
+          var cs = getComputedStyle(cur);
+          for (var sp = 0; sp < styleProps.length; sp++) {{
+            var pv = cs && cs.getPropertyValue ? cs.getPropertyValue(styleProps[sp]) : '';
+            sRow.push(intern(pv || ''));
+          }}
+        }}
+        layoutStyles.push(sRow);
+      }}
+    }}
+
+    if (item.depth < maxDepth && cur.childNodes) {{
+      for (var i = cur.childNodes.length - 1; i >= 0; i--) {{
+        stack.push({{ node: cur.childNodes[i], parentIdx: curIdx, depth: item.depth + 1 }});
+      }}
+    }}
+  }}
+
+  return JSON.stringify({{
+    documents: [{{
+      documentURL: docUrlIdx,
+      title: titleIdx,
+      baseURL: baseUrlIdx,
+      contentLanguage: emptyIdx,
+      encodingName: encIdx,
+      publicId: emptyIdx,
+      systemId: emptyIdx,
+      frameId: frameIdIdx,
+      nodes: {{
+        parentIndex: parentIndex,
+        nodeType: nodeType,
+        nodeName: nodeName,
+        nodeValue: nodeValue,
+        backendNodeId: backendNodeId,
+        attributes: attributes
+      }},
+      layout: {{
+        nodeIndex: layoutNodeIndex,
+        bounds: layoutBounds,
+        text: layoutText,
+        styles: layoutStyles
+      }},
+      textBoxes: {{
+        layoutIndex: [],
+        bounds: [],
+        start: [],
+        length: []
+      }}
+    }}],
+    strings: strings
+  }});
+}})()"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn security_origin_extracts_http_and_https_origins() {
+        assert_eq!(
+            security_origin("http://127.0.0.1:8080/page?a=1#h"),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            security_origin("HTTPS://Example.com/path"),
+            "https://Example.com"
+        );
+        assert_eq!(security_origin("about:blank"), "null");
+        assert_eq!(security_origin("data:text/html,hi"), "null");
+        assert_eq!(security_origin(""), "null");
+    }
+
+    #[test]
+    fn js_string_literal_escapes_quotes_and_line_separators() {
+        let escaped = js_string_literal("div[data-x=\"a'b\"]\u{2028}\n");
+        assert!(escaped.starts_with('"') && escaped.ends_with('"'));
+        assert!(escaped.contains("\\\""));
+        assert!(escaped.contains("\\u2028"));
+        assert!(escaped.contains("\\n"));
+    }
+}

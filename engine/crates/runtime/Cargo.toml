@@ -1,0 +1,32 @@
+[package]
+name = "feather-runtime"
+description = "Feather engine: runs JavaScript in pages. DOM bindings over feather-dom and feather-webcore for feather-js, script loading in the HTML parser, the event loop, timers and animation frames"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "feather_runtime"
+
+[dependencies]
+feather-canvas = { path = "../canvas" }
+feather-css = { path = "../css" }
+feather-dom = { path = "../dom" }
+feather-encoding = { path = "../encoding" }
+feather-fetch = { path = "../fetch" }
+feather-forms = { path = "../forms" }
+feather-gfx = { path = "../gfx" }
+feather-media = { path = "../media" }
+feather-html = { path = "../html" }
+feather-js = { path = "../js" }
+feather-security = { path = "../security" }
+feather-style = { path = "../style" }
+feather-url = { path = "../url" }
+feather-webcore = { path = "../webcore" }
+feather-wincrypto = { path = "../wincrypto" }
+feather-xml = { path = "../xml" }
+
+[dev-dependencies]
+# The WPT runner lays pages out for CSSOM View through the viewer.
+feather-viewer = { path = "../viewer" }
+feather-net = { path = "../net" }

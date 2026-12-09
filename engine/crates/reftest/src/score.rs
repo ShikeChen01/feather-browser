@@ -1,5 +1,6 @@
-//! The `run` and `show` commands: scoring the engine on the CSS2 reference
-//! tests, and looking at one test.
+//! The `run` and `show` commands: scoring the engine on the reference
+//! tests of a suite (CSS2 unless `--suite` names another), and looking at
+//! one test.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -7,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use feather_reftest::{
-    Engine, Fuzzy, Manifest, Outcome, Renderer, Run, Server, Session, Test, TestResult, address,
-    compare, conformance_dir, scan,
+    Engine, Fuzzy, Manifest, NotRun, Outcome, Renderer, Run, Server, Session, Suite, Test,
+    TestResult, address, compare, conformance_dir, scan, take_suite,
 };
 
 /// Where results are written: `engine/target/reftest`.
@@ -16,29 +17,32 @@ fn results_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/reftest")
 }
 
-struct Suite {
+struct Served {
     manifest: Manifest,
     server: Server,
     /// The scanned folder on the server, ending in a slash.
     prefix: String,
 }
 
-fn suite() -> Suite {
-    let root = conformance_dir("wpt-css2");
-    let manifest = scan(&root.join("css").join("CSS2"));
+fn serve(suite: &Suite) -> Served {
+    let checkout = conformance_dir(suite.checkout);
+    let manifest = scan(&suite.root());
     if manifest.tests.is_empty() {
-        eprintln!("no tests: fetch them with `node conformance/fetch.mjs wpt-css2`");
+        eprintln!(
+            "no reference tests in {}: fetch them with `node conformance/fetch.mjs {}`",
+            suite.folder, suite.checkout
+        );
         std::process::exit(1);
     }
-    let server = match Server::start(&root) {
+    let server = match Server::start(&checkout) {
         Ok(server) => server,
         Err(error) => {
-            eprintln!("cannot serve {}: {error}", root.display());
+            eprintln!("cannot serve {}: {error}", checkout.display());
             std::process::exit(1);
         }
     };
-    let prefix = format!("{}/css/CSS2/", server.origin());
-    Suite {
+    let prefix = format!("{}{}", server.origin(), suite.server_prefix());
+    Served {
         manifest,
         server,
         prefix,
@@ -47,18 +51,28 @@ fn suite() -> Suite {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: feather-reftest run [path filter] [--threads N] [--compare status-file] [--name NAME] [--list]\n\
-         \x20      feather-reftest show <test path> [folder for the pictures]"
+        "usage: feather-reftest run [path filter] [--suite NAME] [--threads N] [--compare status-file] [--name NAME] [--list]\n\
+         \x20      feather-reftest show <test path> [--suite NAME] [folder for the pictures]"
     );
     std::process::exit(2);
 }
 
-/// `run [path filter] [--threads N] [--compare FILE] [--name NAME] [--list]`
+/// The suite named by `--suite` and the other arguments; a wrong name ends
+/// the program.
+pub fn suite_and_arguments(arguments: &[String]) -> (Suite, Vec<String>) {
+    take_suite(arguments).unwrap_or_else(|message| {
+        eprintln!("{message}");
+        std::process::exit(2);
+    })
+}
+
+/// `run [path filter] [--suite NAME] [--threads N] [--compare FILE] [--name NAME] [--list]`
 pub fn run_command(arguments: &[String]) {
+    let (chosen, arguments) = suite_and_arguments(arguments);
     let mut filter: Option<&str> = None;
     let mut threads = std::thread::available_parallelism().map_or(4, |count| count.get().min(16));
     let mut earlier: Option<&str> = None;
-    let mut name = "css2";
+    let mut name: Option<&str> = None;
     let mut list = false;
     let mut rest = arguments.iter();
     while let Some(argument) = rest.next() {
@@ -68,13 +82,21 @@ pub fn run_command(arguments: &[String]) {
                 _ => usage(),
             },
             "--compare" => earlier = Some(rest.next().unwrap_or_else(|| usage())),
-            "--name" => name = rest.next().unwrap_or_else(|| usage()),
+            "--name" => name = Some(rest.next().unwrap_or_else(|| usage())),
             "--list" => list = true,
             option if option.starts_with("--") => usage(),
             _ if filter.is_none() => filter = Some(argument),
             _ => usage(),
         }
     }
+    // A filtered run is a different list of tests: it gets its own file
+    // unless the caller named one.
+    let name = match (name, filter) {
+        (Some(name), _) => name.to_string(),
+        (None, Some(_)) if chosen.name == "css2" => "filtered".to_string(),
+        (None, Some(_)) => format!("{}-filtered", chosen.name),
+        (None, None) => chosen.name.to_string(),
+    };
     if !name
         .chars()
         .all(|character| character.is_ascii_alphanumeric() || "-_".contains(character))
@@ -89,13 +111,20 @@ pub fn run_command(arguments: &[String]) {
         }
     });
 
-    let suite = suite();
-    let tests: Vec<&Test> = suite
+    let suite = serve(&chosen);
+    let found: Vec<&Test> = suite
         .manifest
         .tests
         .iter()
-        .filter(|test| test.is_static())
         .filter(|test| filter.is_none_or(|filter| test.path.contains(filter)))
+        .collect();
+    let not_run: Vec<(String, NotRun)> = found
+        .iter()
+        .filter_map(|test| NotRun::of(test).map(|why| (test.path.clone(), why)))
+        .collect();
+    let tests: Vec<&Test> = found
+        .into_iter()
+        .filter(|test| NotRun::of(test).is_none())
         .collect();
     if tests.is_empty() {
         eprintln!(
@@ -155,6 +184,7 @@ pub fn run_command(arguments: &[String]) {
     finished.sort_by_key(|(index, _)| *index);
     let run = Run {
         results: finished.into_iter().map(|(_, result)| result).collect(),
+        not_run,
     };
 
     let total = run.results.len();
@@ -165,8 +195,13 @@ pub fn run_command(arguments: &[String]) {
         .iter()
         .filter(|result| matches!(result.outcome, Outcome::Error(_)))
         .count();
+    let label = if chosen.name == "css2" {
+        "CSS2"
+    } else {
+        chosen.name
+    };
     println!(
-        "CSS2 reference tests{}: {passed}/{total} pass ({:.2}%); {:.1} s on {threads} threads",
+        "{label} reference tests{}: {passed}/{total} pass ({:.2}%); {:.1} s on {threads} threads",
         filter.map_or(String::new(), |filter| format!(
             " with {filter:?} in the path"
         )),
@@ -178,6 +213,11 @@ pub fn run_command(arguments: &[String]) {
         run.flat_matches()
     );
     println!("  could not be drawn: {errors}; crashes: {}", crashes.len());
+    println!(
+        "  not run: {} need JavaScript (a script or reftest-wait), {} flagged as unsuitable (svg, interact, paged and the like)",
+        run.not_run(NotRun::NeedsScript),
+        run.not_run(NotRun::Unsuitable)
+    );
     println!("\n{:<28} {:>6} {:>6}", "folder", "pass", "tests");
     for (group, (passed, total)) in run.by_group() {
         println!("{group:<28} {passed:>6} {total:>6}");
@@ -210,12 +250,6 @@ pub fn run_command(arguments: &[String]) {
 
     let folder = results_dir();
     let file = folder.join(format!("{name}.status.txt"));
-    // A filtered run is a different list of tests: it gets its own file
-    // unless the caller named one.
-    let file = match (filter, name) {
-        (Some(_), "css2") => folder.join("filtered.status.txt"),
-        _ => file,
-    };
     match std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, run.status_text())) {
         Ok(()) => println!("\nstatus of every test written to {}", file.display()),
         Err(error) => println!("\nstatus NOT written to {}: {error}", file.display()),
@@ -259,13 +293,14 @@ fn describe(difference: &feather_reftest::Difference) -> String {
 /// `show <test path> [folder]`: draws one test and its references, saves
 /// the pictures and prints how they compare and what layout made of them.
 pub fn show_command(arguments: &[String]) {
+    let (chosen, arguments) = suite_and_arguments(arguments);
     let Some(wanted) = arguments.first() else {
         usage();
     };
     let folder = arguments
         .get(1)
         .map_or_else(|| results_dir().join("show"), PathBuf::from);
-    let suite = suite();
+    let suite = serve(&chosen);
     let Some(test) = suite
         .manifest
         .tests

@@ -955,7 +955,7 @@ fn serialize_token(token: Token, arena: &CssArena, out: &mut String) {
 }
 
 /// CSSOM "serialize an identifier".
-fn serialize_identifier(name: &str, out: &mut String) {
+pub(crate) fn serialize_identifier(name: &str, out: &mut String) {
     let mut chars = name.chars().enumerate().peekable();
     let starts_with_dash = name.starts_with('-');
     while let Some((index, c)) = chars.next() {
@@ -994,7 +994,7 @@ fn serialize_name(name: &str, out: &mut String) {
 }
 
 /// CSSOM "serialize a string".
-fn serialize_string(text: &str, out: &mut String) {
+pub(crate) fn serialize_string(text: &str, out: &mut String) {
     out.push('"');
     for c in text.chars() {
         match c {

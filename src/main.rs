@@ -1,13 +1,16 @@
 //! Feather: a small tabbed browser built to stay small.
 //!
 //! The Rust shell owns the window, the tab strip and the memory policy; pages
-//! are rendered by the WebView2 runtime that ships with Windows; the C++
-//! module in `native/` does process-tree memory accounting and request
-//! blocking.
+//! are rendered by Feather's own sandboxed pure-Rust browser engine (default,
+//! running each tab inside a Windows AppContainer + Low-IL + ACG + Job Object
+//! content worker) or by Windows WebView2 in compatibility mode
+//! (`--engine webview2`); the C++ module in `native/` does process-tree memory
+//! accounting, request blocking, and Win32 child-HWND framebuffer presentation.
 //!
 //! Memory is kept down by never holding more engine than is on screen:
 //! * an empty tab has no renderer at all (the start page lives in the UI view),
-//! * a background tab is put in low-memory mode at once and frozen soon after,
+//! * a background tab is put in low-memory mode / compacted at once and frozen
+//!   soon after,
 //! * a tab left alone long enough, or any background tab once the whole
 //!   browser passes its budget, is unloaded and only its URL is kept.
 
@@ -15,15 +18,22 @@
 
 mod config;
 mod extensions;
+mod feather_cdp_bridge;
+mod feather_tab;
 mod input;
 mod native;
+mod surface_host;
 mod view;
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use feather_cdp::{CdpServerConfig, TargetInfo, random_target_id};
+use feather_viewer::{PointerKind, TabCursor, TabFrameMeta};
 use serde_json::json;
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
@@ -38,25 +48,170 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use wry::{Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
-use config::{Config, SavedTab, Session, WindowPlace};
+use config::{Config, EngineKind, SavedTab, Session, WindowPlace};
 use extensions::Extensions;
+use feather_cdp_bridge::{
+    CdpUiRequest, FeatherCdpServer, WindowedTargetEntry, WindowedTargetRegistry,
+};
+use feather_tab::{FeatherProfile, FeatherTab, FeatherTabObserver, NoopObserver};
+use surface_host::{SurfaceEvent, SurfaceHost};
 use view::{BlockerShared, TabView};
 
 /// Height of the tab strip plus toolbar, in logical pixels (see ui/index.html).
 const CHROME_HEIGHT: f64 = 80.0;
 /// WebView2 profile that holds nothing but the toolbar page.
 const UI_PROFILE: &str = "FeatherUI";
+/// Base Chromium flags passed to every WebView2 environment.
+const BASE_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI";
 const TICK: Duration = Duration::from_secs(2);
+/// Active animation/timer cadence for the visible Feather engine tab.
+const FEATHER_ANIM_TICK: Duration = Duration::from_millis(100);
 /// How long to wait before asking a tab to freeze again after a refusal.
 const SUSPEND_RETRY: Duration = Duration::from_secs(30);
 const MAX_CLOSED_TABS: usize = 20;
 const MB: u64 = 1024 * 1024;
 
 const UI_HTML: &str = include_str!("../ui/index.html");
-const BUILTIN_BLOCKLIST: &str = include_str!("../assets/blocklist.txt");
+pub(crate) const BUILTIN_BLOCKLIST: &str = include_str!("../assets/blocklist.txt");
+
+/// Parsed command-line options for `feather.exe`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct CliArgs {
+    engine: Option<EngineKind>,
+    remote_debugging_port: Option<u16>,
+    remote_allow_origins: Vec<String>,
+    worker_exe: Option<PathBuf>,
+    headless: bool,
+    close_after_ms: Option<u64>,
+    urls: Vec<String>,
+}
+
+fn parse_engine_kind(value: &str) -> Result<EngineKind, String> {
+    if value.eq_ignore_ascii_case("feather") {
+        Ok(EngineKind::Feather)
+    } else if value.eq_ignore_ascii_case("webview2") {
+        Ok(EngineKind::WebView2)
+    } else {
+        Err(format!(
+            "invalid --engine value '{value}' (expected 'feather' or 'webview2')"
+        ))
+    }
+}
+
+fn push_csv_origins(out: &mut Vec<String>, raw: &str) {
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
+        }
+    }
+}
+
+fn parse_cli_args<I, S>(args: I) -> Result<CliArgs, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut parsed = CliArgs::default();
+    let mut iter = args.into_iter();
+    let mut positional_only = false;
+
+    while let Some(raw) = iter.next() {
+        let arg = raw.as_ref();
+        if positional_only {
+            parsed.urls.push(arg.to_owned());
+            continue;
+        }
+        if arg == "--" {
+            positional_only = true;
+            continue;
+        }
+        match arg {
+            "--headless" => parsed.headless = true,
+            "--engine" => {
+                let Some(val) = iter.next() else {
+                    return Err("--engine requires a value ('feather' or 'webview2')".to_owned());
+                };
+                parsed.engine = Some(parse_engine_kind(val.as_ref())?);
+            }
+            s if s.starts_with("--engine=") => {
+                let val = &s["--engine=".len()..];
+                parsed.engine = Some(parse_engine_kind(val)?);
+            }
+            "--remote-debugging-port" => {
+                let Some(val) = iter.next() else {
+                    return Err("--remote-debugging-port requires a port number".to_owned());
+                };
+                let port = val.as_ref().parse::<u16>().map_err(|_| {
+                    format!("invalid --remote-debugging-port value '{}'", val.as_ref())
+                })?;
+                parsed.remote_debugging_port = Some(port);
+            }
+            s if s.starts_with("--remote-debugging-port=") => {
+                let val = &s["--remote-debugging-port=".len()..];
+                let port = val
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid --remote-debugging-port value '{val}'"))?;
+                parsed.remote_debugging_port = Some(port);
+            }
+            "--remote-allow-origins" => {
+                let Some(val) = iter.next() else {
+                    return Err("--remote-allow-origins requires an origin list".to_owned());
+                };
+                push_csv_origins(&mut parsed.remote_allow_origins, val.as_ref());
+            }
+            s if s.starts_with("--remote-allow-origins=") => {
+                push_csv_origins(
+                    &mut parsed.remote_allow_origins,
+                    &s["--remote-allow-origins=".len()..],
+                );
+            }
+            "--worker-exe" => {
+                let Some(val) = iter.next() else {
+                    return Err("--worker-exe requires a path to feather-viewer.exe".to_owned());
+                };
+                if val.as_ref().is_empty() {
+                    return Err("--worker-exe path cannot be empty".to_owned());
+                }
+                parsed.worker_exe = Some(PathBuf::from(val.as_ref()));
+            }
+            s if s.starts_with("--worker-exe=") => {
+                let val = &s["--worker-exe=".len()..];
+                if val.is_empty() {
+                    return Err("--worker-exe path cannot be empty".to_owned());
+                }
+                parsed.worker_exe = Some(PathBuf::from(val));
+            }
+            "--close-after-ms" => {
+                let Some(val) = iter.next() else {
+                    return Err("--close-after-ms requires milliseconds".to_owned());
+                };
+                let ms = val
+                    .as_ref()
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --close-after-ms value '{}'", val.as_ref()))?;
+                parsed.close_after_ms = Some(ms);
+            }
+            s if s.starts_with("--close-after-ms=") => {
+                let val = &s["--close-after-ms=".len()..];
+                let ms = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --close-after-ms value '{val}'"))?;
+                parsed.close_after_ms = Some(ms);
+            }
+            s if s.starts_with("--") => {
+                return Err(format!("unknown option '{s}'"));
+            }
+            _ => parsed.urls.push(arg.to_owned()),
+        }
+    }
+
+    Ok(parsed)
+}
 
 /// Everything that happens outside the event loop is funnelled through it as
-/// one of these, so WebView2 callbacks never touch browser state directly.
+/// one of these, so WebView2, Win32 surface, and worker callbacks never touch
+/// browser state directly.
 #[derive(Debug)]
 pub enum Ev {
     /// A JSON command from the UI page.
@@ -76,11 +231,22 @@ pub enum Ev {
     Key(Key),
     /// Open a URL in a new foreground tab.
     OpenTab(String),
+    /// Input event from the Win32 framebuffer host (`--engine feather`).
+    Surface(SurfaceEvent),
+    /// Fresh frame metadata published by a sandboxed [`FeatherTab`].
+    FeatherFrame {
+        id: u32,
+        cursor: TabCursor,
+        can_back: bool,
+        can_forward: bool,
+    },
+    /// Structural CDP tab command in windowed `--engine feather` mode.
+    Cdp(CdpUiRequest),
     /// Nothing happened; just run the event loop once (and re-check the layout).
     Wake,
 }
 
-/// Keyboard shortcuts, reported the same way from every webview.
+/// Keyboard shortcuts, reported the same way from every webview and surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     NewTab,
@@ -98,13 +264,44 @@ pub enum Key {
     Stop,
 }
 
+struct ProxyTabObserver {
+    proxy: EventLoopProxy<Ev>,
+}
+
+impl FeatherTabObserver for ProxyTabObserver {
+    fn on_loading(&self, tab_id: u32, loading: bool) {
+        let _ = self.proxy.send_event(Ev::Loading(tab_id, loading));
+    }
+
+    fn on_frame(&self, tab_id: u32, meta: &TabFrameMeta) {
+        let _ = self.proxy.send_event(Ev::Source(tab_id, meta.url.clone()));
+        let _ = self.proxy.send_event(Ev::Title(tab_id, meta.title.clone()));
+        let _ = self.proxy.send_event(Ev::FeatherFrame {
+            id: tab_id,
+            cursor: meta.cursor,
+            can_back: meta.can_go_back,
+            can_forward: meta.can_go_forward,
+        });
+    }
+
+    fn on_crashed(&self, tab_id: u32) {
+        let _ = self.proxy.send_event(Ev::RendererGone(tab_id));
+    }
+}
+
+enum TabBackend {
+    WebView(TabView),
+    Feather(FeatherTab),
+}
+
 struct Tab {
     id: u32,
+    cdp_target_id: String,
     url: String,
     title: String,
     favicon: String,
     /// `None` while the tab is empty or unloaded: no renderer exists for it.
-    view: Option<TabView>,
+    view: Option<TabBackend>,
     loading: bool,
     can_back: bool,
     can_forward: bool,
@@ -117,8 +314,10 @@ struct Tab {
 
 impl Tab {
     fn new(id: u32) -> Self {
+        let cdp_target_id = random_target_id().unwrap_or_else(|_| format!("{id:032X}"));
         Self {
             id,
+            cdp_target_id,
             url: String::new(),
             title: String::new(),
             favicon: String::new(),
@@ -136,11 +335,23 @@ impl Tab {
 
     fn state(&self) -> &'static str {
         match &self.view {
-            Some(view) if view.suspended => "sleeping",
+            Some(TabBackend::WebView(view)) if view.is_suspended() => "sleeping",
+            Some(TabBackend::Feather(tab)) if tab.is_sleeping() => "sleeping",
             Some(_) => "live",
             None if self.url.is_empty() => "blank",
             None => "unloaded",
         }
+    }
+
+    fn cdp_target_info(&self) -> TargetInfo {
+        let url = if self.url.is_empty() {
+            "about:blank".to_owned()
+        } else {
+            self.url.clone()
+        };
+        let mut info = TargetInfo::page(self.cdp_target_id.clone(), self.title.clone(), url);
+        info.browser_context_id = Some(feather_cdp_bridge::DEFAULT_BROWSER_CONTEXT_ID.to_owned());
+        info
     }
 
     /// Drops the renderer but keeps the tab, so clicking it loads the page again.
@@ -155,32 +366,50 @@ impl Tab {
     }
 }
 
+struct FeatherRuntime {
+    surface: SurfaceHost,
+    profile: Arc<FeatherProfile>,
+    cdp_registry: Arc<WindowedTargetRegistry>,
+    cdp: Option<FeatherCdpServer>,
+    last_viewport: (u32, u32, f32),
+    next_anim_tick: Instant,
+}
+
 struct App {
-    // Field order matters: webviews must be dropped before the window.
+    // Field order matters: tabs and the framebuffer child HWND must be dropped
+    // before the window, and before the environments backing them. `ui` owns
+    // its own environment ref (isolated under `ui-profile` when CDP is enabled
+    // or in `--engine feather` mode), while `env` keeps the content tabs'
+    // WebView2 environment alive in WebView2 mode.
     tabs: Vec<Tab>,
+    feather: Option<FeatherRuntime>,
     ui: WebView,
     window: Window,
 
-    env: ICoreWebView2Environment,
+    env: Option<ICoreWebView2Environment>,
     proxy: EventLoopProxy<Ev>,
     this: Weak<RefCell<App>>,
     config: Config,
+    /// Engine initialized for this process lifetime (changing engine in Settings
+    /// saves `config.engine` for the next launch without breaking active tabs).
+    active_engine: EngineKind,
     data_dir: PathBuf,
     blocker: BlockerShared,
-    /// `None` while extension support is off.
+    /// `None` while extension support is off or in `--engine feather` mode.
     extensions: Option<Rc<Extensions>>,
 
     active: usize,
     next_id: u32,
     closed: Vec<SavedTab>,
     memory: native::MemStats,
-    browser_pid: u32,
+    settings_open: bool,
     window_fullscreen: bool,
     minimized: bool,
     ui_ready: bool,
     dirty: bool,
     session_dirty: bool,
     next_tick: Instant,
+    close_deadline: Option<Instant>,
     budget_cooldown: u32,
     exit: bool,
     closed_down: bool,
@@ -189,28 +418,114 @@ struct App {
 impl App {
     // ---- layout ------------------------------------------------------------
 
-    fn layout(&self) {
+    fn content_css_viewport(&self) -> (u32, u32, f32) {
+        let size = self.window.inner_size();
+        let scale = self.window.scale_factor() as f32;
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let chrome = if self.window_fullscreen {
+            0
+        } else {
+            ((CHROME_HEIGHT * self.window.scale_factor()).round() as u32).min(size.height)
+        };
+        let phys_w = size.width.max(1);
+        let phys_h = size.height.saturating_sub(chrome).max(1);
+        let css_w = ((phys_w as f32 / scale).ceil() as u32).max(1);
+        let css_h = ((phys_h as f32 / scale).ceil() as u32).max(1);
+        (css_w, css_h, scale)
+    }
+
+    fn layout(&mut self) {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
             return; // minimised
         }
         let chrome = ((CHROME_HEIGHT * self.window.scale_factor()).round() as u32).min(size.height);
         let full = rect(0, 0, size.width, size.height);
-        let active_view = self.tabs.get(self.active).and_then(|tab| tab.view.as_ref());
+        let content_h = size.height.saturating_sub(chrome).max(1);
 
-        match active_view {
-            Some(view) if self.window_fullscreen => {
-                let _ = self.ui.set_visible(false);
-                let _ = view.webview.set_bounds(full);
+        if self.settings_open {
+            if let Some(feather) = &self.feather {
+                feather.surface.set_visible(false);
             }
-            Some(view) => {
-                let _ = self.ui.set_visible(true);
-                let _ = self.ui.set_bounds(rect(0, 0, size.width, chrome));
-                let _ = view
-                    .webview
-                    .set_bounds(rect(0, chrome, size.width, size.height - chrome));
+            if let Some(TabBackend::WebView(view)) =
+                self.tabs.get(self.active).and_then(|tab| tab.view.as_ref())
+            {
+                let _ = view.webview.set_visible(false);
             }
-            None => {
+            let _ = self.ui.set_visible(true);
+            let _ = self.ui.set_bounds(full);
+            return;
+        }
+
+        enum ActiveKind {
+            None,
+            WebView,
+            Feather,
+        }
+        let kind = match self.tabs.get(self.active).and_then(|tab| tab.view.as_ref()) {
+            Some(TabBackend::WebView(_)) => ActiveKind::WebView,
+            Some(TabBackend::Feather(_)) => ActiveKind::Feather,
+            None => ActiveKind::None,
+        };
+
+        match kind {
+            ActiveKind::WebView => {
+                if let Some(feather) = &self.feather {
+                    feather.surface.set_visible(false);
+                }
+                if let Some(TabBackend::WebView(view)) =
+                    self.tabs.get(self.active).and_then(|tab| tab.view.as_ref())
+                {
+                    if self.window_fullscreen {
+                        let _ = self.ui.set_visible(false);
+                        let _ = view.webview.set_bounds(full);
+                    } else {
+                        let _ = self.ui.set_visible(true);
+                        let _ = self.ui.set_bounds(rect(0, 0, size.width, chrome));
+                        let _ = view
+                            .webview
+                            .set_bounds(rect(0, chrome, size.width, content_h));
+                    }
+                    if !self.minimized {
+                        let _ = view.webview.set_visible(true);
+                    }
+                }
+            }
+            ActiveKind::Feather => {
+                let viewport = self.content_css_viewport();
+                let mut resized_viewport = None;
+                if let Some(feather) = &mut self.feather {
+                    if self.window_fullscreen {
+                        let _ = self.ui.set_visible(false);
+                        feather.surface.set_bounds(0, 0, size.width, size.height);
+                    } else {
+                        let _ = self.ui.set_visible(true);
+                        let _ = self.ui.set_bounds(rect(0, 0, size.width, chrome));
+                        feather
+                            .surface
+                            .set_bounds(0, chrome as i32, size.width, content_h);
+                    }
+                    feather.surface.set_visible(true);
+                    if feather.last_viewport != viewport {
+                        feather.last_viewport = viewport;
+                        resized_viewport = Some(viewport);
+                    }
+                }
+                if let Some((w, h, scale)) = resized_viewport
+                    && let Some(TabBackend::Feather(tab)) =
+                        self.tabs.get(self.active).and_then(|t| t.view.as_ref())
+                {
+                    tab.resize(w, h, scale);
+                }
+            }
+            ActiveKind::None => {
+                if let Some(feather) = &self.feather {
+                    feather.surface.set_visible(false);
+                }
                 // Nothing loaded: the UI page fills the window with the start page.
                 let _ = self.ui.set_visible(true);
                 let _ = self.ui.set_bounds(full);
@@ -249,11 +564,39 @@ impl App {
         self.tabs.iter().position(|tab| tab.id == id)
     }
 
+    fn index_of_cdp_target(&self, target_id: &str) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|tab| tab.cdp_target_id == target_id)
+    }
+
     fn tab_mut(&mut self, id: u32) -> Option<&mut Tab> {
         self.tabs.iter_mut().find(|tab| tab.id == id)
     }
 
-    fn create_view(&self, id: u32, url: Option<&str>, visible: bool) -> Option<TabView> {
+    fn sync_cdp_registry(&self) {
+        let Some(feather) = &self.feather else {
+            return;
+        };
+        let entries: Vec<WindowedTargetEntry> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                let handle = match &tab.view {
+                    Some(TabBackend::Feather(ftab)) => Some(ftab.handle()),
+                    _ => None,
+                };
+                WindowedTargetEntry {
+                    info: tab.cdp_target_info(),
+                    handle,
+                }
+            })
+            .collect();
+        feather.cdp_registry.sync_entries(entries);
+    }
+
+    fn create_webview(&self, id: u32, url: Option<&str>, visible: bool) -> Option<TabView> {
+        let env = self.env.as_ref()?;
         let opener = self.this.clone();
         let proxy = self.proxy.clone();
         let new_window = move |url: String| -> Option<ICoreWebView2> {
@@ -275,7 +618,7 @@ impl App {
 
         match TabView::create(
             &self.window,
-            &self.env,
+            env,
             &self.proxy,
             &self.blocker,
             id,
@@ -297,6 +640,35 @@ impl App {
         }
     }
 
+    fn create_feather_tab(&self, id: u32, url: Option<&str>) -> Option<FeatherTab> {
+        let feather = self.feather.as_ref()?;
+        let viewport = self.content_css_viewport();
+        let observer = Arc::new(ProxyTabObserver {
+            proxy: self.proxy.clone(),
+        });
+        match FeatherTab::spawn(id, &feather.profile, viewport, observer) {
+            Ok(tab) => {
+                if let Some(url) = url {
+                    tab.navigate(url, viewport.0, viewport.1, viewport.2);
+                }
+                Some(tab)
+            }
+            Err(error) => {
+                eprintln!("feather: could not spawn sandboxed Feather engine tab: {error}");
+                None
+            }
+        }
+    }
+
+    fn create_backend(&self, id: u32, url: Option<&str>, visible: bool) -> Option<TabBackend> {
+        match self.active_engine {
+            EngineKind::WebView2 => self
+                .create_webview(id, url, visible)
+                .map(TabBackend::WebView),
+            EngineKind::Feather => self.create_feather_tab(id, url).map(TabBackend::Feather),
+        }
+    }
+
     fn new_tab(&mut self, url: Option<String>) -> usize {
         let id = self.next_id;
         self.next_id += 1;
@@ -305,8 +677,15 @@ impl App {
             tab.title = url.clone();
             tab.url = url;
         }
+        let info = tab.cdp_target_info();
         self.tabs.push(tab);
         self.session_dirty = true;
+        self.sync_cdp_registry();
+        if let Some(feather) = &self.feather
+            && let Some(cdp) = &feather.cdp
+        {
+            cdp.event_sink().notify_target_created(&info);
+        }
         self.tabs.len() - 1
     }
 
@@ -314,12 +693,33 @@ impl App {
     fn open_popup_tab(&mut self) -> Option<ICoreWebView2> {
         let index = self.new_tab(None);
         let id = self.tabs[index].id;
-        let view = self.create_view(id, None, false)?;
+        let view = self.create_webview(id, None, false)?;
         let core = view.webview.webview();
-        self.tabs[index].view = Some(view);
+        self.tabs[index].view = Some(TabBackend::WebView(view));
         self.tabs[index].loading = true;
         self.select(index);
         Some(core)
+    }
+
+    fn upload_active_feather_frame(&self) {
+        let Some(feather) = &self.feather else {
+            return;
+        };
+        let Some(TabBackend::Feather(tab)) =
+            self.tabs.get(self.active).and_then(|t| t.view.as_ref())
+        else {
+            feather.surface.clear();
+            return;
+        };
+        let snap = tab.snapshot();
+        feather.surface.set_cursor(snap.cursor);
+        if let Some(frame) = tab.latest_frame() {
+            feather
+                .surface
+                .upload_rgba(frame.width, frame.height, &frame.rgba);
+        } else {
+            feather.surface.clear();
+        }
     }
 
     /// Makes `index` the visible tab, loading it first if it was unloaded.
@@ -327,6 +727,7 @@ impl App {
         if index >= self.tabs.len() {
             return;
         }
+        self.settings_open = false;
         let now = Instant::now();
         if index != self.active {
             self.hide(self.active, now);
@@ -334,25 +735,45 @@ impl App {
         self.active = index;
 
         if self.tabs[index].view.is_none() && !self.tabs[index].url.is_empty() {
+            let id = self.tabs[index].id;
             let url = self.tabs[index].url.clone();
-            self.tabs[index].view = self.create_view(self.tabs[index].id, Some(&url), true);
+            self.tabs[index].view = self.create_backend(id, Some(&url), true);
             self.tabs[index].loading = self.tabs[index].view.is_some();
+            self.sync_cdp_registry();
         }
 
+        let viewport = self.content_css_viewport();
         let tab = &mut self.tabs[index];
         tab.last_active = now;
         tab.hidden_since = None;
         tab.suspend_tried = None;
         let fullscreen = tab.page_fullscreen;
-        if let Some(view) = tab.view.as_mut() {
-            view.wake();
+        match tab.view.as_mut() {
+            Some(TabBackend::WebView(view)) => view.wake(),
+            Some(TabBackend::Feather(ftab)) => {
+                ftab.wake();
+                let snap = ftab.snapshot();
+                if (snap.width, snap.height) != (viewport.0, viewport.1)
+                    || (snap.scale - viewport.2).abs() > 0.01
+                {
+                    ftab.resize(viewport.0, viewport.1, viewport.2);
+                }
+            }
+            None => {}
         }
         self.set_fullscreen(fullscreen);
         self.layout();
         match self.tabs[index].view.as_ref() {
-            Some(view) => {
+            Some(TabBackend::WebView(view)) => {
                 let _ = view.webview.set_visible(true);
                 let _ = view.webview.focus();
+            }
+            Some(TabBackend::Feather(_)) => {
+                self.upload_active_feather_frame();
+                if let Some(feather) = &self.feather {
+                    feather.surface.set_visible(true);
+                    feather.surface.focus();
+                }
             }
             None => self.focus_address(),
         }
@@ -371,8 +792,10 @@ impl App {
         };
         tab.last_active = now;
         tab.hidden_since = Some(now);
-        if let Some(view) = tab.view.as_ref() {
-            view.background();
+        match tab.view.as_mut() {
+            Some(TabBackend::WebView(view)) => view.background(),
+            Some(TabBackend::Feather(ftab)) => ftab.on_background(),
+            None => {}
         }
     }
 
@@ -381,6 +804,7 @@ impl App {
             return;
         }
         let tab = self.tabs.remove(index);
+        let removed_target_id = tab.cdp_target_id.clone();
         if !tab.url.is_empty() {
             self.closed.push(SavedTab {
                 url: tab.url.clone(),
@@ -392,6 +816,12 @@ impl App {
             }
         }
         drop(tab); // releases the renderer
+        self.sync_cdp_registry();
+        if let Some(feather) = &self.feather
+            && let Some(cdp) = &feather.cdp
+        {
+            cdp.event_sink().notify_target_destroyed(&removed_target_id);
+        }
         self.session_dirty = true;
         self.dirty = true;
 
@@ -423,35 +853,66 @@ impl App {
         let Some(url) = input::resolve(text, &self.config.search_url) else {
             return;
         };
+        if self.settings_open {
+            self.settings_open = false;
+            self.layout();
+        }
         let index = self.active;
+        let viewport = self.content_css_viewport();
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
         tab.url = url.clone();
         tab.loading = true;
         match tab.view.as_ref() {
-            Some(view) => {
+            Some(TabBackend::WebView(view)) => {
                 let _ = view.webview.load_url(&url);
                 let _ = view.webview.focus();
+            }
+            Some(TabBackend::Feather(ftab)) => {
+                ftab.navigate(&url, viewport.0, viewport.1, viewport.2);
+                if let Some(feather) = &self.feather {
+                    feather.surface.focus();
+                }
             }
             None => {
                 tab.title = url.clone();
                 self.select(index); // creates the view and loads `url`
             }
         }
+        self.sync_cdp_registry();
         self.dirty = true;
         self.session_dirty = true;
     }
 
     fn focus_address(&self) {
-        let blank = self
-            .tabs
-            .get(self.active)
-            .is_none_or(|tab| tab.view.is_none());
+        let blank = !self.settings_open
+            && self
+                .tabs
+                .get(self.active)
+                .is_none_or(|tab| tab.view.is_none());
         let _ = self.ui.focus();
         let _ = self.ui.evaluate_script(&format!(
             "window.feather && window.feather.focusAddress({blank})"
         ));
+    }
+
+    fn focus_active_page(&self) {
+        if self.settings_open {
+            let _ = self.ui.focus();
+            return;
+        }
+        match self.tabs.get(self.active).and_then(|tab| tab.view.as_ref()) {
+            Some(TabBackend::WebView(view)) => {
+                let _ = view.webview.focus();
+            }
+            Some(TabBackend::Feather(_)) => {
+                if let Some(feather) = &self.feather {
+                    feather.surface.focus();
+                }
+            }
+            None => self.focus_address(),
+        }
     }
 
     fn update_title(&self) {
@@ -478,10 +939,45 @@ impl App {
     // ---- memory policy -----------------------------------------------------
 
     fn sample_memory(&mut self) {
-        if self.browser_pid == 0 {
-            self.browser_pid = view::browser_process_id(&self.ui.webview());
+        let ui_pid = view::browser_process_id(&self.ui.webview());
+        let mut roots = vec![std::process::id(), ui_pid];
+
+        match self.active_engine {
+            EngineKind::WebView2 => {
+                // When CDP is enabled, tabs live in a separate WebView2 environment
+                // with its own browser process tree; include both trees (mem_tree
+                // ignores 0 and deduplicates identical roots).
+                if self.config.remote_debugging_port != 0 {
+                    let tabs_pid = self
+                        .tabs
+                        .iter()
+                        .find_map(|tab| match &tab.view {
+                            Some(TabBackend::WebView(view)) => Some(view),
+                            _ => None,
+                        })
+                        .map(|view| view::browser_process_id(&view.webview.webview()))
+                        .filter(|&pid| pid != 0)
+                        .unwrap_or_else(|| {
+                            self.env
+                                .as_ref()
+                                .map_or(0, view::environment_browser_process_id)
+                        });
+                    roots.push(tabs_pid);
+                }
+            }
+            EngineKind::Feather => {
+                for tab in &self.tabs {
+                    if let Some(TabBackend::Feather(ftab)) = &tab.view {
+                        let pid = ftab.pid();
+                        if pid != 0 {
+                            roots.push(pid);
+                        }
+                    }
+                }
+            }
         }
-        if let Some(stats) = native::mem_tree(&[std::process::id(), self.browser_pid]) {
+
+        if let Some(stats) = native::mem_tree(&roots) {
             self.memory = stats;
         }
     }
@@ -504,6 +1000,7 @@ impl App {
                 tab.unload();
             }
         }
+        self.sync_cdp_registry();
         self.dirty = true;
     }
 
@@ -518,6 +1015,7 @@ impl App {
             self.active
         };
         let selected = self.active;
+        let mut unloaded_any = false;
 
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             let (Some(hidden_since), false) = (tab.hidden_since, index == on_screen) else {
@@ -530,15 +1028,33 @@ impl App {
 
             if self.config.discard_after_secs > 0 && hidden >= discard_after && index != selected {
                 tab.unload();
+                unloaded_any = true;
                 continue;
             }
-            let view = tab.view.as_ref().expect("checked above");
-            let may_retry = tab
-                .suspend_tried
-                .is_none_or(|at| now.duration_since(at) >= SUSPEND_RETRY);
-            if !view.suspended && hidden >= suspend_after && may_retry {
-                tab.suspend_tried = Some(now);
-                view.try_suspend(&self.proxy, tab.id);
+            match tab.view.as_mut() {
+                Some(TabBackend::WebView(view)) => {
+                    let may_retry = tab
+                        .suspend_tried
+                        .is_none_or(|at| now.duration_since(at) >= SUSPEND_RETRY);
+                    if self.config.suspend_after_secs > 0
+                        && view.can_suspend()
+                        && hidden >= suspend_after
+                        && may_retry
+                    {
+                        tab.suspend_tried = Some(now);
+                        view.try_suspend(&self.proxy, tab.id);
+                    }
+                }
+                Some(TabBackend::Feather(ftab)) => {
+                    if self.config.suspend_after_secs > 0
+                        && !ftab.is_sleeping()
+                        && hidden >= suspend_after
+                    {
+                        ftab.mark_sleeping();
+                        ftab.on_background();
+                    }
+                }
+                None => {}
             }
         }
 
@@ -549,8 +1065,8 @@ impl App {
         // Over budget: unload the least recently used tab. A renderer takes
         // several seconds to exit and hand its memory back, so wait for the
         // reading to stop falling before deciding that one more has to go.
-        let budget = self.config.memory_budget_mb * MB;
-        let still_falling = used < before - before / 50;
+        let budget = self.config.memory_budget_mb.saturating_mul(MB);
+        let still_falling = used < before.saturating_sub(before / 50);
         if self.budget_cooldown > 0 {
             self.budget_cooldown -= 1;
         } else if budget > 0
@@ -559,9 +1075,13 @@ impl App {
             && let Some(index) = self.unload_candidate()
         {
             self.tabs[index].unload();
+            unloaded_any = true;
             self.budget_cooldown = 2;
         }
 
+        if unloaded_any {
+            self.sync_cdp_registry();
+        }
         if self.session_dirty {
             self.save_session();
         }
@@ -614,7 +1134,44 @@ impl App {
             return;
         }
         let active = self.tabs.get(self.active);
+        let (blocker_tab, blocker_total, blocker_domains) = match &self.feather {
+            Some(feather) => {
+                let tab_blocked = active
+                    .and_then(|tab| match &tab.view {
+                        Some(TabBackend::Feather(ftab)) => Some(ftab.blocked_count()),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                (
+                    tab_blocked,
+                    feather.profile.blocklist().blocked_count(),
+                    feather.profile.blocklist().len(),
+                )
+            }
+            None => {
+                let tab_blocked = active
+                    .and_then(|tab| match &tab.view {
+                        Some(TabBackend::WebView(view)) => Some(view.blocked.get()),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                (
+                    tab_blocked,
+                    self.blocker.total.get(),
+                    native::blocker_count(),
+                )
+            }
+        };
+        let active_engine_name = match self.active_engine {
+            EngineKind::WebView2 => "webview2",
+            EngineKind::Feather => "feather",
+        };
+        let configured_engine_name = match self.config.engine {
+            EngineKind::WebView2 => "webview2",
+            EngineKind::Feather => "feather",
+        };
         let state = json!({
+            "engine": active_engine_name,
             "tabs": self.tabs.iter().map(|tab| json!({
                 "id": tab.id,
                 "title": tab.title,
@@ -630,9 +1187,9 @@ impl App {
             "canForward": active.is_some_and(|tab| tab.can_forward),
             "blocker": {
                 "enabled": self.blocker.enabled.get(),
-                "tab": active.and_then(|tab| tab.view.as_ref()).map_or(0, |view| view.blocked.get()),
-                "total": self.blocker.total.get(),
-                "domains": native::blocker_count(),
+                "tab": blocker_tab,
+                "total": blocker_total,
+                "domains": blocker_domains,
             },
             "memory": {
                 "mb": self.memory.private_working_set as f64 / MB as f64,
@@ -644,10 +1201,54 @@ impl App {
                 "discardSecs": self.config.discard_after_secs,
                 "budgetMb": self.config.memory_budget_mb,
             },
+            "settings": {
+                "searchUrl": self.config.search_url,
+                "engine": configured_engine_name,
+                "blockTrackers": self.config.block_trackers,
+                "restoreSession": self.config.restore_session,
+                "suspendSecs": self.config.suspend_after_secs,
+                "discardSecs": self.config.discard_after_secs,
+                "budgetMb": self.config.memory_budget_mb,
+                "settingsOpen": self.settings_open,
+            },
         });
         let _ = self.ui.evaluate_script(&format!(
             "window.feather && window.feather.setState({state})"
         ));
+    }
+
+    fn sync_blocker(&self) {
+        self.blocker.enabled.set(self.config.block_trackers);
+        if let Some(feather) = &self.feather {
+            feather
+                .profile
+                .blocklist()
+                .set_enabled(self.config.block_trackers);
+        }
+    }
+
+    fn set_settings_open(&mut self, open: bool) {
+        if self.settings_open == open {
+            self.push_state();
+            return;
+        }
+        self.settings_open = open;
+        if open && self.window_fullscreen {
+            self.set_fullscreen(false);
+        }
+        self.layout();
+        self.push_state();
+        if open {
+            let _ = self.ui.focus();
+        } else {
+            if matches!(
+                self.tabs.get(self.active).and_then(|t| t.view.as_ref()),
+                Some(TabBackend::Feather(_))
+            ) {
+                self.upload_active_feather_frame();
+            }
+            self.focus_active_page();
+        }
     }
 
     fn on_ui(&mut self, message: &str) {
@@ -688,16 +1289,33 @@ impl App {
             "forward" => self.on_key(Key::Forward),
             "reload" => self.on_key(Key::Reload),
             "stop" => self.on_key(Key::Stop),
-            "focus_page" => {
-                if let Some(view) = self.tabs.get(self.active).and_then(|tab| tab.view.as_ref()) {
-                    let _ = view.webview.focus();
-                }
-            }
+            "focus_page" => self.focus_active_page(),
             "toggle_blocker" => {
-                self.blocker.enabled.set(!self.blocker.enabled.get());
+                let next = !self.blocker.enabled.get();
+                self.config.block_trackers = next;
+                self.sync_blocker();
                 self.dirty = true;
             }
             "free_memory" => self.unload_background_tabs(),
+            "set_settings_open" => {
+                if let Some(open) = message["open"].as_bool() {
+                    self.set_settings_open(open);
+                }
+            }
+            "save_settings" => {
+                let update = config::SettingsUpdate::from_json(&message);
+                if self.config.apply_settings_update(&update) {
+                    self.sync_blocker();
+                    config::save_config(&self.data_dir, &self.config);
+                }
+                self.push_state();
+            }
+            "reset_settings" => {
+                self.config.reset_user_settings();
+                self.sync_blocker();
+                config::save_config(&self.data_dir, &self.config);
+                self.push_state();
+            }
             _ => {}
         }
     }
@@ -725,8 +1343,25 @@ impl App {
                 self.layout();
             }
             Key::Back | Key::Forward | Key::Reload | Key::Stop => {
-                match self.tabs.get(self.active).map(|tab| tab.view.as_ref()) {
-                    Some(Some(view)) => view.command(key),
+                if self.settings_open && key != Key::Stop {
+                    self.settings_open = false;
+                    self.layout();
+                    self.dirty = true;
+                }
+                match self.tabs.get_mut(self.active).map(|tab| tab.view.as_ref()) {
+                    Some(Some(TabBackend::WebView(view))) => view.command(key),
+                    Some(Some(TabBackend::Feather(ftab))) => match key {
+                        Key::Back => ftab.go_back(),
+                        Key::Forward => ftab.go_forward(),
+                        Key::Reload => ftab.reload(),
+                        Key::Stop => {
+                            if let Some(tab) = self.tabs.get_mut(self.active) {
+                                tab.loading = false;
+                                self.dirty = true;
+                            }
+                        }
+                        _ => {}
+                    },
                     // The page is gone (its renderer crashed): reload brings it back.
                     Some(None) if key == Key::Reload => self.select(self.active),
                     _ => {}
@@ -736,39 +1371,269 @@ impl App {
         }
     }
 
+    fn handle_surface_event(&mut self, event: SurfaceEvent) {
+        if let SurfaceEvent::KeyDown {
+            vk,
+            modifiers,
+            repeat,
+        } = event
+        {
+            let mods = view::Modifiers {
+                ctrl: modifiers.ctrl,
+                shift: modifiers.shift,
+                alt: modifiers.alt,
+            };
+            if let Some(key) = view::shortcut(vk, mods, true) {
+                if !repeat || matches!(key, Key::NextTab | Key::PrevTab) {
+                    self.on_key(key);
+                }
+                return;
+            }
+        }
+
+        let scale = self.window.scale_factor() as f32;
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let Some(TabBackend::Feather(ftab)) =
+            self.tabs.get(self.active).and_then(|t| t.view.as_ref())
+        else {
+            return;
+        };
+
+        match event {
+            SurfaceEvent::MouseMove { x, y, modifiers } => {
+                ftab.pointer(
+                    PointerKind::Move,
+                    x as f32 / scale,
+                    y as f32 / scale,
+                    0,
+                    modifiers,
+                );
+            }
+            SurfaceEvent::MouseDown {
+                x,
+                y,
+                button,
+                modifiers,
+            } => {
+                ftab.pointer(
+                    PointerKind::Down,
+                    x as f32 / scale,
+                    y as f32 / scale,
+                    button,
+                    modifiers,
+                );
+            }
+            SurfaceEvent::MouseUp {
+                x,
+                y,
+                button,
+                modifiers,
+            } => {
+                ftab.pointer(
+                    PointerKind::Up,
+                    x as f32 / scale,
+                    y as f32 / scale,
+                    button,
+                    modifiers,
+                );
+            }
+            SurfaceEvent::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+                modifiers,
+            } => {
+                ftab.wheel(
+                    x as f32 / scale,
+                    y as f32 / scale,
+                    delta_x,
+                    delta_y,
+                    modifiers,
+                );
+            }
+            SurfaceEvent::KeyDown {
+                vk,
+                modifiers,
+                repeat,
+            } => {
+                ftab.key(true, None, None, vk, modifiers, repeat);
+            }
+            SurfaceEvent::KeyUp { vk, modifiers } => {
+                ftab.key(false, None, None, vk, modifiers, false);
+            }
+            SurfaceEvent::Char { ch, modifiers } => {
+                if !ch.is_control() && !modifiers.ctrl && !modifiers.alt {
+                    ftab.text_input(ch.to_string());
+                }
+            }
+        }
+    }
+
+    fn handle_cdp_request(&mut self, request: CdpUiRequest) {
+        match request {
+            CdpUiRequest::CreateTarget { url, reply } => {
+                if self.tabs.len() >= 64 {
+                    let _ = reply.send(Err(feather_cdp::CdpError::server_error(
+                        "maximum number of open targets reached",
+                    )));
+                    return;
+                }
+                let index = self.new_tab(Some(url));
+                let id = self.tabs[index].id;
+                let Some(ftab) = self.create_feather_tab(id, None) else {
+                    self.tabs.remove(index);
+                    self.sync_cdp_registry();
+                    let _ = reply.send(Err(feather_cdp::CdpError::internal_error(
+                        "failed to spawn sandboxed Feather tab",
+                    )));
+                    return;
+                };
+                let handle = ftab.handle();
+                self.tabs[index].view = Some(TabBackend::Feather(ftab));
+                let info = self.tabs[index].cdp_target_info();
+                self.select(index);
+                self.sync_cdp_registry();
+                let _ = reply.send(Ok((info, handle)));
+            }
+            CdpUiRequest::CloseTarget { target_id, reply } => {
+                let closed = if let Some(index) = self.index_of_cdp_target(&target_id) {
+                    self.close_tab(index);
+                    true
+                } else {
+                    false
+                };
+                let _ = reply.send(Ok(closed));
+            }
+            CdpUiRequest::ActivateTarget { target_id, reply } => {
+                let res = if let Some(index) = self.index_of_cdp_target(&target_id) {
+                    self.select(index);
+                    Ok(())
+                } else {
+                    Err(feather_cdp::CdpError::server_error(format!(
+                        "No target with given id found: {target_id}"
+                    )))
+                };
+                let _ = reply.send(res);
+            }
+            CdpUiRequest::EnsureLoaded { target_id, reply } => {
+                let Some(index) = self.index_of_cdp_target(&target_id) else {
+                    let _ = reply.send(Err(feather_cdp::CdpError::server_error(format!(
+                        "No target with given id found: {target_id}"
+                    ))));
+                    return;
+                };
+                if let Some(TabBackend::Feather(ftab)) = self.tabs[index].view.as_ref() {
+                    let _ = reply.send(Ok(ftab.handle()));
+                    return;
+                }
+                let id = self.tabs[index].id;
+                let url = if self.tabs[index].url.is_empty() {
+                    "about:blank".to_owned()
+                } else {
+                    self.tabs[index].url.clone()
+                };
+                let Some(ftab) = self.create_feather_tab(id, Some(&url)) else {
+                    let _ = reply.send(Err(feather_cdp::CdpError::internal_error(
+                        "failed to spawn sandboxed Feather tab",
+                    )));
+                    return;
+                };
+                let handle = ftab.handle();
+                self.tabs[index].view = Some(TabBackend::Feather(ftab));
+                self.sync_cdp_registry();
+                if index == self.active {
+                    self.layout();
+                    self.upload_active_feather_frame();
+                }
+                let _ = reply.send(Ok(handle));
+            }
+            CdpUiRequest::BrowserClose => {
+                self.exit = true;
+            }
+        }
+    }
+
     fn on_event(&mut self, event: Ev) {
         match event {
             Ev::Ui(message) => self.on_ui(&message),
             Ev::Key(key) => self.on_key(key),
             Ev::Wake => self.layout(),
+            Ev::Surface(surface_ev) => self.handle_surface_event(surface_ev),
+            Ev::Cdp(cdp_req) => self.handle_cdp_request(cdp_req),
             Ev::OpenTab(url) => {
                 let index = self.new_tab(Some(url));
                 self.select(index);
             }
             Ev::Title(id, title) => {
+                let mut changed_info = None;
                 if let Some(tab) = self.tab_mut(id) {
-                    tab.title = title;
+                    if tab.title != title {
+                        tab.title = title;
+                        changed_info = Some(tab.cdp_target_info());
+                    }
                     self.update_title();
                     self.dirty = true;
                     self.session_dirty = true;
                 }
+                if let Some(info) = changed_info {
+                    self.sync_cdp_registry();
+                    if let Some(feather) = &self.feather
+                        && let Some(cdp) = &feather.cdp
+                    {
+                        cdp.event_sink().notify_target_info_changed(&info);
+                    }
+                }
             }
             Ev::Source(id, url) => {
+                let mut changed_info = None;
                 if let Some(tab) = self.tab_mut(id) {
                     // A popup starts at about:blank before its real page arrives.
-                    if url != "about:blank" || tab.url.is_empty() {
+                    if (url != "about:blank" || tab.url.is_empty()) && tab.url != url {
                         tab.url = url;
+                        changed_info = Some(tab.cdp_target_info());
                     }
                     self.dirty = true;
                     self.session_dirty = true;
                 }
+                if let Some(info) = changed_info {
+                    self.sync_cdp_registry();
+                    if let Some(feather) = &self.feather
+                        && let Some(cdp) = &feather.cdp
+                    {
+                        cdp.event_sink().notify_target_info_changed(&info);
+                    }
+                }
             }
             Ev::History(id) => {
                 if let Some(tab) = self.tab_mut(id)
-                    && let Some(view) = tab.view.as_ref()
+                    && let Some(TabBackend::WebView(view)) = tab.view.as_ref()
                 {
                     (tab.can_back, tab.can_forward) = view.history();
                     self.dirty = true;
+                }
+            }
+            Ev::FeatherFrame {
+                id,
+                cursor,
+                can_back,
+                can_forward,
+            } => {
+                let is_active = self.index_of(id) == Some(self.active);
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.can_back = can_back;
+                    tab.can_forward = can_forward;
+                    self.dirty = true;
+                }
+                if is_active {
+                    self.upload_active_feather_frame();
+                    if let Some(feather) = &self.feather {
+                        feather.surface.set_cursor(cursor);
+                    }
                 }
             }
             Ev::Loading(id, loading) => {
@@ -804,14 +1669,10 @@ impl App {
                 }
             }
             Ev::Suspended(id, ok) => {
-                let is_active = self.index_of(id) == Some(self.active);
-                if let Some(view) = self.tab_mut(id).and_then(|tab| tab.view.as_mut()) {
-                    // The user may have come back while the freeze was in flight.
-                    if is_active {
-                        view.wake();
-                    } else {
-                        view.suspended = ok;
-                    }
+                if let Some(TabBackend::WebView(view)) =
+                    self.tab_mut(id).and_then(|tab| tab.view.as_mut())
+                {
+                    view.on_suspend_result(ok);
                     self.dirty = true;
                 }
             }
@@ -827,7 +1688,11 @@ impl App {
                     tab.unload();
                     self.dirty = true;
                 }
+                self.sync_cdp_registry();
                 if is_active {
+                    if let Some(feather) = &self.feather {
+                        feather.surface.clear();
+                    }
                     self.layout();
                 }
             }
@@ -911,15 +1776,179 @@ fn restore_place(window: &Window, place: &WindowPlace) {
     window.set_maximized(place.maximized);
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct EnvironmentPlan {
+    ui_data_dir: PathBuf,
+    ui_browser_args: String,
+    ui_extensions_enabled: bool,
+    /// Separate WebView2 environment for content tabs when CDP is enabled in
+    /// WebView2 mode, so the privileged toolbar WebView is never exposed on
+    /// the debugging port.
+    tabs_env: Option<TabsEnvironmentPlan>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TabsEnvironmentPlan {
+    data_dir: PathBuf,
+    browser_args: String,
+    extensions_enabled: bool,
+}
+
+fn environment_plan(data_dir: &Path, config: &Config, extensions_enabled: bool) -> EnvironmentPlan {
+    if config.engine == EngineKind::Feather {
+        // In `--engine feather` mode, content tabs run in Feather's own
+        // sandboxed Rust engine and `feather-cdp` owns `remote_debugging_port`.
+        // The toolbar WebView2 stays strictly isolated without CDP or extensions.
+        return EnvironmentPlan {
+            ui_data_dir: data_dir.join("ui-profile"),
+            ui_browser_args: String::from(BASE_BROWSER_ARGS),
+            ui_extensions_enabled: false,
+            tabs_env: None,
+        };
+    }
+
+    let mut tab_args = String::from(BASE_BROWSER_ARGS);
+    if config.process_per_site {
+        tab_args.push_str(" --process-per-site");
+    }
+    if config.remote_debugging_port != 0 {
+        tab_args.push_str(&format!(
+            " --remote-debugging-port={}",
+            config.remote_debugging_port
+        ));
+        EnvironmentPlan {
+            ui_data_dir: data_dir.join("ui-profile"),
+            ui_browser_args: String::from(BASE_BROWSER_ARGS),
+            ui_extensions_enabled: false,
+            tabs_env: Some(TabsEnvironmentPlan {
+                data_dir: data_dir.join("profile"),
+                browser_args: tab_args,
+                extensions_enabled,
+            }),
+        }
+    } else {
+        EnvironmentPlan {
+            ui_data_dir: data_dir.join("profile"),
+            ui_browser_args: tab_args,
+            ui_extensions_enabled: extensions_enabled,
+            tabs_env: None,
+        }
+    }
+}
+
+fn run_headless(
+    data_dir: &Path,
+    config: &Config,
+    cli: &CliArgs,
+    cdp_port: Option<u16>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if config.engine != EngineKind::Feather {
+        return Err("--headless mode requires --engine feather".into());
+    }
+
+    let worker_exe = feather_tab::discover_worker_exe(cli.worker_exe.as_deref())?;
+    let extra_blocklist = std::fs::read_to_string(data_dir.join("blocklist.txt")).ok();
+    let profile = FeatherProfile::open(
+        data_dir.join("feather-profile"),
+        worker_exe,
+        config.block_trackers,
+        BUILTIN_BLOCKLIST,
+        extra_blocklist.as_deref(),
+    )?;
+
+    let initial_urls: Vec<String> = cli
+        .urls
+        .iter()
+        .filter_map(|arg| input::resolve(arg, &config.search_url))
+        .collect();
+    let deadline = cli
+        .close_after_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+
+    if let Some(port) = cdp_port {
+        let server_config = CdpServerConfig {
+            port,
+            allowed_origins: cli.remote_allow_origins.clone(),
+            ..CdpServerConfig::default()
+        };
+        let cdp =
+            FeatherCdpServer::start_headless(Arc::clone(&profile), server_config, &initial_urls)?;
+        println!("DevTools listening on {}", cdp.ws_browser_url());
+        println!("HTTP discovery at {}/json/version", cdp.http_url());
+        let _ = std::io::stdout().flush();
+
+        while !cdp.is_closed() {
+            if let Some(limit) = deadline
+                && Instant::now() >= limit
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        cdp.shutdown();
+    } else {
+        let tab = FeatherTab::spawn(1, &profile, (1024, 768, 1.0), Arc::new(NoopObserver))?;
+        let url = initial_urls.first().map_or("about:blank", String::as_str);
+        let _ = tab.handle().navigate_sync(url, 1024, 768, 1.0)?;
+        if let Some(limit) = deadline {
+            while Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        drop(tab);
+    }
+
+    profile.save();
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = match parse_cli_args(std::env::args().skip(1)) {
+        Ok(cli) => cli,
+        Err(error) => {
+            eprintln!("feather: {error}");
+            std::process::exit(2);
+        }
+    };
+
     let data_dir = config::data_dir();
     std::fs::create_dir_all(&data_dir)?;
-    let config = config::load_config(&data_dir);
+    let mut config = config::load_config(&data_dir);
+    if let Some(engine) = cli.engine {
+        config.engine = engine;
+    }
+    if let Some(port) = cli.remote_debugging_port {
+        config.remote_debugging_port = port;
+    }
+    // In `--engine feather` mode, an explicit `--remote-debugging-port 0` on the
+    // CLI selects an OS-assigned ephemeral port, while omitting the flag uses
+    // `config.remote_debugging_port` (where 0 keeps CDP disabled).
+    let feather_cdp_port = cli
+        .remote_debugging_port
+        .or_else(|| (config.remote_debugging_port != 0).then_some(config.remote_debugging_port));
+
+    if cli.headless {
+        return run_headless(&data_dir, &config, &cli, feather_cdp_port);
+    }
 
     native::blocker_load(BUILTIN_BLOCKLIST);
-    if let Ok(extra) = std::fs::read_to_string(data_dir.join("blocklist.txt")) {
-        native::blocker_load(&extra);
+    let extra_blocklist = std::fs::read_to_string(data_dir.join("blocklist.txt")).ok();
+    if let Some(extra) = extra_blocklist.as_deref() {
+        native::blocker_load(extra);
     }
+
+    let feather_profile = if config.engine == EngineKind::Feather {
+        let worker_exe = feather_tab::discover_worker_exe(cli.worker_exe.as_deref())?;
+        Some(FeatherProfile::open(
+            data_dir.join("feather-profile"),
+            worker_exe,
+            config.block_trackers,
+            BUILTIN_BLOCKLIST,
+            extra_blocklist.as_deref(),
+        )?)
+    } else {
+        None
+    };
 
     let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -947,21 +1976,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     window.set_visible(true);
 
-    // The UI view is created first; its WebView2 environment (one browser
-    // process, one profile on disk) is then shared by every tab.
-    let mut browser_args = String::from("--disable-features=msWebOOUI,msPdfOOUI");
-    if config.process_per_site {
-        browser_args.push_str(" --process-per-site");
-    }
-    if config.remote_debugging_port != 0 {
-        browser_args.push_str(&format!(
-            " --remote-debugging-port={}",
-            config.remote_debugging_port
-        ));
-    }
-    // Extension support is switched on only when `<data dir>\extensions` exists.
-    let extensions = Extensions::open(&data_dir);
-    let mut context = WebContext::new(Some(data_dir.join("profile")));
+    // Extension support is switched on only in WebView2 mode when `<data dir>\extensions` exists.
+    let extensions = if config.engine == EngineKind::WebView2 {
+        Extensions::open(&data_dir)
+    } else {
+        None
+    };
+    // Normal WebView2 browsing shares one environment between the toolbar and
+    // every tab (zero extra process overhead). When remote debugging is on or
+    // when `--engine feather` is active, the toolbar is isolated in `ui-profile`
+    // without `--remote-debugging-port` or extensions so CDP clients can never
+    // inspect or script Feather's UI.
+    let env_plan = environment_plan(&data_dir, &config, extensions.is_some());
+    let mut context = WebContext::new(Some(env_plan.ui_data_dir));
     let size = window.inner_size();
     let ui_proxy = proxy.clone();
     let ui = WebViewBuilder::new_with_web_context(&mut context)
@@ -972,18 +1999,73 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         // The toolbar must stay the toolbar: nothing may navigate it elsewhere.
         .with_navigation_handler(|url| url.starts_with("data:") || url.starts_with("about:"))
-        .with_additional_browser_args(browser_args)
+        .with_additional_browser_args(env_plan.ui_browser_args)
         // The toolbar gets a profile of its own. Extensions are installed in
         // the tabs' profile and can only reach pages of that profile, so they
         // can neither see nor script the browser's interface.
         .with_profile_name(UI_PROFILE)
-        .with_browser_extensions_enabled(extensions.is_some())
+        .with_browser_extensions_enabled(env_plan.ui_extensions_enabled)
         .with_browser_accelerator_keys(false)
         .with_devtools(false)
         .with_focused(true)
         .build_as_child(&window)?;
     view::watch_keys(&ui.controller(), &proxy, true)?;
-    let env = ui.environment();
+
+    let env = if config.engine == EngineKind::WebView2 {
+        Some(match env_plan.tabs_env {
+            Some(tabs_env) => view::create_environment(
+                &tabs_env.data_dir,
+                &tabs_env.browser_args,
+                tabs_env.extensions_enabled,
+            )?,
+            None => ui.environment(),
+        })
+    } else {
+        None
+    };
+
+    let feather_runtime = if let Some(profile) = feather_profile {
+        let chrome = ((CHROME_HEIGHT * window.scale_factor()).round() as u32).min(size.height);
+        let surface = SurfaceHost::create(
+            &window,
+            0,
+            chrome as i32,
+            size.width.max(1),
+            size.height.saturating_sub(chrome).max(1),
+            false,
+            proxy.clone(),
+        )?;
+        let cdp_registry = WindowedTargetRegistry::new();
+        let cdp = if let Some(port) = feather_cdp_port {
+            let server_config = CdpServerConfig {
+                port,
+                allowed_origins: cli.remote_allow_origins.clone(),
+                ..CdpServerConfig::default()
+            };
+            let server = FeatherCdpServer::start_windowed(
+                Arc::clone(&profile),
+                server_config,
+                proxy.clone(),
+                Arc::clone(&cdp_registry),
+            )?;
+            println!("DevTools listening on {}", server.ws_browser_url());
+            println!("HTTP discovery at {}/json/version", server.http_url());
+            let _ = std::io::stdout().flush();
+            Some(server)
+        } else {
+            None
+        };
+        Some(FeatherRuntime {
+            surface,
+            profile,
+            cdp_registry,
+            cdp,
+            last_viewport: (0, 0, 1.0),
+            next_anim_tick: Instant::now() + FEATHER_ANIM_TICK,
+        })
+    } else {
+        None
+    };
 
     let blocker = BlockerShared {
         enabled: Rc::new(Cell::new(config.block_trackers)),
@@ -994,16 +2076,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Session::default()
     };
+    let close_deadline = cli
+        .close_after_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
 
+    let active_engine = config.engine;
     let app = Rc::new_cyclic(|this| {
         RefCell::new(App {
             tabs: Vec::new(),
+            feather: feather_runtime,
             ui,
             window,
             env,
             proxy,
             this: this.clone(),
             config,
+            active_engine,
             data_dir,
             blocker,
             extensions,
@@ -1011,13 +2099,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             next_id: 1,
             closed: Vec::new(),
             memory: native::MemStats::default(),
-            browser_pid: 0,
+            settings_open: false,
             window_fullscreen: false,
             minimized: false,
             ui_ready: false,
             dirty: true,
             session_dirty: false,
             next_tick: Instant::now() + TICK,
+            close_deadline,
             budget_cooldown: 0,
             exit: false,
             closed_down: false,
@@ -1034,10 +2123,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             app.tabs[index].favicon = saved.favicon.clone();
         }
-        // Each command-line argument opens in its own tab; the last one is shown.
+        // Each positional command-line argument opens in its own tab; the last one is shown.
         let mut from_cli = None;
-        for arg in std::env::args().skip(1) {
-            if let Some(url) = input::resolve(&arg, &app.config.search_url) {
+        for arg in &cli.urls {
+            if let Some(url) = input::resolve(arg, &app.config.search_url) {
                 from_cli = Some(app.new_tab(Some(url)));
             }
         }
@@ -1070,20 +2159,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => app.on_resize(),
                 WindowEvent::Focused(true) => {
                     // Windows gives focus to the frame, not to a child view.
-                    match app.tabs.get(app.active).and_then(|tab| tab.view.as_ref()) {
-                        Some(view) => {
-                            let _ = view.webview.focus();
-                        }
-                        None => app.focus_address(),
-                    }
+                    app.focus_active_page();
                 }
                 WindowEvent::CloseRequested => app.exit = true,
                 _ => {}
             },
             Event::MainEventsCleared => {
-                if Instant::now() >= app.next_tick {
-                    app.next_tick = Instant::now() + TICK;
+                let now = Instant::now();
+                if let Some(deadline) = app.close_deadline
+                    && now >= deadline
+                {
+                    app.exit = true;
+                }
+                if now >= app.next_tick {
+                    app.next_tick = now + TICK;
                     app.tick();
+                }
+                if !app.minimized
+                    && !app.settings_open
+                    && let Some(feather) = &mut app.feather
+                    && now >= feather.next_anim_tick
+                {
+                    feather.next_anim_tick = now + FEATHER_ANIM_TICK;
+                    if let Some(TabBackend::Feather(ftab)) =
+                        app.tabs.get(app.active).and_then(|t| t.view.as_ref())
+                        && ftab.latest_frame().is_some()
+                    {
+                        ftab.tick();
+                    }
                 }
                 if app.dirty {
                     app.push_state();
@@ -1097,11 +2200,695 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.closed_down = true;
                 app.save_session();
                 app.save_place();
-                app.tabs.clear(); // releases every renderer
+                if let Some(feather) = &mut app.feather
+                    && let Some(cdp) = feather.cdp.take()
+                {
+                    cdp.shutdown();
+                }
+                app.tabs.clear(); // releases every renderer / sandboxed worker
+                if let Some(feather) = &app.feather {
+                    feather.profile.save();
+                }
             }
             *control_flow = ControlFlow::Exit;
         } else {
-            *control_flow = ControlFlow::WaitUntil(app.next_tick);
+            let mut wait_until = app.next_tick;
+            if let Some(deadline) = app.close_deadline {
+                wait_until = wait_until.min(deadline);
+            }
+            if !app.minimized
+                && !app.settings_open
+                && let Some(feather) = &app.feather
+                && matches!(
+                    app.tabs.get(app.active).and_then(|t| t.view.as_ref()),
+                    Some(TabBackend::Feather(_))
+                )
+            {
+                wait_until = wait_until.min(feather.next_anim_tick);
+            }
+            *control_flow = ControlFlow::WaitUntil(wait_until);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use feather_cdp::JsonValue;
+    use feather_cdp::ws::{
+        DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_MESSAGE_BYTES, Opcode, WsMessage, read_message,
+        write_frame,
+    };
+
+    use super::*;
+
+    #[test]
+    fn normal_mode_reuses_single_environment() {
+        let data_dir = Path::new("C:\\FeatherData");
+        let config = Config {
+            engine: EngineKind::WebView2,
+            remote_debugging_port: 0,
+            process_per_site: false,
+            ..Config::default()
+        };
+        let plan = environment_plan(data_dir, &config, true);
+        assert_eq!(plan.ui_data_dir, data_dir.join("profile"));
+        assert_eq!(plan.ui_browser_args, BASE_BROWSER_ARGS);
+        assert!(plan.ui_extensions_enabled);
+        assert_eq!(plan.tabs_env, None);
+
+        let config_pps = Config {
+            engine: EngineKind::WebView2,
+            remote_debugging_port: 0,
+            process_per_site: true,
+            ..Config::default()
+        };
+        let plan_pps = environment_plan(data_dir, &config_pps, false);
+        assert_eq!(plan_pps.ui_data_dir, data_dir.join("profile"));
+        assert_eq!(
+            plan_pps.ui_browser_args,
+            format!("{BASE_BROWSER_ARGS} --process-per-site")
+        );
+        assert!(!plan_pps.ui_extensions_enabled);
+        assert_eq!(plan_pps.tabs_env, None);
+    }
+
+    #[test]
+    fn cdp_mode_isolates_toolbar_environment() {
+        let data_dir = Path::new("C:\\FeatherData");
+        let config = Config {
+            engine: EngineKind::WebView2,
+            remote_debugging_port: 9811,
+            process_per_site: true,
+            ..Config::default()
+        };
+        let plan = environment_plan(data_dir, &config, true);
+
+        // UI gets its own user data folder, no debugging port, no extensions.
+        assert_eq!(plan.ui_data_dir, data_dir.join("ui-profile"));
+        assert_eq!(plan.ui_browser_args, BASE_BROWSER_ARGS);
+        assert!(!plan.ui_browser_args.contains("--remote-debugging-port"));
+        assert!(!plan.ui_extensions_enabled);
+
+        // Content tabs get the user's profile with CDP, extensions, and process-per-site.
+        assert_eq!(
+            plan.tabs_env,
+            Some(TabsEnvironmentPlan {
+                data_dir: data_dir.join("profile"),
+                browser_args: format!(
+                    "{BASE_BROWSER_ARGS} --process-per-site --remote-debugging-port=9811"
+                ),
+                extensions_enabled: true,
+            })
+        );
+    }
+
+    #[test]
+    fn feather_mode_never_passes_cdp_to_toolbar_webview() {
+        let data_dir = Path::new("C:\\FeatherData");
+        // Default config uses EngineKind::Feather and isolates the toolbar WebView.
+        let default_plan = environment_plan(data_dir, &Config::default(), true);
+        assert_eq!(default_plan.ui_data_dir, data_dir.join("ui-profile"));
+        assert!(!default_plan.ui_extensions_enabled);
+        assert_eq!(default_plan.tabs_env, None);
+
+        let config = Config {
+            engine: EngineKind::Feather,
+            remote_debugging_port: 9222,
+            process_per_site: true,
+            ..Config::default()
+        };
+        let plan = environment_plan(data_dir, &config, true);
+
+        assert_eq!(plan.ui_data_dir, data_dir.join("ui-profile"));
+        assert_eq!(plan.ui_browser_args, BASE_BROWSER_ARGS);
+        assert!(!plan.ui_browser_args.contains("--remote-debugging-port"));
+        assert!(!plan.ui_extensions_enabled);
+        assert_eq!(plan.tabs_env, None);
+    }
+
+    #[test]
+    fn cli_flag_parsing_supports_engine_cdp_worker_headless_and_urls() {
+        let args = parse_cli_args([
+            "--engine",
+            "feather",
+            "--remote-debugging-port=9333",
+            "--worker-exe",
+            "C:\\bin\\feather-viewer.exe",
+            "--headless",
+            "--close-after-ms=500",
+            "--remote-allow-origins=http://localhost:3000,*",
+            "example.com",
+            "https://rust-lang.org",
+        ])
+        .expect("parse valid flags");
+
+        assert_eq!(args.engine, Some(EngineKind::Feather));
+        assert_eq!(args.remote_debugging_port, Some(9333));
+        assert_eq!(
+            args.worker_exe,
+            Some(PathBuf::from("C:\\bin\\feather-viewer.exe"))
+        );
+        assert!(args.headless);
+        assert_eq!(args.close_after_ms, Some(500));
+        assert_eq!(
+            args.remote_allow_origins,
+            vec!["http://localhost:3000".to_owned(), "*".to_owned()]
+        );
+        assert_eq!(
+            args.urls,
+            vec!["example.com".to_owned(), "https://rust-lang.org".to_owned()]
+        );
+
+        let wv2 = parse_cli_args([
+            "--engine=webview2",
+            "--remote-debugging-port",
+            "0",
+            "--worker-exe=C:\\w.exe",
+            "--close-after-ms",
+            "300",
+        ])
+        .expect("parse webview2 flags");
+        assert_eq!(wv2.engine, Some(EngineKind::WebView2));
+        assert_eq!(wv2.remote_debugging_port, Some(0));
+        assert_eq!(wv2.worker_exe, Some(PathBuf::from("C:\\w.exe")));
+        assert_eq!(wv2.close_after_ms, Some(300));
+        assert!(!wv2.headless);
+
+        assert!(parse_cli_args(["--engine=gecko"]).is_err());
+        assert!(parse_cli_args(["--remote-debugging-port=abc"]).is_err());
+        assert!(parse_cli_args(["--worker-exe="]).is_err());
+        assert!(parse_cli_args(["--unknown-flag"]).is_err());
+    }
+
+    struct WsTestClient {
+        reader: BufReader<TcpStream>,
+        writer: TcpStream,
+        next_id: i64,
+        queued_events: Vec<JsonValue>,
+    }
+
+    impl WsTestClient {
+        fn connect(addr: SocketAddr, path: &str) -> Self {
+            let mut stream = TcpStream::connect(addr).expect("connect CDP WS");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .expect("read timeout");
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).expect("write handshake");
+            stream.flush().expect("flush handshake");
+
+            let writer = stream.try_clone().expect("clone stream");
+            let mut reader = BufReader::new(stream);
+            let mut status = String::new();
+            reader.read_line(&mut status).expect("read status");
+            assert!(status.contains("101"), "expected 101, got {status}");
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read header");
+                if line == "\r\n" || line == "\n" || line.is_empty() {
+                    break;
+                }
+            }
+            Self {
+                reader,
+                writer,
+                next_id: 1,
+                queued_events: Vec::new(),
+            }
+        }
+
+        fn send_cmd(
+            &mut self,
+            method: &str,
+            params: JsonValue,
+            session_id: Option<&str>,
+        ) -> JsonValue {
+            let id = self.next_id;
+            self.next_id += 1;
+            let mut req = JsonValue::obj([
+                ("id", JsonValue::from(id)),
+                ("method", JsonValue::from(method)),
+                ("params", params),
+            ]);
+            if let Some(sid) = session_id {
+                req.set("sessionId", JsonValue::from(sid));
+            }
+            let payload = req.to_json_string();
+            write_frame(
+                &mut self.writer,
+                Opcode::Text,
+                true,
+                payload.as_bytes(),
+                Some([0x12, 0x34, 0x56, 0x78]),
+            )
+            .expect("write WS text frame");
+            self.writer.flush().expect("flush WS");
+
+            loop {
+                let msg = read_message(
+                    &mut self.reader,
+                    false,
+                    DEFAULT_MAX_FRAME_BYTES,
+                    DEFAULT_MAX_MESSAGE_BYTES,
+                    None,
+                    |_| Ok(()),
+                )
+                .expect("read WS message");
+                let WsMessage::Text(text) = msg else {
+                    continue;
+                };
+                let parsed = JsonValue::parse(&text).expect("parse CDP JSON");
+                if parsed.get("id").and_then(JsonValue::as_i64) == Some(id) {
+                    return parsed;
+                }
+                self.queued_events.push(parsed);
+            }
+        }
+
+        fn wait_event(&mut self, method: &str) -> JsonValue {
+            if let Some(pos) = self
+                .queued_events
+                .iter()
+                .position(|ev| ev.get("method").and_then(JsonValue::as_str) == Some(method))
+            {
+                return self.queued_events.remove(pos);
+            }
+            loop {
+                let msg = read_message(
+                    &mut self.reader,
+                    false,
+                    DEFAULT_MAX_FRAME_BYTES,
+                    DEFAULT_MAX_MESSAGE_BYTES,
+                    None,
+                    |_| Ok(()),
+                )
+                .expect("read WS event");
+                let WsMessage::Text(text) = msg else {
+                    continue;
+                };
+                let parsed = JsonValue::parse(&text).expect("parse CDP event JSON");
+                if parsed.get("method").and_then(JsonValue::as_str) == Some(method) {
+                    return parsed;
+                }
+                self.queued_events.push(parsed);
+            }
+        }
+    }
+
+    fn http_get_json(addr: SocketAddr, path: &str) -> JsonValue {
+        let mut stream = TcpStream::connect(addr).expect("connect CDP HTTP");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("http timeout");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).expect("write HTTP GET");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("read HTTP reply");
+        let text = String::from_utf8(raw).expect("UTF-8 HTTP reply");
+        let (head, body) = text.split_once("\r\n\r\n").expect("HTTP separator");
+        assert!(head.starts_with("HTTP/1.1 200 "), "unexpected head: {head}");
+        JsonValue::parse(body).expect("parse HTTP JSON")
+    }
+
+    #[test]
+    fn headless_feather_cdp_playwright_handshake_dom_screenshot_and_clean_exit() {
+        let worker_exe = feather_tab::discover_worker_exe(None).expect("locate feather-viewer.exe");
+
+        // Loopback test HTTP server.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind HTTP test server");
+        let site_addr = listener.local_addr().expect("site addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv_thread = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut stream = stream;
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let html = r#"<!doctype html>
+<html>
+<head><title>Headless CDP Test</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #224488; }
+  #btn { display: block; width: 160px; height: 48px; margin: 0; padding: 0; border: 0; background: #eeaa22; }
+  #inp { display: block; width: 160px; height: 28px; margin: 0; }
+</style>
+</head>
+<body>
+  <button id="btn">Tap</button>
+  <input id="inp" type="text">
+  <h1 id="heading">Hello Feather CDP</h1>
+  <p class="item">one</p>
+  <p class="item">two</p>
+  <script>
+    window.__clicks = 0;
+    document.getElementById('btn').addEventListener('click', function() { window.__clicks++; });
+  </script>
+</body>
+</html>"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let profile_dir =
+            std::env::temp_dir().join(format!("feather-headless-cdp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        let profile = FeatherProfile::open(
+            profile_dir.clone(),
+            worker_exe,
+            true,
+            BUILTIN_BLOCKLIST,
+            None,
+        )
+        .expect("open headless profile");
+
+        let cdp = FeatherCdpServer::start_headless(
+            Arc::clone(&profile),
+            CdpServerConfig::with_port(0),
+            &[],
+        )
+        .expect("start headless FeatherCdpServer");
+        let addr = cdp.addr();
+
+        // 1. HTTP discovery (`/json/version` and `/json/list` with zero toolbar exposure).
+        let ver = http_get_json(addr, "/json/version");
+        let ws_url = ver
+            .get("webSocketDebuggerUrl")
+            .and_then(JsonValue::as_str)
+            .expect("webSocketDebuggerUrl");
+        let ws_path = ws_url
+            .split_once(&addr.to_string())
+            .map(|(_, p)| p)
+            .expect("ws path");
+        let list = http_get_json(addr, "/json/list");
+        let targets = list.as_array().expect("targets array");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets[0].get("type").and_then(JsonValue::as_str),
+            Some("page")
+        );
+
+        // 2. Playwright handshake over Browser WebSocket.
+        let mut ws = WsTestClient::connect(addr, ws_path);
+        let bv = ws.send_cmd("Browser.getVersion", JsonValue::empty_object(), None);
+        assert!(bv.get("error").is_none());
+        let ctxs = ws.send_cmd("Target.getBrowserContexts", JsonValue::empty_object(), None);
+        assert!(ctxs.get("error").is_none());
+
+        let disc = ws.send_cmd(
+            "Target.setDiscoverTargets",
+            JsonValue::obj([("discover", JsonValue::Bool(true))]),
+            None,
+        );
+        assert!(disc.get("error").is_none());
+        let _created = ws.wait_event("Target.targetCreated");
+
+        let auto = ws.send_cmd(
+            "Target.setAutoAttach",
+            JsonValue::obj([
+                ("autoAttach", JsonValue::Bool(true)),
+                ("waitForDebuggerOnStart", JsonValue::Bool(false)),
+                ("flatten", JsonValue::Bool(true)),
+            ]),
+            None,
+        );
+        assert!(auto.get("error").is_none());
+        let attached = ws.wait_event("Target.attachedToTarget");
+        let session_id = attached
+            .get("params")
+            .and_then(|p| p.get("sessionId"))
+            .and_then(JsonValue::as_str)
+            .expect("sessionId")
+            .to_owned();
+
+        // Enable Page + Runtime + DOM + runIfWaitingForDebugger.
+        for method in [
+            "Page.enable",
+            "Runtime.enable",
+            "Runtime.runIfWaitingForDebugger",
+            "DOM.enable",
+        ] {
+            let r = ws.send_cmd(method, JsonValue::empty_object(), Some(&session_id));
+            assert!(r.get("error").is_none(), "{method} failed: {r:?}");
+        }
+        let _ctx_created = ws.wait_event("Runtime.executionContextCreated");
+
+        // 3. Page.navigate -> local HTTP page.
+        let page_url = format!("http://{site_addr}/");
+        let nav = ws.send_cmd(
+            "Page.navigate",
+            JsonValue::obj([("url", JsonValue::from(page_url.as_str()))]),
+            Some(&session_id),
+        );
+        assert!(nav.get("error").is_none(), "navigate failed: {nav:?}");
+        let _loaded = ws.wait_event("Page.loadEventFired");
+
+        // 4. Page.getFrameTree & Page.getNavigationHistory.
+        let ft = ws.send_cmd(
+            "Page.getFrameTree",
+            JsonValue::empty_object(),
+            Some(&session_id),
+        );
+        assert_eq!(
+            ft.get("result")
+                .and_then(|r| r.get("frameTree"))
+                .and_then(|f| f.get("frame"))
+                .and_then(|f| f.get("url"))
+                .and_then(JsonValue::as_str),
+            Some(page_url.as_str())
+        );
+        let hist = ws.send_cmd(
+            "Page.getNavigationHistory",
+            JsonValue::empty_object(),
+            Some(&session_id),
+        );
+        assert!(hist.get("error").is_none());
+
+        // 5. Runtime.evaluate.
+        let eval = ws.send_cmd(
+            "Runtime.evaluate",
+            JsonValue::obj([("expression", JsonValue::from("document.title"))]),
+            Some(&session_id),
+        );
+        assert_eq!(
+            eval.get("result")
+                .and_then(|r| r.get("result"))
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str),
+            Some("Headless CDP Test")
+        );
+
+        // 6. DOM.getDocument, DOM.querySelector, DOM.querySelectorAll, DOM.getOuterHTML, DOM.getBoxModel.
+        let doc = ws.send_cmd(
+            "DOM.getDocument",
+            JsonValue::obj([("depth", JsonValue::from(4_i64))]),
+            Some(&session_id),
+        );
+        assert!(doc.get("error").is_none(), "DOM.getDocument: {doc:?}");
+        let q = ws.send_cmd(
+            "DOM.querySelector",
+            JsonValue::obj([("selector", JsonValue::from("#heading"))]),
+            Some(&session_id),
+        );
+        let h1_id = q
+            .get("result")
+            .and_then(|r| r.get("nodeId"))
+            .and_then(JsonValue::as_i64)
+            .expect("heading nodeId");
+        assert!(h1_id > 0);
+
+        let outer = ws.send_cmd(
+            "DOM.getOuterHTML",
+            JsonValue::obj([("nodeId", JsonValue::from(h1_id))]),
+            Some(&session_id),
+        );
+        assert!(
+            outer
+                .get("result")
+                .and_then(|r| r.get("outerHTML"))
+                .and_then(JsonValue::as_str)
+                .is_some_and(|s| s.contains("Hello Feather CDP"))
+        );
+
+        let q_all = ws.send_cmd(
+            "DOM.querySelectorAll",
+            JsonValue::obj([("selector", JsonValue::from(".item"))]),
+            Some(&session_id),
+        );
+        let item_ids = q_all
+            .get("result")
+            .and_then(|r| r.get("nodeIds"))
+            .and_then(JsonValue::as_array)
+            .expect("item nodeIds");
+        assert_eq!(item_ids.len(), 2);
+
+        let q_btn = ws.send_cmd(
+            "DOM.querySelector",
+            JsonValue::obj([("selector", JsonValue::from("#btn"))]),
+            Some(&session_id),
+        );
+        let btn_id = q_btn
+            .get("result")
+            .and_then(|r| r.get("nodeId"))
+            .and_then(JsonValue::as_i64)
+            .expect("btn nodeId");
+        let box_model = ws.send_cmd(
+            "DOM.getBoxModel",
+            JsonValue::obj([("nodeId", JsonValue::from(btn_id))]),
+            Some(&session_id),
+        );
+        assert!(
+            box_model.get("error").is_none(),
+            "DOM.getBoxModel failed: {box_model:?}"
+        );
+
+        // 7. Input.dispatchMouseEvent clicks #btn, Input.dispatchKeyEvent types into #inp.
+        for ty in ["mouseMoved", "mousePressed", "mouseReleased"] {
+            let click = ws.send_cmd(
+                "Input.dispatchMouseEvent",
+                JsonValue::obj([
+                    ("type", JsonValue::from(ty)),
+                    ("x", JsonValue::from(24.0)),
+                    ("y", JsonValue::from(24.0)),
+                    ("button", JsonValue::from("left")),
+                ]),
+                Some(&session_id),
+            );
+            assert!(click.get("error").is_none(), "{ty} failed: {click:?}");
+        }
+        let clicks = ws.send_cmd(
+            "Runtime.evaluate",
+            JsonValue::obj([("expression", JsonValue::from("window.__clicks"))]),
+            Some(&session_id),
+        );
+        assert_eq!(
+            clicks
+                .get("result")
+                .and_then(|r| r.get("result"))
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_i64),
+            Some(1)
+        );
+
+        let _ = ws.send_cmd(
+            "Runtime.evaluate",
+            JsonValue::obj([(
+                "expression",
+                JsonValue::from("document.getElementById('inp').focus()"),
+            )]),
+            Some(&session_id),
+        );
+        let key_ev = ws.send_cmd(
+            "Input.dispatchKeyEvent",
+            JsonValue::obj([
+                ("type", JsonValue::from("keyDown")),
+                ("key", JsonValue::from("a")),
+                ("text", JsonValue::from("hi")),
+            ]),
+            Some(&session_id),
+        );
+        assert!(
+            key_ev.get("error").is_none(),
+            "dispatchKeyEvent: {key_ev:?}"
+        );
+        let typed = ws.send_cmd(
+            "Runtime.evaluate",
+            JsonValue::obj([(
+                "expression",
+                JsonValue::from("document.getElementById('inp').value"),
+            )]),
+            Some(&session_id),
+        );
+        assert_eq!(
+            typed
+                .get("result")
+                .and_then(|r| r.get("result"))
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str),
+            Some("hi")
+        );
+
+        // 8. Page.reload and Target.createTarget / closeTarget.
+        let rel = ws.send_cmd("Page.reload", JsonValue::empty_object(), Some(&session_id));
+        assert!(rel.get("error").is_none(), "Page.reload failed: {rel:?}");
+        let _reloaded = ws.wait_event("Page.loadEventFired");
+
+        let created_tab = ws.send_cmd(
+            "Target.createTarget",
+            JsonValue::obj([("url", JsonValue::from("about:blank"))]),
+            None,
+        );
+        let new_tid = created_tab
+            .get("result")
+            .and_then(|r| r.get("targetId"))
+            .and_then(JsonValue::as_str)
+            .expect("new targetId")
+            .to_owned();
+        let closed_tab = ws.send_cmd(
+            "Target.closeTarget",
+            JsonValue::obj([("targetId", JsonValue::from(new_tid.as_str()))]),
+            None,
+        );
+        assert_eq!(
+            closed_tab
+                .get("result")
+                .and_then(|r| r.get("success"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        // 9. Page.captureScreenshot returns valid PNG.
+        let shot = ws.send_cmd(
+            "Page.captureScreenshot",
+            JsonValue::obj([("format", JsonValue::from("png"))]),
+            Some(&session_id),
+        );
+        assert!(shot.get("error").is_none(), "screenshot failed: {shot:?}");
+        let b64 = shot
+            .get("result")
+            .and_then(|r| r.get("data"))
+            .and_then(JsonValue::as_str)
+            .expect("base64 png");
+        assert!(b64.starts_with("iVBORw0KGgo"), "expected PNG base64 header");
+
+        // 10. Emulation.setDeviceMetricsOverride.
+        let emu = ws.send_cmd(
+            "Emulation.setDeviceMetricsOverride",
+            JsonValue::obj([
+                ("width", JsonValue::from(640_i64)),
+                ("height", JsonValue::from(480_i64)),
+                ("deviceScaleFactor", JsonValue::from(1.0)),
+                ("mobile", JsonValue::Bool(false)),
+            ]),
+            Some(&session_id),
+        );
+        assert!(emu.get("error").is_none(), "emulation failed: {emu:?}");
+
+        // 11. Browser.close marks closed cleanly.
+        let close = ws.send_cmd("Browser.close", JsonValue::empty_object(), None);
+        assert!(close.get("error").is_none());
+        assert!(cdp.is_closed());
+
+        drop(ws);
+        cdp.shutdown();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(site_addr);
+        let _ = srv_thread.join();
+    }
 }

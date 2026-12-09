@@ -412,8 +412,13 @@ fn background_shorthand() {
         BackgroundImage::Url("x.png".into())
     );
     let style = styled("background: linear-gradient(to right, red, blue), url(second.png) green");
-    assert_eq!(style.paint.background_image, BackgroundImage::Other);
+    assert!(matches!(
+        style.paint.background_image,
+        BackgroundImage::Gradient(_)
+    ));
     assert_eq!(style.background_color(), GREEN);
+    let style = styled("background: conic-gradient(red, blue)");
+    assert_eq!(style.paint.background_image, BackgroundImage::Other);
     let style = styled("background: red; background: none");
     assert_eq!(style.background_color(), Rgba::TRANSPARENT);
     let style = styled("background-color: rgb(0 128 0 / 50%); background-image: url(a.gif)");
@@ -1421,4 +1426,91 @@ fn var_expansion_is_bounded() {
     assert_eq!(page.style("p").size.width, Size::Px(5.0));
     let height = &page.style("p").size.height;
     assert!(*height == Size::Px(5.0) || *height == Size::Px(9.0));
+}
+
+#[test]
+fn contain_and_container_type() {
+    use feather_style::{ContainerType, Containment};
+    let bits = |declarations: &str| styled(declarations).paint.extra.contain.0;
+    assert_eq!(bits(""), 0);
+    assert_eq!(bits("contain: none"), 0);
+    assert_eq!(bits("contain: paint"), Containment::PAINT);
+    assert_eq!(
+        bits("contain: layout style"),
+        Containment::LAYOUT | Containment::STYLE
+    );
+    assert_eq!(
+        bits("contain: strict"),
+        Containment::SIZE | Containment::LAYOUT | Containment::STYLE | Containment::PAINT
+    );
+    assert_eq!(
+        bits("contain: content"),
+        Containment::LAYOUT | Containment::STYLE | Containment::PAINT
+    );
+    assert_eq!(
+        bits("contain: inline-size paint"),
+        Containment::INLINE_SIZE | Containment::PAINT
+    );
+    // Invalid: repeated, both sizes, `none` or `strict` with others.
+    for bad in [
+        "paint paint",
+        "size inline-size",
+        "none paint",
+        "strict layout",
+        "10px",
+    ] {
+        assert_eq!(bits(&format!("contain: style; contain: {bad}")), Containment::STYLE, "{bad}");
+    }
+    // Not inherited.
+    assert_eq!(styled_in("contain: paint", "").paint.extra.contain.0, 0);
+    // Pages without containment pay nothing.
+    assert!(styled("color: red").paint.extra.is_initial());
+
+    let s = styled("container-type: inline-size");
+    assert_eq!(s.paint.extra.container_type, ContainerType::InlineSize);
+    assert!(s.paint.extra.containment().is_independent());
+    assert!(s.paint.extra.containment().has(Containment::INLINE_SIZE | Containment::STYLE));
+    assert!(!styled("contain: size style").paint.extra.containment().is_independent());
+    assert!(styled("contain: paint").paint.extra.containment().is_independent());
+}
+
+#[test]
+fn text_combine_upright_digits() {
+    use feather_style::TextCombineUpright as T;
+    let tcu = |declarations: &str| styled(declarations).text.text_combine_upright;
+    assert_eq!(tcu(""), T::None);
+    assert_eq!(tcu("text-combine-upright: all"), T::All);
+    assert_eq!(tcu("text-combine-upright: digits"), T::Digits2);
+    assert_eq!(tcu("text-combine-upright: digits 3"), T::Digits3);
+    assert_eq!(tcu("text-combine-upright: digits +4"), T::Digits4);
+    assert_eq!(T::Digits3.digits(), Some(3));
+    assert_eq!(T::All.digits(), None);
+    assert_eq!(T::Digits2.as_css(), "digits 2");
+    for bad in ["digits 1", "digits 5", "digits 2.0", "digits all", "all 2"] {
+        assert_eq!(
+            tcu(&format!("text-combine-upright: all; text-combine-upright: {bad}")),
+            T::All,
+            "{bad}"
+        );
+    }
+    // Inherited.
+    assert_eq!(
+        styled_in("text-combine-upright: digits 4", "").text.text_combine_upright,
+        T::Digits4
+    );
+}
+
+#[test]
+fn object_position_and_image_rendering() {
+    let page = page(
+        "<img id=a><p id=b><img id=c></p>",
+        "#a { object-position: right 10px top } #b { image-rendering: pixelated } #c { object-position: bogus }",
+    );
+    let a = page.style("#a");
+    assert_eq!(a.paint.extra.object_position.y, feather_style::LengthPercentage::Percent(0.0));
+    let c = page.style("#c");
+    // Initial `50% 50%`; inherited `image-rendering`.
+    assert_eq!(c.paint.extra.object_position.x, feather_style::LengthPercentage::Percent(50.0));
+    assert_eq!(c.text.extra.image_rendering, feather_style::ImageRendering::Pixelated);
+    assert!(c.text.extra.image_rendering.is_sharp());
 }

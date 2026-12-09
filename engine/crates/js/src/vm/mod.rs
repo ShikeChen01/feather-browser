@@ -18,9 +18,15 @@
 
 pub(crate) mod convert;
 mod env;
+pub(crate) mod host;
+pub(crate) mod ic;
 mod interp;
+pub(crate) mod jobs;
+pub(crate) mod module;
 pub(crate) mod native;
 pub(crate) mod object;
+mod proxy;
+pub(crate) mod typed;
 
 use crate::builtins;
 use crate::bytecode::{Script, ScriptCode};
@@ -34,7 +40,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
-pub use crate::heap::gc::GcStats;
+pub use crate::heap::gc::{GcStats, GcTime};
 
 /// Why an operation did not produce a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +127,16 @@ impl Default for Limits {
     }
 }
 
+/// A heap whose collection threshold is at least this is collected
+/// incrementally (smaller ones take about a millisecond in one pause).
+const INCREMENTAL_HEAP: usize = 4 << 20;
+/// Slots a slice of incremental marking traces (about a millisecond).
+const SLICE_WORK: usize = 200_000;
+/// Slots a slice traces under incremental stress.
+const STRESS_SLICE_WORK: usize = 16;
+/// Bytes the program may allocate between two slices.
+const SLICE_BYTES: usize = 256 << 10;
+
 /// What the engine needs from its embedder. All of it is optional.
 pub trait Host: 'static {
     /// For native functions that need the embedder's own state.
@@ -128,6 +144,39 @@ pub trait Host: 'static {
 
     /// Reports every value the host holds that the collector cannot see.
     fn trace(&mut self, _mark: &mut dyn FnMut(Value)) {}
+
+    /// Called after the engine's own marking has run out of work, again
+    /// and again until it marks nothing more: the host may mark values
+    /// that are to live only if others are reachable (a DOM wrapper whose
+    /// node's tree still has a reachable wrapper, the listeners of a live
+    /// wrapper). Like the values of a `WeakMap`, an ephemeron step.
+    fn trace_weak(&mut self, _tracer: &mut host::WeakTracer<'_>) {}
+
+    /// Called after every collection, before script runs again: values the
+    /// host kept weakly and did not mark may have been freed; the host
+    /// forgets them here (`live.is_live(value)`), since a freed record is
+    /// reused later.
+    fn after_collection(&mut self, _live: &host::Liveness<'_>) {}
+
+    /// HostLoadImportedModule, first half: the key of the module that
+    /// `specifier` names, imported by the module whose key is `referrer`
+    /// (`None`: from a script). Within a realm the same key is the same
+    /// module. `Err`: the message of the TypeError the import fails with.
+    fn resolve_module(&mut self, _referrer: Option<&str>, specifier: &str) -> Result<String, String> {
+        Err(format!("Cannot load module '{specifier}': this host has no modules"))
+    }
+
+    /// The source text of the module `key` (a key from
+    /// [`Host::resolve_module`]). `Err`: the message of the TypeError.
+    fn fetch_module(&mut self, key: &str) -> Result<String, String> {
+        Err(format!("Cannot load module '{key}'"))
+    }
+
+    /// HostGetImportMetaProperties: string-valued properties of the
+    /// `import.meta` object of the module `key` (a browser gives `url`).
+    fn import_meta_properties(&mut self, _key: &str) -> Vec<(String, String)> {
+        Vec::new()
+    }
 
     /// Current UTC wall-clock time in milliseconds since the Unix epoch.
     fn now_ms(&self) -> f64 {
@@ -143,6 +192,23 @@ pub trait Host: 'static {
     /// Optional display name for the local time zone at UTC instant `utc_ms`.
     fn timezone_name(&self, utc_ms: f64) -> Option<String> {
         crate::builtins::date::system_timezone_name(utc_ms)
+    }
+
+    /// HostEnsureCanCompileStrings (19.2.1.2): asked before `eval` of a
+    /// string (`parameters` empty; `direct` for a direct eval) and before
+    /// the `Function`, `GeneratorFunction`, `AsyncFunction` and
+    /// `AsyncGeneratorFunction` constructors compile what they were given
+    /// (`parameters` joined with commas, then `body`), in `realm`. `Err`
+    /// refuses: the caller gets an `EvalError` with that message, which
+    /// is what a Content Security Policy without 'unsafe-eval' asks for.
+    fn ensure_can_compile_strings(
+        &mut self,
+        _realm: RealmId,
+        _parameters: &str,
+        _body: &str,
+        _direct: bool,
+    ) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -194,6 +260,7 @@ names! {
     next = "next",
     done = "done",
     return_ = "return",
+    throw_ = "throw",
     callee = "callee",
     arguments = "arguments",
     caller = "caller",
@@ -212,6 +279,26 @@ names! {
     anonymous = "anonymous",
     default = "default",
     proto = "__proto__",
+    get_prototype_of = "getPrototypeOf",
+    set_prototype_of = "setPrototypeOf",
+    is_extensible = "isExtensible",
+    prevent_extensions = "preventExtensions",
+    get_own_property_descriptor = "getOwnPropertyDescriptor",
+    define_property = "defineProperty",
+    has = "has",
+    delete_property = "deleteProperty",
+    own_keys = "ownKeys",
+    apply = "apply",
+    construct = "construct",
+    then = "then",
+    resolve = "resolve",
+    reject = "reject",
+    promise = "promise",
+    errors = "errors",
+    status = "status",
+    reason = "reason",
+    fulfilled = "fulfilled",
+    rejected = "rejected",
 }
 
 macro_rules! intrinsics {
@@ -251,8 +338,12 @@ intrinsics! {
     Array,
     ArrayPrototype,
     ArrayProtoValues,
+    Iterator,
     IteratorPrototype,
+    WrapForValidIteratorPrototype,
+    IteratorHelperPrototype,
     ArrayIteratorPrototype,
+    ArrayIteratorNext,
     StringIteratorPrototype,
     String,
     StringPrototype,
@@ -283,6 +374,127 @@ intrinsics! {
     RegExpStringIteratorPrototype,
     Date,
     DatePrototype,
+    GeneratorFunction,
+    GeneratorFunctionPrototype,
+    GeneratorPrototype,
+    Map,
+    MapPrototype,
+    MapIteratorPrototype,
+    Set,
+    SetPrototype,
+    SetIteratorPrototype,
+    WeakMap,
+    WeakMapPrototype,
+    WeakSet,
+    WeakSetPrototype,
+    Proxy,
+    Promise,
+    PromisePrototype,
+    AggregateError,
+    AggregateErrorPrototype,
+    AsyncFunction,
+    AsyncFunctionPrototype,
+    AsyncIteratorPrototype,
+    AsyncFromSyncIteratorPrototype,
+    AsyncGeneratorFunction,
+    AsyncGeneratorFunctionPrototype,
+    AsyncGeneratorPrototype,
+    SuppressedError,
+    SuppressedErrorPrototype,
+    DisposableStack,
+    DisposableStackPrototype,
+    AsyncDisposableStack,
+    AsyncDisposableStackPrototype,
+    ArrayBuffer,
+    ArrayBufferPrototype,
+    SharedArrayBuffer,
+    SharedArrayBufferPrototype,
+    DataView,
+    DataViewPrototype,
+    Atomics,
+    TypedArray,
+    TypedArrayPrototype,
+    Int8Array,
+    Int8ArrayPrototype,
+    Uint8Array,
+    Uint8ArrayPrototype,
+    Uint8ClampedArray,
+    Uint8ClampedArrayPrototype,
+    Int16Array,
+    Int16ArrayPrototype,
+    Uint16Array,
+    Uint16ArrayPrototype,
+    Int32Array,
+    Int32ArrayPrototype,
+    Uint32Array,
+    Uint32ArrayPrototype,
+    BigInt64Array,
+    BigInt64ArrayPrototype,
+    BigUint64Array,
+    BigUint64ArrayPrototype,
+    Float16Array,
+    Float16ArrayPrototype,
+    Float32Array,
+    Float32ArrayPrototype,
+    Float64Array,
+    Float64ArrayPrototype,
+    WeakRef,
+    WeakRefPrototype,
+    FinalizationRegistry,
+    FinalizationRegistryPrototype,
+    // ECMA-402 (`builtins::intl`), all made together.
+    Intl,
+    IntlCollator,
+    IntlCollatorPrototype,
+    IntlNumberFormat,
+    IntlNumberFormatPrototype,
+    IntlDateTimeFormat,
+    IntlDateTimeFormatPrototype,
+    IntlPluralRules,
+    IntlPluralRulesPrototype,
+    IntlRelativeTimeFormat,
+    IntlRelativeTimeFormatPrototype,
+    IntlListFormat,
+    IntlListFormatPrototype,
+    IntlDisplayNames,
+    IntlDisplayNamesPrototype,
+    IntlSegmenter,
+    IntlSegmenterPrototype,
+    IntlSegmentsPrototype,
+    IntlSegmentIteratorPrototype,
+    IntlLocale,
+    IntlLocalePrototype,
+    IntlDurationFormat,
+    IntlDurationFormatPrototype,
+    // %Intl%.[[FallbackSymbol]]: a symbol, not an object.
+    IntlFallbackSymbol,
+    // Temporal (`builtins::temporal`), all made together.
+    Temporal,
+    TemporalNow,
+    TemporalDuration,
+    TemporalDurationPrototype,
+    TemporalInstant,
+    TemporalInstantPrototype,
+    TemporalPlainDate,
+    TemporalPlainDatePrototype,
+    TemporalPlainTime,
+    TemporalPlainTimePrototype,
+    TemporalPlainDateTime,
+    TemporalPlainDateTimePrototype,
+    TemporalPlainYearMonth,
+    TemporalPlainYearMonthPrototype,
+    TemporalPlainMonthDay,
+    TemporalPlainMonthDayPrototype,
+    TemporalZonedDateTime,
+    TemporalZonedDateTimePrototype,
+    // The self-hosted steps of `AsyncDisposableStack.prototype.disposeAsync`
+    // (`builtins::disposable`), made by its first call.
+    AsyncDisposeBody,
+    // The handler of module namespace proxies (`vm::module`).
+    ModuleNamespaceHandler,
+    // The self-hosted body of `Array.fromAsync` (`builtins::array_async`),
+    // made by its first call; never created by `builtins::create`.
+    ArrayFromAsyncBody,
 }
 
 /// Shapes every realm keeps at hand.
@@ -293,6 +505,13 @@ pub(crate) struct RealmShapes {
     pub array: u32,
     /// Closure: three internal slots, no properties yet.
     pub closure: u32,
+    /// Generator closure: three internal slots, prototype `%GeneratorFunction.prototype%`.
+    pub gen_closure: u32,
+    /// Async function closure: three internal slots, prototype `%AsyncFunction.prototype%`.
+    pub async_closure: u32,
+    /// Async generator closure: three internal slots, prototype
+    /// `%AsyncGeneratorFunction.prototype%`.
+    pub async_gen_closure: u32,
     /// Native function: two internal slots, `length`, `name`.
     pub native: u32,
 }
@@ -306,6 +525,11 @@ pub(crate) struct Realm {
     pub shapes: RealmShapes,
     /// Legacy static properties of `%RegExp%` (a 14-element `Kind::List` of strings).
     pub regexp_legacy: Value,
+    /// The host has let go of the realm (`Cx::dispose_realm`): its global
+    /// object, environment and intrinsics are no longer roots; they live
+    /// while code of the realm (a linked script, a native function) is
+    /// reachable, and are dropped at the first collection that finds none.
+    pub disposed: bool,
 }
 
 /// A realm of an agent.
@@ -326,8 +550,35 @@ pub(crate) struct LinkedScript {
     /// Compiled regular expression literals cached by `(func, site)`.
     pub regexps: HashMap<(u32, u32), Arc<feather_regexp::Regex>>,
     /// Shape of the environment record of each scope of each function
-    /// (0: not built yet).
-    pub env_shapes: Vec<Vec<u32>>,
+    /// (0: not built yet), all functions in one table: function `f`'s
+    /// scopes start at `code.scope_base[f]`.
+    pub env_shapes: Vec<u32>,
+    /// The module record of a module's code; `module::NO_MODULE` for a
+    /// script, `module::SKIP_MODULE` for indirect eval code.
+    pub module: u32,
+    /// The inline caches of the script's property sites (`ic`).
+    pub ics: Arc<ic::IcStore>,
+}
+
+impl LinkedScript {
+    /// The shape made for scope `scope` of function `func`, or 0.
+    #[inline]
+    pub(crate) fn env_shape(&self, func: u32, scope: usize) -> u32 {
+        self.code
+            .scope_base
+            .get(func as usize)
+            .and_then(|&base| self.env_shapes.get(base as usize + scope))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn set_env_shape(&mut self, func: u32, scope: usize, shape: u32) {
+        if let Some(&base) = self.code.scope_base.get(func as usize)
+            && let Some(slot) = self.env_shapes.get_mut(base as usize + scope)
+        {
+            *slot = shape;
+        }
+    }
 }
 
 /// Where a global name was last found: one word per name of a script.
@@ -346,6 +597,10 @@ pub(crate) const GLOBAL_SLOT: u64 = (1 << 30) - 1;
 
 pub(crate) const FRAME_ENTRY: u32 = 1;
 pub(crate) const FRAME_CONSTRUCT: u32 = 2;
+/// Derived class constructor frame (`this` starts uninitialized; return rules differ).
+pub(crate) const FRAME_DERIVED: u32 = 4;
+/// `regs[base - 1]` holds the `Kind::Env` whose slot 1 is the derived constructor's `this`.
+pub(crate) const FRAME_THIS_IN_ENV: u32 = 8;
 
 /// One activation of compiled code.
 #[derive(Clone, Copy)]
@@ -376,6 +631,8 @@ pub struct Agent {
     /// End of the part of the register file in use.
     pub(crate) top: usize,
     pub(crate) frames: Vec<Frame>,
+    /// Stack of currently `Executing` generator objects (innermost last).
+    pub(crate) active_generators: Vec<ObjRef>,
     pub(crate) scripts: Vec<Option<LinkedScript>>,
     script_free: Vec<u32>,
     pub(crate) realms: Vec<Realm>,
@@ -403,8 +660,36 @@ pub struct Agent {
     /// `Symbol.for` registry: key string and symbol.
     pub(crate) symbol_registry: Vec<(Value, Value)>,
     pub(crate) last_gc: GcStats,
+    pub(crate) gc_time: GcTime,
+    /// Whether a large heap is marked in slices (`Agent::set_incremental_gc`).
+    pub(crate) incremental_gc: bool,
+    /// Of the collection under way: the heap's bytes when it began, its
+    /// threshold, and what the program has allocated since.
+    pub(crate) cycle_bytes_before: usize,
+    pub(crate) cycle_threshold: usize,
+    pub(crate) cycle_allocated: usize,
     /// State of `Math.random`.
     pub(crate) random_state: u64,
+    /// The pending jobs (9.5): promise reactions, thenable resolutions,
+    /// async continuations and host microtasks, oldest first.
+    pub(crate) jobs: std::collections::VecDeque<jobs::Job>,
+    /// 9.10.2 [[KeptAlive]]: targets of `WeakRef`s made or dereferenced
+    /// since the host's work last ended (`Cx::finish`).
+    pub(crate) kept_alive: Vec<Value>,
+    /// The module records, and each by realm and key (the module map).
+    pub(crate) modules: Vec<module::ModuleRec>,
+    pub(crate) module_map: HashMap<(u32, String), u32>,
+    /// Keys only the module records hold (synthetic modules' names).
+    pub(crate) module_names: Vec<Key>,
+    /// Set by `op::ModuleInit`: the frame record of the instantiated body.
+    pub(crate) module_record: Value,
+    /// The last `[[AsyncEvaluation]]` order given.
+    pub(crate) async_order: u64,
+    /// [[CanBlock]]: may `Atomics.wait` suspend this agent?
+    pub(crate) can_block: bool,
+    /// The waiters of `Atomics.waitAsync` (buffer, byte index, promise),
+    /// oldest first; they are collector roots.
+    pub(crate) waiters: Vec<(Value, usize, Value)>,
 }
 
 /// Budget units between two slow checks.
@@ -427,6 +712,7 @@ impl Agent {
             regs: vec![Value::UNDEFINED; 1024],
             top: 0,
             frames: Vec::new(),
+            active_generators: Vec::new(),
             scripts: Vec::new(),
             script_free: Vec::new(),
             realms: Vec::new(),
@@ -448,8 +734,103 @@ impl Agent {
             termination: None,
             symbol_registry: Vec::new(),
             last_gc: GcStats::default(),
+            gc_time: GcTime::default(),
+            incremental_gc: true,
+            cycle_bytes_before: 0,
+            cycle_threshold: 0,
+            cycle_allocated: 0,
             random_state: 0,
+            jobs: std::collections::VecDeque::new(),
+            kept_alive: Vec::new(),
+            modules: Vec::new(),
+            module_map: HashMap::new(),
+            module_names: Vec::new(),
+            module_record: Value::UNDEFINED,
+            async_order: 0,
+            can_block: false,
+            waiters: Vec::new(),
         }
+    }
+
+    /// Marks what realm `index` keeps: its global object and environment,
+    /// its intrinsics and shapes, and its modules.
+    fn mark_realm_roots(&mut self, index: u32) {
+        let Some(realm) = self.realms.get(index as usize) else {
+            return;
+        };
+        self.heap.mark_object(realm.global);
+        self.heap.mark_object(realm.global_env);
+        self.heap.mark_value(realm.regexp_legacy);
+        for value in &realm.intrinsics {
+            self.heap.mark_value(*value);
+        }
+        let s = realm.shapes;
+        for shape in [
+            s.object,
+            s.array,
+            s.closure,
+            s.gen_closure,
+            s.async_closure,
+            s.async_gen_closure,
+            s.native,
+        ] {
+            self.heap.mark_shape(shape);
+        }
+        for rec in &self.modules {
+            if rec.realm != index {
+                continue;
+            }
+            for value in rec.values() {
+                self.heap.mark_value(value);
+            }
+            if rec.script != u32::MAX {
+                self.heap.mark_script(rec.script);
+            }
+        }
+    }
+
+    /// After marking: a disposed realm that nothing reached gives up its
+    /// references, which this collection frees. Its record stays (a
+    /// `RealmId` is never reused), pointing at the heap's dummy object.
+    fn release_unmarked_realms(&mut self) {
+        for index in 0..self.realms.len() {
+            let realm = &mut self.realms[index];
+            if !realm.disposed || self.heap.realm_is_marked(index as u32) {
+                continue;
+            }
+            let dummy = ObjRef::new(0, 0);
+            realm.global = dummy;
+            realm.global_env = dummy;
+            realm.regexp_legacy = Value::UNDEFINED;
+            realm.intrinsics.fill(Value::UNDEFINED);
+            realm.shapes = RealmShapes::default();
+            for rec in &mut self.modules {
+                if rec.realm == index as u32 {
+                    rec.env = Value::UNDEFINED;
+                    rec.namespace = Value::UNDEFINED;
+                    rec.record = Value::UNDEFINED;
+                    rec.meta = Value::UNDEFINED;
+                    rec.capability = Value::UNDEFINED;
+                    rec.error = None;
+                    rec.script = u32::MAX;
+                }
+            }
+        }
+    }
+
+    /// Whether collections of a large heap are incremental (the default):
+    /// marking then runs in slices of about a millisecond between which
+    /// the program goes on, and only the last slice (the roots again, the
+    /// weak parts, the sweep) is a longer pause. Off, every collection
+    /// is one pause.
+    pub fn set_incremental_gc(&mut self, on: bool) {
+        self.incremental_gc = on;
+    }
+
+    /// Sets [[CanBlock]]: whether `Atomics.wait` may suspend this agent
+    /// (false by default, as on a browser's main thread).
+    pub fn set_can_block(&mut self, on: bool) {
+        self.can_block = on;
     }
 
     /// The agent with a host, for one series of operations.
@@ -474,6 +855,14 @@ impl Agent {
         Arc::clone(&self.stop)
     }
 
+    /// With [`Agent::set_gc_stress`], each of those collections is a
+    /// slice of a few slots of incremental marking instead of a whole
+    /// one: for testing the write barrier.
+    pub fn set_gc_stress_incremental(&mut self, on: bool) {
+        self.heap.stress_incremental = on;
+        self.set_gc_stress(on);
+    }
+
     /// Collects at every instruction boundary that follows an allocation.
     /// Slow; for testing that every root is accounted for.
     pub fn set_gc_stress(&mut self, on: bool) {
@@ -488,6 +877,40 @@ impl Agent {
         self.heap.bytes()
     }
 
+    /// What the heap's bytes are made of, one `part bytes` line each: for
+    /// diagnostics, not for parsing.
+    pub fn heap_report(&self) -> String {
+        self.heap.report()
+    }
+
+    /// Drops what the lazy compilation of every script this agent runs
+    /// keeps to compile further functions (the parsed script and its
+    /// analysis); a function first called later parses its script again.
+    /// For a host that goes idle. Collections drop it too, once it has gone
+    /// unused for two of them.
+    pub fn release_compile_state(&self) {
+        for linked in self.scripts.iter().flatten() {
+            linked.code.release_compile_state();
+        }
+    }
+
+    /// Bytes of the compiled scripts this agent runs (counted once each):
+    /// bytecode and tables of the bodies made so far, heads, names, source,
+    /// and lazy-compilation state.
+    pub fn code_bytes(&self) -> usize {
+        let mut seen: Vec<*const crate::bytecode::ScriptCode> = Vec::new();
+        let mut total = 0;
+        for linked in self.scripts.iter().flatten() {
+            let ptr = Arc::as_ptr(&linked.code);
+            if !seen.contains(&ptr) {
+                seen.push(ptr);
+                total += linked.code.heap_bytes() + linked.code.compile_state_bytes();
+            }
+            total += linked.ics.bytes();
+        }
+        total
+    }
+
     /// Number of collections so far.
     pub fn collections(&self) -> u64 {
         self.heap.collections
@@ -496,6 +919,19 @@ impl Agent {
     /// Statistics of the last collection.
     pub fn last_gc(&self) -> GcStats {
         self.last_gc
+    }
+
+    /// Pauses and the peak size over all collections so far.
+    pub fn gc_time(&self) -> GcTime {
+        let mut time = self.gc_time;
+        time.peak_bytes = time.peak_bytes.max(self.heap.bytes());
+        time
+    }
+
+    /// The most bytes the heap has held: the larger of its size now and its
+    /// size at the start of every collection so far.
+    pub fn heap_peak_bytes(&self) -> usize {
+        self.gc_time().peak_bytes
     }
 
     /// Keeps `value` alive until [`Agent::release`].
@@ -562,12 +998,9 @@ impl Agent {
         for index in 0..count {
             keys.push(self.intern_wtf8(code.name(index as u32)));
         }
-        let env_shapes = code
-            .functions
-            .iter()
-            .map(|f| vec![0u32; f.scopes.len()])
-            .collect();
+        let env_shapes = vec![0u32; code.scope_base.last().copied().unwrap_or(0) as usize];
         let globals = (0..count).map(|_| AtomicU64::new(0)).collect();
+        let ics = Arc::new(ic::IcStore::new(code.function_count()));
         let linked = LinkedScript {
             code,
             realm,
@@ -576,6 +1009,8 @@ impl Agent {
             templates: HashMap::new(),
             regexps: HashMap::new(),
             env_shapes,
+            module: module::NO_MODULE,
+            ics,
         };
         match self.script_free.pop() {
             Some(slot) => {
@@ -729,14 +1164,41 @@ impl Cx<'_> {
                 object: object_shape,
                 array: 0,
                 closure,
+                gen_closure: 0,
+                async_closure: 0,
+                async_gen_closure: 0,
                 native,
             },
             regexp_legacy: Value::UNDEFINED,
+            disposed: false,
         });
         self.agent.realm = index;
         builtins::init_realm(self, function_prototype);
         self.agent.realm = saved;
         RealmId(index)
+    }
+
+    /// Lets go of a realm (the realm of a frame whose document went away):
+    /// its global object, global environment and built-ins stop being
+    /// roots. Whatever of it is still reachable (a function of it that
+    /// another realm keeps, a job of it in the queue, a running frame)
+    /// keeps the whole realm working; when the next collection finds
+    /// nothing of it reachable, it is freed. Running code in a realm after
+    /// disposing of it is the host's mistake: it then sees an empty
+    /// object as its global. Disposing of the current realm, an unknown
+    /// realm or a disposed one does nothing.
+    pub fn dispose_realm(&mut self, realm: RealmId) {
+        if realm.0 == self.agent.realm {
+            return;
+        }
+        if let Some(r) = self.agent.realms.get_mut(realm.0 as usize) {
+            r.disposed = true;
+        }
+    }
+
+    /// Whether `realm` was disposed of ([`Cx::dispose_realm`]).
+    pub fn is_realm_disposed(&self, realm: RealmId) -> bool {
+        self.agent.realms.get(realm.0 as usize).is_none_or(|r| r.disposed)
     }
 
     /// The current realm.
@@ -794,30 +1256,41 @@ impl Cx<'_> {
     }
 
     /// The realm a function object belongs to (7.3.24 GetFunctionRealm).
-    pub(crate) fn function_realm(&self, function: ObjRef) -> u32 {
-        let heap = &self.agent.heap;
+    pub(crate) fn function_realm(&mut self, function: ObjRef) -> JsResult<u32> {
         let mut f = function;
-        for _ in 0..1000 {
-            match heap.kind(f) {
+        loop {
+            self.tick()?;
+            match self.agent.heap.kind(f) {
                 Kind::Closure => {
-                    if let Some((script, _)) = heap.slot(f, 0).as_code()
+                    if let Some((script, _)) = self.agent.heap.slot(f, 0).as_code()
                         && let Some(Some(linked)) = self.agent.scripts.get(script as usize)
                     {
-                        return linked.realm;
+                        return Ok(linked.realm);
                     }
                     break;
                 }
                 Kind::Native => {
-                    return heap.slot(f, 1).as_raw().unwrap_or(self.agent.realm);
+                    return Ok(self.agent.heap.slot(f, 1).as_raw().unwrap_or(self.agent.realm));
                 }
-                Kind::Bound => match heap.slot(f, 0).as_object() {
+                Kind::Bound => match self.agent.heap.slot(f, 0).as_object() {
                     Some(target) => f = target,
                     None => break,
                 },
+                Kind::Proxy => {
+                    if self.agent.heap.slot(f, 1).is_null() {
+                        return Err(
+                            self.type_error("Cannot perform 'GetFunctionRealm' on a proxy that has been revoked"),
+                        );
+                    }
+                    match self.agent.heap.slot(f, 0).as_object() {
+                        Some(target) => f = target,
+                        None => break,
+                    }
+                }
                 _ => break,
             }
         }
-        self.agent.realm
+        Ok(self.agent.realm)
     }
 
     // ----- exceptions -----
@@ -846,6 +1319,22 @@ impl Cx<'_> {
     pub fn throw_error(&mut self, kind: ErrorKind, message: &str) -> Thrown {
         let error = self.new_error(kind, message);
         self.throw(Value::object(error))
+    }
+
+    /// HostEnsureCanCompileStrings for the current realm
+    /// (`Host::ensure_can_compile_strings`): an `EvalError` when the host
+    /// refuses.
+    pub(crate) fn ensure_can_compile_strings(
+        &mut self,
+        parameters: &str,
+        body: &str,
+        direct: bool,
+    ) -> JsResult<()> {
+        let realm = self.current_realm();
+        match self.host.ensure_can_compile_strings(realm, parameters, body, direct) {
+            Ok(()) => Ok(()),
+            Err(message) => Err(self.throw_error(ErrorKind::EvalError, &message)),
+        }
     }
 
     pub fn type_error(&mut self, message: &str) -> Thrown {
@@ -1051,7 +1540,7 @@ impl Cx<'_> {
             self.refill()?;
         }
         if self.agent.heap.gc_pending {
-            self.collect();
+            self.collect_now();
             if self.agent.heap.bytes() > self.agent.heap.limit {
                 return Err(self.terminate(Termination::OutOfMemory));
             }
@@ -1104,9 +1593,159 @@ impl Cx<'_> {
 
     /// Collects garbage now. Everything not reachable from the stack, the
     /// realms, the roots and the host is freed.
+    ///
+    /// Called by the host, it also drops the lazy-compilation state of
+    /// every script (`Agent::release_compile_state`): a host collects when
+    /// it wants memory back.
     pub fn collect(&mut self) {
+        self.agent.heap.give_back = true;
+        self.collect_full();
+        self.agent.heap.give_back = false;
+        self.agent.release_compile_state();
+    }
+
+    /// A collection at a safepoint: a whole one for a small heap, else
+    /// the next slice of an incremental one (`heap::gc`, "incremental
+    /// marking"), which the last slice finishes.
+    pub(crate) fn collect_now(&mut self) {
+        let heap = &self.agent.heap;
+        if heap.stress && heap.stress_incremental {
+            if heap.marking {
+                self.mark_slice(STRESS_SLICE_WORK);
+            } else {
+                self.begin_incremental(STRESS_SLICE_WORK);
+            }
+        } else if heap.marking {
+            self.mark_slice(SLICE_WORK);
+        } else if !heap.stress
+            && self.agent.incremental_gc
+            && heap.threshold >= INCREMENTAL_HEAP
+            && heap.bytes() < heap.limit / 2
+        {
+            self.begin_incremental(SLICE_WORK);
+        } else {
+            self.collect_full();
+        }
+    }
+
+    /// For the host's event loop, when it is idle: the next slice of the
+    /// incremental collection under way, if there is one. Whether one is
+    /// still under way after it.
+    pub fn collect_slice(&mut self) -> bool {
+        if self.agent.heap.marking {
+            self.mark_slice(SLICE_WORK);
+        }
+        self.agent.heap.marking
+    }
+
+    /// A whole collection in one pause (one under way is finished).
+    pub(crate) fn collect_full(&mut self) {
+        let started = Instant::now();
+        if self.agent.heap.marking {
+            self.finish_collection(started);
+            return;
+        }
         let a = &mut *self.agent;
+        a.cycle_bytes_before = a.heap.bytes();
         a.heap.begin_collection();
+        self.mark_roots();
+        self.finish_collection(started);
+    }
+
+    /// The first slice: the roots, and some of the trace.
+    fn begin_incremental(&mut self, work: usize) {
+        let started = Instant::now();
+        let a = &mut *self.agent;
+        a.cycle_bytes_before = a.heap.bytes();
+        a.heap.begin_collection();
+        a.heap.begin_marking();
+        a.cycle_threshold = a.heap.threshold;
+        a.cycle_allocated = 0;
+        self.mark_roots();
+        self.mark_some(work);
+        self.end_slice(started);
+    }
+
+    /// A later slice: what the barrier recorded, then more of the trace;
+    /// the last one also finishes the collection.
+    fn mark_slice(&mut self, work: usize) {
+        let started = Instant::now();
+        let a = &mut *self.agent;
+        a.cycle_allocated = a.cycle_allocated.saturating_add(a.heap.since_gc);
+        // The program allocating as much as the heap held: finish now
+        // rather than let the heap keep growing.
+        let behind = a.cycle_allocated > a.cycle_threshold || a.heap.bytes() > a.heap.limit / 2;
+        if !behind && self.mark_some(work) {
+            self.end_slice(started);
+            return;
+        }
+        self.finish_collection(started);
+    }
+
+    /// The bookkeeping after a slice that leaves marking under way.
+    fn end_slice(&mut self, started: Instant) {
+        let a = &mut *self.agent;
+        a.heap.since_gc = 0;
+        a.heap.threshold = SLICE_BYTES;
+        a.heap.gc_pending = a.heap.stress;
+        let pause = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let t = &mut a.gc_time;
+        t.slices += 1;
+        t.total_ns = t.total_ns.saturating_add(pause);
+        t.max_pause_ns = t.max_pause_ns.max(pause);
+    }
+
+    /// Traces about `work` slots, with the realms and scripts it reaches;
+    /// whether marking has more to do.
+    fn mark_some(&mut self, work: usize) -> bool {
+        let a = &mut *self.agent;
+        a.heap.drain_barrier();
+        loop {
+            self.take_reached();
+            let a = &mut *self.agent;
+            let more = a.heap.trace_some(work);
+            if more {
+                return true;
+            }
+            if !a.heap.has_marked_realm() && !a.heap.has_marked_script() {
+                return false;
+            }
+        }
+    }
+
+    /// Marks what the realms and scripts reached since the last time keep.
+    /// Whether there were any.
+    fn take_reached(&mut self) -> bool {
+        let a = &mut *self.agent;
+        let mut found = false;
+        while let Some(index) = a.heap.take_marked_realm() {
+            found = true;
+            a.mark_realm_roots(index);
+        }
+        while let Some(script) = a.heap.take_marked_script() {
+            found = true;
+            if let Some(Some(linked)) = a.scripts.get(script as usize) {
+                a.heap.mark_realm(linked.realm);
+                for key in linked.keys.iter() {
+                    a.heap.mark_key(*key);
+                }
+                for &template in linked.templates.values() {
+                    a.heap.mark_value(template);
+                }
+                for &shape in &linked.env_shapes {
+                    if shape != 0 {
+                        a.heap.mark_shape(shape);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Marks the roots: the registers, frames and other values the agent
+    /// holds, the realms not disposed of, and what the host holds.
+    fn mark_roots(&mut self) {
+        let a = &mut *self.agent;
         let top = a.top.min(a.regs.len());
         for value in &a.regs[..top] {
             a.heap.mark_value(*value);
@@ -1118,6 +1757,9 @@ impl Cx<'_> {
             a.heap.mark_value(frame.args);
             a.heap.mark_script(frame.script);
         }
+        for &generator in &a.active_generators {
+            a.heap.mark_object(generator);
+        }
         a.heap.mark_value(a.pending);
         for value in a.roots.iter().chain(a.persistent.iter()) {
             a.heap.mark_value(*value);
@@ -1126,55 +1768,138 @@ impl Cx<'_> {
             a.heap.mark_value(*key);
             a.heap.mark_value(*symbol);
         }
-        for realm in &a.realms {
-            a.heap.mark_object(realm.global);
-            a.heap.mark_object(realm.global_env);
-            a.heap.mark_value(realm.regexp_legacy);
-            for value in &realm.intrinsics {
-                a.heap.mark_value(*value);
-            }
-            let s = realm.shapes;
-            for shape in [s.object, s.array, s.closure, s.native] {
-                a.heap.mark_shape(shape);
+        for job in &a.jobs {
+            for value in job.values {
+                a.heap.mark_value(value);
             }
         }
-        {
-            let heap = &mut a.heap;
-            self.host.trace(&mut |value| heap.mark_value(value));
+        for &value in &a.kept_alive {
+            a.heap.mark_value(value);
         }
-        loop {
-            a.heap.trace();
-            let mut found = false;
-            while let Some(script) = a.heap.take_marked_script() {
-                found = true;
-                if let Some(Some(linked)) = a.scripts.get(script as usize) {
-                    for key in linked.keys.iter() {
-                        a.heap.mark_key(*key);
-                    }
-                    for &template in linked.templates.values() {
-                        a.heap.mark_value(template);
-                    }
-                    for shapes in &linked.env_shapes {
-                        for &shape in shapes {
-                            a.heap.mark_shape(shape);
-                        }
+        a.heap.mark_value(a.module_record);
+        for &(buffer, _, promise) in &a.waiters {
+            a.heap.mark_value(buffer);
+            a.heap.mark_value(promise);
+        }
+        for &key in &a.module_names {
+            a.heap.mark_key(key);
+        }
+        // A realm the host disposed of is kept only while code of it is
+        // reachable (`Realm::disposed`); the others are roots.
+        a.heap.track_realms = a.realms.iter().any(|r| r.disposed);
+        for (index, realm) in a.realms.iter().enumerate() {
+            if !realm.disposed {
+                a.heap.mark_realm(index as u32);
+            }
+        }
+        // While marking was under way, realms and scripts already looked
+        // at may have made intrinsics, template objects and environment
+        // shapes.
+        if a.heap.marking {
+            for index in 0..a.realms.len() {
+                if a.heap.realm_is_marked(index as u32) {
+                    a.mark_realm_roots(index as u32);
+                }
+            }
+            for (index, linked) in a.scripts.iter().enumerate() {
+                let Some(linked) = linked else {
+                    continue;
+                };
+                if !a.heap.script_is_marked(index as u32) {
+                    continue;
+                }
+                for &template in linked.templates.values() {
+                    a.heap.mark_value(template);
+                }
+                for &shape in &linked.env_shapes {
+                    if shape != 0 {
+                        a.heap.mark_shape(shape);
                     }
                 }
             }
-            if !found {
-                break;
+        }
+        let heap = &mut a.heap;
+        self.host.trace(&mut |value| heap.mark_value(value));
+    }
+
+    /// The last pause of a collection: the roots again (if marking was
+    /// incremental), the rest of the trace, the weak parts, the sweep.
+    fn finish_collection(&mut self, started: Instant) {
+        if self.agent.heap.marking {
+            self.mark_roots();
+        }
+        loop {
+            self.mark_some(usize::MAX);
+            if self.take_reached() {
+                continue;
+            }
+            let a = &mut *self.agent;
+            if a.heap.has_mark_work() {
+                continue;
+            }
+            if !a.heap.trace_ephemerons() {
+                let mut tracer = host::WeakTracer {
+                    heap: &mut a.heap,
+                    marked_any: false,
+                };
+                self.host.trace_weak(&mut tracer);
+                if !tracer.marked_any {
+                    break;
+                }
             }
         }
+        let a = &mut *self.agent;
+        if a.heap.marking {
+            a.heap.end_marking();
+            a.heap.threshold = a.cycle_threshold;
+        }
+        if a.heap.track_realms {
+            a.release_unmarked_realms();
+        }
+        let cleanup = a.heap.clear_weak();
         for index in 0..a.scripts.len() {
             if a.scripts[index].is_some() && !a.heap.script_is_marked(index as u32) {
                 a.scripts[index] = None;
                 a.script_free.push(index as u32);
             }
         }
+        if !a.heap.stress {
+            for linked in a.scripts.iter().flatten() {
+                linked.code.age(true);
+            }
+        }
+        let bytes_before = a.cycle_bytes_before;
         a.last_gc = a.heap.sweep();
+        // A register file that deep recursion grew is cut back to what the
+        // frames now use (with room to spare).
+        let keep = (a.top * 2 + 256).max(1024);
+        if a.regs.len() > 4 * keep {
+            a.regs.truncate(keep);
+            a.regs.shrink_to_fit();
+        }
         if a.heap.stress {
             a.heap.gc_pending = false;
         }
+        self.host.after_collection(&host::Liveness { heap: &a.heap });
+        // 9.10.4.1: the cleanup of registries whose targets died runs as a
+        // job of the queue.
+        for (registry, realm) in cleanup {
+            let none = Value::UNDEFINED;
+            let job = [Value::object(registry), none, none, none, none];
+            if self.enqueue_job(jobs::JobKind::Cleanup, job, realm).is_err() {
+                break;
+            }
+        }
+        let a = &mut *self.agent;
+        let pause = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        a.last_gc.bytes_before = bytes_before;
+        a.last_gc.bytes_after = a.heap.bytes();
+        a.last_gc.pause_ns = pause;
+        let t = &mut a.gc_time;
+        t.collections += 1;
+        t.total_ns = t.total_ns.saturating_add(pause);
+        t.max_pause_ns = t.max_pause_ns.max(pause);
+        t.peak_bytes = t.peak_bytes.max(bytes_before);
     }
 
     // ----- running -----
@@ -1223,6 +1948,20 @@ impl Cx<'_> {
         }
     }
 
+    /// Runs a compiled script in `realm` from inside a native function or
+    /// a host callback: the completion value, or the error as it is, so an
+    /// exception stays pending for the caller to take
+    /// ([`Cx::take_exception`]) and report, and a termination goes on
+    /// stopping the outer script. Unlike [`Cx::run_script`] it never turns
+    /// the outcome into a [`Failure`] and never clears the agent's state
+    /// at the end of a run.
+    pub fn run_script_nested(&mut self, script: &Script, realm: RealmId) -> JsResult<Value> {
+        if self.agent.realms.get(realm.0 as usize).is_none_or(|r| r.disposed) {
+            return Err(self.type_error("The realm of the script was disposed of"));
+        }
+        self.run_script_inner(script, realm.0)
+    }
+
     /// Runs `f` with `realm` as the current realm.
     pub fn in_realm<T>(&mut self, realm: RealmId, f: impl FnOnce(&mut Cx<'_>) -> T) -> T {
         let saved = self.agent.realm;
@@ -1237,6 +1976,15 @@ impl Cx<'_> {
         let poison = self.agent.heap.poison();
         if self.agent.depth == 0 {
             self.agent.heap.clear_poison();
+            if self.agent.frames.is_empty() {
+                // 9.10.3 ClearKeptObjects: the synchronous run is over.
+                self.agent.kept_alive.clear();
+                // Back with the host: lazy-compilation state that has not
+                // been used in this run or the one before is dropped.
+                for linked in self.agent.scripts.iter().flatten() {
+                    linked.code.age(false);
+                }
+            }
         }
         if let Some(why) = poison
             && !matches!(result, Err(Thrown::Terminate))

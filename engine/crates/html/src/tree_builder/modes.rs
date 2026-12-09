@@ -196,12 +196,27 @@ impl TreeBuilder<'_> {
                 self.frameset_ok = false;
                 self.mode = Mode::InTemplate;
                 self.template_modes.push(Mode::InTemplate);
-                let template = self.create_element(&t, Namespace::Html);
                 // Computed before the template is pushed: afterwards the
-                // appropriate place would be inside its own contents.
+                // appropriate place would be inside its own contents (or
+                // attached shadow root).
                 let (parent, before) = self.appropriate_place(None);
-                self.push(template);
-                self.doc.insert_before(parent, template, before);
+                if let Some(init) = self.declarative_shadow_init(&t)
+                    && self.declarative_shadows.try_reserve(1).is_ok()
+                    && let Ok(shadow_root) = self.doc.attach_shadow(parent, init)
+                {
+                    // WHATWG HTML §13.2.6.4.4 (streaming declarative shadow
+                    // DOM): attach the shadow root immediately, leave the
+                    // declarative `<template>` out of the host's light tree,
+                    // and route insertions into `shadow_root` until this
+                    // scaffolding `<template>` is popped.
+                    let template = self.doc.create_element(Namespace::Html, a::TEMPLATE);
+                    self.declarative_shadows.push((template, shadow_root));
+                    self.push(template);
+                } else {
+                    let template = self.create_element(&t, Namespace::Html);
+                    self.push(template);
+                    self.doc.insert_before(parent, template, before);
+                }
             }
             Tok::End(t) if t.name == a::TEMPLATE => {
                 if !self.is_open(a::TEMPLATE) {
@@ -1083,7 +1098,12 @@ impl TreeBuilder<'_> {
                 return Step::Reprocess;
             }
             Tok::End(_) => {
-                // For `</script>` this is where a script would run.
+                // For `</script>` this is where a script runs: the parser
+                // stops for the embedder when it asked to.
+                let node = self.current();
+                if self.options.pause_at_scripts && self.doc.is_html_element(node, a::SCRIPT) {
+                    self.pending_script = Some(node);
+                }
                 self.pop();
                 self.mode = self.original_mode;
             }

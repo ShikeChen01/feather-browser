@@ -916,12 +916,21 @@ fn a_reloaded_name_never_gets_another_fonts_data() {
 fn memory_returns_after_loading_and_dropping_100_fonts() {
     let _heavy = heavy();
     let _context = Context::acquire().unwrap();
-    // 637 KiB each, so 100 of them are 62 MiB that must not stay.
+    // 637 KiB each, so 100 of them are 62 MiB that must not stay. Each copy
+    // has bytes of its own after the end of its tables, or the font cache
+    // would hold them all as one file.
     let lato = font_file("Lato-Medium.ttf");
+    let mut copies = 0u64;
+    let mut copy = move || {
+        copies += 1;
+        let mut bytes = lato.clone();
+        bytes.extend_from_slice(&copies.to_le_bytes());
+        bytes
+    };
     let mut surface = Surface::new(200, 60, 1.0).unwrap();
-    let mut round = |keep: &mut Vec<FontLibrary>| {
+    let mut round = |keep: &mut Vec<FontLibrary>, bytes: Vec<u8>| {
         let mut library = FontLibrary::new().unwrap();
-        let faces = library.add_bytes(&lato).unwrap();
+        let faces = library.add_bytes(&bytes).unwrap();
         let font = loaded(&library, &[&faces[0].family], 20.0);
         assert!(font.width("Leak?").unwrap() > 0.0);
         surface.draw_text(&font, "Leak?", 5.0, 30.0, BLACK).unwrap();
@@ -932,18 +941,17 @@ fn memory_returns_after_loading_and_dropping_100_fonts() {
     // One at a time: load, use, drop.
     let mut none = Vec::new();
     for _ in 0..5 {
-        round(&mut none);
+        round(&mut none, copy());
         none.clear();
     }
     let before = feather_gfx::process_private_bytes();
     for _ in 0..100 {
-        round(&mut none);
+        round(&mut none, copy());
         none.clear();
     }
     let grown = feather_gfx::process_private_bytes().saturating_sub(before);
     println!(
-        "100 fonts of {} bytes loaded, used and dropped in turn: private bytes grew by {grown}",
-        lato.len()
+        "100 fonts of 637 KiB loaded, used and dropped in turn: private bytes grew by {grown}"
     );
     assert!(
         grown < 24 << 20,
@@ -955,7 +963,7 @@ fn memory_returns_after_loading_and_dropping_100_fonts() {
     let before = feather_gfx::process_private_bytes();
     let mut all = Vec::new();
     for _ in 0..100 {
-        round(&mut all);
+        round(&mut all, copy());
     }
     let held = feather_gfx::process_private_bytes().saturating_sub(before);
     drop(all);
@@ -974,7 +982,7 @@ fn memory_returns_after_loading_and_dropping_100_fonts() {
     let mut library = FontLibrary::new().unwrap();
     let before = feather_gfx::process_private_bytes();
     let sources: Vec<_> = (0..100)
-        .map(|_| library.add_bytes(&lato).unwrap()[0].source)
+        .map(|_| library.add_bytes(&copy()).unwrap()[0].source)
         .collect();
     assert!(loaded(&library, &["Lato"], 20.0).width("held").unwrap() > 0.0);
     let held = feather_gfx::process_private_bytes().saturating_sub(before);
@@ -992,7 +1000,7 @@ fn memory_returns_after_loading_and_dropping_100_fonts() {
         "{kept} bytes kept after removing 100 fonts"
     );
     // The emptied library is as good as new.
-    library.add_bytes(&lato).unwrap();
+    library.add_bytes(&copy()).unwrap();
     assert_eq!(loaded(&library, &["Lato"], 20.0).family(), "Lato");
 }
 

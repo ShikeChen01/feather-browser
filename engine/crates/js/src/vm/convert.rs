@@ -774,8 +774,8 @@ impl Cx<'_> {
             names.string
         } else if value.as_symbol().is_some() {
             names.symbol
-        } else if let Some(o) = value.as_object() {
-            if self.agent.heap.kind(o).is_function() {
+        } else if value.is_object() {
+            if self.is_callable(value) {
                 names.function
             } else {
                 names.object
@@ -791,7 +791,7 @@ impl Cx<'_> {
         let Some(c) = constructor.as_object() else {
             return Ok(false);
         };
-        if !self.agent.heap.kind(c).is_function() {
+        if !self.is_callable(constructor) {
             return Ok(false);
         }
         if self.agent.heap.kind(c) == Kind::Bound {
@@ -799,7 +799,7 @@ impl Cx<'_> {
             self.check_stack()?;
             return self.instance_of(value, target);
         }
-        let Some(object) = value.as_object() else {
+        let Some(mut object) = value.as_object() else {
             return Ok(false);
         };
         let key = PropKey::Key(self.agent.names.prototype);
@@ -807,15 +807,34 @@ impl Cx<'_> {
         let Some(proto) = proto.as_object() else {
             return Err(self.type_error("Function has non-object prototype in instanceof check"));
         };
-        let heap = &self.agent.heap;
-        let mut current = heap.prototype(heap.idx(object));
-        while let Some(p) = current.as_object() {
-            if p == proto {
-                return Ok(true);
+        let mark = self.roots_mark();
+        self.root(Value::object(proto));
+        let mut res = Ok(false);
+        loop {
+            if let Err(e) = self.tick() {
+                res = Err(e);
+                break;
             }
-            current = heap.prototype(heap.idx(p));
+            let next = match self.get_prototype_of(object) {
+                Ok(v) => v,
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                }
+            };
+            let Some(p) = next.as_object() else {
+                break;
+            };
+            if p == proto {
+                res = Ok(true);
+                break;
+            }
+            self.reset_roots(mark + 1);
+            self.root(next);
+            object = p;
         }
-        Ok(false)
+        self.reset_roots(mark);
+        res
     }
 
     /// 13.10.2 InstanceofOperator.
@@ -961,7 +980,7 @@ impl Cx<'_> {
             return format!("{}n", self.agent.heap.bigint(b).to_decimal_string());
         }
         match value.as_object() {
-            Some(o) if self.agent.heap.kind(o).is_function() => "function".to_string(),
+            Some(_) if self.is_callable(value) => "function".to_string(),
             Some(o) if self.agent.heap.kind(o) == Kind::Array => "array".to_string(),
             _ => "object".to_string(),
         }

@@ -220,6 +220,23 @@ impl<'a> Parser<'a> {
         parser
     }
 
+    /// Seeds the outer private scope with private names from enclosing classes
+    /// for direct `eval` (ECMA-262 19.2.1.1 step 11).
+    pub(crate) fn seed_private_names(&mut self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        self.enter_class_body();
+        if let Some(scope) = self.private_scopes.last_mut() {
+            for name in names {
+                let atom = self.lx.atoms.intern(name);
+                if !scope.declared.iter().any(|(n, _)| *n == atom) {
+                    scope.declared.push((atom, 0xFF));
+                }
+            }
+        }
+    }
+
     /// Parses the whole source. An error comes with a flag telling whether
     /// it was the stack budget, and both outcomes with the nesting statistics.
     pub(crate) fn parse_program(mut self) -> (Result<Program, (SyntaxError, bool)>, NestingStats) {
@@ -315,6 +332,9 @@ impl<'a> Parser<'a> {
         }
         if self.is_module {
             self.check_pending_exports()?;
+        }
+        if !self.private_scopes.is_empty() {
+            self.exit_class_body()?;
         }
         let body = self.finish_list(mark);
         let end = self.src.len() as u32;

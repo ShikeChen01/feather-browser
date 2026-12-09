@@ -6,7 +6,11 @@
 
 #include "common.h"
 
+#include <shlwapi.h>
+
+#include <algorithm>
 #include <climits>
+#include <cmath>
 
 namespace {
 
@@ -106,6 +110,125 @@ HRESULT read_rgba(IWICBitmap* bitmap, uint32_t width, uint32_t height, uint8_t* 
         unpremultiply_row(data + size_t{y} * stride, out + size_t{y} * width * 4, width, true);
     }
     return S_OK;
+}
+
+namespace {
+
+constexpr uint64_t kMaxEncodedBytes = uint64_t{256} << 20;
+
+FgStatus read_stream_to_sink(IStream* stream, FgAllocFn alloc, void* user, size_t* out_len) {
+    STATSTG stat{};
+    FG_HR(stream->Stat(&stat, STATFLAG_NONAME), FG_ERR_WIC);
+    const uint64_t total64 = stat.cbSize.QuadPart;
+    if (total64 > kMaxEncodedBytes || total64 > static_cast<uint64_t>(SIZE_MAX)) {
+        return fg::fail(FG_ERR_TOO_LARGE, E_INVALIDARG);
+    }
+    const size_t total = static_cast<size_t>(total64);
+    if (total == 0) {
+        *out_len = 0;
+        return FG_OK;
+    }
+    LARGE_INTEGER zero{};
+    FG_HR(stream->Seek(zero, STREAM_SEEK_SET, nullptr), FG_ERR_WIC);
+    uint8_t* dst = alloc(user, total);
+    if (!dst) {
+        return fg::fail(FG_ERR_OUT_OF_MEMORY, E_OUTOFMEMORY);
+    }
+    size_t done = 0;
+    while (done < total) {
+        const ULONG want = static_cast<ULONG>(std::min<size_t>(total - done, size_t{1} << 24));
+        ULONG got = 0;
+        FG_HR(stream->Read(dst + done, want, &got), FG_ERR_WIC);
+        if (got == 0) break;
+        done += got;
+    }
+    if (done != total) {
+        return fg::fail(FG_ERR_WIC, E_UNEXPECTED);
+    }
+    *out_len = done;
+    return FG_OK;
+}
+
+}  // namespace
+
+FgStatus encode_mem_png(IWICImagingFactory* wic, uint32_t width, uint32_t height,
+                        void (*fill_row)(uint32_t y, uint8_t* bgra_out, void* row_ctx),
+                        void* row_ctx, FgAllocFn alloc, void* user, size_t* out_len) {
+    ComPtr<IStream> stream;
+    stream.Attach(SHCreateMemStream(nullptr, 0));
+    if (!stream) return fg::fail(FG_ERR_OUT_OF_MEMORY, E_OUTOFMEMORY);
+
+    ComPtr<IWICBitmapEncoder> encoder;
+    FG_HR(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder), FG_ERR_WIC);
+    FG_HR(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache), FG_ERR_WIC);
+    ComPtr<IWICBitmapFrameEncode> frame;
+    FG_HR(encoder->CreateNewFrame(&frame, nullptr), FG_ERR_WIC);
+    FG_HR(frame->Initialize(nullptr), FG_ERR_WIC);
+    FG_HR(frame->SetSize(width, height), FG_ERR_WIC);
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+    FG_HR(frame->SetPixelFormat(&format), FG_ERR_WIC);
+    if (!IsEqualGUID(format, GUID_WICPixelFormat32bppBGRA)) {
+        return fg::fail(FG_ERR_WIC, WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT);
+    }
+
+    const uint32_t row_bytes = width * 4u;
+    const uint32_t strip_rows = std::clamp((1u << 20) / row_bytes, 1u, height);
+    std::vector<uint8_t> strip(size_t{row_bytes} * strip_rows);
+    for (uint32_t y = 0; y < height; y += strip_rows) {
+        const uint32_t rows = std::min(strip_rows, height - y);
+        for (uint32_t row = 0; row < rows; ++row) {
+            fill_row(y + row, strip.data() + size_t{row} * row_bytes, row_ctx);
+        }
+        FG_HR(frame->WritePixels(rows, row_bytes, rows * row_bytes, strip.data()), FG_ERR_WIC);
+    }
+    FG_HR(frame->Commit(), FG_ERR_WIC);
+    FG_HR(encoder->Commit(), FG_ERR_WIC);
+    return read_stream_to_sink(stream.Get(), alloc, user, out_len);
+}
+
+FgStatus encode_mem_jpeg(IWICImagingFactory* wic, uint32_t width, uint32_t height, float quality,
+                         void (*fill_row)(uint32_t y, uint8_t* bgr_out, void* row_ctx),
+                         void* row_ctx, FgAllocFn alloc, void* user, size_t* out_len) {
+    ComPtr<IStream> stream;
+    stream.Attach(SHCreateMemStream(nullptr, 0));
+    if (!stream) return fg::fail(FG_ERR_OUT_OF_MEMORY, E_OUTOFMEMORY);
+
+    ComPtr<IWICBitmapEncoder> encoder;
+    FG_HR(wic->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder), FG_ERR_WIC);
+    FG_HR(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache), FG_ERR_WIC);
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IPropertyBag2> props;
+    FG_HR(encoder->CreateNewFrame(&frame, &props), FG_ERR_WIC);
+    if (props) {
+        wchar_t prop_name[] = L"ImageQuality";
+        PROPBAG2 option{};
+        option.pstrName = prop_name;
+        VARIANT value{};
+        value.vt = VT_R4;
+        value.fltVal = std::clamp(quality, 0.0f, 1.0f);
+        FG_HR(props->Write(1, &option, &value), FG_ERR_WIC);
+    }
+    FG_HR(frame->Initialize(props.Get()), FG_ERR_WIC);
+    FG_HR(frame->SetSize(width, height), FG_ERR_WIC);
+    WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
+    FG_HR(frame->SetPixelFormat(&format), FG_ERR_WIC);
+    if (!IsEqualGUID(format, GUID_WICPixelFormat24bppBGR)) {
+        return fg::fail(FG_ERR_WIC, WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT);
+    }
+
+    const uint32_t row_stride = (width * 3u + 3u) & ~3u;
+    const uint32_t strip_rows = std::clamp((1u << 20) / row_stride, 1u, height);
+    std::vector<uint8_t> strip(size_t{row_stride} * strip_rows, 0u);
+    for (uint32_t y = 0; y < height; y += strip_rows) {
+        const uint32_t rows = std::min(strip_rows, height - y);
+        for (uint32_t row = 0; row < rows; ++row) {
+            fill_row(y + row, strip.data() + size_t{row} * row_stride, row_ctx);
+        }
+        FG_HR(frame->WritePixels(rows, row_stride, rows * row_stride, strip.data()), FG_ERR_WIC);
+    }
+    FG_HR(frame->Commit(), FG_ERR_WIC);
+    FG_HR(encoder->Commit(), FG_ERR_WIC);
+    return read_stream_to_sink(stream.Get(), alloc, user, out_len);
 }
 
 }  // namespace fg
@@ -365,5 +488,82 @@ extern "C" FgStatus fg_image_read_rgba(const FgImage* image, uint8_t* out, size_
         FG_REQUIRE(out_len == size_t{image->width} * image->height * 4);
         FG_HR(fg::read_rgba(image->bitmap.Get(), image->width, image->height, out), FG_ERR_WIC);
         return FG_OK;
+    });
+}
+
+namespace {
+
+struct RgbaSlice {
+    const uint8_t* data = nullptr;
+    uint32_t width = 0;
+};
+
+void rgba_to_bgra_row(uint32_t y, uint8_t* out, void* ctx) {
+    const auto* slice = static_cast<const RgbaSlice*>(ctx);
+    const uint8_t* src = slice->data + size_t{y} * slice->width * 4u;
+    for (uint32_t x = 0; x < slice->width; ++x, src += 4, out += 4) {
+        out[0] = src[2];
+        out[1] = src[1];
+        out[2] = src[0];
+        out[3] = src[3];
+    }
+}
+
+void rgba_to_bgr_row(uint32_t y, uint8_t* out, void* ctx) {
+    const auto* slice = static_cast<const RgbaSlice*>(ctx);
+    const uint8_t* src = slice->data + size_t{y} * slice->width * 4u;
+    for (uint32_t x = 0; x < slice->width; ++x, src += 4, out += 3) {
+        const uint32_t alpha = src[3];
+        if (alpha == 255) {
+            out[0] = src[2];
+            out[1] = src[1];
+            out[2] = src[0];
+        } else if (alpha == 0) {
+            out[0] = 0;
+            out[1] = 0;
+            out[2] = 0;
+        } else {
+            out[0] = fg::premultiply(src[2], alpha);
+            out[1] = fg::premultiply(src[1], alpha);
+            out[2] = fg::premultiply(src[0], alpha);
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" FgStatus fg_encode_rgba_png(FgContext* ctx, uint32_t width, uint32_t height,
+                                       const uint8_t* rgba, size_t len, FgAllocFn alloc, void* user,
+                                       size_t* out_len) {
+    return fg::guarded([&]() -> FgStatus {
+        FG_REQUIRE(out_len);
+        *out_len = 0;
+        FG_REQUIRE(ctx && rgba && alloc && width > 0 && height > 0);
+        FG_ON_THREAD(ctx);
+        if (width > FG_MAX_ENCODE_SIDE || height > FG_MAX_ENCODE_SIDE) {
+            return fg::fail(FG_ERR_TOO_LARGE, E_INVALIDARG);
+        }
+        FG_REQUIRE(len == size_t{width} * height * 4u);
+        RgbaSlice slice{rgba, width};
+        return fg::encode_mem_png(ctx->wic.Get(), width, height, rgba_to_bgra_row, &slice, alloc,
+                                  user, out_len);
+    });
+}
+
+extern "C" FgStatus fg_encode_rgba_jpeg(FgContext* ctx, uint32_t width, uint32_t height,
+                                        const uint8_t* rgba, size_t len, float quality,
+                                        FgAllocFn alloc, void* user, size_t* out_len) {
+    return fg::guarded([&]() -> FgStatus {
+        FG_REQUIRE(out_len);
+        *out_len = 0;
+        FG_REQUIRE(ctx && rgba && alloc && width > 0 && height > 0 && std::isfinite(quality));
+        FG_ON_THREAD(ctx);
+        if (width > FG_MAX_ENCODE_SIDE || height > FG_MAX_ENCODE_SIDE) {
+            return fg::fail(FG_ERR_TOO_LARGE, E_INVALIDARG);
+        }
+        FG_REQUIRE(len == size_t{width} * height * 4u);
+        RgbaSlice slice{rgba, width};
+        return fg::encode_mem_jpeg(ctx->wic.Get(), width, height, quality, rgba_to_bgr_row, &slice,
+                                   alloc, user, out_len);
     });
 }

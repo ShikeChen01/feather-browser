@@ -1,6 +1,13 @@
 # Build output, wherever cargo was run from.
 target/
 
+# Packaged release artifacts produced by tools/pack-release.ps1.
+/dist/
+# Local scratch artifacts, extra previews, and engineering notes kept in-repo.
+/artifacts/
+__pycache__/
+*.pyc
+
 # Other projects' code, fetched for tests, not ours to keep here.
 /third_party
 node_modules/
@@ -8,3 +15,8 @@ node_modules/
 # The conformance suites are fetched by engine/conformance/fetch.mjs at the
 # commits pinned in engine/conformance/suites.json.
 /engine/conformance/*/
+
+# Saved copies of real web pages for the memory benchmark: other sites'
+# content, re-created by engine/tools/memory-pages.mjs from the manifest.
+/engine/conformance-local/memory-pages/*
+!/engine/conformance-local/memory-pages/manifest.json

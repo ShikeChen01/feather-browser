@@ -10,6 +10,8 @@
 //! references through a [`Renderer`], and [`compare`] tells whether two
 //! pictures count as equal.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -21,8 +23,102 @@ mod run;
 mod server;
 
 pub use engine::Engine;
-pub use run::{CRASH, Outcome, Renderer, Run, Session, TestResult, VIEWPORT, run};
+pub use run::{CRASH, NotRun, Outcome, Renderer, Run, Session, TestResult, VIEWPORT, run};
 pub use server::Server;
+
+/// A folder of web-platform-tests the tools can score: its name on the
+/// command line, the checkout it is in (below `engine/conformance`), and
+/// its folder in that checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Suite {
+    pub name: &'static str,
+    pub checkout: &'static str,
+    pub folder: &'static str,
+    /// Whether its reference tests are what it is scored on; the others
+    /// are counted by `census` for the work on JavaScript in pages.
+    pub reftests: bool,
+}
+
+impl Suite {
+    const fn new(
+        name: &'static str,
+        checkout: &'static str,
+        folder: &'static str,
+        reftests: bool,
+    ) -> Suite {
+        Suite {
+            name,
+            checkout,
+            folder,
+            reftests,
+        }
+    }
+
+    /// The scanned folder on disk.
+    pub fn root(&self) -> PathBuf {
+        conformance_dir(self.checkout).join(self.folder)
+    }
+
+    /// The scanned folder on the server, from its root, with slashes on
+    /// both sides: `/css/CSS2/`.
+    pub fn server_prefix(&self) -> String {
+        format!("/{}/", self.folder)
+    }
+}
+
+/// Every suite the tools know. The first is the default.
+pub const SUITES: [Suite; 16] = [
+    Suite::new("css2", "wpt-css2", "css/CSS2", true),
+    Suite::new("css-flexbox", "wpt-features", "css/css-flexbox", true),
+    Suite::new("css-grid", "wpt-features", "css/css-grid", true),
+    Suite::new(
+        "css-backgrounds",
+        "wpt-features",
+        "css/css-backgrounds",
+        true,
+    ),
+    Suite::new("css-transforms", "wpt-features", "css/css-transforms", true),
+    Suite::new(
+        "css-writing-modes",
+        "wpt-features",
+        "css/css-writing-modes",
+        true,
+    ),
+    Suite::new("css-logical", "wpt-features", "css/css-logical", true),
+    Suite::new("css-transitions", "wpt-features", "css/css-transitions", true),
+    Suite::new("css-animations", "wpt-features", "css/css-animations", true),
+    Suite::new("dom", "wpt-features", "dom", false),
+    Suite::new("canvas", "wpt-features", "html/canvas", false),
+    Suite::new("forms", "wpt-features", "html/semantics/forms", false),
+    Suite::new("fetch", "wpt-features", "fetch", false),
+    Suite::new("csp", "wpt-features", "content-security-policy", false),
+    Suite::new("sri", "wpt-features", "subresource-integrity", false),
+    Suite::new("svg", "wpt-features", "svg", true),
+];
+
+/// Takes `--suite NAME` out of the arguments: the suite named (the first
+/// of [`SUITES`] if none is) and the other arguments. `Err` holds a message
+/// for an unknown or missing name.
+pub fn take_suite(arguments: &[String]) -> Result<(Suite, Vec<String>), String> {
+    let names = || SUITES.map(|suite| suite.name).join(", ");
+    let mut suite = SUITES[0];
+    let mut rest = Vec::new();
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        if argument != "--suite" {
+            rest.push(argument.clone());
+            continue;
+        }
+        let name = arguments
+            .next()
+            .ok_or_else(|| format!("--suite needs a name: {}", names()))?;
+        suite = *SUITES
+            .iter()
+            .find(|suite| suite.name == name)
+            .ok_or_else(|| format!("no suite {name:?}; known: {}", names()))?;
+    }
+    Ok((suite, rest))
+}
 
 /// One reference test found on disk.
 #[derive(Debug, Clone)]
@@ -70,20 +166,52 @@ impl Test {
                 .any(|flag| Self::UNSUITABLE_FLAGS.contains(&flag.as_str()))
     }
 
-    /// The first folder of the path, used to group results.
-    pub fn group(&self) -> &str {
-        self.path.split('/').next().unwrap_or("")
+    /// The group of results the test is counted in: see [`group_of`].
+    pub fn group(&self) -> String {
+        group_of(&self.path)
     }
 }
 
 #[derive(Debug, Default)]
 pub struct Manifest {
     pub tests: Vec<Test>,
-    /// Page files that are not tests: references, support pages, and tests
-    /// that only a person can judge.
+    /// Page files that are not reference tests: references, support pages,
+    /// and the tests counted in `other_tests`.
     pub other_pages: usize,
     /// Files that could not be read.
     pub unreadable: usize,
+    /// Tests of other kinds, counted but not run.
+    pub other_tests: OtherTests,
+}
+
+/// The tests in a folder that are not reference tests, told apart the way
+/// the web-platform-tests manifest does. Files in `resources`, `support`
+/// and `tools` folders are not tests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OtherTests {
+    /// Pages that load `/resources/testharness.js` (not crash or manual
+    /// tests). Each holds one or more subtests, all run by JavaScript.
+    pub testharness_pages: usize,
+    /// Scripts the server wraps in a page: `.any.js` (run in a window and
+    /// a worker at least), `.window.js`, `.worker.js`.
+    pub script_tests: usize,
+    /// Tests that pass if the page loads without crashing: `-crash` in the
+    /// name or a `crashtests` folder.
+    pub crashtests: usize,
+    /// Of those, the ones without a `<script>`, which need no JavaScript.
+    pub static_crashtests: usize,
+    /// Pages with `-manual` in the name: a person runs them.
+    pub manual: usize,
+}
+
+/// Whether a path below a suite is in a folder web-platform-tests keeps
+/// for files that are not tests.
+fn in_non_test_folder(relative: &str) -> bool {
+    let mut folders: Vec<&str> = relative.split('/').collect();
+    folders.pop();
+    folders
+        .iter()
+        .any(|folder| matches!(*folder, "resources" | "support" | "tools"))
 }
 
 /// Reads every page under `root` and returns the reference tests among
@@ -109,18 +237,46 @@ pub fn scan(root: &Path) -> Manifest {
                 .and_then(|extension| extension.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if !matches!(extension.as_str(), "html" | "htm" | "xht" | "xhtml") {
+            let relative = relative_path(root, &path);
+            let counted = !in_non_test_folder(&relative);
+            let name = relative.rsplit('/').next().unwrap_or("");
+            if extension == "js" {
+                let wrapped = [".any.js", ".window.js", ".worker.js"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix));
+                manifest.other_tests.script_tests += usize::from(counted && wrapped);
+                continue;
+            }
+            if !matches!(extension.as_str(), "html" | "htm" | "xht" | "xhtml" | "svg") {
                 continue;
             }
             let Ok(bytes) = std::fs::read(&path) else {
                 manifest.unreadable += 1;
                 continue;
             };
-            let relative = relative_path(root, &path);
-            let xhtml = matches!(extension.as_str(), "xht" | "xhtml");
-            match read_test(&bytes, relative, xhtml) {
-                Some(test) => manifest.tests.push(test),
-                None => manifest.other_pages += 1,
+            // SVG documents are XML too.
+            let xhtml = matches!(extension.as_str(), "xht" | "xhtml" | "svg");
+            let crash = name.contains("-crash.")
+                || relative.split('/').any(|folder| folder == "crashtests");
+            let manual = name.contains("-manual.");
+            match read_page(&bytes, relative.clone(), xhtml) {
+                Page::Reftest(test) => manifest.tests.push(test),
+                Page::Other { .. } if !counted => manifest.other_pages += 1,
+                Page::Other {
+                    testharness,
+                    script,
+                } => {
+                    manifest.other_pages += 1;
+                    let other = &mut manifest.other_tests;
+                    if manual {
+                        other.manual += 1;
+                    } else if crash {
+                        other.crashtests += 1;
+                        other.static_crashtests += usize::from(!script);
+                    } else if testharness {
+                        other.testharness_pages += 1;
+                    }
+                }
             }
         }
     }
@@ -137,8 +293,28 @@ fn relative_path(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
+/// What a page turned out to be.
+enum Page {
+    Reftest(Test),
+    /// Not a reference test. `testharness`: it loads `testharness.js`;
+    /// `script`: it has a `<script>` or waits for one.
+    Other {
+        testharness: bool,
+        script: bool,
+    },
+}
+
 /// Parses one page and returns it as a test if it names a reference.
+#[cfg(test)]
 fn read_test(bytes: &[u8], path: String, xhtml: bool) -> Option<Test> {
+    match read_page(bytes, path, xhtml) {
+        Page::Reftest(test) => Some(test),
+        Page::Other { .. } => None,
+    }
+}
+
+/// Parses one page and says what it is.
+fn read_page(bytes: &[u8], path: String, xhtml: bool) -> Page {
     // A page that is not well-formed XML is still looked at: a browser
     // shows what came before the error.
     let syntax = if xhtml { Syntax::Xml } else { Syntax::Html };
@@ -152,6 +328,7 @@ fn read_test(bytes: &[u8], path: String, xhtml: bool) -> Option<Test> {
         xhtml,
         fuzzy: None,
     };
+    let mut testharness = false;
     for node in elements(&document) {
         let attribute = |name| document.attribute(node, name);
         if document.is_html_element(node, atom::LINK) {
@@ -179,7 +356,13 @@ fn read_test(bytes: &[u8], path: String, xhtml: bool) -> Option<Test> {
             }
         } else if document.is_html_element(node, atom::SCRIPT) {
             test.needs_script = true;
-        } else if document.is_html_element(node, atom::HTML) {
+            testharness |= attribute(atom::SRC)
+                .is_some_and(|src| src.trim().ends_with("/resources/testharness.js"));
+        } else if is_svg_element(&document, node, "script") {
+            test.needs_script = true;
+        } else if document.is_html_element(node, atom::HTML)
+            || is_svg_element(&document, node, "svg")
+        {
             let waits = attribute(atom::CLASS).is_some_and(|class| {
                 class
                     .split_ascii_whitespace()
@@ -188,7 +371,39 @@ fn read_test(bytes: &[u8], path: String, xhtml: bool) -> Option<Test> {
             test.needs_script |= waits;
         }
     }
-    (!test.matches.is_empty() || !test.mismatches.is_empty()).then_some(test)
+    if test.matches.is_empty() && test.mismatches.is_empty() {
+        Page::Other {
+            testharness,
+            script: test.needs_script,
+        }
+    } else {
+        Page::Reftest(test)
+    }
+}
+
+/// `node` is the SVG element `name`.
+fn is_svg_element(document: &feather_dom::Document, node: feather_dom::NodeId, name: &str) -> bool {
+    document.known_namespace(node) == Some(feather_dom::Namespace::Svg)
+        && document
+            .element_name(node)
+            .is_some_and(|n| document.atom_str(n.local) == name)
+}
+
+/// The group a path below a suite is counted in: its first folder, or for a
+/// file at the top of the suite (most of css-flexbox is), the first two
+/// words of its name and a star: `align-content*` for
+/// `align-content-001.html`.
+pub fn group_of(path: &str) -> String {
+    if let Some((folder, _)) = path.split_once('/') {
+        return folder.to_string();
+    }
+    let stem = path.split('.').next().unwrap_or("");
+    let words: Vec<&str> = stem
+        .split(['-', '_'])
+        .filter(|word| !word.is_empty() && !word.bytes().all(|byte| byte.is_ascii_digit()))
+        .take(2)
+        .collect();
+    format!("{}*", words.join("-"))
 }
 
 /// Resolves the `href` of a reference against the test's own path.
@@ -381,7 +596,7 @@ impl Fuzzy {
 pub fn summary(manifest: &Manifest) -> BTreeMap<String, (usize, usize)> {
     let mut groups: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for test in &manifest.tests {
-        let entry = groups.entry(test.group().to_string()).or_default();
+        let entry = groups.entry(test.group()).or_default();
         entry.0 += 1;
         entry.1 += usize::from(test.is_static());
     }
@@ -422,8 +637,7 @@ mod tests {
                 page("tables/c.html", &["floats/a.html"]),
                 scripted,
             ],
-            other_pages: 0,
-            unreadable: 0,
+            ..Manifest::default()
         };
         let origin = "http://127.0.0.1:9";
         let prefix = "http://127.0.0.1:9/css/CSS2/";
@@ -469,6 +683,12 @@ mod tests {
         assert!(test.needs_script, "reftest-wait needs a script to end it");
         assert!(!test.is_static());
         assert_eq!(test.group(), "floats");
+        assert_eq!(group_of("align-content-001.htm"), "align-content*");
+        assert_eq!(
+            group_of("flexbox_align-items-stretch.html"),
+            "flexbox-align*"
+        );
+        assert_eq!(group_of("flex-001.html"), "flex*");
         assert_eq!(
             test.fuzzy.as_deref(),
             Some("maxDifference=0-1;totalPixels=0-12")
@@ -484,6 +704,64 @@ mod tests {
         assert!(!interactive.is_static());
         let plain = read_test(b"<link rel=match href=r.html>", "a.html".into(), false).unwrap();
         assert!(plain.is_static());
+    }
+
+    #[test]
+    fn suites_are_chosen_by_name() {
+        let words =
+            |text: &str| -> Vec<String> { text.split_whitespace().map(str::to_string).collect() };
+        let (suite, rest) = take_suite(&words("flex --threads 4")).unwrap();
+        assert_eq!(suite.name, "css2");
+        assert_eq!(rest, words("flex --threads 4"));
+        let (suite, rest) = take_suite(&words("--suite css-grid subgrid --list")).unwrap();
+        assert_eq!(suite.folder, "css/css-grid");
+        assert_eq!(suite.server_prefix(), "/css/css-grid/");
+        assert_eq!(rest, words("subgrid --list"));
+        assert!(take_suite(&words("--suite nonsense")).is_err());
+        assert!(take_suite(&words("--suite")).is_err());
+    }
+
+    #[test]
+    fn other_kinds_of_test_are_counted() {
+        let folder =
+            std::env::temp_dir().join(format!("feather-reftest-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let write = |path: &str, text: &str| {
+            let path = folder.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let harness =
+            "<script src=/resources/testharness.js></script><script>test(()=>{})</script>";
+        write("a.html", harness);
+        write("sub/b.htm", harness);
+        write("support/helper.html", harness);
+        write("c-manual.html", harness);
+        write("d-crash.html", "<div style='flex: 1'></div>");
+        write(
+            "crashtests/e.html",
+            "<script>document.body.remove()</script>",
+        );
+        write("f.any.js", "test(() => {});");
+        write("g.window.js", "test(() => {});");
+        write("resources/h.any.js", "");
+        write("helper.js", "");
+        write("ref.html", "<link rel=match href=ref-ref.html><p>x");
+        write("ref-ref.html", "<p>x");
+        let manifest = scan(&folder);
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(manifest.tests.len(), 1);
+        assert_eq!(
+            manifest.other_tests,
+            OtherTests {
+                testharness_pages: 2,
+                script_tests: 2,
+                crashtests: 2,
+                static_crashtests: 1,
+                manual: 1,
+            }
+        );
+        assert_eq!(manifest.other_pages, 7);
     }
 
     #[test]

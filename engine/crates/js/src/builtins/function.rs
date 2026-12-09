@@ -86,6 +86,21 @@ fn thrower(cx: &mut Cx<'_>, _this: Value, _args: Args) -> JsResult<Value> {
 
 /// 20.2.1.1.1 CreateDynamicFunction for ordinary functions.
 fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    create_dynamic_function(
+        cx,
+        args,
+        crate::DynamicFunctionKind::Normal,
+        Intrinsic::FunctionPrototype,
+    )
+}
+
+/// 20.2.1.1.1 CreateDynamicFunction shared by `Function` and `GeneratorFunction`.
+pub(super) fn create_dynamic_function(
+    cx: &mut Cx<'_>,
+    args: Args,
+    kind: crate::DynamicFunctionKind,
+    fallback_proto: Intrinsic,
+) -> JsResult<Value> {
     let count = args.len();
     let mut params = String::new();
     let mut body = String::new();
@@ -100,11 +115,19 @@ fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
             params.push_str(&text);
         }
     }
-    let kind = crate::DynamicFunctionKind::Normal;
+    cx.ensure_can_compile_strings(&params, &body, false)?;
     let script = match crate::compile::compile_dynamic_function(&params, &body, kind) {
         Ok(script) => script,
         Err(error) => return Err(cx.compile_error(&error)),
     };
+    let proto = if args.is_construct() && args.new_target != Value::object(args.callee) {
+        Some(cx.prototype_from_constructor(args.new_target, fallback_proto)?)
+    } else {
+        None
+    };
+    if let Some(p) = proto {
+        cx.root(Value::object(p));
+    }
     let function = cx.run_dynamic_function(&script)?;
     let Some(f) = function.as_object() else {
         return Err(cx.type_error("Function constructor did not produce a function"));
@@ -114,9 +137,8 @@ fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     let name = cx.agent.heap.key_value(cx.agent.names.anonymous);
     let name_key = PropKey::Key(cx.agent.names.name);
     cx.define_direct(f, name_key, name, ATTR_CONFIGURABLE);
-    if args.is_construct() && args.new_target != Value::object(args.callee) {
-        let proto = cx.prototype_from_constructor(args.new_target, Intrinsic::FunctionPrototype)?;
-        cx.set_prototype_of(f, Value::object(proto))?;
+    if let Some(p) = proto {
+        cx.set_prototype_of(f, Value::object(p))?;
     }
     Ok(function)
 }
@@ -183,7 +205,7 @@ fn to_string(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
             let mut text = None;
             if let Some((script, func)) = heap.slot(function, 0).as_code()
                 && let Some(Some(linked)) = cx.agent.scripts.get(script as usize)
-                && let Some(code) = linked.code.functions.get(func as usize)
+                && let Some(code) = linked.code.head(func)
             {
                 let (start, end) = (code.span.0 as usize, code.span.1 as usize);
                 text = linked.code.source.get(start..end).map(str::to_string);
@@ -200,6 +222,9 @@ fn to_string(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
             Ok(cx.string(&format!("function {name}() {{ [native code] }}")))
         }
         Kind::Bound => Ok(cx.string("function () { [native code] }")),
+        Kind::Proxy if heap.rec(function).has(F_K1) => {
+            Ok(cx.string("function () { [native code] }"))
+        }
         _ => Err(cx.type_error("Function.prototype.toString requires that 'this' be a Function")),
     }
 }

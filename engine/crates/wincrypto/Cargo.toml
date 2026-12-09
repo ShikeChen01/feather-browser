@@ -1,0 +1,12 @@
+[package]
+name = "feather-wincrypto"
+description = "Feather engine: SHA digests and secure random bytes from Windows CNG (bcrypt.dll); no cryptography is implemented here."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "feather_wincrypto"
+
+[build-dependencies]
+cc = "1"

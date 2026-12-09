@@ -1,0 +1,14 @@
+[package]
+name = "feather-fetch"
+description = "Feather engine: HTTP cookies (RFC 6265), memory-bounded HTTP cache (RFC 9111), CORS, and Fetch orchestrator"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "feather_fetch"
+
+[dependencies]
+feather-net = { path = "../net" }
+feather-security = { path = "../security" }
+feather-url = { path = "../url" }

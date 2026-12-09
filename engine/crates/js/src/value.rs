@@ -322,6 +322,14 @@ impl Value {
         Value::internal(INTERNAL_CODE, ((script as u64) << 22) | function as u64)
     }
 
+    /// Refers to something the collector keeps: an object, string,
+    /// symbol, bigint or the code of a function.
+    #[inline]
+    pub(crate) const fn is_cell(self) -> bool {
+        let tag = self.0 >> TAG_SHIFT;
+        (tag >= TAG_OBJECT && tag <= TAG_BIGINT) || self.as_code().is_some()
+    }
+
     #[inline]
     pub(crate) const fn as_code(self) -> Option<(u32, u32)> {
         match self.internal_kind() {

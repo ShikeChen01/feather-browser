@@ -179,7 +179,87 @@ impl Cx<'_> {
     pub(crate) fn new_object_of(&mut self, kind: Kind, proto: Value, reserved: usize) -> ObjRef {
         let heap = &mut self.agent.heap;
         let shape = heap.shapes.root(proto, reserved as u8);
-        heap.alloc_object(kind, shape, reserved)
+        let object = heap.alloc_object(kind, shape, reserved);
+        if kind == Kind::Error && object.index != 0 {
+            self.capture_stack(object);
+        }
+        object
+    }
+
+    /// Records where the script is, for the `stack` of a new error: the
+    /// innermost frames, at most `STACK_FRAMES`.
+    fn capture_stack(&mut self, error: ObjRef) {
+        const STACK_FRAMES: usize = 10;
+        let a = &mut *self.agent;
+        if a.frames.is_empty() {
+            return;
+        }
+        let frames: Box<[crate::heap::StackFrame]> = a
+            .frames
+            .iter()
+            .rev()
+            .take(STACK_FRAMES)
+            .map(|f| crate::heap::StackFrame {
+                script: f.script,
+                func: f.func,
+                pc: f.pc,
+            })
+            .collect();
+        let bytes = crate::heap::stack_bytes(frames.len());
+        if !a.heap.reserve_outside(bytes) {
+            return;
+        }
+        a.heap.stack_bytes += bytes;
+        a.heap.retrace(error.index as usize);
+        if let Some(old) = a.heap.error_stacks.insert(error.index, frames) {
+            a.heap.stack_bytes = a
+                .heap
+                .stack_bytes
+                .saturating_sub(crate::heap::stack_bytes(old.len()));
+        }
+    }
+
+    /// The text of an error's recorded stack, V8's way: a line
+    /// `    at name (file:line:column)` per frame.
+    pub(crate) fn stack_text(&self, error: ObjRef) -> String {
+        let mut text = String::new();
+        let Some(frames) = self.agent.heap.error_stacks.get(&error.index) else {
+            return text;
+        };
+        for frame in frames.iter() {
+            let Some(Some(linked)) = self.agent.scripts.get(frame.script as usize) else {
+                continue;
+            };
+            let code = &linked.code;
+            let file = code.file_name().unwrap_or("<anonymous>");
+            let name = match code.head(frame.func) {
+                Some(head) if frame.func != 0 && head.name != u32::MAX => {
+                    String::from_utf8_lossy(code.name(head.name)).into_owned()
+                }
+                _ => String::new(),
+            };
+            let offset = code
+                .function_if_compiled(frame.func)
+                .and_then(|f| f.source_offset(frame.pc.saturating_sub(1)));
+            let place = match offset {
+                Some(offset) => {
+                    let (line, column) = code.line_and_column(offset);
+                    format!("{file}:{line}:{column}")
+                }
+                None => file.to_string(),
+            };
+            text.push_str("
+    at ");
+            if name.is_empty() {
+                text.push_str(&place);
+            } else {
+                text.push_str(&name);
+                text.push_str(" (");
+                text.push_str(&place);
+                text.push(')');
+            }
+        }
+        text
     }
 
     /// `{}`.
@@ -232,6 +312,20 @@ impl Cx<'_> {
             heap.dense_mut(i).copy_from_slice(values);
         }
         list
+    }
+
+    /// Appends `value` to a list made by [`Cx::new_list`].
+    pub(crate) fn list_push_value(&mut self, list: Value, value: Value) -> JsResult<()> {
+        let Some(l) = list.as_object() else {
+            return Ok(());
+        };
+        let heap = &mut self.agent.heap;
+        let i = heap.idx(l);
+        let length = heap.dense_len(i);
+        if length == u32::MAX || !heap.dense_set(i, length, value) {
+            return Err(self.terminate(crate::vm::Termination::OutOfMemory));
+        }
+        Ok(())
     }
 
     pub(crate) fn list_values(&self, list: Value) -> Vec<Value> {
@@ -322,7 +416,7 @@ impl Cx<'_> {
         let Some(Some(linked)) = self.agent.scripts.get(script as usize) else {
             return;
         };
-        let Some(code) = linked.code.functions.get(func as usize) else {
+        let Some(code) = linked.code.head(func) else {
             return;
         };
         let (length, flags, name) = (code.length, code.flags, code.name);
@@ -355,6 +449,17 @@ impl Cx<'_> {
             let proto = heap.alloc_object(Kind::Ordinary, shape, 0);
             let pi = heap.idx(proto);
             heap.add_property(pi, constructor_key, ATTR_HIDDEN, Value::object(function));
+            heap.add_property(i, prototype_key, ATTR_WRITABLE, Value::object(proto));
+        } else if flags.has(CodeFlags::GENERATOR) {
+            let which = if flags.has(CodeFlags::ASYNC) {
+                Intrinsic::AsyncGeneratorPrototype
+            } else {
+                Intrinsic::GeneratorPrototype
+            };
+            let gen_proto = Value::object(self.intrinsic_in(realm, which));
+            let heap = &mut self.agent.heap;
+            let shape = heap.shapes.root(gen_proto, 0);
+            let proto = heap.alloc_object(Kind::Ordinary, shape, 0);
             heap.add_property(i, prototype_key, ATTR_WRITABLE, Value::object(proto));
         }
     }
@@ -389,11 +494,25 @@ impl Cx<'_> {
         }
     }
 
-    /// The own property `key` of `o`, if it has one. Runs no script.
-    pub fn get_own_property(&mut self, o: ObjRef, key: PropKey) -> Option<Prop> {
+    /// The own property `key` of `o`, if it has one (`o.[[GetOwnProperty]](key)`).
+    pub fn get_own_property(&mut self, o: ObjRef, key: PropKey) -> JsResult<Option<Prop>> {
+        if self.agent.heap.kind(o) == Kind::Proxy {
+            return self.proxy_get_own_property(o, key);
+        }
+        Ok(self.get_own_property_ordinary(o, key))
+    }
+
+    /// Own property lookup for non-Proxy objects. Runs no script.
+    pub(crate) fn get_own_property_ordinary(&mut self, o: ObjRef, key: PropKey) -> Option<Prop> {
         let heap = &self.agent.heap;
         let i = heap.idx(o);
         let rec = heap.objects[i];
+        if rec.kind() == Kind::TypedArray
+            && let Some(index) = self.numeric_key(key)
+        {
+            return self.ta_get_own(o, index);
+        }
+        let heap = &self.agent.heap;
         match key {
             PropKey::Index(index) => {
                 if rec.kind() == Kind::StringObj
@@ -502,7 +621,7 @@ impl Cx<'_> {
             .as_code()
             .and_then(|(script, func)| {
                 let linked = agent.scripts.get(script as usize)?.as_ref()?;
-                let code = linked.code.functions.get(func as usize)?;
+                let code = linked.code.head(func)?;
                 Some(code.flags.has(CodeFlags::CONSTRUCTOR) && !code.flags.has(CodeFlags::STRICT))
             })
             .unwrap_or(false);
@@ -549,7 +668,16 @@ impl Cx<'_> {
     pub fn get(&mut self, o: ObjRef, key: PropKey, receiver: Value) -> JsResult<Value> {
         let mut current = o;
         loop {
-            match self.get_own_property(current, key) {
+            match self.agent.heap.kind(current) {
+                Kind::Proxy => return self.proxy_get(current, key, receiver),
+                Kind::TypedArray => {
+                    if let Some(index) = self.numeric_key(key) {
+                        return Ok(self.ta_get_numeric(current, index));
+                    }
+                }
+                _ => {}
+            }
+            match self.get_own_property_ordinary(current, key) {
                 Some(Prop::Data { value, .. }) => return Ok(value),
                 Some(Prop::Accessor { get, .. }) => {
                     if get.is_undefined() {
@@ -590,7 +718,24 @@ impl Cx<'_> {
     ) -> JsResult<bool> {
         let mut current = o;
         loop {
-            match self.get_own_property(current, key) {
+            match self.agent.heap.kind(current) {
+                Kind::Proxy => return self.proxy_set(current, key, value, receiver),
+                Kind::TypedArray => {
+                    if let Some(index) = self.numeric_key(key) {
+                        // 10.4.5.5 [[Set]].
+                        if receiver.as_object() == Some(current) {
+                            self.ta_set_numeric(current, index, value)?;
+                            return Ok(true);
+                        }
+                        if !self.ta_valid_index(current, index) {
+                            return Ok(true);
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            match self.get_own_property_ordinary(current, key) {
                 Some(Prop::Data { attrs, .. }) => {
                     if attrs & ATTR_WRITABLE == 0 {
                         return Ok(false);
@@ -615,7 +760,30 @@ impl Cx<'_> {
         let Some(target) = receiver.as_object() else {
             return Ok(false);
         };
-        match self.get_own_property(target, key) {
+        if self.agent.heap.kind(target) == Kind::Proxy {
+            let mark = self.roots_mark();
+            self.root(receiver);
+            self.root(value);
+            let kv = self.key_value(key);
+            self.root(kv);
+            let res = match self.get_own_property(target, key) {
+                Ok(Some(Prop::Accessor { .. })) => Ok(false),
+                Ok(Some(Prop::Data { attrs, .. })) => {
+                    if attrs & ATTR_WRITABLE == 0 {
+                        Ok(false)
+                    } else {
+                        self.define_own_property(target, key, &Descriptor::value_only(value))
+                    }
+                }
+                Ok(None) => {
+                    self.define_own_property(target, key, &Descriptor::data(value, ATTR_DEFAULT))
+                }
+                Err(e) => Err(e),
+            };
+            self.reset_roots(mark);
+            return res;
+        }
+        match self.get_own_property_ordinary(target, key) {
             Some(Prop::Accessor { .. }) => Ok(false),
             Some(Prop::Data { attrs, .. }) => {
                 if attrs & ATTR_WRITABLE == 0 {
@@ -667,7 +835,16 @@ impl Cx<'_> {
     pub fn has_property(&mut self, o: ObjRef, key: PropKey) -> JsResult<bool> {
         let mut current = o;
         loop {
-            if self.get_own_property(current, key).is_some() {
+            match self.agent.heap.kind(current) {
+                Kind::Proxy => return self.proxy_has(current, key),
+                Kind::TypedArray => {
+                    if let Some(index) = self.numeric_key(key) {
+                        return Ok(self.ta_valid_index(current, index));
+                    }
+                }
+                _ => {}
+            }
+            if self.get_own_property_ordinary(current, key).is_some() {
                 return Ok(true);
             }
             let heap = &self.agent.heap;
@@ -679,14 +856,14 @@ impl Cx<'_> {
     }
 
     pub fn has_own_property(&mut self, o: ObjRef, key: PropKey) -> JsResult<bool> {
-        Ok(self.get_own_property(o, key).is_some())
+        Ok(self.get_own_property(o, key)?.is_some())
     }
 
     // ----- [[DefineOwnProperty]] -----
 
     /// 10.1.6.3 ValidateAndApplyPropertyDescriptor: the property as it
     /// would be after the definition, or `None` if it is refused.
-    fn validate(
+    pub(crate) fn validate(
         &mut self,
         current: Option<Prop>,
         desc: &Descriptor,
@@ -833,6 +1010,15 @@ impl Cx<'_> {
         let i = heap.idx(o);
         let rec = heap.objects[i];
         let kind = rec.kind();
+        if kind == Kind::Proxy {
+            return self.proxy_define_own_property(o, key, desc);
+        }
+        if kind == Kind::TypedArray
+            && let Some(index) = self.numeric_key(key)
+        {
+            return self.ta_define(o, index, desc);
+        }
+        let heap = &self.agent.heap;
         let mut mapped = None;
         match (kind, key) {
             (Kind::Array, PropKey::Key(k)) if k == self.agent.names.length => {
@@ -850,7 +1036,7 @@ impl Cx<'_> {
             }
             _ => {}
         }
-        let current = self.get_own_property(o, key);
+        let current = self.get_own_property_ordinary(o, key);
         let extensible = !self.agent.heap.rec(o).has(F_NONEXT);
         let Some(new) = self.validate(current, desc, extensible) else {
             return Ok(false);
@@ -1036,7 +1222,16 @@ impl Cx<'_> {
 
     /// `o.[[Delete]](key)`. False: the property is not configurable.
     pub fn delete(&mut self, o: ObjRef, key: PropKey) -> JsResult<bool> {
-        let Some(prop) = self.get_own_property(o, key) else {
+        match self.agent.heap.kind(o) {
+            Kind::Proxy => return self.proxy_delete(o, key),
+            Kind::TypedArray => {
+                if let Some(index) = self.numeric_key(key) {
+                    return Ok(!self.ta_valid_index(o, index));
+                }
+            }
+            _ => {}
+        }
+        let Some(prop) = self.get_own_property_ordinary(o, key) else {
             return Ok(true);
         };
         if !prop.configurable() {
@@ -1068,11 +1263,17 @@ impl Cx<'_> {
         let heap = &self.agent.heap;
         let i = heap.idx(o);
         let rec = heap.objects[i];
+        if rec.kind() == Kind::Proxy {
+            return self.proxy_own_keys(o);
+        }
         if rec.has(F_LAZY) {
             self.materialize(o);
         }
-        let heap = &self.agent.heap;
         let mut keys = Vec::new();
+        if rec.kind() == Kind::TypedArray {
+            self.ta_index_keys(o, &mut keys)?;
+        }
+        let heap = &self.agent.heap;
         if rec.kind() == Kind::StringObj
             && let Some(s) = heap.slots.get(rec.slots, 0).as_string()
         {
@@ -1120,11 +1321,18 @@ impl Cx<'_> {
     /// `o.[[GetPrototypeOf]]()`: an object or null.
     pub fn get_prototype_of(&mut self, o: ObjRef) -> JsResult<Value> {
         let heap = &self.agent.heap;
-        Ok(heap.prototype(heap.idx(o)))
+        let i = heap.idx(o);
+        if heap.objects[i].kind() == Kind::Proxy {
+            return self.proxy_get_prototype_of(o);
+        }
+        Ok(heap.prototype(i))
     }
 
     /// `o.[[SetPrototypeOf]](proto)`. False: refused.
     pub fn set_prototype_of(&mut self, o: ObjRef, proto: Value) -> JsResult<bool> {
+        if self.agent.heap.kind(o) == Kind::Proxy {
+            return self.proxy_set_prototype_of(o, proto);
+        }
         let heap = &mut self.agent.heap;
         let i = heap.idx(o);
         if heap.prototype(i) == proto {
@@ -1140,17 +1348,31 @@ impl Cx<'_> {
             if ancestor == o {
                 return Ok(false);
             }
-            p = heap.prototype(heap.idx(ancestor));
+            let ai = heap.idx(ancestor);
+            // 10.1.2.1 step 7.c.iii.1: stop if ancestor has non-ordinary [[GetPrototypeOf]].
+            if heap.objects[ai].kind() == Kind::Proxy {
+                break;
+            }
+            p = heap.prototype(ai);
         }
         heap.set_prototype(i, proto);
         Ok(true)
     }
 
     pub fn is_extensible(&mut self, o: ObjRef) -> JsResult<bool> {
-        Ok(!self.agent.heap.rec(o).has(F_NONEXT))
+        let rec = self.agent.heap.rec(o);
+        if rec.kind() == Kind::Proxy {
+            return self.proxy_is_extensible(o);
+        }
+        Ok(!rec.has(F_NONEXT))
     }
 
     pub fn prevent_extensions(&mut self, o: ObjRef) -> JsResult<bool> {
+        match self.agent.heap.kind(o) {
+            Kind::Proxy => return self.proxy_prevent_extensions(o),
+            Kind::TypedArray if !self.ta_fixed_length(o) => return Ok(false),
+            _ => {}
+        }
         self.agent.heap.rec_mut(o).set_flag(F_NONEXT);
         Ok(true)
     }
@@ -1160,7 +1382,10 @@ impl Cx<'_> {
     #[inline]
     pub fn is_callable(&self, value: Value) -> bool {
         match value.as_object() {
-            Some(o) => self.agent.heap.kind(o).is_function(),
+            Some(o) => {
+                let rec = self.agent.heap.rec(o);
+                rec.kind().is_function() || (rec.kind() == Kind::Proxy && rec.has(F_K1))
+            }
             None => false,
         }
     }
@@ -1177,7 +1402,7 @@ impl Cx<'_> {
                     .scripts
                     .get(script as usize)
                     .and_then(|s| s.as_ref())
-                    .and_then(|s| s.code.functions.get(func as usize))
+                    .and_then(|s| s.code.head(func))
                     .is_some_and(|f| f.flags.has(CodeFlags::CONSTRUCTOR)),
                 None => false,
             },
@@ -1190,15 +1415,33 @@ impl Cx<'_> {
                 None => false,
             },
             Kind::Bound => heap.rec(o).has(F_K1),
+            Kind::Proxy => heap.rec(o).has(F_K2),
             _ => false,
         }
     }
 
     /// 7.2.2 IsArray.
-    pub fn is_array(&self, value: Value) -> bool {
-        match value.as_object() {
-            Some(o) => self.agent.heap.kind(o) == Kind::Array,
-            None => false,
+    pub fn is_array(&mut self, value: Value) -> JsResult<bool> {
+        let Some(mut o) = value.as_object() else {
+            return Ok(false);
+        };
+        loop {
+            match self.agent.heap.kind(o) {
+                Kind::Array => return Ok(true),
+                Kind::Proxy => {
+                    self.tick()?;
+                    if self.agent.heap.slot(o, 1).is_null() {
+                        return Err(self.type_error(
+                            "Cannot perform 'isArray' on a proxy that has been revoked",
+                        ));
+                    }
+                    match self.agent.heap.slot(o, 0).as_object() {
+                        Some(target) => o = target,
+                        None => return Ok(false),
+                    }
+                }
+                _ => return Ok(false),
+            }
         }
     }
 
@@ -1235,7 +1478,7 @@ impl Cx<'_> {
         if let Some(p) = proto.as_object() {
             return Ok(p);
         }
-        let realm = self.function_realm(constructor);
+        let realm = self.function_realm(constructor)?;
         Ok(self.intrinsic_in(realm, fallback))
     }
 }

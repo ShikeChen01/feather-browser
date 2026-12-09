@@ -59,14 +59,36 @@ pub struct ParseOptions {
     /// Collect parse errors. Off by default; parsing is the same either
     /// way.
     pub collect_errors: bool,
+    /// Whether `<template shadowrootmode="open|closed">` attaches a
+    /// declarative shadow root (WHATWG HTML §13.2.6.4.4).
+    ///
+    /// When `None` (the default), follows the WHATWG HTML default for the
+    /// entry point: enabled (`true`) for document parsing ([`parse_document`],
+    /// [`parse_document_with`], [`parse_document_scripted`]) and disabled
+    /// (`false`) for fragment parsing ([`parse_fragment`],
+    /// [`parse_fragment_with`], [`parse_fragment_into`]). Pass `Some(true)`
+    /// for `setHTMLUnsafe` / `parseHTMLUnsafe`, or `Some(false)` for
+    /// `DOMParser.parseFromString`.
+    pub allow_declarative_shadow_roots: Option<bool>,
 }
 
 impl ParseOptions {
-    fn builder(self) -> BuilderOptions {
+    /// Returns a copy of these options with declarative shadow roots
+    /// explicitly enabled or disabled.
+    pub const fn with_declarative_shadow_roots(mut self, allow: bool) -> Self {
+        self.allow_declarative_shadow_roots = Some(allow);
+        self
+    }
+
+    fn builder(self, default_allow_dsd: bool) -> BuilderOptions {
         BuilderOptions {
+            pause_at_scripts: false,
             scripting: self.scripting,
             iframe_srcdoc: self.iframe_srcdoc,
             collect_errors: self.collect_errors,
+            allow_declarative_shadow_roots: self
+                .allow_declarative_shadow_roots
+                .unwrap_or(default_allow_dsd),
         }
     }
 }
@@ -85,9 +107,83 @@ pub fn parse_document(input: &str) -> Document {
 /// Parses a document.
 pub fn parse_document_with(input: &str, options: &ParseOptions) -> ParseOutput {
     let mut document = Document::new();
-    let mut builder = TreeBuilder::new(&mut document, options.builder());
+    let mut builder = TreeBuilder::new(&mut document, options.builder(true));
     Tokenizer::new(input).run(&mut builder);
     let errors = finish_errors(input, builder.take_errors(), options);
+    document.shrink_to_fit();
+    ParseOutput { document, errors }
+}
+
+/// What runs the scripts of a page while it is parsed
+/// ([`parse_document_scripted`]).
+pub trait ScriptHook {
+    /// The parser has just processed the end tag of the HTML `script`
+    /// element `script` (it is in the tree, with its text) and stopped.
+    /// The embedder prepares and runs it, or does nothing. What scripts
+    /// wrote with `document.write` meanwhile is returned and is parsed
+    /// next, before the rest of the input (the insertion point is right
+    /// after the end tag).
+    fn script_end_tag(&mut self, document: &mut Document, script: NodeId) -> Option<String>;
+}
+
+/// Parses a document, stopping at each `</script>` so that `hook` can run
+/// the script (HTML 13.2.6.4.8, "text" insertion mode, an end tag whose
+/// tag name is "script"). The scripting flag is taken from `options`; the
+/// parser itself never runs anything.
+///
+/// Text returned by the hook is read before the rest of the input, as
+/// `document.write` from a parser-inserted script would insert it. Parse
+/// error offsets past such an insertion count from the start of the
+/// inserted text and the rest of the input together.
+pub fn parse_document_scripted(
+    input: &str,
+    options: &ParseOptions,
+    hook: &mut dyn ScriptHook,
+) -> ParseOutput {
+    let mut document = Document::new();
+    let mut builder_options = options.builder(true);
+    builder_options.pause_at_scripts = true;
+    let mut builder = TreeBuilder::new(&mut document, builder_options);
+    // The input, or what is left of it after an insertion.
+    let mut owned: Option<String> = None;
+    let mut start = 0usize;
+    loop {
+        let text: &str = match &owned {
+            Some(text) => text,
+            None => input,
+        };
+        let mut tokenizer = Tokenizer::new(text.get(start..).unwrap_or(""));
+        let mut inserted = None;
+        loop {
+            tokenizer.run(&mut builder);
+            let Some(script) = builder.take_pending_script() else {
+                break;
+            };
+            if let Some(written) = hook.script_end_tag(builder.document_mut(), script)
+                && !written.is_empty()
+            {
+                inserted = Some(written);
+                break;
+            }
+            if tokenizer.is_done() {
+                break;
+            }
+        }
+        let Some(mut written) = inserted else {
+            break;
+        };
+        // After `</script>` the tokenizer is in the data state with nothing
+        // buffered, so a new tokenizer over the inserted text followed by
+        // the rest continues exactly where this one stopped.
+        let rest = start + tokenizer.offset();
+        written.push_str(text.get(rest..).unwrap_or(""));
+        drop(tokenizer);
+        owned = Some(written);
+        start = 0;
+    }
+    let errors = builder.take_errors();
+    let errors = finish_errors(input, errors, options);
+    document.shrink_to_fit();
     ParseOutput { document, errors }
 }
 
@@ -191,7 +287,7 @@ pub fn parse_fragment_into(
         Some(_) => context_element,
         None => document.create_element(Namespace::Html, feather_dom::atom::BODY),
     };
-    let mut builder = TreeBuilder::new(document, options.builder());
+    let mut builder = TreeBuilder::new(document, options.builder(false));
     let (state, fragment) = builder.begin_fragment(context_element);
     let mut tokenizer = Tokenizer::new(input);
     tokenizer.set_state(state);

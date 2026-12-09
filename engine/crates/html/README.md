@@ -155,12 +155,14 @@ elements with every scope variant; the list of active formatting elements
 with markers, the Noah's Ark clause and reconstruction; the adoption agency
 algorithm; foster parenting; implied end tags; the rules for foreign content
 with the SVG and MathML tag-name and attribute adjustments and both kinds of
-integration point; `template` with its contents fragment and the stack of
-template insertion modes; framesets and the frameset-ok flag; quirks and
-limited-quirks detection from the DOCTYPE; `select`, `option`, `optgroup`,
-`hr` and `input` handled in the "in body" mode as the standard now has it
-(the "in select" modes are gone); processing instructions in every mode; the
-scripting flag (off by default; on, `noscript` is read as raw text); the
+integration point; `template` with its contents fragment, declarative shadow
+roots (`<template shadowrootmode="open|closed">` with `shadowrootdelegatesfocus`,
+`shadowrootclonable`, `shadowrootserializable`, and `shadowrootslotassignment`),
+and the stack of template insertion modes; framesets and the frameset-ok flag;
+quirks and limited-quirks detection from the DOCTYPE; `select`, `option`,
+`optgroup`, `hr` and `input` handled in the "in body" mode as the standard now
+has it (the "in select" modes are gone); processing instructions in every mode;
+the scripting flag (off by default; on, `noscript` is read as raw text); the
 `iframe srcdoc` flag.
 
 **Fragment parsing (13.4).** `parse_fragment` and `parse_fragment_into`,
@@ -190,9 +192,7 @@ tree.
 * Running scripts, and with it `document.write`, the script nesting level
   and the parser pause flag. A `script` element is parsed as the raw text
   element it is.
-* The sanitizer hooks, declarative shadow roots (a `template` with
-  `shadowrootmode` stays an ordinary template, as when "allow declarative
-  shadow roots" is false) and content patching (`<template for>`).
+* The sanitizer hooks and content patching (`<template for>`).
 * Coercion to an XML infoset (13.2.9).
 * Lone surrogates in the input (not representable).
 * Form owner association and the other element-level consequences of
@@ -209,8 +209,14 @@ Liberties taken, all in the `selectedcontent` code: an `option` or a
 // A whole document.
 pub fn parse_document(input: &str) -> feather_dom::Document;
 pub fn parse_document_with(input: &str, options: &ParseOptions) -> ParseOutput;
-pub struct ParseOptions { pub scripting: bool, pub iframe_srcdoc: bool, pub collect_errors: bool }
+pub struct ParseOptions { pub scripting: bool, pub iframe_srcdoc: bool, pub collect_errors: bool,
+                          pub allow_declarative_shadow_roots: Option<bool> }
 pub struct ParseOutput { pub document: Document, pub errors: Vec<ParseError> }
+
+// Scripts: the parser stops after each </script> and asks the hook to run it; text the
+// hook returns (document.write) is parsed next, before the rest of the input.
+pub trait ScriptHook { fn script_end_tag(&mut self, document: &mut Document, script: NodeId) -> Option<String>; }
+pub fn parse_document_scripted(input: &str, options: &ParseOptions, hook: &mut dyn ScriptHook) -> ParseOutput;
 
 // The fragment parsing algorithm.
 pub fn parse_fragment(input: &str, context: &FragmentContext) -> ParsedFragment;

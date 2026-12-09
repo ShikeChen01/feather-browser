@@ -1,0 +1,17 @@
+[package]
+name = "feather-svg"
+description = "Feather engine: SVG parser, intrinsic sizing, and anti-aliased RGBA rasterizer"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "feather_svg"
+
+[dependencies]
+feather-canvas = { path = "../canvas" }
+feather-css = { path = "../css" }
+feather-dom = { path = "../dom" }
+feather-gfx = { path = "../gfx" }
+feather-style = { path = "../style" }
+feather-xml = { path = "../xml" }

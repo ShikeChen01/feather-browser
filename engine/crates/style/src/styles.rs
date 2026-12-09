@@ -299,14 +299,104 @@ impl Interner {
             }
         }
         for group in self.paint.each() {
-            if let BackgroundImage::Url(address) = &group.background_image {
-                bytes += text(address);
+            match &group.background_image {
+                BackgroundImage::Url(address) => bytes += text(address),
+                BackgroundImage::Gradient(grad)
+                    if shared.insert(Arc::as_ptr(grad) as usize) =>
+                {
+                    bytes += HEADER + size_of::<Gradient>();
+                    match &**grad {
+                        Gradient::Linear(g) => {
+                            bytes += std::mem::size_of_val(&*g.stops);
+                            for stop in g.stops.iter() {
+                                if let Some(pos) = &stop.position {
+                                    bytes += pos.heap();
+                                }
+                            }
+                        }
+                        Gradient::Radial(g) => {
+                            bytes += g.position.x.heap() + g.position.y.heap();
+                            if let RadialSize::EllipseRadii(rx, ry) = &g.size {
+                                bytes += rx.heap() + ry.heap();
+                            }
+                            bytes += std::mem::size_of_val(&*g.stops);
+                            for stop in g.stops.iter() {
+                                if let Some(pos) = &stop.position {
+                                    bytes += pos.heap();
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
             if let Some(extra) = group.extra.allocation()
                 && shared.insert(Arc::as_ptr(extra) as usize)
             {
                 bytes += HEADER + size_of::<PaintExtra>();
                 bytes += extra.background_position.x.heap() + extra.background_position.y.heap();
+                if let BackgroundSize::Size(w, h) = &extra.background_size {
+                    bytes += w.heap() + h.heap();
+                }
+                bytes += extra.transform_origin.x.heap() + extra.transform_origin.y.heap();
+                bytes += extra.object_position.x.heap() + extra.object_position.y.heap();
+                if let Some(shadows) = extra.box_shadow.allocation()
+                    && shared.insert(Arc::as_ptr(shadows) as *const u8 as usize)
+                {
+                    bytes += HEADER + std::mem::size_of_val(&**shadows);
+                }
+                if let Some(ops) = extra.transform.allocation()
+                    && shared.insert(Arc::as_ptr(ops) as *const u8 as usize)
+                {
+                    bytes += HEADER + std::mem::size_of_val(&**ops);
+                    for op in ops.iter() {
+                        if let TransformOp::Translate(x, y) = op {
+                            bytes += x.heap() + y.heap();
+                        }
+                    }
+                }
+                if let Some(filters) = extra.filter.allocation()
+                    && shared.insert(Arc::as_ptr(filters) as *const u8 as usize)
+                {
+                    bytes += HEADER + std::mem::size_of_val(&**filters);
+                }
+                if let ClipPath::Shape(shape) = &extra.clip_path {
+                    let clip_radius_heap = |r: &ClipRadius| match r {
+                        ClipRadius::Length(lp) => lp.heap(),
+                        _ => 0,
+                    };
+                    let shape_heap = match &**shape {
+                        BasicShape::Inset {
+                            top,
+                            right,
+                            bottom,
+                            left,
+                            round,
+                        } => {
+                            let mut n = top.heap() + right.heap() + bottom.heap() + left.heap();
+                            if let Some(corners) = round {
+                                for corner in corners {
+                                    n += corner.horizontal.heap() + corner.vertical.heap();
+                                }
+                            }
+                            n
+                        }
+                        BasicShape::Circle { radius, cx, cy } => {
+                            clip_radius_heap(radius) + cx.heap() + cy.heap()
+                        }
+                        BasicShape::Ellipse { rx, ry, cx, cy } => {
+                            clip_radius_heap(rx) + clip_radius_heap(ry) + cx.heap() + cy.heap()
+                        }
+                        BasicShape::Polygon { points, .. } => {
+                            let mut n = std::mem::size_of_val(&**points);
+                            for (x, y) in points.iter() {
+                                n += x.heap() + y.heap();
+                            }
+                            n
+                        }
+                    };
+                    bytes += size_of::<BasicShape>() + shape_heap;
+                }
                 if let Clip::Rect(_) = &extra.clip {
                     bytes += size_of::<ClipRect>();
                 }
@@ -349,8 +439,112 @@ impl Interner {
                     bytes += length.heap();
                 }
             }
+            if let Some(grid) = group.grid.allocation()
+                && shared.insert(Arc::as_ptr(grid) as usize)
+            {
+                bytes += HEADER + size_of::<Grid>();
+                for list in [&grid.template_columns, &grid.template_rows] {
+                    if let GridTrackList::Tracks(template) = list
+                        && shared.insert(Arc::as_ptr(template) as usize)
+                    {
+                        bytes += HEADER + size_of::<GridTrackTemplate>();
+                        bytes += std::mem::size_of_val(&*template.items);
+                        bytes += std::mem::size_of_val(&*template.line_names);
+                        for names in template.line_names.iter() {
+                            bytes += std::mem::size_of_val(&**names);
+                            for name in names.iter() {
+                                bytes += text(name);
+                            }
+                        }
+                        for item in template.items.iter() {
+                            match item {
+                                TrackListItem::Track(size) => bytes += track_size_heap(size),
+                                TrackListItem::Repeat(rep) => {
+                                    bytes += std::mem::size_of_val(&*rep.tracks);
+                                    bytes += std::mem::size_of_val(&*rep.line_names);
+                                    for t in rep.tracks.iter() {
+                                        bytes += track_size_heap(t);
+                                    }
+                                    for names in rep.line_names.iter() {
+                                        bytes += std::mem::size_of_val(&**names);
+                                        for name in names.iter() {
+                                            bytes += text(name);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let GridTrackList::Subgrid(sub) = list
+                        && shared.insert(Arc::as_ptr(sub) as usize)
+                    {
+                        bytes += HEADER + size_of::<crate::SubgridNames>();
+                        let unit = sub.fill.as_ref().map(|(_, unit)| &**unit).unwrap_or(&[]);
+                        for lists in [&*sub.names, unit] {
+                            bytes += std::mem::size_of_val(lists);
+                            for names in lists.iter() {
+                                bytes += std::mem::size_of_val(&**names);
+                                for name in names.iter() {
+                                    bytes += text(name);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let GridTemplateAreas::Areas(data) = &grid.template_areas
+                    && shared.insert(Arc::as_ptr(data) as usize)
+                {
+                    bytes += HEADER + size_of::<GridAreasData>();
+                    bytes += std::mem::size_of_val(&*data.areas);
+                    for area in data.areas.iter() {
+                        bytes += text(&area.name);
+                    }
+                }
+                for auto in [&grid.auto_columns, &grid.auto_rows] {
+                    if let Some(tracks) = auto.allocation()
+                        && shared.insert(Arc::as_ptr(tracks) as *const u8 as usize)
+                    {
+                        bytes += HEADER + std::mem::size_of_val(&**tracks);
+                        for t in tracks.iter() {
+                            bytes += track_size_heap(t);
+                        }
+                    }
+                }
+                for line in [
+                    &grid.column_start,
+                    &grid.column_end,
+                    &grid.row_start,
+                    &grid.row_end,
+                ] {
+                    match line {
+                        GridLine::Area(name)
+                        | GridLine::Line {
+                            name: Some(name), ..
+                        }
+                        | GridLine::Span {
+                            name: Some(name), ..
+                        } => bytes += text(name),
+                        _ => {}
+                    }
+                }
+            }
         }
         bytes
+    }
+}
+
+fn track_breadth_heap(breadth: &TrackBreadth) -> usize {
+    match breadth {
+        TrackBreadth::Length(lp) => lp.heap(),
+        _ => 0,
+    }
+}
+
+fn track_size_heap(size: &TrackSize) -> usize {
+    match size {
+        TrackSize::Breadth(b) => track_breadth_heap(b),
+        TrackSize::MinMax(a, b) => track_breadth_heap(a) + track_breadth_heap(b),
+        TrackSize::FitContent(lp) => lp.heap(),
     }
 }
 
@@ -462,6 +656,9 @@ pub struct Styles {
     memory: Memory,
     viewport: Viewport,
     root_font_size: f32,
+    /// The `USED_*` bits of the pseudo-classes of user action the cascade
+    /// asked about.
+    state_used: u8,
 }
 
 /// What the cascade hands over when it is done.
@@ -476,6 +673,7 @@ pub(crate) struct Parts {
     pub stats: Stats,
     pub viewport: Viewport,
     pub root_font_size: f32,
+    pub state_used: u8,
 }
 
 pub(crate) const NO_STYLE: u32 = u32::MAX;
@@ -492,6 +690,7 @@ impl Styles {
             mut stats,
             viewport,
             root_font_size,
+            state_used,
         } = parts;
         pseudos.sort_unstable();
         // Custom property values are kept as text; the tokens go.
@@ -521,7 +720,27 @@ impl Styles {
             memory,
             viewport,
             root_font_size,
+            state_used,
         }
+    }
+
+    /// Which pseudo-classes of user action these styles depend on (all
+    /// false for styles computed without an
+    /// [`InteractionState`](crate::InteractionState)): when the hovered,
+    /// pressed or focused element changes and the matching flag is false,
+    /// computing the styles again would give these same styles.
+    pub fn state_dependencies(&self) -> crate::StateDependencies {
+        crate::interaction::StateDependencies::from_bits(self.state_used)
+    }
+
+    /// Whether `other` gives every node, and every pseudo-element, the
+    /// same computed style as these (custom properties are not compared:
+    /// what they did is in the computed values): styles computed again
+    /// after the user's state changed need no new layout when they are.
+    pub fn same_as(&self, other: &Styles) -> bool {
+        self.by_node == other.by_node
+            && self.pseudos == other.pseudos
+            && self.styles == other.styles
     }
 
     /// The computed style of a node.

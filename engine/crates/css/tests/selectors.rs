@@ -226,6 +226,9 @@ const WPT_VALID_SELECTORS: &[&str] = &[
     "::part(--0)",
     "::part(foo bar)",
     "::part(-foo bar)",
+    "::part(a b c)",
+    "::PART(Foo Bar)",
+    "::part(a/*comment*/b)",
     "::part(foo):focus",
     "::part(foo):hover",
     "::part(foo):focus-within",
@@ -235,7 +238,10 @@ const WPT_VALID_SELECTORS: &[&str] = &[
     "::part(foo)::first-line",
     "::part(foo)::first-letter",
     "::part(foo)::file-selector-button",
+    "::part(foo)::marker",
     "::part(foo):is(:focus)",
+    "::part(foo):not(:hover)",
+    "::part(foo):not(:hover, :focus)",
     ":lang(en)::part(foo)",
     ":dir(ltr)::part(foo)",
     "::part(foo):lang(en)",
@@ -246,16 +252,38 @@ const WPT_VALID_SELECTORS: &[&str] = &[
     "::part(foo):is(nav ul)",
     "::part(foo):where(ul)",
     "::part(foo):where(nav ul)",
-    // parse-slotted.html
+    // parse-slotted.html & CSS Scoping Level 1
     "::slotted(bar)",
     "::slotted([attr=\"foo\"])",
     "::slotted(*)",
     "::slotted(.class)",
+    "::SLOTTED( div.card )",
     "::slotted(:not(foo))",
     "::slotted(:not(:nth-last-of-type(2)):not([slot=\"foo\"]))",
     "::slotted(:first-child)",
     "::slotted(:hover)",
     "::slotted(:has(:first-child:last-child))",
+    "::slotted(div)::before",
+    "::slotted(div)::after",
+    "::slotted(div)::before:hover",
+    "::slotted(li)::marker",
+    "::slotted(input)::placeholder",
+    "slot[name=\"header\"]::slotted(h2.title)",
+    // CSS Scoping Level 1 :host / :host() / :host-context()
+    ":host",
+    ":HOST",
+    ":host(*)",
+    ":host(.foo)",
+    ":HOST( div#app.dark[dir=rtl] )",
+    ":host::before",
+    ":host(.active)::after",
+    ":host(.a) > slot::slotted(p)",
+    ":host::part(inner)",
+    ":host-context(*)",
+    ":host-context(.dark)",
+    ":HOST-CONTEXT( body#app.dark )",
+    ":host-context(.dark) .card",
+    ":host-context(.dark)::before",
     // parse-state.html
     ":state(--foo)",
     ":state(bar)",
@@ -423,24 +451,72 @@ const WPT_INVALID_SELECTORS: &[&str] = &[
     ":not(.a, :unknownpseudo)",
     ":not(:unknownpseudo, .a)",
     ":host(:not(.a .b))",
-    // parse-part.html
+    // parse-part.html & CSS Shadow Parts invalid cases
     ":part()",
     ":part(0)",
     ":part('foo')",
     ":part([foo])",
+    "::part",
+    "::part()",
+    "::part(   )",
+    "::part(foo, bar)",
+    "::part(123)",
+    "::part(\"foo\")",
     "::part(foo) + ::part(bar)",
+    "::part(foo) div",
+    "::part(foo).bar",
+    "::part(foo)::part(bar)",
+    "::part(foo)::slotted(div)",
+    "::part(foo):hover::part(bar)",
     "::part(foo):has(li)",
-    // parse-slotted.html
+    "::part(foo):first-child",
+    "::part(foo):host",
+    "::part(foo):host(.a)",
+    "::part(foo):host-context(.a)",
+    "::part(foo):not(div)",
+    "::part(foo):not(:first-child)",
+    "::part(foo):not(:hover :focus)",
+    // parse-slotted.html & CSS Scoping Level 1 invalid cases
     "::slotted",
     "::slotted()",
+    "::slotted(   )",
     "::slotted(0)",
     ":slotted(foo)",
+    "::slotted(div p)",
+    "::slotted(div > p)",
+    "::slotted(div + p)",
+    "::slotted(div ~ p)",
+    "::slotted(div, span)",
+    "::slotted(::before)",
+    "::slotted(::part(a))",
     "::slotted(foo):first-child",
     "::slotted(foo):hover",
     "::slotted(foo):focus",
     "::slotted(foo):lang(en)",
     "::slotted(foo):dir(ltr)",
     "::slotted(foo) + ::slotted(bar)",
+    "::slotted(foo) div",
+    "::slotted(foo).bar",
+    "::slotted(foo)::slotted(bar)",
+    "::slotted(foo)::part(bar)",
+    "::slotted(foo)::before::after",
+    // CSS Scoping Level 1 :host() / :host-context() invalid cases
+    ":host()",
+    ":host(   )",
+    ":host(.a .b)",
+    ":host(.a > .b)",
+    ":host(.a + .b)",
+    ":host(.a ~ .b)",
+    ":host(.a, .b)",
+    ":host(::before)",
+    ":host(::part(a))",
+    ":host-context",
+    ":host-context()",
+    ":host-context(   )",
+    ":host-context(div .dark)",
+    ":host-context(div > .dark)",
+    ":host-context(.a, .b)",
+    ":host-context(::before)",
     // parse-state.html
     ":state",
     ":state(",
@@ -669,12 +745,29 @@ fn selector_specificity_spec_examples() {
         ("li:nth-child(2n+1 of .foo)", (0, 2, 1)),
         ("li:nth-child(2n+1 of .foo, #bar)", (1, 1, 1)),
         ("li:nth-last-child(odd of .a.b)", (0, 3, 1)),
-        // Pseudo-elements, ::part, ::slotted, :host
+        // Pseudo-elements, ::part, ::slotted, :host, :host-context
         ("p::before", (0, 0, 2)),
         ("p:first-line", (0, 0, 2)),
         ("x-el::part(btn):hover", (0, 1, 2)),
+        ("::part(a)", (0, 0, 1)),
+        ("::part(a b c)", (0, 0, 1)),
+        ("x-el.active::part(a b):hover::before", (0, 2, 3)),
+        ("::slotted(*)", (0, 0, 1)),
+        ("::slotted(p)", (0, 0, 2)),
         ("::slotted(.item)", (0, 1, 1)),
+        ("::slotted(#hero.card[open])", (1, 2, 1)),
+        ("slot[name=\"a\"]::slotted(div.x)", (0, 2, 3)),
+        ("::slotted(p)::before", (0, 0, 3)),
+        (":host", (0, 1, 0)),
+        (":host(*)", (0, 1, 0)),
+        (":host(div)", (0, 1, 1)),
         (":host(.dark)", (0, 2, 0)),
+        (":host(#app.dark[dir=rtl])", (1, 3, 0)),
+        (":host(:where(#id))", (0, 1, 0)),
+        (":host(:is(#id, .foo))", (1, 1, 0)),
+        (":host-context(*)", (0, 1, 0)),
+        (":host-context(.dark)", (0, 2, 0)),
+        (":host-context(body#app.dark) .item", (1, 3, 1)),
         // Ordering verification via list max_specificity
         ("div, #id, .cls", (1, 0, 0)),
     ];
@@ -692,4 +785,63 @@ fn selector_specificity_spec_examples() {
     assert!(Specificity::new(1, 0, 0) > Specificity::new(0, 99, 99));
     assert!(Specificity::new(0, 1, 0) > Specificity::new(0, 0, 99));
     println!("specificity cases: {}/{}", cases.len(), cases.len());
+}
+
+#[test]
+fn css_scoping_selector_ast_details() {
+    // :host -> Simple("host")
+    let host = parse_selector_list(":HOST").unwrap();
+    assert!(matches!(
+        &host.selectors[0].first.subclasses[0],
+        SubclassSelector::PseudoClass(PseudoClass::Simple(id)) if host.str(*id) == "host"
+    ));
+
+    // :host(.foo#bar) -> Host(CompoundSelector)
+    let host_fn = parse_selector_list(":host(.foo#bar)").unwrap();
+    match &host_fn.selectors[0].first.subclasses[0] {
+        SubclassSelector::PseudoClass(PseudoClass::Host(c)) => {
+            assert_eq!(c.subclasses.len(), 2);
+        }
+        other => panic!("unexpected :host(...) AST: {other:?}"),
+    }
+
+    // :host-context(body.dark) -> HostContext(CompoundSelector)
+    let host_ctx = parse_selector_list(":host-context(body.dark)").unwrap();
+    match &host_ctx.selectors[0].first.subclasses[0] {
+        SubclassSelector::PseudoClass(PseudoClass::HostContext(c)) => {
+            assert!(matches!(
+                c.type_selector,
+                Some(TypeSelector::Type { name, .. }) if host_ctx.str(name) == "body"
+            ));
+            assert_eq!(c.subclasses.len(), 1);
+        }
+        other => panic!("unexpected :host-context(...) AST: {other:?}"),
+    }
+
+    // ::slotted(p.lead)::before -> [Slotted(p.lead), Simple("before")]
+    let slotted = parse_selector_list("slot::slotted(p.lead)::before").unwrap();
+    let pes = &slotted.selectors[0].first.pseudo_elements;
+    assert_eq!(pes.len(), 2);
+    assert!(matches!(&pes[0].pseudo_element, PseudoElement::Slotted(_)));
+    assert!(matches!(
+        &pes[1].pseudo_element,
+        PseudoElement::Simple(id) if slotted.str(*id) == "before"
+    ));
+
+    // ::PART(Foo Bar) preserves part identifier case and splits cleanly.
+    let part = parse_selector_list("::PART(Foo Bar)").unwrap();
+    match &part.selectors[0].first.pseudo_elements[0].pseudo_element {
+        PseudoElement::Part(names) => {
+            let strs: Vec<&str> = names.iter().map(|&id| part.str(id)).collect();
+            assert_eq!(strs, vec!["Foo", "Bar"]);
+        }
+        other => panic!("unexpected ::part(...) AST: {other:?}"),
+    }
+
+    // ::part(foo):is(:hover :focus) drops the invalid complex selector forgivingly.
+    let part_is = parse_selector_list("::part(foo):is(:hover :focus, :active)").unwrap();
+    match &part_is.selectors[0].first.pseudo_elements[0].pseudo_classes[0] {
+        PseudoClass::Is(list) => assert_eq!(list.len(), 1),
+        other => panic!("unexpected :is(...) after ::part: {other:?}"),
+    }
 }

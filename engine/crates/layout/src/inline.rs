@@ -284,6 +284,9 @@ impl Layout<'_> {
     /// line that is tried again does not lay its boxes out again (which
     /// would double the work at every level of nesting).
     fn already_laid_out(&mut self, id: BoxId, cb: &Cb) -> bool {
+        if self.probe_depth > 0 {
+            return false;
+        }
         let key = [cb.w, cb.h.unwrap_or(-1.0)];
         let Some(slot) = self.laid_out.get_mut(id as usize) else {
             return false;
@@ -305,7 +308,14 @@ impl Layout<'_> {
         for index in from..end {
             let item = self.t.items[index as usize];
             match item.kind {
-                ItemKind::Open | ItemKind::Close | ItemKind::Abs | ItemKind::Float => {}
+                // Boxes count against the budget too: a float met before
+                // each of 50,000 floats would otherwise look at all of them.
+                ItemKind::Open | ItemKind::Close | ItemKind::Abs | ItemKind::Float => {
+                    if budget == 0 {
+                        return width;
+                    }
+                    budget -= 1;
+                }
                 ItemKind::Text => {
                     let wraps = self.t.style(item.box_id).text.white_space.wraps();
                     let text = &self.t.text[item.start as usize..(item.start + item.len) as usize];
@@ -992,6 +1002,7 @@ impl Layout<'_> {
                     cb: *cb,
                 };
                 let frag_mark = self.frags.len();
+                let join_mark = self.t.joins.len();
                 let abs_mark = self.pending_abs.len();
                 let line_fl: &[BoxId] = if line_index == 0 { &fl_boxes } else { &[] };
                 let (line, result) =
@@ -1004,6 +1015,7 @@ impl Layout<'_> {
                         .band(top_bfc + y, result.height, cb.bx, cb.bx + cb.w);
                     if band.0 > left + EPSILON || band.1 < right - EPSILON {
                         self.frags.truncate(frag_mark);
+                        self.t.joins.truncate(join_mark);
                         self.pending_abs.truncate(abs_mark);
                         probe = result.height;
                         continue;
@@ -1445,11 +1457,20 @@ impl Layout<'_> {
                 has_right: false,
             });
         }
+        // The text fragment the next piece of text may extend: (fragment,
+        // item, byte and character where it ends). The line breaker makes
+        // a piece for every stretch between break opportunities; pieces
+        // of one item that follow each other on a line are one fragment,
+        // so a line of text is one fragment, not one per word.
+        let mut extend: Option<(usize, u32, u32, u32)> = None;
         for (index, piece) in pieces.iter().enumerate() {
             let info = vinfo[continued + index];
             let sub_baseline = subs
                 .get(info.sub as usize)
                 .map_or(baseline, |sub| sub.baseline);
+            if piece.kind != PieceKind::Text {
+                extend = None;
+            }
             match piece.kind {
                 PieceKind::Open => {
                     let b_flags = self.t.boxes[piece.box_id as usize].flags;
@@ -1558,21 +1579,60 @@ impl Layout<'_> {
                                 .count();
                             width += justify * spaces as f32;
                         }
-                        self.frags.push(Frag {
-                            kind: FragKind::Text,
-                            flags: 0,
-                            box_id: draw_box,
-                            x: x + dx,
-                            y: y_base - font.ascent + dy,
-                            w: width,
-                            h: font.ascent + font.descent,
-                            baseline: y_base + dy,
-                            start: item.start + piece.b0,
-                            len: piece.b1 - piece.b0,
-                            adv: item.adv + piece.c0,
-                            justify,
-                        });
+                        let last = self.frags.len().wrapping_sub(1);
+                        let joined = match extend {
+                            Some((frag, it, b1, c1)) => {
+                                frag == last
+                                    && it == piece.item
+                                    && b1 == piece.b0
+                                    && c1 == piece.c0
+                                    && self.frags[last].box_id == draw_box
+                                    && self.frags[last].len + (piece.b1 - piece.b0)
+                                        <= crate::words::MAX_RUN
+                                    // Letter-spaced text is drawn letter by
+                                    // letter from each fragment's edge.
+                                    && self.t.style(draw_box).text.letter_spacing == 0.0
+                                    // Vertical text is drawn turned, from its
+                                    // fragment's edge.
+                                    && !self.t.vertical
+                            }
+                            None => false,
+                        };
+                        if joined {
+                            let frag = &mut self.frags[last];
+                            if frag.joins == 0 {
+                                frag.joins = self.t.joins.len() as u32 + 1;
+                            }
+                            // Where this piece starts, computed as its own
+                            // fragment's would have been.
+                            self.t.joins.push(crate::words::Join {
+                                owner: frag.start,
+                                at: frag.len,
+                                x: x + dx,
+                            });
+                            frag.len += piece.b1 - piece.b0;
+                            frag.w = (x + dx + width - frag.x).max(0.0);
+                        } else {
+                            self.frags.push(Frag {
+                                kind: FragKind::Text,
+                                flags: 0,
+                                box_id: draw_box,
+                                x: x + dx,
+                                y: y_base - font.ascent + dy,
+                                w: width,
+                                h: font.ascent + font.descent,
+                                baseline: y_base + dy,
+                                start: item.start + piece.b0,
+                                len: piece.b1 - piece.b0,
+                                adv: item.adv + piece.c0,
+                                justify,
+                                joins: 0,
+                            });
+                        }
+                        extend = Some((self.frags.len() - 1, piece.item, piece.b1, piece.c1));
                         x += width;
+                    } else {
+                        extend = None;
                     }
                 }
                 PieceKind::Atomic => {
@@ -1604,6 +1664,7 @@ impl Layout<'_> {
                         len: 0,
                         adv: 0,
                         justify: 0.0,
+                        joins: 0,
                     });
                     x += piece.w;
                 }
@@ -1647,6 +1708,7 @@ impl Layout<'_> {
                         len: item.len,
                         adv: item.adv,
                         justify: 0.0,
+                        joins: 0,
                     });
                     x += piece.w;
                 }
@@ -1675,7 +1737,7 @@ impl Layout<'_> {
                     has_real_before = true;
                     // A `br` element has a box: no width, as tall as its
                     // font, where the line ends.
-                    if self.t.boxes[piece.box_id as usize].node != 0 {
+                    if self.t.boxes[piece.box_id as usize].node.is_some() {
                         let font = self.t.font(piece.box_id);
                         let y_base = line_top + sub_baseline + info.shift;
                         self.frags.push(Frag {
@@ -1691,6 +1753,7 @@ impl Layout<'_> {
                             len: 0,
                             adv: 0,
                             justify: 0.0,
+                            joins: 0,
                         });
                     }
                     x += piece.w;
@@ -1789,6 +1852,7 @@ impl Layout<'_> {
             len: 0,
             adv: 0,
             justify: 0.0,
+            joins: 0,
         });
         index
     }
@@ -1796,6 +1860,16 @@ impl Layout<'_> {
     fn atomic_baseline(&self, id: BoxId) -> f32 {
         let b = &self.t.boxes[id as usize];
         let height = b.h + b.margin[TOP] + b.margin[BOTTOM];
+        // On a central baseline (vertical text) a box without a baseline
+        // of its own is centred on it (CSS Inline 3, synthesized baselines).
+        let height = if self.t.vertical
+            && b.parent != crate::tree::NIL
+            && crate::vertical::central(self.t.style(b.parent))
+        {
+            height / 2.0
+        } else {
+            height
+        };
         match b.kind {
             Kind::Block => {
                 let style = self.t.style(id);
@@ -1807,13 +1881,25 @@ impl Layout<'_> {
                     b.margin[TOP] + b.last_baseline
                 }
             }
-            Kind::TableWrapper => {
+            Kind::TableWrapper | Kind::Flex | Kind::Grid => {
                 if b.first_baseline.is_nan() {
                     height
                 } else {
                     b.margin[TOP] + b.first_baseline
                 }
             }
+            // A form control with text stands on the baseline of its text
+            // (a text field, a button, a select); a checkbox, a radio
+            // button or a slider on its bottom margin edge.
+            Kind::Replaced => match self.t.control(id) {
+                Some(control) => match control.baseline(b.content_h()) {
+                    Some(baseline) if baseline.is_finite() => {
+                        b.margin[TOP] + b.inset(TOP) + baseline
+                    }
+                    _ => height,
+                },
+                None => height,
+            },
             _ => height,
         }
     }
@@ -2446,7 +2532,9 @@ impl Layout<'_> {
                         .rposition(|&lb| line_boxes[lb as usize].box_id == piece.box_id)
                     {
                         while active.len() > pos {
-                            let lb_idx = *active.last().unwrap();
+                            let Some(&lb_idx) = active.last() else {
+                                break;
+                            };
                             let lb = line_boxes[lb_idx as usize];
                             if !lb.had_content {
                                 let (anc_start, anc_end) = push_anc(&active, &mut anc_pool);
@@ -2815,6 +2903,7 @@ impl Layout<'_> {
                 len: item.len,
                 adv: item.adv,
                 justify: 0.0,
+                joins: 0,
             });
         }
 
@@ -2842,7 +2931,9 @@ impl Layout<'_> {
                 common += 1;
             }
             while vstack_x.len() > common {
-                let ctx = vstack_x.pop().unwrap();
+                let Some(ctx) = vstack_x.pop() else {
+                    break;
+                };
                 let lb = &line_boxes[ctx.lb_idx as usize];
                 if r_idx - 1 == lb.last_vis && lb.has_right {
                     let e = self.edges(lb.box_id, g.cb.w);
@@ -2963,6 +3054,7 @@ impl Layout<'_> {
                         len: 0,
                         adv: 0,
                         justify: 0.0,
+                        joins: 0,
                     });
                     x += w;
                 }
@@ -3049,6 +3141,7 @@ impl Layout<'_> {
                         len: m_len,
                         adv: m_adv,
                         justify: 0.0,
+                        joins: 0,
                     });
                     x += w;
                 }
@@ -3060,7 +3153,7 @@ impl Layout<'_> {
                     w,
                     vinfo: info,
                 } => {
-                    if self.t.boxes[box_id as usize].node != 0 {
+                    if self.t.boxes[box_id as usize].node.is_some() {
                         let font = self.t.font(box_id);
                         let sub_baseline = subs
                             .get(info.sub as usize)
@@ -3079,6 +3172,7 @@ impl Layout<'_> {
                             len: 0,
                             adv: 0,
                             justify: 0.0,
+                            joins: 0,
                         });
                     }
                     x += w;
@@ -3133,6 +3227,14 @@ impl Layout<'_> {
                     }
                 }
             }
+        }
+    }
+
+    /// Combined text (`text-combine-upright`) copied in visual order for
+    /// the bidi algorithm is still combined, at the copy's offset.
+    fn note_combined(&mut self, original: u32, copy: u32) {
+        if let Some(&width) = self.t.combined.get(&original) {
+            self.t.combined.insert(copy, width);
         }
     }
 
@@ -3206,6 +3308,7 @@ impl Layout<'_> {
                 len: b1 - b0,
                 adv: item.adv + c0,
                 justify,
+                joins: 0,
             });
             return x + width;
         }
@@ -3243,7 +3346,9 @@ impl Layout<'_> {
                 len,
                 adv: adv_start,
                 justify,
+                joins: 0,
             });
+            self.note_combined(item.start, start);
             return x + width;
         }
 
@@ -3272,12 +3377,22 @@ impl Layout<'_> {
             segments.push((seg_start, i, rtl_seg));
         }
 
+        // Combined text (`text-combine-upright`) is one upright glyph box
+        // drawn as a single horizontal run: its right-to-left letters are
+        // put in visual order here, as nothing reorders them later.
+        let combined = self.t.combined.contains_key(&item.start);
         for &(seg_start, seg_end, rtl_seg) in segments.iter().rev() {
             let start = self.t.text.len() as u32;
             let adv_start = self.t.advances.len() as u32;
             let mut seg_w = 0.0f32;
             let mut spaces = 0usize;
-            if rtl_seg {
+            if rtl_seg && combined {
+                for &(ch, adv) in chars[seg_start..seg_end].iter().rev() {
+                    self.t.text.push(ch);
+                    self.t.advances.push(adv);
+                    seg_w += adv;
+                }
+            } else if rtl_seg {
                 for &(ch, adv) in &chars[seg_start..seg_end] {
                     self.t.text.push(ch);
                     self.t.advances.push(adv);
@@ -3310,7 +3425,9 @@ impl Layout<'_> {
                 len,
                 adv: adv_start,
                 justify,
+                joins: 0,
             });
+            self.note_combined(item.start, start);
             x += seg_w;
         }
         x

@@ -67,6 +67,10 @@ pub struct Context {
 }
 
 impl Context {
+    pub(crate) fn raw(&self) -> *mut ffi::FgContext {
+        self._inner.raw()
+    }
+
     /// Returns a handle to the calling thread's context, initialising COM and
     /// creating the DirectWrite, Direct2D and WIC factories if this is the
     /// first use on the thread.

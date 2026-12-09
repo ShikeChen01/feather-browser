@@ -1,11 +1,12 @@
 //! CSS Syntax Module Level 3 input preprocessing and tokenizer.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use crate::arena::{CssArena, NumId, NumericValue, StrId};
 
 /// Compact CSS token (12 bytes on 64-bit targets, `Copy`, zero per-token heap allocations).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Token {
     /// `<ident-token>`
     Ident(StrId),
@@ -138,6 +139,8 @@ pub fn tokenize_with_options(input: &str, unicode_ranges: bool) -> TokenStream {
     while let Some(tok) = tokenizer.next_token(&mut arena) {
         tokens.push(tok);
     }
+    tokens.shrink_to_fit();
+    arena.shrink_to_fit();
     TokenStream { tokens, arena }
 }
 
@@ -147,6 +150,10 @@ pub struct Tokenizer<'a> {
     pos: usize,
     unicode_ranges: bool,
     scratch: String,
+    /// The number already made for each numeric representation (keyed by
+    /// the interned representation): the value and the integer flag are a
+    /// function of the representation, so equal numbers share one payload.
+    numbers: HashMap<u32, NumId>,
 }
 
 impl<'a> Tokenizer<'a> {
@@ -162,6 +169,7 @@ impl<'a> Tokenizer<'a> {
             pos: 0,
             unicode_ranges,
             scratch: String::new(),
+            numbers: HashMap::new(),
         }
     }
 
@@ -644,14 +652,23 @@ impl<'a> Tokenizer<'a> {
         }
 
         let repr_str = &self.input[start..self.pos];
+        let repr = arena.intern(repr_str);
+        if repr != StrId::EMPTY
+            && let Some(&id) = self.numbers.get(&repr.index())
+            && (id.index() as usize) < arena.number_count()
+            && arena.number(id).repr == repr
+        {
+            return id;
+        }
         let value = repr_str.parse::<f64>().unwrap_or(0.0);
         let value = if value == 0.0 { 0.0 } else { value };
-        let repr = arena.intern(repr_str);
-        arena.push_number(NumericValue {
+        let id = arena.push_number(NumericValue {
             value,
             repr,
             is_integer,
-        })
+        });
+        self.numbers.insert(repr.index(), id);
+        id
     }
 
     fn consume_unicode_range(&mut self) -> Token {

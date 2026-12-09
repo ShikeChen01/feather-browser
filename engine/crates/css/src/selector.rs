@@ -874,6 +874,13 @@ fn parse_compound_selector(
         }
 
         let pe = parse_pseudo_element(values, pos, arena, ctx)?;
+        // Neither `::part(...)` nor `::slotted(...)` may follow another pseudo-element
+        // (CSS Shadow Parts §2.1 & CSS Scoping Level 1 §3.2.3).
+        if !compound.pseudo_elements.is_empty()
+            && matches!(pe, PseudoElement::Part(_) | PseudoElement::Slotted(_))
+        {
+            return Err(SelectorParseError::InvalidSyntax);
+        }
         let pe_kind = classify_pseudo_element(&pe);
         let mut trailing_pcs = Vec::new();
 
@@ -890,6 +897,7 @@ fn parse_compound_selector(
                     let sub_ctx = match pe_kind {
                         PseudoElementKind::Part => ParseContext {
                             after_part_only: true,
+                            compound_only: true,
                             ..ctx
                         },
                         _ => ctx,
@@ -1456,7 +1464,12 @@ fn parse_functional_pseudo_element(
             let mut names = Vec::new();
             for &cv in trimmed {
                 match cv {
-                    ComponentValue::Token(Token::Ident(id)) => names.push(id),
+                    ComponentValue::Token(Token::Ident(id)) => {
+                        if names.try_reserve(1).is_err() {
+                            return Err(SelectorParseError::InvalidSyntax);
+                        }
+                        names.push(id);
+                    }
                     ComponentValue::Token(Token::Whitespace) => {}
                     _ => return Err(SelectorParseError::InvalidSyntax),
                 }

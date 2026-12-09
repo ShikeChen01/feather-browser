@@ -5,14 +5,18 @@
 //! `false`, and the cascade drops the declaration, as CSS 2.1 section 4.2
 //! requires.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use feather_css::{ComponentValue, CssArena, Token};
+use feather_css::{BlockKind, ComponentValue, CssArena, Token};
 
 use crate::calc::{self, CalcType, SpecCalc, SpecLen, Unit};
 use crate::color::{parse_color_value_in, parse_quirky_color};
 use crate::properties::{
-    ContentSpec, PropertyId, PropertyName, Shorthand, Spec, SpecColor, Wide, parse_keyword_property,
+    ContentSpec, PropertyId, PropertyName, Shorthand, Spec, SpecBackgroundSize, SpecBasicShape,
+    SpecBoxShadow, SpecClipRadius, SpecColor, SpecColorStop, SpecFilterFunction, SpecGradient,
+    SpecRadialSize, SpecTrackBreadth, SpecTrackListItem, SpecTrackRepeat, SpecTrackSize,
+    SpecTrackTemplate, SpecTransformOp, Wide, parse_keyword_property,
 };
 use crate::values::*;
 
@@ -305,7 +309,7 @@ fn length(c: &mut Cur, percent: bool, range: Range) -> Option<SpecLen> {
 }
 
 /// `<number>`, including a math function of type number.
-fn number(c: &mut Cur) -> Option<f32> {
+pub(crate) fn number(c: &mut Cur) -> Option<f32> {
     let parsed = match c.peek()? {
         ComponentValue::Token(Token::Number(num)) => c.arena.number(*num).value as f32,
         ComponentValue::Function { name, args } => {
@@ -643,32 +647,33 @@ fn display(c: &mut Cur) -> Option<Spec> {
     Some(Spec::Kw(value as u8))
 }
 
+/// The keyword index `float` and `clear` store for `inline-start`; the
+/// next one is `inline-end`. They are made physical when applied, by the
+/// element's `direction`.
+pub(crate) const LOGICAL_INLINE_START: u8 = 200;
+
+fn logical_inline_side(name: &str) -> Option<u8> {
+    if name.eq_ignore_ascii_case("inline-start") {
+        Some(LOGICAL_INLINE_START)
+    } else if name.eq_ignore_ascii_case("inline-end") {
+        Some(LOGICAL_INLINE_START + 1)
+    } else {
+        None
+    }
+}
+
 fn float(c: &mut Cur) -> Option<Spec> {
     c.ident_map(|name| {
-        // Text runs left to right unless `direction` says otherwise; the
-        // logical values are mapped as for left-to-right text.
-        if name.eq_ignore_ascii_case("inline-start") {
-            Some(Float::Left)
-        } else if name.eq_ignore_ascii_case("inline-end") {
-            Some(Float::Right)
-        } else {
-            Float::from_css(name)
-        }
+        logical_inline_side(name).or_else(|| Float::from_css(name).map(|value| value as u8))
     })
-    .map(|value| Spec::Kw(value as u8))
+    .map(Spec::Kw)
 }
 
 fn clear(c: &mut Cur) -> Option<Spec> {
     c.ident_map(|name| {
-        if name.eq_ignore_ascii_case("inline-start") {
-            Some(Clear::Left)
-        } else if name.eq_ignore_ascii_case("inline-end") {
-            Some(Clear::Right)
-        } else {
-            Clear::from_css(name)
-        }
+        logical_inline_side(name).or_else(|| Clear::from_css(name).map(|value| value as u8))
     })
-    .map(|value| Spec::Kw(value as u8))
+    .map(Spec::Kw)
 }
 
 fn overflow_keyword(c: &mut Cur) -> Option<Spec> {
@@ -733,6 +738,28 @@ fn opacity(c: &mut Cur) -> Option<Spec> {
     percentage(c).map(|percent| Spec::Num((percent / 100.0).clamp(0.0, 1.0)))
 }
 
+/// `zoom` (CSS Viewport 1): `normal`, or a number or percentage not
+/// below zero; zero is taken as 1, as browsers do.
+fn zoom(c: &mut Cur) -> Option<Spec> {
+    let value = if c.keyword("normal") {
+        1.0
+    } else if let Some(value) = number(c) {
+        value
+    } else if let Some(value) = percentage(c) {
+        value / 100.0
+    } else {
+        // A math function of type percentage.
+        match length(c, true, Range::Any)?.compute(&crate::calc::LengthContext::NONE) {
+            LengthPercentage::Percent(percent) => percent / 100.0,
+            _ => return None,
+        }
+    };
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    Some(Spec::Num(if value == 0.0 { 1.0 } else { value }))
+}
+
 fn z_index(c: &mut Cur) -> Option<Spec> {
     if c.keyword("auto") {
         return Some(Spec::Auto);
@@ -794,6 +821,190 @@ fn aspect_ratio(c: &mut Cur) -> Option<Spec> {
     Some(Spec::Ratio(auto || ratio.is_none(), ratio))
 }
 
+/// Parses an `<angle>` (`deg`, `rad`, `grad`, `turn`), returning degrees.
+/// When `allow_zero` is true, a unitless `0` is also accepted as `0deg`.
+fn angle(c: &mut Cur, allow_zero: bool) -> Option<f32> {
+    let degrees = match c.peek()? {
+        ComponentValue::Token(Token::Dimension { num, unit }) => {
+            let value = c.arena.number(*num).value as f32;
+            let mut buffer = [0u8; 8];
+            let factor = match calc::lowercase(c.arena.str(*unit), &mut buffer)? {
+                "deg" => 1.0,
+                "rad" => 180.0 / std::f32::consts::PI,
+                "grad" => 0.9,
+                "turn" => 360.0,
+                _ => return None,
+            };
+            value * factor
+        }
+        ComponentValue::Token(Token::Number(num))
+            if allow_zero && c.arena.number(*num).value == 0.0 =>
+        {
+            0.0
+        }
+        _ => return None,
+    };
+    if !degrees.is_finite() {
+        return None;
+    }
+    c.bump();
+    Some(degrees)
+}
+
+const MAX_GRADIENT_STOPS: usize = 1024;
+const MAX_BOX_SHADOWS: usize = 64;
+const MAX_TRANSFORM_OPS: usize = 128;
+const MAX_FILTER_OPS: usize = 64;
+const MAX_POLYGON_POINTS: usize = 1024;
+
+fn parse_color_stops(c: &mut Cur) -> Option<Box<[SpecColorStop]>> {
+    let mut stops: Vec<SpecColorStop> = Vec::new();
+    loop {
+        let stop_color = color(c)?;
+        let pos1 = length(c, true, Range::Any);
+        let pos2 = if pos1.is_some() {
+            length(c, true, Range::Any)
+        } else {
+            None
+        };
+        if stops.len() >= MAX_GRADIENT_STOPS {
+            return None;
+        }
+        stops.push(SpecColorStop {
+            color: stop_color,
+            position: pos1,
+        });
+        if let Some(p2) = pos2 {
+            if stops.len() >= MAX_GRADIENT_STOPS {
+                return None;
+            }
+            stops.push(SpecColorStop {
+                color: stop_color,
+                position: Some(p2),
+            });
+        }
+        if !c.comma() {
+            break;
+        }
+    }
+    if stops.len() < 2 || !c.at_end() {
+        return None;
+    }
+    Some(stops.into_boxed_slice())
+}
+
+fn parse_linear_gradient(args: &mut Cur, repeating: bool) -> Option<Spec> {
+    let saved = *args;
+    let direction = if let Some(deg) = angle(args, false) {
+        if !args.comma() {
+            return None;
+        }
+        GradientDirection::Angle(deg)
+    } else if args.keyword("to") {
+        let mut x: i8 = 0;
+        let mut y: i8 = 0;
+        for _ in 0..2 {
+            if x == 0 && args.keyword("left") {
+                x = -1;
+            } else if x == 0 && args.keyword("right") {
+                x = 1;
+            } else if y == 0 && args.keyword("top") {
+                y = -1;
+            } else if y == 0 && args.keyword("bottom") {
+                y = 1;
+            } else {
+                break;
+            }
+        }
+        if (x == 0 && y == 0) || !args.comma() {
+            return None;
+        }
+        match (x, y) {
+            (0, -1) => GradientDirection::Angle(0.0),
+            (1, 0) => GradientDirection::Angle(90.0),
+            (0, 1) => GradientDirection::Angle(180.0),
+            (-1, 0) => GradientDirection::Angle(270.0),
+            _ => GradientDirection::ToCorner { x, y },
+        }
+    } else {
+        *args = saved;
+        GradientDirection::Angle(180.0)
+    };
+    let stops = parse_color_stops(args)?;
+    Some(Spec::Gradient(Arc::new(SpecGradient::Linear {
+        direction,
+        stops,
+        repeating,
+    })))
+}
+
+fn parse_radial_gradient(args: &mut Cur, repeating: bool) -> Option<Spec> {
+    let saved = *args;
+    let mut shape: Option<RadialShape> = None;
+    let mut size: Option<SpecRadialSize> = None;
+    let mut pos: Option<(SpecLen, SpecLen)> = None;
+
+    for _ in 0..2 {
+        if shape.is_none() && args.keyword("circle") {
+            shape = Some(RadialShape::Circle);
+        } else if shape.is_none() && args.keyword("ellipse") {
+            shape = Some(RadialShape::Ellipse);
+        } else if size.is_none()
+            && let Some(extent) = args.ident_map(RadialExtent::from_css)
+        {
+            size = Some(SpecRadialSize::Extent(extent));
+        } else if size.is_none()
+            && let Some(first) = length(args, true, Range::NonNegative)
+        {
+            if let Some(second) = length(args, true, Range::NonNegative) {
+                size = Some(SpecRadialSize::EllipseRadii(first, second));
+            } else {
+                // Single circle radius cannot be a percentage.
+                if matches!(first, SpecLen::Percent(_)) {
+                    return None;
+                }
+                size = Some(SpecRadialSize::CircleRadius(first));
+            }
+        } else {
+            break;
+        }
+    }
+    if args.keyword("at") {
+        pos = Some(position(args)?);
+    }
+
+    if shape.is_some() || size.is_some() || pos.is_some() {
+        // Shape and explicit length count must agree.
+        match (shape, &size) {
+            (Some(RadialShape::Circle), Some(SpecRadialSize::EllipseRadii(..)))
+            | (Some(RadialShape::Ellipse), Some(SpecRadialSize::CircleRadius(_))) => {
+                return None;
+            }
+            _ => {}
+        }
+        if !args.comma() {
+            return None;
+        }
+    } else {
+        *args = saved;
+    }
+
+    let final_shape = shape.unwrap_or(match &size {
+        Some(SpecRadialSize::CircleRadius(_)) => RadialShape::Circle,
+        _ => RadialShape::Ellipse,
+    });
+    let final_size = size.unwrap_or(SpecRadialSize::Extent(RadialExtent::FarthestCorner));
+    let final_pos = pos.unwrap_or((SpecLen::Percent(50.0), SpecLen::Percent(50.0)));
+    let stops = parse_color_stops(args)?;
+    Some(Spec::Gradient(Arc::new(SpecGradient::Radial {
+        shape: final_shape,
+        size: final_size,
+        position: final_pos,
+        stops,
+        repeating,
+    })))
+}
+
 fn image_function(name: &str) -> bool {
     let mut buffer = [0u8; 40];
     let Some(lower) = calc::lowercase(name, &mut buffer) else {
@@ -806,8 +1017,8 @@ fn image_function(name: &str) -> bool {
         )
 }
 
-/// One `<image>` or `none`: `Spec::None`, `Spec::Url`, or `Spec::Kw(0)` for
-/// an image that is not a plain address.
+/// One `<image>` or `none`: `Spec::None`, `Spec::Url`, `Spec::Gradient`, or
+/// `Spec::Kw(0)` for an image function that is not interpreted yet.
 fn image(c: &mut Cur) -> Option<Spec> {
     if c.keyword("none") {
         return Some(Spec::None);
@@ -815,12 +1026,43 @@ fn image(c: &mut Cur) -> Option<Spec> {
     if let Some(address) = c.resolved_url() {
         return Some(Spec::Url(address));
     }
-    match c.peek() {
-        Some(ComponentValue::Function { name, .. }) if image_function(c.arena.str(*name)) => {
-            c.bump();
-            Some(Spec::Kw(0))
+    let saved = *c;
+    let (name, mut args) = c.function()?;
+    let mut buffer = [0u8; 40];
+    match calc::lowercase(name, &mut buffer) {
+        Some("linear-gradient") => match parse_linear_gradient(&mut args, false) {
+            Some(spec) => Some(spec),
+            None => {
+                *c = saved;
+                None
+            }
+        },
+        Some("repeating-linear-gradient") => match parse_linear_gradient(&mut args, true) {
+            Some(spec) => Some(spec),
+            None => {
+                *c = saved;
+                None
+            }
+        },
+        Some("radial-gradient") => match parse_radial_gradient(&mut args, false) {
+            Some(spec) => Some(spec),
+            None => {
+                *c = saved;
+                None
+            }
+        },
+        Some("repeating-radial-gradient") => match parse_radial_gradient(&mut args, true) {
+            Some(spec) => Some(spec),
+            None => {
+                *c = saved;
+                None
+            }
+        },
+        _ if image_function(name) => Some(Spec::Kw(0)),
+        _ => {
+            *c = saved;
+            None
         }
-        _ => None,
     }
 }
 
@@ -1031,6 +1273,497 @@ fn background_position(c: &mut Cur) -> Option<Spec> {
     first_layer(c, position).map(|pair| Spec::Pair(Box::new(pair)))
 }
 
+/// One layer of `<bg-size>`: `cover | contain | [ <length-percentage [0,∞]> | auto ]{1,2}`.
+fn bg_size_layer(c: &mut Cur) -> Option<SpecBackgroundSize> {
+    if c.keyword("cover") {
+        return Some(SpecBackgroundSize::Cover);
+    }
+    if c.keyword("contain") {
+        return Some(SpecBackgroundSize::Contain);
+    }
+    let one = |c: &mut Cur| -> Option<Option<SpecLen>> {
+        if c.keyword("auto") {
+            Some(None)
+        } else {
+            length(c, true, Range::NonNegative).map(Some)
+        }
+    };
+    let w = one(c)?;
+    let h = one(c).unwrap_or(None);
+    Some(SpecBackgroundSize::Size(w, h))
+}
+
+fn background_size_prop(c: &mut Cur) -> Option<Spec> {
+    first_layer(c, bg_size_layer).map(|size| Spec::BgSize(Box::new(size)))
+}
+
+fn background_box_layer(c: &mut Cur) -> Option<BackgroundBox> {
+    c.ident_map(BackgroundBox::from_css)
+}
+
+/// `box-shadow`: `none | [ inset? && <length>{2,4} && <color>? ]#`.
+fn box_shadow(c: &mut Cur) -> Option<Spec> {
+    if c.keyword("none") {
+        return Some(Spec::None);
+    }
+    let mut shadows: Vec<SpecBoxShadow> = Vec::new();
+    loop {
+        let mut inset = false;
+        let mut color_value: Option<SpecColor> = None;
+        let mut lengths: Option<[SpecLen; 4]> = None;
+        while !matches!(c.peek(), None | Some(ComponentValue::Token(Token::Comma))) {
+            if !inset && c.keyword("inset") {
+                inset = true;
+            } else if color_value.is_none()
+                && let Some(col) = color(c)
+            {
+                color_value = Some(col);
+            } else if lengths.is_none()
+                && let Some(ox) = length(c, false, Range::Any)
+            {
+                let oy = length(c, false, Range::Any)?;
+                let blur = if let Some(b) = length(c, false, Range::Any) {
+                    if b.is_negative() {
+                        return None;
+                    }
+                    Some(b)
+                } else {
+                    None
+                };
+                let spread = if blur.is_some() {
+                    length(c, false, Range::Any)
+                } else {
+                    None
+                };
+                lengths = Some([
+                    ox,
+                    oy,
+                    blur.unwrap_or(SpecLen::ZERO),
+                    spread.unwrap_or(SpecLen::ZERO),
+                ]);
+            } else {
+                return None;
+            }
+        }
+        let [offset_x, offset_y, blur, spread] = lengths?;
+        if shadows.len() >= MAX_BOX_SHADOWS {
+            return None;
+        }
+        shadows.push(SpecBoxShadow {
+            offset_x,
+            offset_y,
+            blur,
+            spread,
+            color: color_value.unwrap_or(SpecColor::CurrentColor),
+            inset,
+        });
+        if !c.comma() {
+            break;
+        }
+    }
+    (!shadows.is_empty()).then(|| Spec::BoxShadows(Arc::from(shadows)))
+}
+
+fn scale_factor(c: &mut Cur) -> Option<f32> {
+    number(c).or_else(|| percentage(c).map(|p| p / 100.0))
+}
+
+/// `transform`: `none | <transform-function>+`.
+fn transform(c: &mut Cur) -> Option<Spec> {
+    if c.keyword("none") {
+        return Some(Spec::None);
+    }
+    let mut ops: Vec<SpecTransformOp> = Vec::new();
+    while !c.at_end() {
+        let (name, mut args) = c.function()?;
+        let mut buffer = [0u8; 20];
+        let op = match calc::lowercase(name, &mut buffer)? {
+            "translate" => {
+                let x = length(&mut args, true, Range::Any)?;
+                let y = if args.comma() {
+                    length(&mut args, true, Range::Any)?
+                } else {
+                    SpecLen::ZERO
+                };
+                SpecTransformOp::Translate(x, y)
+            }
+            "translatex" => {
+                let x = length(&mut args, true, Range::Any)?;
+                SpecTransformOp::Translate(x, SpecLen::ZERO)
+            }
+            "translatey" => {
+                let y = length(&mut args, true, Range::Any)?;
+                SpecTransformOp::Translate(SpecLen::ZERO, y)
+            }
+            "scale" => {
+                let sx = scale_factor(&mut args)?;
+                let sy = if args.comma() {
+                    scale_factor(&mut args)?
+                } else {
+                    sx
+                };
+                SpecTransformOp::Scale(sx, sy)
+            }
+            "scalex" => SpecTransformOp::Scale(scale_factor(&mut args)?, 1.0),
+            "scaley" => SpecTransformOp::Scale(1.0, scale_factor(&mut args)?),
+            "rotate" => SpecTransformOp::Rotate(angle(&mut args, true)?.to_radians()),
+            "skew" => {
+                let ax = angle(&mut args, true)?.to_radians();
+                let ay = if args.comma() {
+                    angle(&mut args, true)?.to_radians()
+                } else {
+                    0.0
+                };
+                SpecTransformOp::Skew(ax, ay)
+            }
+            "skewx" => SpecTransformOp::Skew(angle(&mut args, true)?.to_radians(), 0.0),
+            "skewy" => SpecTransformOp::Skew(0.0, angle(&mut args, true)?.to_radians()),
+            "matrix" => {
+                let mut m = [0.0f32; 6];
+                for (i, slot) in m.iter_mut().enumerate() {
+                    if i > 0 && !args.comma() {
+                        return None;
+                    }
+                    *slot = number(&mut args)?;
+                }
+                SpecTransformOp::Matrix(m)
+            }
+            _ => return None,
+        };
+        if !args.at_end() || ops.len() >= MAX_TRANSFORM_OPS {
+            return None;
+        }
+        ops.push(op);
+    }
+    (!ops.is_empty()).then(|| Spec::Transforms(Arc::from(ops)))
+}
+
+/// `transform-origin`: 1- or 2-value position with optional 3rd `<length>` Z offset.
+fn transform_origin(c: &mut Cur) -> Option<Spec> {
+    use PositionPart::Offset;
+    let first = position_part(c)?;
+    let second = position_part(c);
+    let center = SpecLen::Percent(50.0);
+    let (x, y) = match (first, second) {
+        (Offset(x), None) => (x, center),
+        (edge, None) if edge.is_vertical() => (center, edge.percent()),
+        (edge, None) => (edge.percent(), center),
+        (Offset(x), Some(Offset(y))) => (x, y),
+        (Offset(x), Some(edge)) if !edge.is_horizontal() => (x, edge.percent()),
+        (edge, Some(Offset(y))) if !edge.is_vertical() => (edge.percent(), y),
+        (a, Some(b)) if !matches!(a, Offset(_)) && !matches!(b, Offset(_)) => {
+            if !a.is_vertical() && !b.is_horizontal() {
+                (a.percent(), b.percent())
+            } else if !a.is_horizontal() && !b.is_vertical() {
+                (b.percent(), a.percent())
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    // Optional Z offset (<length>, not percentage) accepted and ignored for 2D.
+    if !c.at_end() {
+        let _ = length(c, false, Range::Any)?;
+    }
+    Some(Spec::Pair(Box::new((x, y))))
+}
+
+/// Non-negative `<number>` or `<percentage>` for CSS filter functions.
+fn filter_amount(c: &mut Cur) -> Option<f32> {
+    let value = if let Some(n) = number(c) {
+        n
+    } else if let Some(p) = percentage(c) {
+        p / 100.0
+    } else {
+        return None;
+    };
+    (value.is_finite() && value >= 0.0).then_some(value)
+}
+
+/// `filter`: `none | <filter-function>+` (CSS Filter Effects 1).
+fn filter(c: &mut Cur) -> Option<Spec> {
+    if c.keyword("none") {
+        return Some(Spec::None);
+    }
+    let mut ops: Vec<SpecFilterFunction> = Vec::new();
+    while !c.at_end() {
+        let (name, mut args) = c.function()?;
+        let mut buffer = [0u8; 20];
+        let op = match calc::lowercase(name, &mut buffer)? {
+            "blur" => {
+                let radius = if args.at_end() {
+                    SpecLen::ZERO
+                } else {
+                    length(&mut args, false, Range::NonNegative)?
+                };
+                SpecFilterFunction::Blur(radius)
+            }
+            "brightness" => {
+                let v = if args.at_end() {
+                    1.0
+                } else {
+                    filter_amount(&mut args)?
+                };
+                SpecFilterFunction::Brightness(v)
+            }
+            "contrast" => {
+                let v = if args.at_end() {
+                    1.0
+                } else {
+                    filter_amount(&mut args)?
+                };
+                SpecFilterFunction::Contrast(v)
+            }
+            "grayscale" => {
+                let v = if args.at_end() {
+                    1.0
+                } else {
+                    filter_amount(&mut args)?.clamp(0.0, 1.0)
+                };
+                SpecFilterFunction::Grayscale(v)
+            }
+            "hue-rotate" => {
+                let deg = if args.at_end() {
+                    0.0
+                } else {
+                    angle(&mut args, true)?
+                };
+                SpecFilterFunction::HueRotate(deg)
+            }
+            "invert" => {
+                let v = if args.at_end() {
+                    1.0
+                } else {
+                    filter_amount(&mut args)?.clamp(0.0, 1.0)
+                };
+                SpecFilterFunction::Invert(v)
+            }
+            "opacity" => {
+                let v = if args.at_end() {
+                    1.0
+                } else {
+                    filter_amount(&mut args)?.clamp(0.0, 1.0)
+                };
+                SpecFilterFunction::Opacity(v)
+            }
+            "saturate" => {
+                let v = if args.at_end() {
+                    1.0
+                } else {
+                    filter_amount(&mut args)?
+                };
+                SpecFilterFunction::Saturate(v)
+            }
+            "sepia" => {
+                let v = if args.at_end() {
+                    1.0
+                } else {
+                    filter_amount(&mut args)?.clamp(0.0, 1.0)
+                };
+                SpecFilterFunction::Sepia(v)
+            }
+            "drop-shadow" => {
+                let mut color_val: Option<SpecColor> = None;
+                let mut lengths: Option<[SpecLen; 3]> = None;
+                while !args.at_end() {
+                    if color_val.is_none()
+                        && let Some(col) = color(&mut args)
+                    {
+                        color_val = Some(col);
+                    } else if lengths.is_none()
+                        && let Some(dx) = length(&mut args, false, Range::Any)
+                    {
+                        let dy = length(&mut args, false, Range::Any)?;
+                        let blur = if let Some(b) = length(&mut args, false, Range::Any) {
+                            if b.is_negative() {
+                                return None;
+                            }
+                            b
+                        } else {
+                            SpecLen::ZERO
+                        };
+                        lengths = Some([dx, dy, blur]);
+                    } else {
+                        return None;
+                    }
+                }
+                let [dx, dy, blur] = lengths?;
+                SpecFilterFunction::DropShadow {
+                    dx,
+                    dy,
+                    blur,
+                    color: color_val.unwrap_or(SpecColor::CurrentColor),
+                }
+            }
+            _ => return None,
+        };
+        if !args.at_end() || ops.len() >= MAX_FILTER_OPS {
+            return None;
+        }
+        ops.push(op);
+    }
+    (!ops.is_empty()).then(|| Spec::Filters(Arc::from(ops)))
+}
+
+fn clip_radius(c: &mut Cur) -> Option<SpecClipRadius> {
+    if c.keyword("closest-side") {
+        Some(SpecClipRadius::ClosestSide)
+    } else if c.keyword("farthest-side") {
+        Some(SpecClipRadius::FarthestSide)
+    } else {
+        length(c, true, Range::NonNegative).map(SpecClipRadius::Length)
+    }
+}
+
+fn clip_geometry_box(c: &mut Cur) -> bool {
+    c.ident_map(|name| {
+        let mut buffer = [0u8; 16];
+        matches!(
+            calc::lowercase(name, &mut buffer)?,
+            "border-box"
+                | "padding-box"
+                | "content-box"
+                | "margin-box"
+                | "fill-box"
+                | "stroke-box"
+                | "view-box"
+        )
+        .then_some(())
+    })
+    .is_some()
+}
+
+fn parse_four_radii(c: &mut Cur) -> Option<[SpecLen; 4]> {
+    let mut values: Vec<SpecLen> = Vec::with_capacity(4);
+    while values.len() < 4 {
+        match length(c, true, Range::NonNegative) {
+            Some(value) => values.push(value),
+            None => break,
+        }
+    }
+    Some(match values.as_slice() {
+        [a] => [a.clone(), a.clone(), a.clone(), a.clone()],
+        [a, b] => [a.clone(), b.clone(), a.clone(), b.clone()],
+        [a, b, d] => [a.clone(), b.clone(), d.clone(), b.clone()],
+        [a, b, d, e] => [a.clone(), b.clone(), d.clone(), e.clone()],
+        _ => return None,
+    })
+}
+
+/// `clip-path`: `none | <basic-shape> || <geometry-box>` (CSS Masking 1 / CSS Shapes 1).
+fn clip_path(c: &mut Cur) -> Option<Spec> {
+    if c.keyword("none") {
+        return Some(Spec::None);
+    }
+    let has_leading_box = clip_geometry_box(c);
+    let (name, mut args) = c.function()?;
+    let mut buffer = [0u8; 16];
+    let shape = match calc::lowercase(name, &mut buffer)? {
+        "inset" => {
+            let mut edges: Vec<SpecLen> = Vec::with_capacity(4);
+            while edges.len() < 4 {
+                match length(&mut args, true, Range::Any) {
+                    Some(v) => edges.push(v),
+                    None => break,
+                }
+            }
+            let [top, right, bottom, left] = match edges.as_slice() {
+                [a] => [a.clone(), a.clone(), a.clone(), a.clone()],
+                [a, b] => [a.clone(), b.clone(), a.clone(), b.clone()],
+                [a, b, d] => [a.clone(), b.clone(), d.clone(), b.clone()],
+                [a, b, d, e] => [a.clone(), b.clone(), d.clone(), e.clone()],
+                _ => return None,
+            };
+            let round = if args.keyword("round") {
+                let h = parse_four_radii(&mut args)?;
+                let v = if args.delim('/') {
+                    parse_four_radii(&mut args)?
+                } else {
+                    h.clone()
+                };
+                let [h0, h1, h2, h3] = h;
+                let [v0, v1, v2, v3] = v;
+                Some([(h0, v0), (h1, v1), (h2, v2), (h3, v3)])
+            } else {
+                None
+            };
+            SpecBasicShape::Inset {
+                top,
+                right,
+                bottom,
+                left,
+                round,
+            }
+        }
+        "circle" => {
+            let radius = clip_radius(&mut args).unwrap_or(SpecClipRadius::ClosestSide);
+            let (cx, cy) = if args.keyword("at") {
+                position(&mut args)?
+            } else {
+                (SpecLen::Percent(50.0), SpecLen::Percent(50.0))
+            };
+            SpecBasicShape::Circle { radius, cx, cy }
+        }
+        "ellipse" => {
+            let (rx, ry) = if let Some(rx) = clip_radius(&mut args) {
+                let ry = clip_radius(&mut args)?;
+                (rx, ry)
+            } else {
+                (SpecClipRadius::ClosestSide, SpecClipRadius::ClosestSide)
+            };
+            let (cx, cy) = if args.keyword("at") {
+                position(&mut args)?
+            } else {
+                (SpecLen::Percent(50.0), SpecLen::Percent(50.0))
+            };
+            SpecBasicShape::Ellipse { rx, ry, cx, cy }
+        }
+        "polygon" => {
+            let fill_rule = if args.keyword("nonzero") {
+                if !args.comma() {
+                    return None;
+                }
+                ClipFillRule::NonZero
+            } else if args.keyword("evenodd") {
+                if !args.comma() {
+                    return None;
+                }
+                ClipFillRule::EvenOdd
+            } else {
+                ClipFillRule::NonZero
+            };
+            let mut points: Vec<(SpecLen, SpecLen)> = Vec::new();
+            loop {
+                let x = length(&mut args, true, Range::Any)?;
+                let y = length(&mut args, true, Range::Any)?;
+                if points.len() >= MAX_POLYGON_POINTS {
+                    return None;
+                }
+                points.push((x, y));
+                if !args.comma() {
+                    break;
+                }
+            }
+            if points.is_empty() {
+                return None;
+            }
+            SpecBasicShape::Polygon {
+                fill_rule,
+                points: points.into_boxed_slice(),
+            }
+        }
+        _ => return None,
+    };
+    if !args.at_end() {
+        return None;
+    }
+    if !has_leading_box {
+        let _ = clip_geometry_box(c);
+    }
+    Some(Spec::ClipPath(Box::new(shape)))
+}
+
 /// `clip`: `auto`, or `rect()` with four edges that are lengths or
 /// `auto`, separated by commas or (as CSS 2.1 section 11.1.2 allows user
 /// agents to accept) by spaces, not a mixture.
@@ -1120,9 +1853,13 @@ fn positive_integer(c: &mut Cur) -> Option<Spec> {
 }
 
 fn list_style_image(c: &mut Cur) -> Option<Spec> {
+    let saved = *c;
     match image(c)? {
-        Spec::Kw(_) => None,
-        other => Some(other),
+        other @ (Spec::None | Spec::Url(_)) => Some(other),
+        _ => {
+            *c = saved;
+            None
+        }
     }
 }
 
@@ -1275,7 +2012,12 @@ fn alignment<T: Copy>(
 }
 
 fn justify_content(c: &mut Cur) -> Option<Spec> {
-    alignment(c, JustifyContent::from_css, None).map(|value| Spec::Kw(value as u8))
+    alignment(
+        c,
+        |name| JustifyContent::from_css(name).filter(|value| !value.is_self_only()),
+        None,
+    )
+    .map(|value| Spec::Kw(value as u8))
 }
 
 fn align_content(c: &mut Cur) -> Option<Spec> {
@@ -1300,21 +2042,22 @@ fn align_items(c: &mut Cur, allow_auto: bool) -> Option<Spec> {
 }
 
 /// `justify-items` and `justify-self`, stored with the `JustifyContent`
-/// keywords; `auto`, `legacy` and the baseline values map to `normal`.
-fn justify_self(c: &mut Cur) -> Option<Spec> {
+/// keywords; `legacy` (and `auto` for `justify-items`) map to `normal`
+/// (`auto` for `justify-self`).
+fn justify_self(c: &mut Cur, is_self: bool) -> Option<Spec> {
     alignment(
         c,
         |name| {
             let mut buffer = [0u8; 16];
             match calc::lowercase(name, &mut buffer)? {
-                "auto" | "legacy" | "baseline" | "self-start" | "self-end" => {
-                    Some(JustifyContent::Normal)
-                }
+                "auto" | "legacy" if is_self => Some(JustifyContent::Auto),
+                "auto" | "legacy" => Some(JustifyContent::Normal),
                 "space-between" | "space-around" | "space-evenly" => None,
-                other => JustifyContent::from_css(other),
+                other => JustifyContent::from_css(other)
+                    .filter(|value| *value != JustifyContent::Auto),
             }
         },
-        Some((JustifyContent::Normal, JustifyContent::Normal)),
+        Some((JustifyContent::Baseline, JustifyContent::LastBaseline)),
     )
     .map(|value| Spec::Kw(value as u8))
 }
@@ -1340,6 +2083,622 @@ fn non_negative_number(c: &mut Cur) -> Option<Spec> {
             *c = saved;
             None
         }
+    }
+}
+
+// ----- CSS Grid Level 1 -----
+
+/// Maximum cells accepted in `grid-template-areas` to guard against hostile input.
+const MAX_GRID_AREA_CELLS: usize = 200_000;
+
+/// `<custom-ident>` for CSS Grid line and area names: excludes CSS-wide
+/// keywords, `default`, `auto`, and `span`.
+fn grid_custom_ident<'a>(c: &mut Cur<'a>) -> Option<&'a str> {
+    let name = c.peek_ident()?;
+    if name.eq_ignore_ascii_case("auto")
+        || name.eq_ignore_ascii_case("span")
+        || name.eq_ignore_ascii_case("default")
+        || Wide::from_css(name).is_some()
+    {
+        return None;
+    }
+    c.bump();
+    Some(name)
+}
+
+/// Optional `<line-names>`: `'[' <custom-ident>* ']'`.
+/// Returns `Some(empty)` if no `[...]` block is present, `Some(names)` if a
+/// valid block was consumed, or `None` if a `[...]` block had invalid tokens.
+fn grid_optional_line_names(c: &mut Cur) -> Option<Box<[Arc<str>]>> {
+    let Some(ComponentValue::SimpleBlock {
+        kind: BlockKind::Square,
+        body,
+    }) = c.peek()
+    else {
+        return Some(Box::new([]));
+    };
+    let mut inner = c.inner(c.arena.values(*body));
+    let mut names: Vec<Arc<str>> = Vec::new();
+    while !inner.at_end() {
+        let name = grid_custom_ident(&mut inner)?;
+        if names.len() < 1024 {
+            names.push(Arc::from(name));
+        }
+    }
+    c.bump();
+    Some(names.into_boxed_slice())
+}
+
+/// `<track-breadth>` (or `<inflexible-breadth>` when `allow_fr` is false).
+fn grid_track_breadth(c: &mut Cur, allow_fr: bool) -> Option<SpecTrackBreadth> {
+    if c.keyword("auto") {
+        return Some(SpecTrackBreadth::Auto);
+    }
+    if c.keyword("min-content") {
+        return Some(SpecTrackBreadth::MinContent);
+    }
+    if c.keyword("max-content") {
+        return Some(SpecTrackBreadth::MaxContent);
+    }
+    if allow_fr
+        && let Some(ComponentValue::Token(Token::Dimension { num, unit })) = c.peek()
+        && c.arena.str(*unit).eq_ignore_ascii_case("fr")
+    {
+        let value = c.arena.number(*num).value as f32;
+        if value.is_finite() && value >= 0.0 {
+            c.bump();
+            return Some(SpecTrackBreadth::Fr(value));
+        }
+        return None;
+    }
+    length(c, true, Range::NonNegative).map(SpecTrackBreadth::Length)
+}
+
+/// `<track-size>`: `<track-breadth> | minmax(...) | fit-content(...)`.
+fn grid_track_size(c: &mut Cur) -> Option<SpecTrackSize> {
+    if let Some(ComponentValue::Function { name, .. }) = c.peek() {
+        let fname = c.arena.str(*name);
+        if fname.eq_ignore_ascii_case("minmax") {
+            let saved = *c;
+            let (_, mut args) = c.function()?;
+            let min = match grid_track_breadth(&mut args, false) {
+                Some(v) => v,
+                None => {
+                    *c = saved;
+                    return None;
+                }
+            };
+            if !args.comma() {
+                *c = saved;
+                return None;
+            }
+            let max = match grid_track_breadth(&mut args, true) {
+                Some(v) => v,
+                None => {
+                    *c = saved;
+                    return None;
+                }
+            };
+            if !args.at_end() {
+                *c = saved;
+                return None;
+            }
+            return Some(SpecTrackSize::MinMax(min, max));
+        }
+        if fname.eq_ignore_ascii_case("fit-content") {
+            let saved = *c;
+            let (_, mut args) = c.function()?;
+            let len = match length(&mut args, true, Range::NonNegative) {
+                Some(v) => v,
+                None => {
+                    *c = saved;
+                    return None;
+                }
+            };
+            if !args.at_end() {
+                *c = saved;
+                return None;
+            }
+            return Some(SpecTrackSize::FitContent(len));
+        }
+    }
+    grid_track_breadth(c, true).map(SpecTrackSize::Breadth)
+}
+
+/// `repeat( <positive-integer> | auto-fill | auto-fit , <track-list> )`.
+fn grid_repeat(c: &mut Cur) -> Option<SpecTrackRepeat> {
+    let Some(ComponentValue::Function { name, .. }) = c.peek() else {
+        return None;
+    };
+    if !c.arena.str(*name).eq_ignore_ascii_case("repeat") {
+        return None;
+    }
+    let saved = *c;
+    let (_, mut args) = c.function()?;
+    let count = if args.keyword("auto-fill") {
+        RepeatCount::AutoFill
+    } else if args.keyword("auto-fit") {
+        RepeatCount::AutoFit
+    } else {
+        match integer(&mut args) {
+            Some(n) if n >= 1 => RepeatCount::Count((n as u32).min(MAX_GRID_REPEAT)),
+            _ => {
+                *c = saved;
+                return None;
+            }
+        }
+    };
+    if !args.comma() {
+        *c = saved;
+        return None;
+    }
+    let is_auto = matches!(count, RepeatCount::AutoFill | RepeatCount::AutoFit);
+    let mut tracks: Vec<SpecTrackSize> = Vec::new();
+    let mut line_names: Vec<Box<[Arc<str>]>> = Vec::new();
+    loop {
+        let Some(names) = grid_optional_line_names(&mut args) else {
+            *c = saved;
+            return None;
+        };
+        line_names.push(names);
+        if args.at_end() {
+            break;
+        }
+        let Some(size) = grid_track_size(&mut args) else {
+            *c = saved;
+            return None;
+        };
+        if is_auto && !size.is_fixed() {
+            *c = saved;
+            return None;
+        }
+        if tracks.len() >= MAX_GRID_REPEAT as usize {
+            *c = saved;
+            return None;
+        }
+        tracks.push(size);
+    }
+    if tracks.is_empty() {
+        *c = saved;
+        return None;
+    }
+    Some(SpecTrackRepeat {
+        count,
+        tracks: tracks.into_boxed_slice(),
+        line_names: line_names.into_boxed_slice(),
+    })
+}
+
+/// The `<line-name-list>?` after `subgrid` (CSS Grid 2 §9):
+/// `[ <line-names> | repeat( [ <integer [1,∞]> | auto-fill ], <line-names>+ ) ]*`,
+/// at most one `auto-fill`.
+fn grid_subgrid_names(c: &mut Cur) -> Option<Spec> {
+    const MAX_LISTS: usize = MAX_GRID_REPEAT as usize;
+    let mut names: Vec<Box<[Arc<str>]>> = Vec::new();
+    let mut fill: Option<(u32, LineNameLists)> = None;
+    loop {
+        match c.peek() {
+            Some(ComponentValue::SimpleBlock {
+                kind: BlockKind::Square,
+                ..
+            }) => {
+                let list = grid_optional_line_names(c)?;
+                if names.len() < MAX_LISTS {
+                    names.push(list);
+                }
+            }
+            Some(ComponentValue::Function { name, .. })
+                if c.arena.str(*name).eq_ignore_ascii_case("repeat") =>
+            {
+                let (_, mut args) = c.function()?;
+                let count = if args.keyword("auto-fill") {
+                    None
+                } else {
+                    match integer(&mut args) {
+                        Some(n) if n >= 1 => Some((n as u32).min(MAX_GRID_REPEAT) as usize),
+                        _ => return None,
+                    }
+                };
+                if !args.comma() {
+                    return None;
+                }
+                let mut unit: Vec<Box<[Arc<str>]>> = Vec::new();
+                while !args.at_end() {
+                    if !matches!(
+                        args.peek(),
+                        Some(ComponentValue::SimpleBlock {
+                            kind: BlockKind::Square,
+                            ..
+                        })
+                    ) {
+                        return None;
+                    }
+                    let list = grid_optional_line_names(&mut args)?;
+                    if unit.len() < MAX_LISTS {
+                        unit.push(list);
+                    }
+                }
+                if unit.is_empty() {
+                    return None;
+                }
+                match count {
+                    None => {
+                        if fill.is_some() {
+                            return None;
+                        }
+                        fill = Some((names.len() as u32, unit.into_boxed_slice()));
+                    }
+                    Some(n) => {
+                        'outer: for _ in 0..n {
+                            for list in &unit {
+                                if names.len() >= MAX_LISTS {
+                                    break 'outer;
+                                }
+                                names.push(list.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    Some(Spec::Subgrid(Arc::new(SubgridNames {
+        names: names.into_boxed_slice(),
+        fill,
+    })))
+}
+
+/// `grid-template-columns` / `grid-template-rows`: `none` or track list.
+fn grid_track_list(c: &mut Cur, allow_none: bool, allow_repeat: bool) -> Option<Spec> {
+    if allow_none && c.keyword("none") {
+        return Some(Spec::None);
+    }
+    let saved = *c;
+    if allow_none && c.keyword("subgrid") {
+        let spec = grid_subgrid_names(c);
+        if spec.is_none() {
+            *c = saved;
+        }
+        return spec;
+    }
+    let mut items: Vec<SpecTrackListItem> = Vec::new();
+    let mut line_names: Vec<Box<[Arc<str>]>> = Vec::new();
+    let mut auto_repeats = 0u32;
+    let mut all_fixed = true;
+    loop {
+        let Some(names) = grid_optional_line_names(c) else {
+            *c = saved;
+            return None;
+        };
+        line_names.push(names);
+        let is_repeat_fn = matches!(
+            c.peek(),
+            Some(ComponentValue::Function { name, .. })
+                if c.arena.str(*name).eq_ignore_ascii_case("repeat")
+        );
+        if is_repeat_fn {
+            if !allow_repeat {
+                *c = saved;
+                return None;
+            }
+            let Some(rep) = grid_repeat(c) else {
+                *c = saved;
+                return None;
+            };
+            if matches!(rep.count, RepeatCount::AutoFill | RepeatCount::AutoFit) {
+                auto_repeats += 1;
+                if auto_repeats > 1 {
+                    *c = saved;
+                    return None;
+                }
+            }
+            if !rep.tracks.iter().all(SpecTrackSize::is_fixed) {
+                all_fixed = false;
+            }
+            if items.len() >= MAX_GRID_REPEAT as usize {
+                *c = saved;
+                return None;
+            }
+            items.push(SpecTrackListItem::Repeat(rep));
+        } else if let Some(size) = grid_track_size(c) {
+            if !size.is_fixed() {
+                all_fixed = false;
+            }
+            if items.len() >= MAX_GRID_REPEAT as usize {
+                *c = saved;
+                return None;
+            }
+            items.push(SpecTrackListItem::Track(size));
+        } else {
+            break;
+        }
+    }
+    if items.is_empty() || (auto_repeats > 0 && !all_fixed) {
+        *c = saved;
+        return None;
+    }
+    Some(Spec::GridTracks(Arc::new(SpecTrackTemplate {
+        items: items.into_boxed_slice(),
+        line_names: line_names.into_boxed_slice(),
+    })))
+}
+
+/// `grid-auto-columns` and `grid-auto-rows`: `<track-size>+`.
+fn grid_auto_tracks(c: &mut Cur) -> Option<Spec> {
+    let mut tracks: Vec<SpecTrackSize> = Vec::new();
+    while let Some(size) = grid_track_size(c) {
+        if tracks.len() >= MAX_GRID_REPEAT as usize {
+            return None;
+        }
+        tracks.push(size);
+    }
+    (!tracks.is_empty()).then(|| Spec::GridAutoTracks(Arc::from(tracks)))
+}
+
+/// Tokenizes and validates `grid-template-areas` strings per CSS Grid §7.3.
+fn validate_grid_areas(rows_raw: &[&str]) -> Option<Arc<GridAreasData>> {
+    if rows_raw.is_empty() || rows_raw.len() > MAX_GRID_REPEAT as usize {
+        return None;
+    }
+    let mut cols: Option<usize> = None;
+    // name -> (min_r, max_r, min_c, max_c, cell_count)
+    let mut bounds: HashMap<&str, (u32, u32, u32, u32, u64)> = HashMap::new();
+    let mut order: Vec<&str> = Vec::new();
+    let mut total_cells = 0usize;
+
+    for (r_idx, &row) in rows_raw.iter().enumerate() {
+        let bytes = row.as_bytes();
+        let mut i = 0usize;
+        let mut col = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C) {
+                i += 1;
+                continue;
+            }
+            if b == b'.' {
+                while i < bytes.len() && bytes[i] == b'.' {
+                    i += 1;
+                }
+                col += 1;
+                continue;
+            }
+            let start = i;
+            let mut valid_ident = false;
+            while i < row.len() {
+                let Some(ch) = row[i..].chars().next() else {
+                    break;
+                };
+                if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || !ch.is_ascii() {
+                    valid_ident = true;
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if !valid_ident {
+                // Trash token (e.g. punctuation other than `.`, `_`, `-`).
+                return None;
+            }
+            let name = &row[start..i];
+            let r = r_idx as u32;
+            let c = col as u32;
+            match bounds.get_mut(name) {
+                Some(entry) => {
+                    entry.0 = entry.0.min(r);
+                    entry.1 = entry.1.max(r);
+                    entry.2 = entry.2.min(c);
+                    entry.3 = entry.3.max(c);
+                    entry.4 += 1;
+                }
+                None => {
+                    order.push(name);
+                    bounds.insert(name, (r, r, c, c, 1));
+                }
+            }
+            col += 1;
+        }
+        if col == 0 || col > MAX_GRID_REPEAT as usize {
+            return None;
+        }
+        total_cells = total_cells.saturating_add(col);
+        if total_cells > MAX_GRID_AREA_CELLS {
+            return None;
+        }
+        match cols {
+            None => cols = Some(col),
+            Some(expected) if expected != col => return None,
+            Some(_) => {}
+        }
+    }
+
+    let cols = cols? as u32;
+    let rows = rows_raw.len() as u32;
+    let mut areas: Vec<GridArea> = Vec::with_capacity(order.len());
+    for name in order {
+        let &(min_r, max_r, min_c, max_c, count) = bounds.get(name)?;
+        let rect_cells = u64::from(max_r - min_r + 1) * u64::from(max_c - min_c + 1);
+        if count != rect_cells {
+            // Non-rectangular or disconnected area.
+            return None;
+        }
+        areas.push(GridArea {
+            name: Arc::from(name),
+            row_start: min_r,
+            row_end: max_r + 1,
+            col_start: min_c,
+            col_end: max_c + 1,
+        });
+    }
+    Some(Arc::new(GridAreasData {
+        rows,
+        cols,
+        areas: areas.into_boxed_slice(),
+    }))
+}
+
+fn grid_template_areas(c: &mut Cur) -> Option<Spec> {
+    if c.keyword("none") {
+        return Some(Spec::None);
+    }
+    let mut rows: Vec<&str> = Vec::new();
+    while let Some(row) = c.string() {
+        rows.push(row);
+    }
+    validate_grid_areas(&rows).map(Spec::GridAreas)
+}
+
+/// `grid-auto-flow`: `[ row | column ] || dense`.
+fn grid_auto_flow(c: &mut Cur) -> Option<Spec> {
+    let mut dir: Option<bool> = None; // false = row, true = column
+    let mut dense = false;
+    for _ in 0..2 {
+        if dir.is_none() && c.keyword("row") {
+            dir = Some(false);
+        } else if dir.is_none() && c.keyword("column") {
+            dir = Some(true);
+        } else if !dense && c.keyword("dense") {
+            dense = true;
+        } else {
+            break;
+        }
+    }
+    if dir.is_none() && !dense {
+        return None;
+    }
+    let flow = match (dir.unwrap_or(false), dense) {
+        (false, false) => GridAutoFlow::Row,
+        (true, false) => GridAutoFlow::Column,
+        (false, true) => GridAutoFlow::RowDense,
+        (true, true) => GridAutoFlow::ColumnDense,
+    };
+    Some(Spec::Kw(flow as u8))
+}
+
+/// `<grid-line>`: `auto | <custom-ident> | [ <integer> && <custom-ident>? ]
+/// | [ span && [ <integer> || <custom-ident> ] ]`.
+fn grid_line(c: &mut Cur) -> Option<GridLine> {
+    if c.keyword("auto") {
+        return Some(GridLine::Auto);
+    }
+    let saved = *c;
+    if c.keyword("span") {
+        let mut count: Option<i32> = None;
+        let mut name: Option<&str> = None;
+        for _ in 0..2 {
+            if count.is_none()
+                && let Some(n) = integer(c)
+            {
+                count = Some(n);
+            } else if name.is_none()
+                && let Some(ident) = grid_custom_ident(c)
+            {
+                name = Some(ident);
+            } else {
+                break;
+            }
+        }
+        if count.is_none() && name.is_none() {
+            *c = saved;
+            return None;
+        }
+        if let Some(n) = count
+            && n < 1
+        {
+            *c = saved;
+            return None;
+        }
+        return Some(GridLine::Span {
+            count: count.unwrap_or(1) as u32,
+            name: name.map(Arc::from),
+        });
+    }
+    if let Some(n) = integer(c) {
+        if c.keyword("span") {
+            if n < 1 {
+                *c = saved;
+                return None;
+            }
+            return Some(GridLine::Span {
+                count: n as u32,
+                name: None,
+            });
+        }
+        if let Some(ident) = grid_custom_ident(c) {
+            if c.keyword("span") {
+                if n < 1 {
+                    *c = saved;
+                    return None;
+                }
+                return Some(GridLine::Span {
+                    count: n as u32,
+                    name: Some(Arc::from(ident)),
+                });
+            }
+            if n == 0 {
+                *c = saved;
+                return None;
+            }
+            return Some(GridLine::Line {
+                index: n,
+                name: Some(Arc::from(ident)),
+            });
+        }
+        if n == 0 {
+            *c = saved;
+            return None;
+        }
+        return Some(GridLine::Line {
+            index: n,
+            name: None,
+        });
+    }
+    if let Some(ident) = grid_custom_ident(c) {
+        if c.keyword("span") {
+            return Some(GridLine::Span {
+                count: 1,
+                name: Some(Arc::from(ident)),
+            });
+        }
+        if let Some(n) = integer(c) {
+            if c.keyword("span") {
+                if n < 1 {
+                    *c = saved;
+                    return None;
+                }
+                return Some(GridLine::Span {
+                    count: n as u32,
+                    name: Some(Arc::from(ident)),
+                });
+            }
+            if n == 0 {
+                *c = saved;
+                return None;
+            }
+            return Some(GridLine::Line {
+                index: n,
+                name: Some(Arc::from(ident)),
+            });
+        }
+        return Some(GridLine::Area(Arc::from(ident)));
+    }
+    *c = saved;
+    None
+}
+
+fn grid_line_spec(line: GridLine) -> Spec {
+    if line.is_auto() {
+        Spec::Auto
+    } else {
+        Spec::GridLine(Box::new(line))
+    }
+}
+
+fn grid_line_omitted_fallback(line: &GridLine) -> GridLine {
+    match line {
+        GridLine::Area(name) => GridLine::Area(name.clone()),
+        _ => GridLine::Auto,
     }
 }
 
@@ -1378,6 +2737,9 @@ fn longhand(id: PropertyId, c: &mut Cur) -> Option<Spec> {
         P::ListStyleImage => list_style_image(c),
         P::BorderSpacing => border_spacing(c),
         P::Display => display(c),
+        P::WritingMode => c
+            .ident_map(WritingMode::from_css_or_svg)
+            .map(|value| Spec::Kw(value as u8)),
         P::Float => float(c),
         P::Clear => clear(c),
         P::OverflowX | P::OverflowY => overflow_keyword(c),
@@ -1414,12 +2776,42 @@ fn longhand(id: PropertyId, c: &mut Cur) -> Option<Spec> {
         P::BackgroundRepeat => first_layer(c, repeat_style).map(|value| Spec::Kw(value as u8)),
         P::BackgroundAttachment => first_layer(c, attachment).map(|value| Spec::Kw(value as u8)),
         P::BackgroundPosition => background_position(c),
+        P::BackgroundSize => background_size_prop(c),
+        P::BackgroundOrigin | P::BackgroundClip => {
+            first_layer(c, background_box_layer).map(|value| Spec::Kw(value as u8))
+        }
+        P::BoxShadow => box_shadow(c),
+        P::Transform => transform(c),
+        P::TransformOrigin => transform_origin(c),
+        P::Filter => filter(c),
+        P::ClipPath => clip_path(c),
+        P::ObjectPosition => position(c).map(|pair| Spec::Pair(Box::new(pair))),
         P::Clip => clip(c),
+        P::Contain => contain(c),
+        P::TextCombineUpright if c.keyword("digits") => {
+            // `digits <integer [2,4]>?`, 2 when left out.
+            let saved = *c;
+            let count = match integer(c) {
+                Some(count) => count,
+                None => {
+                    *c = saved;
+                    2
+                }
+            };
+            let value = match count {
+                2 => TextCombineUpright::Digits2,
+                3 => TextCombineUpright::Digits3,
+                4 => TextCombineUpright::Digits4,
+                _ => return None,
+            };
+            Some(Spec::Kw(value as u8))
+        }
         P::CounterReset | P::CounterSet => counters(c, 0),
         P::CounterIncrement => counters(c, 1),
         P::Quotes => quotes(c),
         P::Orphans | P::Widows => positive_integer(c),
         P::Opacity => opacity(c),
+        P::Zoom => zoom(c),
         P::TextDecorationLine => text_decoration_line(c),
         P::OutlineOffset => length(c, false, Range::Any).map(Spec::Len),
         P::Content => content(c),
@@ -1429,11 +2821,57 @@ fn longhand(id: PropertyId, c: &mut Cur) -> Option<Spec> {
         P::AlignItems => align_items(c, false),
         P::AlignSelf => align_items(c, true),
         P::AlignContent => align_content(c),
-        P::JustifyItems | P::JustifySelf => justify_self(c),
+        P::JustifyItems => justify_self(c, false),
+        P::JustifySelf => justify_self(c, true),
         P::RowGap | P::ColumnGap => gap(c),
         P::Order => integer(c).map(Spec::Int),
+        P::GridTemplateColumns | P::GridTemplateRows => grid_track_list(c, true, true),
+        P::GridTemplateAreas => grid_template_areas(c),
+        P::GridAutoColumns | P::GridAutoRows => grid_auto_tracks(c),
+        P::GridAutoFlow => grid_auto_flow(c),
+        P::GridColumnStart | P::GridColumnEnd | P::GridRowStart | P::GridRowEnd => {
+            grid_line(c).map(grid_line_spec)
+        }
+        other if crate::motion::is_motion(other) => crate::motion::longhand(other, c),
         other => keyword_of(c, other),
     }
+}
+
+/// `contain`: `none | strict | content | [ [ size | inline-size ] ||
+/// layout || style || paint ]`, as the bits of [`Containment`].
+fn contain(c: &mut Cur) -> Option<Spec> {
+    if c.keyword("none") {
+        return Some(Spec::Int(0));
+    }
+    let all = Containment::SIZE | Containment::LAYOUT | Containment::STYLE | Containment::PAINT;
+    if c.keyword("strict") {
+        return Some(Spec::Int(i32::from(all)));
+    }
+    if c.keyword("content") {
+        return Some(Spec::Int(i32::from(all & !Containment::SIZE)));
+    }
+    let mut bits = 0u8;
+    loop {
+        let bit = if c.keyword("size") {
+            Containment::SIZE
+        } else if c.keyword("inline-size") {
+            Containment::INLINE_SIZE
+        } else if c.keyword("layout") {
+            Containment::LAYOUT
+        } else if c.keyword("style") {
+            Containment::STYLE
+        } else if c.keyword("paint") {
+            Containment::PAINT
+        } else {
+            break;
+        };
+        let sizes = Containment::SIZE | Containment::INLINE_SIZE;
+        if bits & bit != 0 || (bit & sizes != 0 && bits & sizes != 0) {
+            return None;
+        }
+        bits |= bit;
+    }
+    (bits != 0).then_some(Spec::Int(i32::from(bits)))
 }
 
 // ----- shorthands -----
@@ -1746,27 +3184,16 @@ struct BackgroundLayer {
     repeat: Option<BackgroundRepeat>,
     attachment: Option<BackgroundAttachment>,
     position: Option<(SpecLen, SpecLen)>,
-}
-
-/// `<bg-size>` after the slash in `background`: accepted, not kept.
-fn background_size(c: &mut Cur) -> bool {
-    if c.keyword("cover") || c.keyword("contain") {
-        return true;
-    }
-    let one = |c: &mut Cur| c.keyword("auto") || length(c, true, Range::NonNegative).is_some();
-    if !one(c) {
-        return false;
-    }
-    one(c);
-    true
+    size: Option<SpecBackgroundSize>,
+    origin: Option<BackgroundBox>,
+    clip: Option<BackgroundBox>,
 }
 
 /// `background`: per layer, in any order, an image, a position (with an
 /// optional size after a slash), a repeat style, an attachment and up to
 /// two boxes; the last layer may also name the colour (CSS 2.1 section
 /// 14.2.1, CSS Backgrounds 3 section 3.10). The colour and the first
-/// layer's image, repeat style, attachment and position are kept, and
-/// what is left out gets its initial value.
+/// layer's properties are kept, and what is left out gets its initial value.
 fn background(c: &mut Cur, out: &mut Out) -> bool {
     let mut color_value: Option<Spec> = None;
     let mut first: Option<BackgroundLayer> = None;
@@ -1799,21 +3226,22 @@ fn background(c: &mut Cur, out: &mut Out) -> bool {
                 && let Some(value) = position(c)
             {
                 layer.position = Some(value);
-                if c.delim('/') && !background_size(c) {
-                    return false;
+                if c.delim('/') {
+                    let Some(sz) = bg_size_layer(c) else {
+                        return false;
+                    };
+                    layer.size = Some(sz);
                 }
             } else if boxes < 2
-                && c.ident_map(|name| {
-                    let mut buffer = [0u8; 12];
-                    matches!(
-                        calc::lowercase(name, &mut buffer)?,
-                        "border-box" | "padding-box" | "content-box" | "text"
-                    )
-                    .then_some(())
-                })
-                .is_some()
+                && let Some(box_val) = background_box_layer(c)
             {
-                // background-origin and background-clip: accepted, not kept.
+                if boxes == 0 {
+                    // Single box sets both origin and clip (CSS Backgrounds 3 §3.10).
+                    layer.origin = Some(box_val);
+                    layer.clip = Some(box_val);
+                } else {
+                    layer.clip = Some(box_val);
+                }
                 boxes += 1;
             } else {
                 return false;
@@ -1854,6 +3282,18 @@ fn background(c: &mut Cur, out: &mut Out) -> bool {
                 .position
                 .unwrap_or((SpecLen::Percent(0.0), SpecLen::Percent(0.0))),
         )),
+    ));
+    out.push((
+        PropertyId::BackgroundSize,
+        Spec::BgSize(Box::new(layer.size.unwrap_or(SpecBackgroundSize::AUTO))),
+    ));
+    out.push((
+        PropertyId::BackgroundOrigin,
+        Spec::Kw(layer.origin.unwrap_or(BackgroundBox::PaddingBox) as u8),
+    ));
+    out.push((
+        PropertyId::BackgroundClip,
+        Spec::Kw(layer.clip.unwrap_or(BackgroundBox::BorderBox) as u8),
     ));
     true
 }
@@ -1982,6 +3422,277 @@ fn flex_flow(c: &mut Cur, out: &mut Out) -> bool {
     true
 }
 
+/// `grid-column` and `grid-row`: `<grid-line> [ / <grid-line> ]?`.
+fn grid_line_pair(c: &mut Cur, start_id: PropertyId, end_id: PropertyId, out: &mut Out) -> bool {
+    let Some(start) = grid_line(c) else {
+        return false;
+    };
+    let end = if c.delim('/') {
+        let Some(e) = grid_line(c) else {
+            return false;
+        };
+        e
+    } else {
+        grid_line_omitted_fallback(&start)
+    };
+    out.push((start_id, grid_line_spec(start)));
+    out.push((end_id, grid_line_spec(end)));
+    true
+}
+
+/// `grid-area`: `<grid-line> [ / <grid-line> ]{0,3}`.
+fn grid_area(c: &mut Cur, out: &mut Out) -> bool {
+    use PropertyId as P;
+    let Some(a) = grid_line(c) else {
+        return false;
+    };
+    let b = if c.delim('/') {
+        let Some(v) = grid_line(c) else {
+            return false;
+        };
+        Some(v)
+    } else {
+        None
+    };
+    let d = if b.is_some() && c.delim('/') {
+        let Some(v) = grid_line(c) else {
+            return false;
+        };
+        Some(v)
+    } else {
+        None
+    };
+    let e = if d.is_some() && c.delim('/') {
+        let Some(v) = grid_line(c) else {
+            return false;
+        };
+        Some(v)
+    } else {
+        None
+    };
+    let (row_start, col_start, row_end, col_end) = match (b, d, e) {
+        (None, _, _) => {
+            let fb = grid_line_omitted_fallback(&a);
+            (a, fb.clone(), fb.clone(), fb)
+        }
+        (Some(b), None, _) => {
+            let row_end = grid_line_omitted_fallback(&a);
+            let col_end = grid_line_omitted_fallback(&b);
+            (a, b, row_end, col_end)
+        }
+        (Some(b), Some(d), None) => {
+            let col_end = grid_line_omitted_fallback(&b);
+            (a, b, d, col_end)
+        }
+        (Some(b), Some(d), Some(e)) => (a, b, d, e),
+    };
+    out.push((P::GridRowStart, grid_line_spec(row_start)));
+    out.push((P::GridColumnStart, grid_line_spec(col_start)));
+    out.push((P::GridRowEnd, grid_line_spec(row_end)));
+    out.push((P::GridColumnEnd, grid_line_spec(col_end)));
+    true
+}
+
+/// `grid-template`: `none` | `<rows> / <cols>` | areas+rows+cols.
+fn grid_template(c: &mut Cur, out: &mut Out) -> bool {
+    use PropertyId as P;
+    let saved = *c;
+    if c.keyword("none") && c.at_end() {
+        out.push((P::GridTemplateRows, Spec::None));
+        out.push((P::GridTemplateColumns, Spec::None));
+        out.push((P::GridTemplateAreas, Spec::None));
+        return true;
+    }
+    *c = saved;
+
+    // Try the areas form: [ <line-names>? <string> <track-size>? <line-names>? ]+ [ / <explicit-track-list> ]?
+    let mut area_rows: Vec<&str> = Vec::new();
+    let mut row_items: Vec<SpecTrackListItem> = Vec::new();
+    let mut row_lines: Vec<Vec<Arc<str>>> = vec![Vec::new()];
+    let mut areas_ok = true;
+    while !c.at_end() && c.peek() != Some(&ComponentValue::Token(Token::Delim('/'))) {
+        let row_saved = *c;
+        let Some(before) = grid_optional_line_names(c) else {
+            areas_ok = false;
+            break;
+        };
+        let Some(row_str) = c.string() else {
+            *c = row_saved;
+            if area_rows.is_empty() {
+                areas_ok = false;
+            }
+            break;
+        };
+        if let Some(last) = row_lines.last_mut() {
+            last.extend(before.into_vec());
+        }
+        let size = grid_track_size(c).unwrap_or(SpecTrackSize::Breadth(SpecTrackBreadth::Auto));
+        let Some(after) = grid_optional_line_names(c) else {
+            areas_ok = false;
+            break;
+        };
+        area_rows.push(row_str);
+        row_items.push(SpecTrackListItem::Track(size));
+        row_lines.push(after.into_vec());
+    }
+    if areas_ok && !area_rows.is_empty() {
+        let Some(areas) = validate_grid_areas(&area_rows) else {
+            *c = saved;
+            return false;
+        };
+        let cols = if c.delim('/') {
+            match grid_track_list(c, false, false) {
+                Some(spec) => spec,
+                None => {
+                    *c = saved;
+                    return false;
+                }
+            }
+        } else {
+            Spec::None
+        };
+        if !c.at_end() {
+            *c = saved;
+            return false;
+        }
+        let rows = Spec::GridTracks(Arc::new(SpecTrackTemplate {
+            items: row_items.into_boxed_slice(),
+            line_names: row_lines
+                .into_iter()
+                .map(Vec::into_boxed_slice)
+                .collect(),
+        }));
+        out.push((P::GridTemplateRows, rows));
+        out.push((P::GridTemplateColumns, cols));
+        out.push((P::GridTemplateAreas, Spec::GridAreas(areas)));
+        return true;
+    }
+
+    // Otherwise: `<'grid-template-rows'> / <'grid-template-columns'>`.
+    *c = saved;
+    let Some(rows) = grid_track_list(c, true, true) else {
+        *c = saved;
+        return false;
+    };
+    if !c.delim('/') {
+        *c = saved;
+        return false;
+    }
+    let Some(cols) = grid_track_list(c, true, true) else {
+        *c = saved;
+        return false;
+    };
+    out.push((P::GridTemplateRows, rows));
+    out.push((P::GridTemplateColumns, cols));
+    out.push((P::GridTemplateAreas, Spec::None));
+    true
+}
+
+/// Parses `[ auto-flow && dense? ]`, returning `Some(dense)`.
+fn grid_shorthand_auto_flow(c: &mut Cur) -> Option<bool> {
+    let saved = *c;
+    if c.keyword("auto-flow") {
+        let dense = c.keyword("dense");
+        return Some(dense);
+    }
+    if c.keyword("dense") && c.keyword("auto-flow") {
+        return Some(true);
+    }
+    *c = saved;
+    None
+}
+
+/// `grid` shorthand (CSS Grid §7.5).
+fn grid_shorthand(c: &mut Cur, out: &mut Out) -> bool {
+    use PropertyId as P;
+    let saved = *c;
+    let start = out.len();
+    let default_auto = || Spec::GridAutoTracks(Arc::from([SpecTrackSize::Breadth(SpecTrackBreadth::Auto)]));
+
+    // 1. `<'grid-template'>`
+    if grid_template(c, out) && c.at_end() {
+        out.push((P::GridAutoRows, default_auto()));
+        out.push((P::GridAutoColumns, default_auto()));
+        out.push((P::GridAutoFlow, Spec::Kw(GridAutoFlow::Row as u8)));
+        return true;
+    }
+    out.truncate(start);
+    *c = saved;
+
+    // 2. `[ auto-flow && dense? ] <'grid-auto-rows'>? / <'grid-template-columns'>`
+    if let Some(dense) = grid_shorthand_auto_flow(c) {
+        let auto_rows = if c.peek() != Some(&ComponentValue::Token(Token::Delim('/'))) {
+            match grid_auto_tracks(c) {
+                Some(spec) => spec,
+                None => {
+                    *c = saved;
+                    return false;
+                }
+            }
+        } else {
+            default_auto()
+        };
+        if !c.delim('/') {
+            *c = saved;
+            return false;
+        }
+        let Some(cols) = grid_track_list(c, true, true) else {
+            *c = saved;
+            return false;
+        };
+        let flow = if dense {
+            GridAutoFlow::RowDense
+        } else {
+            GridAutoFlow::Row
+        };
+        out.push((P::GridTemplateRows, Spec::None));
+        out.push((P::GridTemplateColumns, cols));
+        out.push((P::GridTemplateAreas, Spec::None));
+        out.push((P::GridAutoRows, auto_rows));
+        out.push((P::GridAutoColumns, default_auto()));
+        out.push((P::GridAutoFlow, Spec::Kw(flow as u8)));
+        return true;
+    }
+    *c = saved;
+
+    // 3. `<'grid-template-rows'> / [ auto-flow && dense? ] <'grid-auto-columns'>?`
+    let Some(rows) = grid_track_list(c, true, true) else {
+        *c = saved;
+        return false;
+    };
+    if !c.delim('/') {
+        *c = saved;
+        return false;
+    }
+    let Some(dense) = grid_shorthand_auto_flow(c) else {
+        *c = saved;
+        return false;
+    };
+    let auto_cols = if !c.at_end() {
+        match grid_auto_tracks(c) {
+            Some(spec) => spec,
+            None => {
+                *c = saved;
+                return false;
+            }
+        }
+    } else {
+        default_auto()
+    };
+    let flow = if dense {
+        GridAutoFlow::ColumnDense
+    } else {
+        GridAutoFlow::Column
+    };
+    out.push((P::GridTemplateRows, rows));
+    out.push((P::GridTemplateColumns, Spec::None));
+    out.push((P::GridTemplateAreas, Spec::None));
+    out.push((P::GridAutoRows, default_auto()));
+    out.push((P::GridAutoColumns, auto_cols));
+    out.push((P::GridAutoFlow, Spec::Kw(flow as u8)));
+    true
+}
+
 fn shorthand(which: Shorthand, c: &mut Cur, out: &mut Out) -> bool {
     use PropertyId as P;
     let ids = which.longhands();
@@ -2005,7 +3716,9 @@ fn shorthand(which: Shorthand, c: &mut Cur, out: &mut Out) -> bool {
         | Shorthand::BorderBlock
         | Shorthand::BorderInline
         | Shorthand::BorderInlineStart
-        | Shorthand::BorderInlineEnd => {
+        | Shorthand::BorderInlineEnd
+        | Shorthand::BorderBlockStart
+        | Shorthand::BorderBlockEnd => {
             let Some((width, style, color_value)) = border_parts(c) else {
                 return false;
             };
@@ -2058,7 +3771,7 @@ fn shorthand(which: Shorthand, c: &mut Cur, out: &mut Out) -> bool {
             let Some(align) = align_items(c, is_self) else {
                 return false;
             };
-            let justify = match justify_self(c) {
+            let justify = match justify_self(c, is_self) {
                 Some(value) => value,
                 None => match &align {
                     Spec::Kw(index) => {
@@ -2094,6 +3807,13 @@ fn shorthand(which: Shorthand, c: &mut Cur, out: &mut Out) -> bool {
         Shorthand::BorderBlockColor | Shorthand::BorderInlineColor => {
             two_sides(c, ids, out, color_spec)
         }
+        Shorthand::GridTemplate => grid_template(c, out),
+        Shorthand::Grid => grid_shorthand(c, out),
+        Shorthand::GridColumn => grid_line_pair(c, P::GridColumnStart, P::GridColumnEnd, out),
+        Shorthand::GridRow => grid_line_pair(c, P::GridRowStart, P::GridRowEnd, out),
+        Shorthand::GridArea => grid_area(c, out),
+        Shorthand::Transition => crate::motion::transition_shorthand(c, out),
+        Shorthand::Animation => crate::motion::animation_shorthand(c, out),
     }
 }
 

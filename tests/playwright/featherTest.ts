@@ -19,12 +19,12 @@ export { expect, selectors } from '@playwright/test';
 export type FeatherApp = {
   browser: Browser;
   context: BrowserContext;
-  /** Feather's own toolbar page. Tests must leave it alone. */
-  toolbar: Page;
+  /** Active rendering engine (`'webview2'` or `'feather'`). */
+  engine: 'webview2' | 'feather';
   dataDir: string;
-  /** Opens a tab the way the "+" button does and returns its page. */
+  /** Opens a new content tab over CDP (`Target.createTarget`) and returns its page. */
   newTab: () => Promise<Page>;
-  /** Pages of tabs, without the toolbar. */
+  /** Exposed content tab pages (Feather's toolbar is isolated and never exposed over CDP). */
   tabs: () => Page[];
 };
 
@@ -45,12 +45,16 @@ const FRAME = { width: 24, height: 56 };
 const isToolbar = (page: Page) =>
   page.evaluate(() => typeof (window as any).feather === 'object').catch(() => false);
 
-async function waitForPort(port: number) {
+async function waitForPort(port: number): Promise<string> {
   for (let attempt = 0; attempt < 100; attempt++) {
     try {
       const response = await fetch(`http://127.0.0.1:${port}/json/version`);
-      if (response.ok)
-        return;
+      if (response.ok) {
+        const version = await response.json();
+        return typeof version?.webSocketDebuggerUrl === 'string'
+          ? version.webSocketDebuggerUrl
+          : `http://127.0.0.1:${port}`;
+      }
     } catch {
     }
     await new Promise(resolve => setTimeout(resolve, 200));
@@ -73,9 +77,13 @@ export const featherTest = baseTest
       featherConfig: [{}, { option: true, scope: 'worker' }],
 
       feather: [async ({ playwright, featherConfig }, use, workerInfo) => {
+        const engine: 'webview2' | 'feather' =
+          process.env.FEATHER_ENGINE?.toLowerCase() === 'feather' ? 'feather' : 'webview2';
         const port = 9820 + workerInfo.parallelIndex;
         const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'feather-pwtest-'));
         await fs.promises.writeFile(path.join(dataDir, 'config.json'), JSON.stringify({
+          // Feather defaults to `feather`, so explicitly select `webview2` when FEATHER_ENGINE !== 'feather'.
+          engine,
           restore_session: false,
           block_trackers: false,
           // Nothing may freeze or unload a tab in the middle of a test.
@@ -95,43 +103,59 @@ export const featherTest = baseTest
           }));
         }
 
-        const app = childProcess.spawn(FEATHER_EXE, ['about:blank'], {
+        const spawnArgs = engine === 'feather'
+          ? [
+              '--engine', 'feather',
+              '--headless',
+              '--remote-debugging-port', String(port),
+              '--remote-allow-origins', '*',
+            ]
+          : ['about:blank'];
+        const app = childProcess.spawn(FEATHER_EXE, spawnArgs, {
           env: { ...process.env, FEATHER_DATA_DIR: dataDir },
           stdio: 'ignore',
         });
         try {
-          await waitForPort(port);
-          const browser = await playwright.chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+          const wsEndpoint = await waitForPort(port);
+          const browser = await playwright.chromium.connectOverCDP(wsEndpoint);
           const context = browser.contexts()[0];
-          let toolbar: Page | undefined;
-          for (let attempt = 0; attempt < 50 && !toolbar; attempt++) {
-            for (const page of context.pages()) {
-              if (await isToolbar(page))
-                toolbar = page;
-            }
-            if (!toolbar)
-              await new Promise(resolve => setTimeout(resolve, 100));
+          for (let attempt = 0; attempt < 50 && context.pages().length === 0; attempt++)
+            await new Promise(resolve => setTimeout(resolve, 100));
+          if (context.pages().length === 0)
+            throw new Error('Feather did not expose an initial content page over CDP');
+
+          // Security invariant: Feather's toolbar UI must NEVER be exposed over CDP.
+          for (const page of context.pages()) {
+            if (await isToolbar(page))
+              throw new Error('Security violation: Feather\'s toolbar page was exposed over CDP');
           }
-          if (!toolbar)
-            throw new Error('Feather\'s toolbar page was not found');
-          const tabs = () => context.pages().filter(page => page !== toolbar);
+
+          const browserSession = await browser.newBrowserCDPSession();
+          const tabs = () => context.pages();
           const newTab = async () => {
             // All tests share one browser context, so a test that changed its
             // default timeouts must not affect the next one.
             context.setDefaultTimeout(undefined as any);
             context.setDefaultNavigationTimeout(undefined as any);
             const opened = context.waitForEvent('page', { timeout: 15000 });
-            await toolbar.evaluate(() => {
-              const post = (message: object) => (window as any).ipc.postMessage(JSON.stringify(message));
-              post({ cmd: 'new_tab' });
-              post({ cmd: 'navigate', text: 'about:blank' });
-            });
-            return await opened;
+            try {
+              await browserSession.send('Target.createTarget', { url: 'about:blank' });
+            } catch {
+              const res = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT' });
+              if (!res.ok)
+                throw new Error(`Failed to open new tab over CDP (HTTP ${res.status})`);
+            }
+            const page = await opened;
+            if (await isToolbar(page))
+              throw new Error('Security violation: newTab() attached to Feather\'s toolbar page');
+            return page;
           };
-          await use({ browser, context, toolbar, dataDir, newTab, tabs });
+          await use({ browser, context, engine, dataDir, newTab, tabs });
+          await browserSession.detach().catch(() => {});
           await browser.close().catch(() => {});
         } finally {
-          childProcess.spawnSync('taskkill', ['/pid', String(app.pid), '/T', '/F']);
+          if (app.pid)
+            childProcess.spawnSync('taskkill', ['/pid', String(app.pid), '/T', '/F']);
           await fs.promises.rm(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
         }
       }, { scope: 'worker' }],

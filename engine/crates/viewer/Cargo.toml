@@ -6,16 +6,38 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
+feather-cdp = { path = "../cdp" }
 feather-css = { path = "../css" }
 feather-dom = { path = "../dom" }
 feather-encoding = { path = "../encoding" }
+feather-fetch = { path = "../fetch" }
+feather-forms = { path = "../forms" }
 feather-gfx = { path = "../gfx" }
 feather-html = { path = "../html" }
 feather-layout = { path = "../layout" }
 feather-net = { path = "../net" }
+feather-runtime = { path = "../runtime" }
+feather-sandbox = { path = "../sandbox" }
+feather-security = { path = "../security" }
 feather-style = { path = "../style" }
+feather-svg = { path = "../svg" }
 feather-url = { path = "../url" }
+feather-webcore = { path = "../webcore" }
 feather-xml = { path = "../xml" }
+
+[dev-dependencies]
+# For the memory breakdown example: what compiled scripts keep.
+feather-js = { path = "../js" }
 
 [build-dependencies]
 cc = "1"
+
+[features]
+# Builds `examples/memory_breakdown.rs`: a counting allocator and a report of
+# what each part of an open page costs. Off by default, so normal builds and
+# tests of the viewer are unchanged.
+mem-breakdown = []
+
+[[example]]
+name = "memory_breakdown"
+required-features = ["mem-breakdown"]

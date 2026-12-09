@@ -27,13 +27,19 @@
 
 #![forbid(unsafe_code)]
 
+mod animation;
 mod apply;
 mod calc;
 mod cascade;
 mod color;
 mod computed;
+mod cssom;
+mod easing;
 mod hints;
+mod interaction;
+mod interpolate;
 mod media;
+mod motion;
 mod options;
 mod parse;
 mod properties;
@@ -45,28 +51,52 @@ mod var;
 
 use feather_dom::Document;
 
+pub use animation::{
+    AnimationControl, AnimationEvent, AnimationEventKind, AnimationInfo, AnimationKey, Animations,
+    PseudoElement, ScriptTiming, Tick,
+};
 pub use cascade::SheetRef;
+pub use cssom::{
+    CssomDeclaration, CssomRule, Namespaces, RuleContext, RuleError, cssom_declarations,
+    cssom_keyframe_selector, cssom_media, cssom_parse_rule, cssom_rules, cssom_selector, cssom_value,
+};
+pub use easing::{Easing, StepPosition};
+pub use motion::{
+    AnimationDirection, AnimationName, FillMode, List, Motion, PlayState, TransitionBehavior,
+    TransitionProperty,
+};
 pub use computed::{
     Border, BorderSide, ComputedStyle, CornerRadius, DEFAULT_FONT_SIZE,
-    DEFAULT_MONOSPACE_FONT_SIZE, Extra, ExtraValues, Flex, Font, Layout, Margin, Padding, Paint,
-    PaintExtra, Sizing, Text, TextExtra,
+    DEFAULT_MONOSPACE_FONT_SIZE, Extra, ExtraValues, Flex, Font, Grid, Layout, Margin, Padding,
+    Paint, PaintExtra, Sizing, Text, TextExtra,
 };
+pub use interaction::{ElementState, InteractionState, StateDependencies};
 pub use media::Viewport;
 pub use options::{FontMetrics, Options};
-pub use selector::{Selector, SelectorError, matches, query_selector, query_selector_all};
+pub use selector::{
+    Selector, SelectorError, matches, matches_with_state, query_selector, query_selector_all,
+    query_selector_all_with_state, query_selector_with_state,
+};
 pub use sheet::{DeclarationCounts, Import, Stats, imports};
 pub use styles::{Memory, Styles};
 pub use values::{
-    AlignContent, AlignItems, AspectRatio, BackgroundAttachment, BackgroundImage,
-    BackgroundPosition, BackgroundRepeat, BorderCollapse, BorderStyle, BoxSizing, CalcNode,
-    CaptionSide, Clear, Clip, ClipRect, Color, Content, ContentItem, CounterList, CounterValue,
-    Cursor, Direction, Display, Edges, EmptyCells, FlexBasis, FlexDirection, FlexWrap, Float,
-    FontFamily, FontStyle, FontVariantCaps, Gap, GenericFamily, JustifyContent, LengthPercentage,
-    LengthPercentageAuto, LineHeight, ListStyleImage, ListStylePosition, ListStyleType, MaxSize,
-    ObjectFit, OutlineStyle, Overflow, OverflowWrap, PageBreak, PageBreakInside, PointerEvents,
-    Position, Quotes, Rgba, Size, TableLayout, TextAlign, TextDecorationLine, TextDecorationStyle,
-    TextOverflow, TextTransform, UnicodeBidi, UserSelect, VerticalAlign, Visibility, WhiteSpace,
-    WordBreak, ZIndex,
+    AlignContent, AlignItems, AspectRatio, BackgroundAttachment, BackgroundBox, BackgroundImage,
+    BackgroundPosition, BackgroundRepeat, BackgroundSize, BasicShape, BorderCollapse, BorderStyle,
+    BoxShadow, BoxShadowList, BoxSizing, CalcNode, CaptionSide, Clear, Clip, ClipFillRule,
+    ClipPath, ClipRadius, ClipRect, Color, ColorStop, Content, ContentItem, CounterList,
+    CounterValue, Cursor, Direction, Display, Edges, EmptyCells, FilterFunction, FilterList,
+    TextCombineUpright, TextOrientation, WritingMode,
+    FlexBasis, FlexDirection, FlexWrap, Float, FontFamily, FontStyle, FontVariantCaps, Gap,
+    GenericFamily, Gradient, GradientDirection, GridArea, GridAreasData, GridAutoFlow,
+    GridAutoTracks, GridLine, GridTemplateAreas, GridTrackList, GridTrackTemplate, JustifyContent,
+    SubgridNames,
+    LengthPercentage, LengthPercentageAuto, LineHeight, LinearGradient, ListStyleImage,
+    ImageRendering, ListStylePosition, ListStyleType, MAX_GRID_REPEAT, MaxSize, ObjectFit, OutlineStyle, Overflow,
+    OverflowWrap, PageBreak, PageBreakInside, Containment, ContainerType, LineNameLists, PointerEvents, Position, Quotes, RadialExtent,
+    RadialGradient, RadialShape, RadialSize, RepeatCount, Rgba, Size, TableLayout, TextAlign,
+    TextDecorationLine, TextDecorationStyle, TextOverflow, TextTransform, TrackBreadth,
+    TrackListItem, TrackRepeat, TrackSize, TransformList, TransformOp, TransformOrigin,
+    UnicodeBidi, UserSelect, VerticalAlign, Visibility, WhiteSpace, WordBreak, ZIndex,
 };
 
 /// Computes the style of every element and text node of `document`.
@@ -94,7 +124,7 @@ pub fn compute(document: &Document, sheets: &[SheetRef<'_>], viewport: &Viewport
         document_base: None,
         monospace_font_size: DEFAULT_FONT_SIZE,
     };
-    cascade::run(document, sheets, viewport, &options)
+    cascade::run(document, sheets, viewport, &options, None, None)
 }
 
 /// As [`compute`], with what a browser knows besides the document and its
@@ -149,7 +179,74 @@ pub fn compute_with(
     viewport: &Viewport,
     options: &Options<'_>,
 ) -> Styles {
-    cascade::run(document, sheets, viewport, options)
+    cascade::run(document, sheets, viewport, options, None, None)
+}
+
+/// As [`compute_with`], for a page somebody is using: `:hover` and
+/// `:active` match the element in `state` and its ancestors, `:focus` the
+/// focused element (`:focus-within` it and its ancestors, `:focus-visible`
+/// it when the focus came from the keyboard or it is a text field), and
+/// `:checked`, `:indeterminate`, `:disabled`, `:enabled`, `:read-only`,
+/// `:read-write`, `:valid`, `:invalid` and `:placeholder-shown` take the
+/// answers of [`InteractionState::elements`] before the attributes'.
+///
+/// With [`InteractionState::default`] the result is that of
+/// [`compute_with`]. Never panics, whatever the state names (a node of
+/// another document matches nothing).
+pub fn compute_with_state(
+    document: &Document,
+    sheets: &[SheetRef<'_>],
+    viewport: &Viewport,
+    options: &Options<'_>,
+    state: &InteractionState<'_>,
+) -> Styles {
+    cascade::run(document, sheets, viewport, options, Some(state), None)
+}
+
+/// As [`compute_with`] (or [`compute_with_state`] when `state` is given),
+/// with CSS animations and transitions running on `animations`, the
+/// document's timeline at its current time ([`Animations::tick`] moves
+/// it). The animated values are applied as the animation and transition
+/// origins of the cascade, so descendants inherit them and `!important`
+/// declarations win over animations; transitions start where a styled
+/// value differs from the one this timeline saw at the previous styling.
+///
+/// With a new [`Animations`] (time 0) this is the page at the moment it
+/// is first shown: animations at their start, no transitions. Events are
+/// collected for [`Animations::take_events`].
+///
+/// Pass the same document each time: the timeline knows elements by
+/// their node ids.
+pub fn compute_animated(
+    document: &Document,
+    sheets: &[SheetRef<'_>],
+    viewport: &Viewport,
+    options: &Options<'_>,
+    state: Option<&InteractionState<'_>>,
+    animations: &mut Animations,
+) -> Styles {
+    cascade::run(document, sheets, viewport, options, state, Some(animations))
+}
+
+/// The computed value of a `transition-*` or `animation-*` property, or
+/// of the `transition` and `animation` shorthands, serialized as
+/// `getComputedStyle` gives it (`"0.5s"`, `"ease-in-out"`,
+/// `"cubic-bezier(0.1, 0.7, 1, 0.1)"`, `"infinite"`, ...). `None` for any
+/// other name.
+///
+/// ```
+/// let document = feather_html::parse_document("<p style='transition: opacity .5s ease-in'>x");
+/// let styles = feather_style::compute(&document, &[], &feather_style::Viewport::default());
+/// let p = feather_style::query_selector(&document, document.root(), "p").unwrap().unwrap();
+/// let style = styles.get(p);
+/// assert_eq!(feather_style::serialize_motion(style, "transition-duration").as_deref(), Some("0.5s"));
+/// assert_eq!(
+///     feather_style::serialize_motion(style, "transition").as_deref(),
+///     Some("opacity 0.5s ease-in 0s")
+/// );
+/// ```
+pub fn serialize_motion(style: &ComputedStyle, name: &str) -> Option<String> {
+    motion::serialize(style.motion(), name)
 }
 
 /// Whether the media query list `query` (a `media` attribute, or the

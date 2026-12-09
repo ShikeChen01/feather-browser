@@ -1,0 +1,9 @@
+[package]
+name = "feather-sandbox"
+description = "Windows content-process sandbox: AppContainer on a Low-integrity restricted token, private desktop, Win32k lockdown, ACG and other mitigations, Job Object caps, and framed IPC."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[build-dependencies]
+cc = "1"

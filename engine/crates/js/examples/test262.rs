@@ -48,7 +48,7 @@ struct Args {
 fn usage(problem: &str) -> ! {
     eprintln!("{problem}");
     eprintln!(
-        "usage: test262 [--engine <parse-only|interp|interp-stress>] [--grep <text>] [--feature <name>] [--skip-feature <name>] \
+        "usage: test262 [--engine <parse-only|interp|interp-stress|interp-istress>] [--grep <text>] [--feature <name>] [--skip-feature <name>] \
          [--show <n|all|none>] [--compare <status file>] [--out <file>] [--suite <dir>] \
          [--threads <n>] [path ...]"
     );
@@ -131,10 +131,11 @@ fn main() {
     };
     let engine: &dyn Engine = match args.engine.as_str() {
         "parse-only" => &ParseOnly,
-        "interp" => &Interp { stress: false },
-        "interp-stress" => &Interp { stress: true },
+        "interp" => &Interp { stress: false, incremental: false },
+        "interp-stress" => &Interp { stress: true, incremental: false },
+        "interp-istress" => &Interp { stress: true, incremental: true },
         other => usage(&format!(
-            "unknown engine {other}: parse-only, interp or interp-stress"
+            "unknown engine {other}: parse-only, interp, interp-stress or interp-istress"
         )),
     };
 

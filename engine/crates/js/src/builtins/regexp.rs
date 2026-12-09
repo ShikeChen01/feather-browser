@@ -355,8 +355,7 @@ pub(crate) fn from_literal(cx: &mut Cx<'_>, script: u32, func: u32, site: u32) -
         };
         let Some(&(pat_idx, flg_idx)) = linked
             .code
-            .functions
-            .get(func as usize)
+            .function(func)
             .and_then(|f| f.regexps.get(site as usize))
         else {
             return Err(cx.internal("regexp literal out of range"));
@@ -452,6 +451,8 @@ fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     } else {
         (pattern, flags)
     };
+    cx.root(p);
+    cx.root(f);
     let obj = regexp_alloc(cx, new_target)?;
     regexp_initialize(cx, obj, p, f)
 }

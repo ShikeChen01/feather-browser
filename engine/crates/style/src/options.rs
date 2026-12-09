@@ -34,6 +34,24 @@ pub trait FontMetrics {
         weight: u16,
         style: FontStyle,
     ) -> Option<(f32, f32)>;
+
+    /// The advance height of "0" set upright in vertical text, in CSS
+    /// pixels, for `ch` in elements with a vertical `writing-mode` and
+    /// `text-orientation: upright` (CSS Values 4 §6.1.1). The arguments are
+    /// those of [`FontMetrics::metrics`].
+    ///
+    /// The default answers `None`: 1ch is then one em there, the height
+    /// CSS Values 4 gives the "0" when it cannot be measured.
+    fn upright_zero_advance(
+        &self,
+        families: &[FontFamily],
+        size: f32,
+        weight: u16,
+        style: FontStyle,
+    ) -> Option<f32> {
+        let _ = (families, size, weight, style);
+        None
+    }
 }
 
 /// The options of [`compute_with`](crate::compute_with).
@@ -147,6 +165,8 @@ pub(crate) struct MetricsCache<'a> {
 struct Measured {
     family: Arc<[FontFamily]>,
     units: (f32, f32),
+    /// 1ch in vertical upright text, once asked for.
+    upright: Option<f32>,
 }
 
 impl<'a> MetricsCache<'a> {
@@ -163,12 +183,38 @@ impl<'a> MetricsCache<'a> {
         self.provider.is_some()
     }
 
-    /// The size in pixels of 1ex and of 1ch in `font`.
-    pub(crate) fn units(&mut self, font: &Font) -> (f32, f32) {
+    /// The size in pixels of 1ex and of 1ch in `font`; `upright`: 1ch of
+    /// vertical upright text, the advance height of its "0".
+    pub(crate) fn units(&mut self, font: &Font, upright: bool) -> (f32, f32) {
         let fallback = font.size * 0.5;
         let Some(provider) = self.provider else {
             return (fallback, fallback);
         };
+        let (ex, ch) = self.horizontal_units(font, provider);
+        if !upright {
+            return (ex, ch);
+        }
+        let fonts = self
+            .known
+            .entry((font.size.to_bits(), font.weight, font.style))
+            .or_default();
+        let Some(measured) = fonts
+            .iter_mut()
+            .find(|m| Arc::ptr_eq(&m.family, &font.family) || *m.family == *font.family)
+        else {
+            return (ex, ch);
+        };
+        let advance = *measured.upright.get_or_insert_with(|| {
+            match provider.upright_zero_advance(&font.family, font.size, font.weight, font.style) {
+                Some(advance) if advance.is_finite() && advance >= 0.0 => advance,
+                _ => font.size,
+            }
+        });
+        (ex, advance)
+    }
+
+    fn horizontal_units(&mut self, font: &Font, provider: &'a dyn FontMetrics) -> (f32, f32) {
+        let fallback = font.size * 0.5;
         let fonts = self
             .known
             .entry((font.size.to_bits(), font.weight, font.style))
@@ -192,6 +238,7 @@ impl<'a> MetricsCache<'a> {
         fonts.push(Measured {
             family: font.family.clone(),
             units,
+            upright: None,
         });
         units
     }

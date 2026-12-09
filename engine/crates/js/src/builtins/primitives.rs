@@ -132,9 +132,11 @@ fn number_to_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value>
     Ok(cx.string(&text))
 }
 
-fn number_to_locale_string(cx: &mut Cx<'_>, this: Value, _args: Args) -> JsResult<Value> {
+fn number_to_locale_string(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let n = this_number_value(cx, this, "toLocaleString")?;
-    Ok(cx.number_to_string(n))
+    let locales = args.get(cx, 0);
+    let options = args.get(cx, 1);
+    super::intl::number_format::to_locale_string(cx, Value::number(n), locales, options)
 }
 
 fn to_fixed(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
@@ -320,7 +322,9 @@ fn symbol_for(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
             return Ok(symbol);
         }
     }
-    let symbol = Value::symbol(cx.agent.heap.alloc_symbol(key));
+    let sym = cx.agent.heap.alloc_symbol(key);
+    cx.agent.heap.set_symbol_registered(sym);
+    let symbol = Value::symbol(sym);
     cx.agent.symbol_registry.push((key, symbol));
     Ok(symbol)
 }
@@ -460,7 +464,7 @@ fn reflect_get_own_property_descriptor(
 ) -> JsResult<Value> {
     let object = target(cx, args)?;
     let key = cx.to_property_key(args.get(cx, 1))?;
-    let prop = cx.get_own_property(object, key);
+    let prop = cx.get_own_property(object, key)?;
     Ok(super::object::from_property_descriptor(cx, prop))
 }
 
