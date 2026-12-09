@@ -17,12 +17,12 @@ This guide covers building Feather Browser from source, running automated tests 
 
 | Path | Description |
 | --- | --- |
-| `src/` & `native/` | Parent Windows browser shell (`feather.exe`), `SurfaceHost`, `memstat.cpp`, `blocker.cpp`, `feather_cdp_bridge.rs`. |
-| `ui/index.html` | Embedded toolbar, tab strip, start page, and `⚙` Settings drawer. |
+| `src/` & `native/` | Parent Windows browser shell (`feather.exe`), `SurfaceHost`, pure-Win32 `toolbar_host.cpp` (Lite UI), `control.rs` (`--control-port`), `memstat.cpp`, `blocker.cpp`, `feather_cdp_bridge.rs`. |
+| `ui/index.html` | Embedded WebView2 toolbar, tab strip, start page, and `⚙` Settings drawer (Feather Full). |
 | `build.rs` | Compiles C++20 native module + embeds multi-res Feather `.ico`, `VERSIONINFO`, and PerMonitorV2 DPI manifest into `feather.exe`. |
 | `engine/` | Independent 28-crate Cargo workspace for Feather's pure-Rust web engine (`feather-viewer.exe`). |
-| `installer/` | Independent Cargo crate for `FeatherSetup.exe` (LZMS self-extractor, Win32 `TaskDialogIndirect` UI, version/SHA-256 detection, uninstaller). |
-| `tools/` | Release packager (`pack-release.ps1`), parity & multi-site benchmarks, side-by-side video recorder, and chart generator. |
+| `installer/` | Independent Cargo crate for `FeatherLiteSetup.exe` and `FeatherFullSetup.exe` (`FEATHER_EDITION=lite\|full`, LZMS self-extractor, Win32 `TaskDialogIndirect` UI, version/SHA-256 detection, uninstaller). |
+| `tools/` | Dual-edition packager (`pack-release.ps1`), 3-way comparison recorder (`record-3way-demo.py`), 3-way chart generator (`generate-3way-charts.py`), parity benchmarks, and CDP probes. |
 | `.github/workflows/release.yml` | GitHub Actions workflow that builds, tests, smoke-tests, and publishes Windows releases on `v*` tags. |
 
 ---
@@ -33,11 +33,13 @@ This guide covers building Feather Browser from source, running automated tests 
 ```powershell
 .\tools\pack-release.ps1 -Build
 ```
-This builds `feather-viewer.exe`, `feather.exe`, and `FeatherSetup.exe` cleanly (serialized with `-j 1` to stay friendly on low-memory hosts) and writes all artifacts into `dist\`:
-- `dist\FeatherSetup.exe` — Native Windows GUI + CLI installer/uninstaller
-- `dist\Feather-win64.zip` — Portable ZIP bundle
-- `dist\SHA256SUMS.txt` — SHA-256 checksums for release publication
-- `dist\Feather\` — Unpacked portable folder
+This builds `feather-viewer.exe`, `feather.exe`, `FeatherLiteSetup.exe`, and `FeatherFullSetup.exe` cleanly (serialized with `-j 1` to stay friendly on low-memory hosts) and writes all release artifacts into `dist\`:
+- `dist\FeatherLiteSetup.exe` — Native Windows installer/uninstaller for **Feather Browser Lite** (pure Rust, zero WebView2)
+- `dist\FeatherLite-win64.zip` — Portable ZIP bundle for Feather Lite
+- `dist\FeatherFullSetup.exe` — Native Windows installer/uninstaller for **Feather Browser Full** (WebView2 + blocker + auto-freeze)
+- `dist\FeatherFull-win64.zip` — Portable ZIP bundle for Feather Full
+- `dist\SHA256SUMS.txt` — SHA-256 checksums for all 4 distributables
+- `dist\FeatherLite\` & `dist\FeatherFull\` — Unpacked portable folders
 
 ### Individual Component Builds
 ```powershell
@@ -47,8 +49,11 @@ cargo build --release --manifest-path engine\Cargo.toml -p feather-viewer --targ
 # 2. Build the parent Windows shell (links feather_native + icon/VERSIONINFO/manifest)
 cargo build --release --manifest-path Cargo.toml
 
-# 3. Build the installer (reads release feather.exe & feather-viewer.exe)
-cargo build --release --manifest-path installer\Cargo.toml --target-dir target\installer
+# 3. Build either edition installer (reads release feather.exe & feather-viewer.exe)
+$env:FEATHER_EDITION = "lite"
+cargo build --release --manifest-path installer\Cargo.toml --target-dir target\installer-lite
+$env:FEATHER_EDITION = "full"
+cargo build --release --manifest-path installer\Cargo.toml --target-dir target\installer-full
 ```
 
 ---
@@ -56,31 +61,31 @@ cargo build --release --manifest-path installer\Cargo.toml --target-dir target\i
 ## 4. Running Tests & Lints
 
 ```powershell
-# Parent shell lint + 33 unit & live sandboxed E2E tests
+# Parent shell lint + 34 unit & live sandboxed E2E tests
 cargo clippy --all-targets -- -D warnings
 cargo test -- --test-threads=2
 
-# Installer lint + 8 unit tests (SemVer, SHA-256 detection, config upgrade, LZMS round-trip)
-cargo clippy --manifest-path installer\Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path installer\Cargo.toml -- --nocapture
+# Installer lint + 9 unit tests for BOTH editions (SemVer, SHA-256 detection, config upgrade, LZMS round-trip)
+foreach ($ed in @("lite", "full")) {
+    $env:FEATHER_EDITION = $ed
+    cargo clippy --manifest-path installer\Cargo.toml --target-dir "target\installer-$ed" --all-targets -- -D warnings
+    cargo test --manifest-path installer\Cargo.toml --target-dir "target\installer-$ed" -- --nocapture
+}
 
 # Engine crate tests (example: style, runtime, viewer)
 cargo test --manifest-path engine\Cargo.toml -p feather-style -p feather-runtime -p feather-viewer -- --test-threads=2
 ```
 
-### Parity & Memory Benchmarks
+### Parity & 3-Way Comparison Benchmarks
 ```powershell
 # Local deterministic 17/17 CDP parity + 1/5/10-tab RAM benchmark vs Chrome
 node tools\engine-parity-bench.mjs
 
-# Live 3-way multi-website benchmark across 10 public sites (Rust Engine, WebView2 Mode, Chrome)
-python tools\multi-site-bench.py
+# Record 3-way 10-website isolated passes & composite 1080p comparison video + JSON/CSV telemetry
+python tools\record-3way-demo.py
 
-# Record side-by-side 1080p demo video with live synchronized telemetry HUD
-python tools\record-side-by-side-demo.py
-
-# Regenerate matplotlib benchmark charts from docs/results/*.json
-python tools\generate-benchmark-charts.py
+# Regenerate all 3 matplotlib 3-way comparison charts from docs/results/2026-12-08-3way-comparison.json
+python tools\generate-3way-charts.py
 ```
 
 ---
@@ -92,12 +97,12 @@ python tools\generate-benchmark-charts.py
 2. **Verify locally:**
    - Run `.\tools\pack-release.ps1 -Build`
    - Run `cargo test` in root and `installer/`
-   - Run `dist\FeatherSetup.exe --check` and verify silent install/reinstall/uninstall round-trip.
+   - Run `dist\FeatherLiteSetup.exe --check` and `dist\FeatherFullSetup.exe --check` and verify silent install/reinstall/uninstall round-trips for both editions.
 3. **Optional — Authenticode Code Signing:**
-   - Before distributing publicly outside your organization, sign `target\release\feather.exe`, `engine\target\viewer\release\feather-viewer.exe`, and `dist\FeatherSetup.exe` with `signtool.exe` and a trusted Windows code-signing certificate (e.g., Azure Trusted Signing or EV cert) to prevent Windows SmartScreen warnings.
+   - Before distributing publicly outside your organization, sign `target\release\feather.exe`, `engine\target\viewer\release\feather-viewer.exe`, `dist\FeatherLiteSetup.exe`, and `dist\FeatherFullSetup.exe` with `signtool.exe` and a trusted Windows code-signing certificate (e.g., Azure Trusted Signing or EV cert) to prevent Windows SmartScreen warnings.
 4. **Publish via GitHub Actions:**
    ```powershell
-   git tag v0.1.1
-   git push origin v0.1.1
+   git tag -a v0.2.0 -m "Feather Browser v0.2.0"
+   git push origin v0.2.0
    ```
-   [`.github/workflows/release.yml`](../.github/workflows/release.yml) automatically builds on `windows-latest`, runs unit tests + installer smoke tests (including corrupt-binary auto-reinstall and headless launch), and attaches `FeatherSetup.exe`, `Feather-win64.zip`, and `SHA256SUMS.txt` to the GitHub Release.
+   [`.github/workflows/release.yml`](../.github/workflows/release.yml) automatically builds on `windows-latest`, runs unit tests + dual-edition installer smoke tests (including corrupt-binary auto-reinstall and headless launch), and attaches `FeatherLiteSetup.exe`, `FeatherLite-win64.zip`, `FeatherFullSetup.exe`, `FeatherFull-win64.zip`, and `SHA256SUMS.txt` to the GitHub Release.

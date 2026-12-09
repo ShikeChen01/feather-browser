@@ -29,6 +29,9 @@ pub enum EngineKind {
 pub struct Config {
     /// Rendering engine used for content tabs (`webview2` or `feather`).
     pub engine: EngineKind,
+    /// Use Feather Lite's pure-Win32 native toolbar (zero `msedgewebview2.exe`
+    /// processes) when `engine == EngineKind::Feather`.
+    pub native_ui: bool,
     /// Search engine; `{}` is replaced with the query.
     pub search_url: String,
     /// Seconds a background tab stays runnable before it is frozen.
@@ -58,6 +61,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             engine: EngineKind::Feather,
+            native_ui: false,
             search_url: DEFAULT_SEARCH_URL.into(),
             suspend_after_secs: 30,
             discard_after_secs: 600,
@@ -183,11 +187,13 @@ impl Config {
     }
 
     /// Resets user-facing settings back to [`Config::default`], preserving
-    /// `remote_debugging_port`.
+    /// `remote_debugging_port` and `native_ui`.
     pub fn reset_user_settings(&mut self) {
         let port = self.remote_debugging_port;
+        let native_ui = self.native_ui;
         *self = Self::default();
         self.remote_debugging_port = port;
+        self.native_ui = native_ui;
     }
 }
 
@@ -449,6 +455,7 @@ mod tests {
     fn reset_user_settings_restores_defaults_and_preserves_cdp_port() {
         let mut cfg = Config {
             engine: EngineKind::WebView2,
+            native_ui: false,
             search_url: "https://www.google.com/search?q={}".into(),
             suspend_after_secs: 120,
             discard_after_secs: 1800,

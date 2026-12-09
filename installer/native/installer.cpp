@@ -21,12 +21,10 @@
 
 namespace {
 
-constexpr wchar_t kUninstallSubkey[] =
-    L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\FeatherBrowser";
 constexpr WORD kFeatherIconId = 1;
 
-constexpr int kBtnInstallRust = 1001;
-constexpr int kBtnInstallWebView2 = 1002;
+constexpr int kBtnInstallPrimary = 1001;
+constexpr int kBtnInstallSecondary = 1002;
 constexpr int kBtnLaunchBrowser = 2001;
 constexpr int kBtnConfirmUninstall = 3001;
 
@@ -365,18 +363,22 @@ extern "C" uint32_t feather_create_shortcut(
 }
 
 extern "C" uint32_t feather_register_uninstall(
+    const uint16_t* reg_subkey,
+    const uint16_t* app_name,
     const uint16_t* install_dir,
     const uint16_t* display_version,
     const uint16_t* payload_sha256,
     uint32_t estimated_size_kb) {
-    if (!install_dir || !display_version) {
+    if (!reg_subkey || as_wide(reg_subkey)[0] == L'\0' ||
+        !app_name || as_wide(app_name)[0] == L'\0' ||
+        !install_dir || !display_version) {
         return ERROR_INVALID_PARAMETER;
     }
 
     HKEY key = nullptr;
     LONG rc = RegCreateKeyExW(
         HKEY_CURRENT_USER,
-        kUninstallSubkey,
+        as_wide(reg_subkey),
         0,
         nullptr,
         REG_OPTION_NON_VOLATILE,
@@ -388,13 +390,14 @@ extern "C" uint32_t feather_register_uninstall(
         return static_cast<uint32_t>(rc);
     }
 
+    const std::wstring name(as_wide(app_name));
     const std::wstring dir(as_wide(install_dir));
     const std::wstring version(as_wide(display_version));
     const std::wstring display_icon = dir + L"\\feather.exe,0";
     const std::wstring uninstall_cmd = L"\"" + dir + L"\\uninstall.exe\" --uninstall";
     const std::wstring quiet_uninstall_cmd = L"\"" + dir + L"\\uninstall.exe\" --uninstall --silent";
 
-    if (rc == ERROR_SUCCESS) rc = reg_set_string(key, L"DisplayName", L"Feather Browser");
+    if (rc == ERROR_SUCCESS) rc = reg_set_string(key, L"DisplayName", name);
     if (rc == ERROR_SUCCESS) rc = reg_set_string(key, L"DisplayVersion", version);
     if (rc == ERROR_SUCCESS) rc = reg_set_string(key, L"Publisher", L"Feather Browser");
     if (rc == ERROR_SUCCESS) rc = reg_set_string(key, L"InstallLocation", dir);
@@ -413,6 +416,7 @@ extern "C" uint32_t feather_register_uninstall(
 }
 
 extern "C" uint32_t feather_query_installed_app(
+    const uint16_t* reg_subkey,
     uint16_t* out_version_buf,
     size_t out_version_cap,
     size_t* out_version_len,
@@ -422,7 +426,8 @@ extern "C" uint32_t feather_query_installed_app(
     uint16_t* out_payload_sha256_buf,
     size_t out_payload_sha256_cap,
     size_t* out_payload_sha256_len) {
-    if (!out_version_buf || out_version_cap == 0 || !out_version_len ||
+    if (!reg_subkey || as_wide(reg_subkey)[0] == L'\0' ||
+        !out_version_buf || out_version_cap == 0 || !out_version_len ||
         !out_install_dir_buf || out_install_dir_cap == 0 || !out_install_dir_len ||
         !out_payload_sha256_buf || out_payload_sha256_cap == 0 || !out_payload_sha256_len) {
         return ERROR_INVALID_PARAMETER;
@@ -436,7 +441,7 @@ extern "C" uint32_t feather_query_installed_app(
     *out_payload_sha256_len = 0;
 
     HKEY key = nullptr;
-    LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, kUninstallSubkey, 0, KEY_READ, &key);
+    LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, as_wide(reg_subkey), 0, KEY_READ, &key);
     if (rc != ERROR_SUCCESS) {
         return static_cast<uint32_t>(rc);
     }
@@ -463,8 +468,11 @@ extern "C" uint32_t feather_query_installed_app(
     return static_cast<uint32_t>(rc);
 }
 
-extern "C" uint32_t feather_unregister_uninstall(void) {
-    const LONG rc = RegDeleteTreeW(HKEY_CURRENT_USER, kUninstallSubkey);
+extern "C" uint32_t feather_unregister_uninstall(const uint16_t* reg_subkey) {
+    if (!reg_subkey || as_wide(reg_subkey)[0] == L'\0') {
+        return ERROR_INVALID_PARAMETER;
+    }
+    const LONG rc = RegDeleteTreeW(HKEY_CURRENT_USER, as_wide(reg_subkey));
     if (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND) {
         return ERROR_SUCCESS;
     }
@@ -563,17 +571,23 @@ extern "C" uint32_t feather_stop_running_processes(
 }
 
 extern "C" uint32_t feather_ui_show_install_dialog(
+    const uint16_t* app_name,
+    int32_t edition,
     const uint16_t* install_dir,
     const uint16_t* app_version,
     int32_t install_status,
     const uint16_t* status_summary,
     int32_t* out_choice) {
-    if (!install_dir || !app_version || !status_summary || !out_choice) {
+    if (!app_name || as_wide(app_name)[0] == L'\0' ||
+        (edition != FEATHER_EDITION_LITE && edition != FEATHER_EDITION_FULL) ||
+        !install_dir || !app_version || !status_summary || !out_choice) {
         return ERROR_INVALID_PARAMETER;
     }
     *out_choice = FEATHER_CHOICE_CANCEL;
     ensure_common_controls();
 
+    const std::wstring name(as_wide(app_name));
+    const std::wstring window_title = name + L" Setup";
     const std::wstring ver(as_wide(app_version));
     const std::wstring content =
         std::wstring(as_wide(status_summary)) +
@@ -581,54 +595,103 @@ extern "C" uint32_t feather_ui_show_install_dialog(
         as_wide(install_dir);
 
     std::wstring instruction;
-    std::wstring rust_btn_text;
-    std::wstring wv2_btn_text;
-    int default_button = kBtnInstallRust;
+    std::wstring primary_btn_text;
+    std::wstring secondary_btn_text;
+    int default_button = kBtnInstallPrimary;
 
-    switch (install_status) {
-        case FEATHER_STATUS_OLDER:
-            instruction = L"Older version detected \u2014 update & reinstall Feather Browser v" + ver;
-            rust_btn_text =
-                L"Update & Reinstall (Rust Engine)\n"
-                L"Recommended \u2014 closes Feather, removes older files, and cleanly installs v" + ver;
-            wv2_btn_text =
-                L"Update & Reinstall (WebView2 Engine)\n"
-                L"Closes Feather, removes older files, and cleanly installs v" + ver + L" with WebView2";
-            break;
-        case FEATHER_STATUS_WRONG:
-            instruction = L"Wrong or incomplete installation detected \u2014 reinstall v" + ver;
-            rust_btn_text =
-                L"Clean Reinstall (Rust Engine)\n"
-                L"Recommended \u2014 closes Feather, replaces mismatched files, and installs v" + ver;
-            wv2_btn_text =
-                L"Clean Reinstall (WebView2 Engine)\n"
-                L"Closes Feather, replaces mismatched files, and installs v" + ver + L" with WebView2";
-            break;
-        case FEATHER_STATUS_UP_TO_DATE:
-            instruction = L"Feather Browser v" + ver + L" is already up to date";
-            rust_btn_text =
-                L"Reinstall / Switch to Rust Engine\n"
-                L"Cleanly reinstalls v" + ver + L" and sets Feather Rust Engine as default";
-            wv2_btn_text =
-                L"Reinstall / Switch to WebView2 Engine\n"
-                L"Cleanly reinstalls v" + ver + L" and sets Windows WebView2 as default";
-            default_button = IDCANCEL;
-            break;
-        case FEATHER_STATUS_FRESH:
-        default:
-            instruction = L"Choose your default engine to install Feather Browser v" + ver;
-            rust_btn_text =
-                L"Install Feather Browser (Rust Engine)\n"
-                L"Recommended \u2014 sandboxed pure-Rust engine (~15 MiB/tab) with Start Menu & Desktop shortcuts";
-            wv2_btn_text =
-                L"Install Feather Browser (WebView2 Engine)\n"
-                L"Uses Windows WebView2 runtime as default engine with Start Menu & Desktop shortcuts";
-            break;
+    if (edition == FEATHER_EDITION_FULL) {
+        switch (install_status) {
+            case FEATHER_STATUS_OLDER:
+                instruction = L"Older version detected \u2014 update & reinstall " + name + L" v" + ver;
+                primary_btn_text =
+                    L"Update & Reinstall Feather Full (100% Web Compatibility)\n"
+                    L"Recommended \u2014 closes Feather, removes older files, and installs v" + ver +
+                    L" (WebView2 + Blocker + Auto-Freeze)";
+                secondary_btn_text =
+                    L"Update & Reinstall with Feather Rust Engine\n"
+                    L"Closes Feather, removes older files, and sets sandboxed Feather Rust Engine as default";
+                break;
+            case FEATHER_STATUS_WRONG:
+                instruction = L"Wrong or incomplete installation detected \u2014 reinstall " + name + L" v" + ver;
+                primary_btn_text =
+                    L"Clean Reinstall Feather Full (100% Web Compatibility)\n"
+                    L"Recommended \u2014 closes Feather, replaces mismatched files, and installs v" + ver +
+                    L" (WebView2 + Blocker + Auto-Freeze)";
+                secondary_btn_text =
+                    L"Clean Reinstall with Feather Rust Engine\n"
+                    L"Closes Feather, replaces mismatched files, and sets sandboxed Feather Rust Engine as default";
+                break;
+            case FEATHER_STATUS_UP_TO_DATE:
+                instruction = name + L" v" + ver + L" is already up to date";
+                primary_btn_text =
+                    L"Reinstall / Use Feather Full (WebView2 + Blocker + Auto-Freeze)\n"
+                    L"Cleanly reinstalls v" + ver + L" with 100% compatible WebView2 engine as default";
+                secondary_btn_text =
+                    L"Reinstall / Switch to Feather Rust Engine\n"
+                    L"Cleanly reinstalls v" + ver + L" and sets sandboxed Feather Rust Engine as default";
+                default_button = IDCANCEL;
+                break;
+            case FEATHER_STATUS_FRESH:
+            default:
+                instruction = L"Install " + name + L" v" + ver;
+                primary_btn_text =
+                    L"Install Feather Full (100% Web Compatibility \u2014 WebView2 + Blocker + Auto-Freeze)\n"
+                    L"Recommended \u2014 full modern web compatibility with tracker blocker, tab auto-freeze, and shortcuts";
+                secondary_btn_text =
+                    L"Install with Feather Rust Engine as Default\n"
+                    L"Uses Feather\u2019s sandboxed pure-Rust engine as default (WebView2 remains available in Settings)";
+                break;
+        }
+    } else {
+        switch (install_status) {
+            case FEATHER_STATUS_OLDER:
+                instruction = L"Older version detected \u2014 update & reinstall " + name + L" v" + ver;
+                primary_btn_text =
+                    L"Update & Reinstall Feather Lite (Pure Rust, Zero WebView2 \u2014 ~25 MiB/tab)\n"
+                    L"Recommended \u2014 closes Feather, removes older files, and cleanly installs v" + ver +
+                    L" with native Win32 UI";
+                secondary_btn_text =
+                    L"Update & Reinstall with Feather Rust + HTML Toolbar\n"
+                    L"Closes Feather, removes older files, and cleanly installs v" + ver +
+                    L" with HTML toolbar";
+                break;
+            case FEATHER_STATUS_WRONG:
+                instruction = L"Wrong or incomplete installation detected \u2014 reinstall " + name + L" v" + ver;
+                primary_btn_text =
+                    L"Clean Reinstall Feather Lite (Pure Rust, Zero WebView2 \u2014 ~25 MiB/tab)\n"
+                    L"Recommended \u2014 closes Feather, replaces mismatched files, and installs v" + ver +
+                    L" with native Win32 UI";
+                secondary_btn_text =
+                    L"Clean Reinstall with Feather Rust + HTML Toolbar\n"
+                    L"Closes Feather, replaces mismatched files, and installs v" + ver +
+                    L" with HTML toolbar";
+                break;
+            case FEATHER_STATUS_UP_TO_DATE:
+                instruction = name + L" v" + ver + L" is already up to date";
+                primary_btn_text =
+                    L"Reinstall / Use Feather Lite (Pure Rust, Zero WebView2 \u2014 ~25 MiB/tab)\n"
+                    L"Cleanly reinstalls v" + ver + L" with native Win32 toolbar";
+                secondary_btn_text =
+                    L"Reinstall / Switch to Feather Rust + HTML Toolbar\n"
+                    L"Cleanly reinstalls v" + ver + L" with sandboxed Rust engine + HTML toolbar";
+                default_button = IDCANCEL;
+                break;
+            case FEATHER_STATUS_FRESH:
+            default:
+                instruction = L"Install " + name + L" v" + ver;
+                primary_btn_text =
+                    L"Install Feather Lite (Pure Rust, Zero WebView2 \u2014 ~25 MiB/tab)\n"
+                    L"Recommended \u2014 pure-Rust engine + native Win32 toolbar with Start Menu & Desktop shortcuts";
+                secondary_btn_text =
+                    L"Install with Feather Rust + HTML Toolbar\n"
+                    L"Sandboxed pure-Rust engine with HTML toolbar and Start Menu & Desktop shortcuts";
+                break;
+        }
     }
 
     const TASKDIALOG_BUTTON buttons[] = {
-        {kBtnInstallRust, rust_btn_text.c_str()},
-        {kBtnInstallWebView2, wv2_btn_text.c_str()},
+        {kBtnInstallPrimary, primary_btn_text.c_str()},
+        {kBtnInstallSecondary, secondary_btn_text.c_str()},
     };
 
     TASKDIALOGCONFIG cfg{};
@@ -636,14 +699,16 @@ extern "C" uint32_t feather_ui_show_install_dialog(
     cfg.hInstance = GetModuleHandleW(nullptr);
     cfg.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
     cfg.dwCommonButtons = TDCBF_CANCEL_BUTTON;
-    cfg.pszWindowTitle = L"Feather Browser Setup";
+    cfg.pszWindowTitle = window_title.c_str();
     cfg.pszMainIcon = MAKEINTRESOURCEW(kFeatherIconId);
     cfg.pszMainInstruction = instruction.c_str();
     cfg.pszContent = content.c_str();
     cfg.cButtons = static_cast<UINT>(sizeof(buttons) / sizeof(buttons[0]));
     cfg.pButtons = buttons;
     cfg.nDefaultButton = default_button;
-    cfg.pszFooter = L"Per-user install \u2014 no administrator privileges required.";
+    cfg.pszFooter =
+        L"Per-user install \u2014 no administrator privileges required. "
+        L"Can be installed side-by-side with the other edition.";
 
     int selected = IDCANCEL;
     const HRESULT hr = TaskDialogIndirect(&cfg, &selected, nullptr, nullptr);
@@ -651,10 +716,10 @@ extern "C" uint32_t feather_ui_show_install_dialog(
         return static_cast<uint32_t>(hr);
     }
 
-    if (selected == kBtnInstallRust) {
-        *out_choice = FEATHER_CHOICE_RUST_ENGINE;
-    } else if (selected == kBtnInstallWebView2) {
-        *out_choice = FEATHER_CHOICE_WEBVIEW2_ENGINE;
+    if (selected == kBtnInstallPrimary) {
+        *out_choice = FEATHER_CHOICE_PRIMARY;
+    } else if (selected == kBtnInstallSecondary) {
+        *out_choice = FEATHER_CHOICE_SECONDARY;
     } else {
         *out_choice = FEATHER_CHOICE_CANCEL;
     }
@@ -662,30 +727,35 @@ extern "C" uint32_t feather_ui_show_install_dialog(
 }
 
 extern "C" uint32_t feather_ui_show_install_complete_dialog(
+    const uint16_t* app_name,
     const uint16_t* install_dir,
     const uint16_t* app_version,
-    const uint16_t* engine_label,
+    const uint16_t* mode_label,
     int32_t was_reinstall,
     int32_t* out_launch) {
-    if (!install_dir || !app_version || !engine_label || !out_launch) {
+    if (!app_name || as_wide(app_name)[0] == L'\0' ||
+        !install_dir || !app_version || !mode_label || !out_launch) {
         return ERROR_INVALID_PARAMETER;
     }
     *out_launch = 0;
     ensure_common_controls();
 
+    const std::wstring name(as_wide(app_name));
+    const std::wstring window_title = name + L" Setup";
     const std::wstring ver(as_wide(app_version));
     const std::wstring summary = was_reinstall
-        ? (L"Feather Browser v" + ver + L" has been cleanly reinstalled.")
-        : (L"Feather Browser v" + ver + L" has been installed successfully.");
+        ? (name + L" v" + ver + L" has been cleanly reinstalled.")
+        : (name + L" v" + ver + L" has been installed successfully.");
     const std::wstring content =
         summary +
         L"\n\nFolder: " +
         as_wide(install_dir) +
-        L"\nDefault engine: " +
-        as_wide(engine_label);
+        L"\nDefault mode: " +
+        as_wide(mode_label);
+    const std::wstring launch_label = L"Launch " + name;
 
     const TASKDIALOG_BUTTON buttons[] = {
-        {kBtnLaunchBrowser, L"Launch Feather Browser"},
+        {kBtnLaunchBrowser, launch_label.c_str()},
     };
 
     TASKDIALOGCONFIG cfg{};
@@ -693,7 +763,7 @@ extern "C" uint32_t feather_ui_show_install_complete_dialog(
     cfg.hInstance = GetModuleHandleW(nullptr);
     cfg.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
     cfg.dwCommonButtons = TDCBF_CLOSE_BUTTON;
-    cfg.pszWindowTitle = L"Feather Browser Setup";
+    cfg.pszWindowTitle = window_title.c_str();
     cfg.pszMainIcon = MAKEINTRESOURCEW(kFeatherIconId);
     cfg.pszMainInstruction = was_reinstall ? L"Reinstallation complete" : L"Installation complete";
     cfg.pszContent = content.c_str();
@@ -712,23 +782,28 @@ extern "C" uint32_t feather_ui_show_install_complete_dialog(
 }
 
 extern "C" uint32_t feather_ui_show_uninstall_confirm_dialog(
+    const uint16_t* app_name,
     const uint16_t* install_dir,
     int32_t* out_confirmed) {
-    if (!install_dir || !out_confirmed) {
+    if (!app_name || as_wide(app_name)[0] == L'\0' || !install_dir || !out_confirmed) {
         return ERROR_INVALID_PARAMETER;
     }
     *out_confirmed = 0;
     ensure_common_controls();
 
+    const std::wstring name(as_wide(app_name));
+    const std::wstring window_title = L"Uninstall " + name;
+    const std::wstring instruction = L"Uninstall " + name + L"?";
+    const std::wstring confirm_label = L"Uninstall " + name;
     const std::wstring content =
-        std::wstring(
-            L"This will remove Feather Browser binaries, Start Menu and Desktop shortcuts, "
-            L"and its Windows Installed Apps registration from:\n") +
+        L"This will remove " + name +
+        L" binaries, Start Menu and Desktop shortcuts, "
+        L"and its Windows Installed Apps registration from:\n" +
         as_wide(install_dir) +
         L"\n\nYour profile settings in %LOCALAPPDATA%\\Feather will be kept.";
 
     const TASKDIALOG_BUTTON buttons[] = {
-        {kBtnConfirmUninstall, L"Uninstall Feather Browser"},
+        {kBtnConfirmUninstall, confirm_label.c_str()},
     };
 
     TASKDIALOGCONFIG cfg{};
@@ -736,9 +811,9 @@ extern "C" uint32_t feather_ui_show_uninstall_confirm_dialog(
     cfg.hInstance = GetModuleHandleW(nullptr);
     cfg.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
     cfg.dwCommonButtons = TDCBF_CANCEL_BUTTON;
-    cfg.pszWindowTitle = L"Uninstall Feather Browser";
+    cfg.pszWindowTitle = window_title.c_str();
     cfg.pszMainIcon = MAKEINTRESOURCEW(kFeatherIconId);
-    cfg.pszMainInstruction = L"Uninstall Feather Browser?";
+    cfg.pszMainInstruction = instruction.c_str();
     cfg.pszContent = content.c_str();
     cfg.cButtons = 1;
     cfg.pButtons = buttons;
@@ -754,17 +829,24 @@ extern "C" uint32_t feather_ui_show_uninstall_confirm_dialog(
     return ERROR_SUCCESS;
 }
 
-extern "C" void feather_ui_show_uninstall_complete_dialog(void) {
+extern "C" void feather_ui_show_uninstall_complete_dialog(const uint16_t* app_name) {
     ensure_common_controls();
+
+    const std::wstring name =
+        (app_name && as_wide(app_name)[0] != L'\0')
+            ? std::wstring(as_wide(app_name))
+            : std::wstring(L"Feather Browser");
+    const std::wstring window_title = L"Uninstall " + name;
+    const std::wstring instruction = name + L" has been uninstalled";
 
     TASKDIALOGCONFIG cfg{};
     cfg.cbSize = sizeof(cfg);
     cfg.hInstance = GetModuleHandleW(nullptr);
     cfg.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
     cfg.dwCommonButtons = TDCBF_OK_BUTTON;
-    cfg.pszWindowTitle = L"Uninstall Feather Browser";
+    cfg.pszWindowTitle = window_title.c_str();
     cfg.pszMainIcon = MAKEINTRESOURCEW(kFeatherIconId);
-    cfg.pszMainInstruction = L"Feather Browser has been uninstalled";
+    cfg.pszMainInstruction = instruction.c_str();
     cfg.pszContent = L"Application files, shortcuts, and Installed Apps registration were removed.";
 
     int selected = IDOK;
@@ -795,14 +877,17 @@ extern "C" void feather_ui_show_error_dialog(
 
 extern "C" uint32_t feather_launch_browser(
     const uint16_t* exe_path,
-    const uint16_t* engine_arg,
+    const uint16_t* launch_args,
     const uint16_t* working_dir) {
-    if (!exe_path || !engine_arg || !working_dir) {
+    if (!exe_path || !working_dir) {
         return ERROR_INVALID_PARAMETER;
     }
 
-    std::wstring cmdline =
-        std::wstring(L"\"") + as_wide(exe_path) + L"\" --engine " + as_wide(engine_arg);
+    std::wstring cmdline = std::wstring(L"\"") + as_wide(exe_path) + L"\"";
+    if (launch_args && as_wide(launch_args)[0] != L'\0') {
+        cmdline += L" ";
+        cmdline += as_wide(launch_args);
+    }
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);

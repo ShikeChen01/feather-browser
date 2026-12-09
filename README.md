@@ -2,44 +2,67 @@
 
 A lightweight, memory-efficient tabbed web browser for Windows, built in Rust and C++ around one goal: fast browsing where open tabs do not eat your RAM.
 
-Feather ships with its own clean-room sandboxed Rust web engine by default (**5–9x less RAM than Chrome** across 10 live websites, **98.25%** `test262`, AppContainer + Low-IL + ACG + Job Object isolation), plus 1-click **Windows WebView2 Compatibility Mode** right inside the toolbar **`⚙` Settings** drawer whenever you need full Chromium compatibility.
+Feather v0.2.0 ships in **two standalone editions** (which can even be installed side-by-side!) so you can pick the exact balance of memory savings and web compatibility you want:
 
-![Feather Browser v0.1.1 vs Google Chrome 158 side-by-side](docs/benchmarks/side-by-side-python.png)
+- **Feather Browser Lite (`FeatherLiteSetup.exe`)** — Pure-Rust sandboxed engine with a **zero-WebView2 native Win32 toolbar** (**0 `msedgewebview2.exe` processes**, **25.1 MiB** on 1 tab, **178.3 MiB** across 10 live websites — **5.8–26.2x less RAM than Chrome**, **98.25%** `test262`, AppContainer + Low-IL + Kernel ACG + Job Object isolation).
+- **Feather Browser Full (`FeatherFullSetup.exe`)** — **100% Chromium web compatibility** (YouTube 4K, Widevine DRM, Figma, Google Docs, LinkedIn) via Windows WebView2 + Feather's built-in tracker blocker, automatic 30 s background tab freezing (`zz`), and 1-click background unload (`off`) — **1.5–4.4x less RAM than Chrome** with zero broken sites.
 
-> **Watch the full 1080p side-by-side live benchmark video (10 real websites):** [`docs/benchmarks/feather-vs-chrome-demo.mp4`](docs/benchmarks/feather-vs-chrome-demo.mp4)
+![Feather Lite v0.2.0 vs Feather Full v0.2.0 vs Google Chrome 158 on Python.org](docs/benchmarks/3way-python.png)
+
+> **Watch the full 1080p 3-way live comparison video (10 real websites, isolated passes composited side-by-side):** [`docs/benchmarks/feather-3way-demo.mp4`](docs/benchmarks/feather-3way-demo.mp4)
+
+## Choose Your Edition
+
+| Feature | **Feather Lite** (`FeatherLiteSetup.exe`) | **Feather Full** (`FeatherFullSetup.exe`) | **Google Chrome 158** |
+| --- | --- | --- | --- |
+| **Rendering Engine** | Clean-room pure-Rust engine (`--engine feather --native-ui`) | Windows WebView2 Chromium (`--engine webview2`) | Stock Chromium |
+| **Toolbar / Shell** | Native Win32 GDI (**0 WebView2 processes**) | Embedded WebView2 toolbar | Chromium Views |
+| **1 Tab (DuckDuckGo)** | **25.1 MiB** (2 procs) — **6.7x less** | **112.5 MiB** (8 procs) — **1.5x less** | 167.5 MiB (11 procs) |
+| **10 Live Websites Open** | **178.3 MiB** (11 procs) — **7.0x less** | **756.9 MiB** (22 procs) — **1.6x less** | 1,245.7 MiB (36 procs) |
+| **10 Tabs Auto-Frozen (+35 s)** | **180.1 MiB** (11 procs) — **6.9x less** | **588.8 MiB** (21 procs) — **2.1x less** | 1,244.2 MiB (47 procs) |
+| **1-Click Background Unload** | **47.3 MiB** (2 procs) — **26.2x less** | **284.1 MiB** (10 procs) — **4.4x less** | 1,237.2 MiB (46 procs) |
+| **Sandbox & Security** | AppContainer + Low-IL + **Kernel ACG always-on** | Chromium sandbox + host tracker blocker | Chromium sandbox |
+| **Best For** | Ultra-low RAM, research, docs, GitHub, Wikipedia, news | YouTube 4K, Widevine DRM, Figma, Google Docs, heavy SPAs | Baseline |
+| **Trade-Offs / Sacrifices** | No WebGL/GPU 3D, no Widevine DRM, no JS JIT (by design for ACG), heavy video SPAs | Higher baseline RAM than Lite (~112 MiB vs ~25 MiB) | High RAM & commit, 36–47 procs |
+
+Both editions install cleanly side-by-side (`%LOCALAPPDATA%\Programs\Feather Lite` and `%LOCALAPPDATA%\Programs\Feather Full`) with separate Start Menu/Desktop shortcuts and separate Windows Installed Apps entries.
 
 ## Documentation
 
-- **[User Guide (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md)** — Installing, auto-updates/reinstall, `⚙` Settings, shortcuts, choosing Rust Engine vs WebView2 Mode, uninstalling
-- **[Benchmarks & Video Demo (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md)** — Live 10-website RAM & commit benchmarks vs Chrome 158, charts, raw telemetry, and conformance results
-- **[Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — Process architecture, 28 clean-room Rust engine crates, Windows AppContainer/ACG sandbox, memory lifecycle, LZMS installer
-- **[Developer & Release Guide (`docs/DEVELOPER.md`)](docs/DEVELOPER.md)** — Building from source, running tests/benchmarks, packaging (`pack-release.ps1`), and GitHub Releases CI
+- **[User Guide (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md)** — Choosing Lite vs Full, installing side-by-side, auto-updates/reinstall, `⚙` Settings, shortcuts, uninstalling
+- **[Benchmarks & 3-Way Video Demo (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md)** — Live 3-way 10-website RAM & commit benchmarks (Lite vs Full vs Chrome 158), RAM trade-off breakdown, charts, raw telemetry, and conformance results
+- **[Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — Process architecture, zero-WebView2 native Win32 toolbar, 28 clean-room Rust engine crates, Windows AppContainer/ACG sandbox, memory lifecycle, dual-edition LZMS installer
+- **[Developer & Release Guide (`docs/DEVELOPER.md`)](docs/DEVELOPER.md)** — Building from source, running tests/benchmarks, dual-edition packaging (`pack-release.ps1`), and GitHub Releases CI
 
 ## Download & Install (Windows x64)
 
-1. Download **`FeatherSetup.exe`** (native per-user Windows installer, ~5.7 MiB, no admin privileges required) — or **`Feather-win64.zip`** for a portable folder — and verify against **`SHA256SUMS.txt`**.
-2. Double-click **`FeatherSetup.exe`**:
-   - Automatically detects any older, different, or incomplete installation (by both SemVer and on-disk SHA-256 checksums), closes running Feather windows cleanly, removes stale files, and performs a clean reinstall while preserving your settings.
+1. Pick your edition from the [Releases](https://github.com/ShikeChen01/feather-browser/releases) page (both native installers are ~5.8 MiB, per-user, no admin privileges required) — or grab the portable ZIPs — and verify against **`SHA256SUMS.txt`**:
+   - **Ultra-Low RAM (Pure Rust, Zero WebView2):** **`FeatherLiteSetup.exe`** or **`FeatherLite-win64.zip`**
+   - **100% Web Compatibility (WebView2 + Blocker + Auto-Freeze):** **`FeatherFullSetup.exe`** or **`FeatherFull-win64.zip`**
+2. Double-click the installer:
+   - Automatically detects any older, different, or incomplete installation of that edition (by both SemVer and on-disk SHA-256 checksums), closes running Feather windows cleanly, removes stale files, and performs a clean reinstall while preserving your settings.
    - Creates Start Menu & Desktop shortcuts and registers cleanly in Windows **Installed Apps** for 1-click uninstall.
-   - Supports silent automation:
-     - `FeatherSetup.exe --check` — inspect installed version & integrity without modifying files
-     - `FeatherSetup.exe --silent` — install or auto-reinstall older/wrong builds silently
-     - `FeatherSetup.exe --silent --force` — force a clean reinstall even when already up to date
-     - `FeatherSetup.exe --uninstall --silent` — uninstall cleanly
+   - Supports silent automation (works identically for `FeatherLiteSetup.exe` and `FeatherFullSetup.exe`):
+     - `FeatherLiteSetup.exe --check` — inspect installed version & integrity without modifying files
+     - `FeatherLiteSetup.exe --silent` — install or auto-reinstall older/wrong builds silently
+     - `FeatherLiteSetup.exe --silent --force` — force a clean reinstall even when already up to date
+     - `FeatherLiteSetup.exe --uninstall --silent` — uninstall cleanly
 
 ## Build & Package from Source
 
-Needs Rust 1.88+, the MSVC C++ build tools, and Windows 10/11 (WebView2 is preinstalled on Windows 11).
+Needs Rust 1.88+, the MSVC C++ build tools, and Windows 10/11 (WebView2 is preinstalled on Windows 11; not required at runtime for Feather Lite).
 
 ```powershell
-# Build release feather-viewer.exe, feather.exe, portable ZIP, SHA256SUMS.txt, and dist\FeatherSetup.exe
+# Build release feather-viewer.exe, feather.exe, BOTH installers (FeatherLiteSetup.exe & FeatherFullSetup.exe),
+# BOTH portable ZIPs, and SHA256SUMS.txt into dist\
 .\tools\pack-release.ps1 -Build
 
 # Or run directly from a source build
 cargo build --release -p feather-viewer --manifest-path engine\Cargo.toml --target-dir engine\target\viewer
 cargo build --release
-target\release\feather.exe                 # opens with Feather Rust engine (default)
-target\release\feather.exe example.com     # open one or more addresses
+target\release\feather.exe --engine feather --native-ui   # Feather Lite (pure Rust, zero WebView2)
+target\release\feather.exe --engine webview2              # Feather Full (100% WebView2 + Blocker + Freeze)
+target\release\feather.exe example.com                    # open one or more addresses
 ```
 
 ### Sandboxed Rust engine (`--engine feather`, default)
@@ -69,8 +92,10 @@ Supported CLI flags:
 | Flag | Meaning |
 | --- | --- |
 | `--engine <webview2\|feather>` | Select content rendering engine (overrides `config.json`). |
+| `--native-ui` / `--webview-ui` | Use the zero-WebView2 native Win32 toolbar (Feather Lite) or WebView2 toolbar (overrides `config.json`). |
 | `--remote-debugging-port <port>` | Enable CDP on `127.0.0.1:<port>` (in `--engine feather`, `0` selects an ephemeral OS port). |
 | `--remote-allow-origins <csv>` | Allowed `Origin` headers for `feather-cdp` (e.g. `*` or `http://localhost:3000`). |
+| `--control-port <port>` | Opt-in strictly loopback (`127.0.0.1`) HTTP JSON tab-control API for deterministic benchmarking (`0` = disabled). |
 | `--worker-exe <path>` | Explicit path to `feather-viewer.exe` content worker binary. |
 | `--headless` | Run `--engine feather` broker + CDP without creating a Win32/WebView2 GUI window. |
 | `--close-after-ms <ms>` | Exit cleanly after `<ms>` milliseconds (for automated smoke/CDP tests). |
@@ -92,19 +117,22 @@ Tabs playing audio are never frozen or unloaded. Clicking the memory figure in t
 
 ## Measured
 
-### Live 10-Website Side-by-Side Benchmark (Windowed GUI vs Chrome 158)
+### Live 3-Way 10-Website Benchmark (Feather Lite v0.2.0 vs Feather Full v0.2.0 vs Chrome 158)
 
-Same 10 public websites (**DuckDuckGo, Wikipedia, GitHub, LinkedIn, Python.org, Rust-lang.org, Hacker News, MDN, BBC News, YouTube**), measured live via Windows `PROCESS_MEMORY_COUNTERS_EX2` across each browser's full process tree (including Feather's entire toolbar UI — full charts, pure-engine numbers, and raw CSV/JSON are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)):
+Same 10 public websites (**DuckDuckGo, Wikipedia, GitHub, LinkedIn, Python.org, Rust-lang.org, Hacker News, MDN, BBC News, YouTube**), measured across isolated uncontested runs via Windows `PROCESS_MEMORY_COUNTERS_EX2` across each browser's full OS process tree (full 3-way charts, architectural RAM trade-off breakdown, and raw CSV/JSON are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)):
 
-| Milestone | Feather v0.1.1 Windowed (Private WS / Commit) | Feather Pure Rust Engine (Headless) | Chrome 158 Windowed (Private WS / Commit) | Windowed / Pure-Engine Savings |
+| Milestone | Feather Lite v0.2.0 (Pure Rust · 0 WebView2) | Feather Full v0.2.0 (WebView2 + Blocker + Freeze) | Chrome 158 (Baseline) | Savings vs Chrome (Lite / Full) |
 | --- | ---: | ---: | ---: | ---: |
-| **1 Tab** (DuckDuckGo) | 112.3 MiB / 212.6 MiB (8p) | 16.8 MiB / 21.6 MiB (4p) | 175.6 MiB / 369.1 MiB (12p) | **1.56x / 10.09x** |
-| **5 Tabs** (+Wiki/GH/LI/Py) | 190.2 MiB / 295.2 MiB (12p) | 85.3 MiB / 97.5 MiB (7p) | 602.6 MiB / 1,079.7 MiB (21p) | **3.17x / 7.87x** |
-| **10 Tabs Open** | 258.1 MiB / 370.7 MiB (17p) | 147.7 MiB / 170.4 MiB (13p) | 1,567.0 MiB / 2,346.0 MiB (54p) | **6.07x / 8.88x** |
-| **10 Tabs Settled** | 257.7 MiB / 367.4 MiB (17p) | 147.2 MiB / 169.5 MiB (12p) | 1,454.6 MiB / 2,243.2 MiB (55p) | **5.65x / 8.70x** |
-| **Close 9 → 1 Tab** | 141.3 MiB / 241.6 MiB (8p) | 31.3 MiB / 35.0 MiB (4p) | 525.8 MiB / 857.7 MiB (12p) | **3.72x / 12.86x** |
+| **1 Tab** (DuckDuckGo) | **25.1 MiB** / 29.1 MiB (2p) | **112.5 MiB** / 232.7 MiB (8p) | 167.5 MiB / 342.6 MiB (11p) | **6.68x / 1.49x** |
+| **5 Tabs** (+Wiki/GH/LI/Py) | **115.0 MiB** / 131.4 MiB (6p) | **420.3 MiB** / 896.5 MiB (14p) | 668.1 MiB / 1,051.5 MiB (21p) | **5.81x / 1.59x** |
+| **10 Tabs Open (Active)** | **178.3 MiB** / 201.6 MiB (11p) | **756.9 MiB** / 1,425.9 MiB (22p) | 1,245.7 MiB / 1,810.8 MiB (36p) | **6.98x / 1.65x** |
+| **10 Tabs Auto-Frozen (+35 s)** | **180.1 MiB** / 202.3 MiB (11p) | **588.8 MiB** / 1,162.3 MiB (21p) | 1,244.2 MiB / 1,856.9 MiB (47p) | **6.91x / 2.11x** |
+| **1-Click Background Unload** | **47.3 MiB** / 51.0 MiB (2p) | **284.1 MiB** / 518.4 MiB (10p) | 1,237.2 MiB / 1,840.9 MiB (46p) | **26.17x / 4.35x** |
+| **Close 9 → 1 Tab** | **47.3 MiB** / 51.0 MiB (2p) | **199.5 MiB** / 375.0 MiB (9p) | 379.1 MiB / 664.1 MiB (11p) | **8.02x / 1.90x** |
 
-![Multi-Website Memory Comparison](docs/benchmarks/ram-comparison-bars.png)
+*(Each cell reports **Private Working Set** / Private Commit and OS process count.)*
+
+![3-Way Multi-Website Memory Comparison](docs/benchmarks/3way-ram-bars.png)
 
 ### Deterministic Apples-to-Apples Local Parity Benchmark (`tools/engine-parity-bench.mjs`)
 
@@ -147,7 +175,8 @@ Settings are saved to `%LOCALAPPDATA%\Feather\config.json` on first run:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `engine` | `"feather"` | Rendering engine for content tabs: `"feather"` (sandboxed Rust engine, default) or `"webview2"` (Windows WebView2 compatibility mode). |
+| `engine` | `"feather"` | Rendering engine for content tabs: `"feather"` (Feather Lite sandboxed Rust engine) or `"webview2"` (Feather Full WebView2 compatibility mode). |
+| `native_ui` | `false` (`true` in Lite) | When `true` with `engine: "feather"`, renders the entire tab bar, address bar, start page, and `⚙` Settings in pure Win32 GDI with zero WebView2 processes. |
 | `search_url` | DuckDuckGo HTML | Search engine (`https://html.duckduckgo.com/html/?q={}`); `{}` is replaced by the query. |
 | `suspend_after_secs` | `30` | Background time before a tab is frozen. `0` turns it off. |
 | `discard_after_secs` | `600` | Background time before a tab is unloaded. `0` turns it off. |
@@ -229,16 +258,19 @@ Middle-click a tab to close it.
 | `src/feather_tab.rs` | Rust | Sandboxed Feather engine tab actor (`SandboxedTab`), shared profile & tracker blocklist, worker discovery. |
 | `src/feather_cdp_bridge.rs` | Rust | Live `feather-cdp` server bridge for windowed & headless `--engine feather` modes. |
 | `src/surface_host.rs` | Rust | Safe wrapper over the Win32 child HWND framebuffer host. |
+| `src/native_ui.rs` | Rust | Safe FFI wrapper over Feather Lite's pure-Win32 GDI toolbar, Start Page, and `⚙` Settings UI. |
+| `src/control.rs` | Rust | Opt-in loopback (`127.0.0.1`) HTTP JSON tab-control API (`--control-port`). |
 | `src/input.rs` | Rust | Turns address-bar text into a URL or a search. |
-| `src/config.rs` | Rust | Settings (`EngineKind`, memory policy) and the saved session. |
+| `src/config.rs` | Rust | Settings (`EngineKind`, `native_ui`, memory policy) and the saved session. |
 | `src/extensions.rs` | Rust | Installs the unpacked extensions found in the `extensions` folder. |
 | `src/native.rs` | Rust | Bindings to the C++ module. |
 | `native/memstat.cpp` | C++ | Adds up memory across the browser's whole process tree. |
 | `native/blocker.cpp` | C++ | Allocation-free host matcher run on every request. |
 | `native/surface_host.cpp` | C++ | Win32 child HWND RGBA8888->BGRA32 `StretchDIBits` presenter & input router. |
-| `ui/index.html` | HTML/JS | Tab strip, toolbar and start page (compiled into the binary). |
-| `installer/` | Rust / C++ | Native Windows LZMS installer/uninstaller (`FeatherSetup.exe`) with version/SHA-256 detection, auto-close reinstall, shortcuts, and Installed Apps registration. |
-| `tools/` | JS / PS1 | Release packager (`pack-release.ps1`), parity benchmarks, probe extension, and DevTools Protocol checks. |
+| `native/toolbar_host.cpp` | C++ | Zero-WebView2 double-buffered Win32 GDI tab strip, nav bar, Start Page, and `⚙` Settings panel for Feather Lite. |
+| `ui/index.html` | HTML/JS | WebView2 tab strip, toolbar, start page, and Settings drawer for Feather Full (compiled into the binary). |
+| `installer/` | Rust / C++ | Dual-edition native Windows LZMS installer/uninstaller (`FeatherLiteSetup.exe` & `FeatherFullSetup.exe`) with version/SHA-256 detection, auto-close reinstall, shortcuts, and Installed Apps registration. |
+| `tools/` | JS / PY / PS1 | Dual-edition packager (`pack-release.ps1`), 3-way video recorder (`record-3way-demo.py`), chart generator (`generate-3way-charts.py`), parity benchmarks, and DevTools Protocol checks. |
 | `tests/playwright/` | TS/JS | Harness that runs Playwright's page tests against Feather. |
 | `assets/blocklist.txt` | text | Built-in blocklist (compiled into the binary). |
 

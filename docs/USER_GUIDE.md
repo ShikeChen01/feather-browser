@@ -4,43 +4,49 @@ Welcome to **Feather Browser** — a fast, lightweight Windows web browser built
 
 ---
 
-## 1. Installing & Updating Feather Browser
+## 1. Choosing & Installing Feather Browser (v0.2.0)
+
+Feather Browser ships in **two standalone editions** — you can install either one, or **both side-by-side** (they use separate folders, separate shortcuts, and separate Windows Installed Apps entries):
+
+| Edition | Installer / Portable ZIP | Default Install Folder | Best For |
+| --- | --- | --- | --- |
+| **Feather Browser Lite** | `FeatherLiteSetup.exe` (~5.8 MiB) / `FeatherLite-win64.zip` | `%LOCALAPPDATA%\Programs\Feather Lite` | **Ultra-low RAM** (**25 MiB** 1-tab, **178 MiB** 10-tab, **0 WebView2 processes**, Kernel ACG sandbox). Ideal for research, documentation, GitHub, Wikipedia, news, and low-RAM laptops. |
+| **Feather Browser Full** | `FeatherFullSetup.exe` (~5.8 MiB) / `FeatherFull-win64.zip` | `%LOCALAPPDATA%\Programs\Feather Full` | **100% web compatibility** (YouTube 4K, Netflix/Spotify DRM, Figma, Google Docs/Meet, LinkedIn) via Windows WebView2 + Feather's tracker blocker, automatic 30 s tab freezing (`zz`), and 1-click unload (`off`). |
 
 ### Option A: Native Windows Installer (Recommended)
-1. Download **`FeatherSetup.exe`** from the release page (about **5.7 MiB**).
-2. Double-click **`FeatherSetup.exe`** — no administrator privileges (UAC) are required.
-3. Choose your default engine:
-   - **Feather Rust Engine (Recommended):** Feather's own sandboxed pure-Rust web engine using a fraction of Chrome's RAM (~15–25 MiB per tab).
-   - **Windows WebView2 Engine:** Chromium-based compatibility mode with Feather's tracker blocker and automatic background tab freezing/unloading.
-4. Feather installs into `%LOCALAPPDATA%\Programs\Feather`, creates Start Menu and Desktop shortcuts, and registers in **Windows Settings → Apps → Installed apps**.
+1. Download **`FeatherLiteSetup.exe`** and/or **`FeatherFullSetup.exe`** from the release page (~5.8 MiB each).
+2. Double-click the installer — no administrator privileges (UAC) are required.
+3. Setup installs cleanly into its edition folder, creates Start Menu and Desktop shortcuts (**Feather Browser Lite** / **Feather Browser Full**), and registers independently in **Windows Settings → Apps → Installed apps**.
 
 ### Automatic Updates & Clean Reinstall
-Whenever you run a newer (or fresh) `FeatherSetup.exe`:
-- Setup automatically checks both your installed version (`DisplayVersion`) and the actual on-disk SHA-256 checksums of `feather.exe` and `feather-viewer.exe`.
+Whenever you run a newer (or fresh) `FeatherLiteSetup.exe` or `FeatherFullSetup.exe`:
+- Setup automatically checks both that edition's installed version (`DisplayVersion`) and the actual on-disk SHA-256 checksums of `feather.exe` and `feather-viewer.exe`.
 - If an **older**, **mismatched**, or **incomplete** installation is detected, Setup automatically:
-  1. Closes any running Feather windows cleanly (flushing your settings and session).
+  1. Closes only running Feather windows belonging to that edition (flushing your settings and session).
   2. Removes older or mismatched binaries (including from any previous install folder).
   3. Reinstalls fresh SHA-256-verified binaries, refreshes shortcuts, and upgrades legacy defaults while keeping your custom settings intact.
 
 #### Command-Line Setup Options (for Automation)
 ```powershell
-FeatherSetup.exe --check                 # Inspect installed version & integrity without changing files
-FeatherSetup.exe --silent                # Silent install (or auto-reinstall if older/wrong build detected)
-FeatherSetup.exe --silent --force        # Force clean reinstall even when already up to date
-FeatherSetup.exe --silent --engine webview2
-FeatherSetup.exe --uninstall --silent    # Silent clean uninstall
+FeatherLiteSetup.exe --check                 # Inspect installed version & integrity without changing files
+FeatherLiteSetup.exe --silent                # Silent install (or auto-reinstall if older/wrong build detected)
+FeatherLiteSetup.exe --silent --force        # Force clean reinstall even when already up to date
+FeatherLiteSetup.exe --uninstall --silent    # Silent clean uninstall
+# All flags work identically for FeatherFullSetup.exe
 ```
 
-### Option B: Portable Bundle (`Feather-win64.zip`)
-1. Unzip `Feather-win64.zip` anywhere on your PC (keep `feather.exe` and `feather-viewer.exe` in the same folder).
-2. Run **`feather.exe`** (or **`Feather (Rust Engine).cmd`**).
+### Option B: Portable Bundles (`FeatherLite-win64.zip` / `FeatherFull-win64.zip`)
+1. Unzip the archive anywhere on your PC (keep `feather.exe` and `feather-viewer.exe` in the same folder).
+2. Run **`Feather Lite.cmd`** (launches with `--engine feather --native-ui`) or **`Feather Full.cmd`** (launches with `--engine webview2`).
 3. Optional: set the environment variable `FEATHER_DATA_DIR` to a folder next to `feather.exe` for a completely self-contained portable profile.
 
 ### Verifying Downloads
 Verify downloaded files against `SHA256SUMS.txt` in PowerShell:
 ```powershell
-Get-FileHash .\FeatherSetup.exe -Algorithm SHA256
-Get-FileHash .\Feather-win64.zip -Algorithm SHA256
+Get-FileHash .\FeatherLiteSetup.exe -Algorithm SHA256
+Get-FileHash .\FeatherFullSetup.exe -Algorithm SHA256
+Get-FileHash .\FeatherLite-win64.zip -Algorithm SHA256
+Get-FileHash .\FeatherFull-win64.zip -Algorithm SHA256
 ```
 
 ---
@@ -52,8 +58,8 @@ Get-FileHash .\Feather-win64.zip -Algorithm SHA256
 | **Tab strip** | Click `+` for a new tab, middle-click a tab to close it. Frozen tabs show `zz`; unloaded tabs show `off` (click to reload). |
 | **Address / Search bar** | Type a web address (`example.com`) or any search query (searches with **DuckDuckGo** by default). |
 | **Shield icon** | Green when built-in ad & tracker blocking is active. Click to toggle on/off. |
-| **Engine pill (`Rust` / `WebView2`)** | Shows which rendering engine is active in the current window. |
-| **Memory pill (`112 MB`)** | Live private RAM across the entire browser process tree. **Click it anytime to unload all background tabs immediately** and reclaim memory. |
+| **Engine pill (`Rust Lite` / `Compat`)** | Shows which edition / rendering engine is active in the current window. |
+| **Memory pill (`25 MB` / `112 MB`)** | Live private RAM across the entire browser process tree. **Click it anytime to unload all background tabs immediately** and reclaim memory (`off` badge). |
 | **`⚙` Settings button** | Opens the built-in Settings drawer — no config file editing required. |
 
 ---
@@ -71,12 +77,12 @@ Click the **`⚙`** icon at the far right of the toolbar to customize Feather:
 
 ---
 
-## 4. Choosing Between Rust Engine & WebView2 Mode
+## 4. Choosing Between Feather Lite & Feather Full
 
-| Use Case | Recommended Mode | Why |
+| Use Case | Recommended Edition | Why |
 | --- | --- | --- |
-| Everyday research, news, docs, Wikipedia, GitHub, Hacker News, LinkedIn, DuckDuckGo, multi-tab work | **Feather Rust Engine** (Default) | Uses **3x–6x less RAM** than Chrome across 5–10 live tabs while isolating every tab in a Windows AppContainer + ACG sandbox. |
-| Video streaming (YouTube playback, Twitch), Google Docs/Meet, complex SPAs, or sites showing anti-bot checks (e.g. Google `/sorry`) | **WebView2 Compatibility Mode** | Full Chromium rendering compatibility while still benefiting from Feather's tracker blocker, automatic 30 s tab freezing, and tab unloading. |
+| Everyday research, news, docs, Wikipedia, GitHub, Hacker News, LinkedIn, DuckDuckGo, multi-tab work on 4–8 GB laptops | **Feather Browser Lite** (`FeatherLiteSetup.exe`) | Uses **5.8x–26.2x less RAM** than Chrome (**25 MiB** 1-tab, **178 MiB** 10-tab, **0 WebView2 processes**) while isolating every tab in a Windows AppContainer + Kernel ACG sandbox. |
+| Video streaming (YouTube 4K playback, Twitch, Netflix/Spotify DRM), Figma, WebGL apps, Google Docs/Meet, or anti-bot-gated sites | **Feather Browser Full** (`FeatherFullSetup.exe`) | **100% Chromium rendering compatibility** while still cutting Chrome's RAM by **1.5x–4.4x** through Feather's tracker blocker, automatic 30 s tab freezing (`zz`), and 1-click background unload (`off`). |
 
 ---
 
@@ -109,6 +115,6 @@ Your configuration and profile live in `%LOCALAPPDATA%\Feather\`:
 
 ## 7. Uninstalling
 
-1. Open **Windows Settings → Apps → Installed apps**, find **Feather Browser**, and click **Uninstall** — or run `%LOCALAPPDATA%\Programs\Feather\uninstall.exe --uninstall`.
-2. Feather automatically closes any running Feather windows, removes the binaries, Start Menu/Desktop shortcuts, and registry entry.
+1. Open **Windows Settings → Apps → Installed apps**, find **Feather Browser Lite** or **Feather Browser Full**, and click **Uninstall** — or run `%LOCALAPPDATA%\Programs\Feather Lite\uninstall.exe --uninstall` (or `Feather Full\uninstall.exe --uninstall`).
+2. Feather automatically closes any running windows of that edition, removes its binaries, Start Menu/Desktop shortcuts, and registry entry (leaving the other edition untouched if both are installed).
 3. Your user settings folder (`%LOCALAPPDATA%\Feather`) is preserved unless you delete it manually.

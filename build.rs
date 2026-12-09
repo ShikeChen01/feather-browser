@@ -269,6 +269,7 @@ fn main() {
         .file("native/memstat.cpp")
         .file("native/blocker.cpp")
         .file("native/surface_host.cpp")
+        .file("native/toolbar_host.cpp")
         .include("native")
         .warnings(true)
         .compile("feather_native");

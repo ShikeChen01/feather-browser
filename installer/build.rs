@@ -298,11 +298,93 @@ fn parse_win_version_quad(semver: &str) -> (u16, u16, u16, u16) {
     (major, minor, patch, build)
 }
 
-fn build_resources(manifest_dir: &Path, out_dir: &Path, target: &str) -> Result<(), String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuildEdition {
+    Lite,
+    Full,
+}
+
+impl BuildEdition {
+    fn from_env() -> Result<Self, String> {
+        println!("cargo:rerun-if-env-changed=FEATHER_EDITION");
+        match std::env::var("FEATHER_EDITION") {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("lite") {
+                    Ok(Self::Lite)
+                } else if trimmed.eq_ignore_ascii_case("full") {
+                    Ok(Self::Full)
+                } else {
+                    Err(format!(
+                        "invalid FEATHER_EDITION '{raw}' (expected 'lite' or 'full')"
+                    ))
+                }
+            }
+            Err(std::env::VarError::NotPresent) => Ok(Self::Lite),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err("FEATHER_EDITION environment variable is not valid UTF-8".to_owned())
+            }
+        }
+    }
+
+    fn as_env_value(self) -> &'static str {
+        match self {
+            Self::Lite => "lite",
+            Self::Full => "full",
+        }
+    }
+
+    fn product_name(self) -> &'static str {
+        match self {
+            Self::Lite => "Feather Browser Lite",
+            Self::Full => "Feather Browser Full",
+        }
+    }
+
+    fn file_description(self) -> &'static str {
+        match self {
+            Self::Lite => "Feather Browser Lite Setup",
+            Self::Full => "Feather Browser Full Setup",
+        }
+    }
+
+    fn original_filename(self) -> &'static str {
+        match self {
+            Self::Lite => "FeatherLiteSetup.exe",
+            Self::Full => "FeatherFullSetup.exe",
+        }
+    }
+
+    fn internal_name(self) -> &'static str {
+        match self {
+            Self::Lite => "FeatherLiteSetup",
+            Self::Full => "FeatherFullSetup",
+        }
+    }
+
+    fn assembly_name(self) -> &'static str {
+        match self {
+            Self::Lite => "FeatherBrowser.Lite.Setup",
+            Self::Full => "FeatherBrowser.Full.Setup",
+        }
+    }
+}
+
+fn build_resources(
+    manifest_dir: &Path,
+    out_dir: &Path,
+    target: &str,
+    edition: BuildEdition,
+) -> Result<(), String> {
     let pkg_version = env!("CARGO_PKG_VERSION");
     let (v_maj, v_min, v_pat, v_bld) = parse_win_version_quad(pkg_version);
     let quad_dot = format!("{v_maj}.{v_min}.{v_pat}.{v_bld}");
     let quad_comma = format!("{v_maj},{v_min},{v_pat},{v_bld}");
+    let product_name = edition.product_name();
+    let file_description = edition.file_description();
+    let original_filename = edition.original_filename();
+    let internal_name = edition.internal_name();
+    let assembly_name = edition.assembly_name();
 
     let repo_icon = manifest_dir.join("../assets/feather.ico");
     println!("cargo:rerun-if-changed={}", repo_icon.display());
@@ -322,9 +404,9 @@ fn build_resources(manifest_dir: &Path, out_dir: &Path, target: &str) -> Result<
   <assemblyIdentity
       version="{quad_dot}"
       processorArchitecture="*"
-      name="FeatherBrowser.Setup"
+      name="{assembly_name}"
       type="win32"/>
-  <description>Feather Browser Setup</description>
+  <description>{file_description}</description>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity
@@ -379,11 +461,11 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "Feather Browser\0"
-            VALUE "FileDescription", "Feather Browser Setup\0"
+            VALUE "FileDescription", "{file_description}\0"
             VALUE "FileVersion", "{quad_dot}\0"
-            VALUE "InternalName", "FeatherSetup\0"
-            VALUE "OriginalFilename", "FeatherSetup.exe\0"
-            VALUE "ProductName", "Feather Browser\0"
+            VALUE "InternalName", "{internal_name}\0"
+            VALUE "OriginalFilename", "{original_filename}\0"
+            VALUE "ProductName", "{product_name}\0"
             VALUE "ProductVersion", "{pkg_version}\0"
         END
     END
@@ -428,11 +510,20 @@ fn main() {
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let target = std::env::var("TARGET").unwrap_or_else(|_| "x86_64-pc-windows-msvc".to_owned());
 
+    let edition = match BuildEdition::from_env() {
+        Ok(ed) => ed,
+        Err(err) => panic!("{err}"),
+    };
+    println!(
+        "cargo:rustc-env=FEATHER_EDITION_RESOLVED={}",
+        edition.as_env_value()
+    );
+
     if let Err(err) = build_payload(&manifest_dir, &out_dir) {
         panic!("installer payload packaging failed: {err}");
     }
 
-    if let Err(err) = build_resources(&manifest_dir, &out_dir, &target) {
+    if let Err(err) = build_resources(&manifest_dir, &out_dir, &target, edition) {
         panic!("installer resource compilation failed: {err}");
     }
 

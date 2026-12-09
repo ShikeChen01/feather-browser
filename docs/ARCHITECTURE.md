@@ -1,6 +1,9 @@
 # Feather Browser Architecture
 
-Feather Browser combines a lightweight Windows native browser shell (`feather.exe`) with a clean-room, memory-efficient **28-crate pure-Rust web engine** (`engine/`) running inside hardened Windows AppContainer worker processes (`feather-viewer.exe --content-worker`), plus an optional **WebView2 Compatibility Mode** fallback.
+Feather Browser combines a lightweight Windows native browser shell (`feather.exe`) with two user-selectable runtime configurations shipped as **Feather Browser Lite** and **Feather Browser Full**:
+
+- **Feather Lite (`--engine feather --native-ui`):** Clean-room **28-crate pure-Rust web engine** (`engine/`) running inside hardened Windows AppContainer worker processes (`feather-viewer.exe --content-worker`) paired with a **zero-WebView2 double-buffered Win32 GDI toolbar** (`native/toolbar_host.cpp`). Spawns **0 `msedgewebview2.exe` processes**.
+- **Feather Full (`--engine webview2`):** Windows WebView2 Chromium compatibility mode wrapped with Feather's host tracker blocker, automatic 30 s tab freezing (`zz`), 1-click background tab unloading (`off`), and memory-budget eviction.
 
 ---
 
@@ -9,11 +12,11 @@ Feather Browser combines a lightweight Windows native browser shell (`feather.ex
 ```mermaid
 flowchart LR
     subgraph Parent["Parent Shell: feather.exe (Normal IL)"]
-        UI["Win32 Window + Toolbar<br/>(Tab strip, Address bar, ⚙ Settings)"]
+        UI["Win32 Window + Toolbar<br/>Lite: Pure Win32 GDI (0 WebView2)<br/>Full: Embedded WebView2 UI"]
         SH["SurfaceHost Child HWND<br/>(Win32 StretchDIBits Presenter)"]
         MEM["Memory Manager<br/>(memstat.cpp PROCESS_MEMORY_COUNTERS_EX2)"]
         BRK["Network & Storage Broker<br/>(feather-fetch, CookieJar, HttpCache, Blocklist)"]
-        CDP["feather-cdp Server<br/>(127.0.0.1, Toolbar Isolated)"]
+        CDP["feather-cdp & Loopback Control<br/>(127.0.0.1, Toolbar Isolated)"]
     end
 
     subgraph Workers["Sandboxed Content Workers (1 per Active Tab)"]
@@ -30,10 +33,11 @@ flowchart LR
 ```
 
 ### Key Architectural Properties
+- **Zero-WebView2 Native Toolbar (`native/toolbar_host.cpp` + `src/native_ui.rs`):** In Feather Lite (`--native-ui`), the entire browser chrome — tab strip (`×` close, `+` new tab, `zz`/`off` badges, middle-click close), navigation buttons, subclassed Win32 `EDIT` address bar, `Shield` toggle, `Rust Lite` indicator, clickable RAM pill, native Start Page (with quick links and live stats), and interactive `⚙` Settings panel — is rendered directly via double-buffered Win32 GDI inside `feather.exe`, eliminating ~84 MiB Private WS / ~150 MiB Commit / 6 `msedgewebview2.exe` processes per window.
 - **Strict Process Isolation:** Every active Rust-engine tab runs in its own `feather-viewer.exe --content-worker` OS process. A tab crash never brings down the browser shell or other tabs.
 - **Zero-Copy Frame Presentation:** Workers rasterize directly into a Win32 shared-memory `SharedFrameSlot` (measured **590+ MiB/s** at 1080p in debug builds); the parent's C++20 `native/surface_host.cpp` child HWND presents frames directly via `StretchDIBits` without copying frames through pipes or WebView2.
 - **Brokered Networking & `HttpOnly` Isolation:** Sandboxed AppContainer workers have **no direct network or filesystem capabilities**. All HTTP/HTTPS requests (navigation, subresources, JS `fetch()`) flow over a length-prefixed IPC pipe to the parent broker, which enforces the host blocklist (`assets/blocklist.txt`), manages atomic CRC32-verified `CookieJar` / `HttpCache` persistence, and syncs only non-`HttpOnly` cookies to `document.cookie`.
-- **Isolated Automation (`feather-cdp`):** When `--remote-debugging-port` is enabled, `src/feather_cdp_bridge.rs` serves Chrome DevTools Protocol (`127.0.0.1:<port>`) exclusively for content tabs — the toolbar UI is never exposed to CDP clients.
+- **Isolated Automation (`feather-cdp` & `src/control.rs`):** When `--remote-debugging-port` is enabled, `src/feather_cdp_bridge.rs` serves Chrome DevTools Protocol (`127.0.0.1:<port>`) exclusively for content tabs — the toolbar UI is never exposed to CDP clients. An opt-in strictly loopback (`127.0.0.1`) HTTP JSON tab-control server (`--control-port`, off by default) drives both Lite and Full editions identically for deterministic 3-way benchmarks.
 
 ---
 
@@ -82,9 +86,10 @@ stateDiagram-v2
 
 ---
 
-## 5. Native Windows Installer (`installer/`)
+## 5. Dual-Edition Native Windows Installers (`installer/`)
 
-`FeatherSetup.exe` is a standalone, zero-external-dependency Rust + C++20 Win32 executable (~5.7 MiB):
+`FeatherLiteSetup.exe` and `FeatherFullSetup.exe` are built from the same standalone, zero-external-dependency Rust + C++20 Win32 installer crate (`~5.8 MiB` each) parameterized at compile time via `FEATHER_EDITION=lite|full`:
 - **Payload:** Embeds both `feather.exe` and `feather-viewer.exe` compressed with Windows `cabinet.lib` **LZMS** compression and verified via built-in FIPS 180-4 **SHA-256** before writing.
-- **Smart Version & Integrity Detection:** Queries `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\FeatherBrowser` (`DisplayVersion`, `InstallLocation`, `PayloadSha256`) and hashes on-disk binaries to distinguish `Fresh`, `OlderVersion`, `WrongOrCorrupted`, and `UpToDate`.
-- **Safe Auto-Close Reinstall:** Enumerates only `feather.exe` / `feather-viewer.exe` processes residing inside the target install folder (`QueryFullProcessImageNameW`), sends graceful `WM_CLOSE` (3 s timeout + forced fallback), cleans stale binaries (including moved previous install folders without touching unrelated user files), writes atomically with retry handling, upgrades legacy `config.json`, creates Shell `.lnk` shortcuts, and registers in **Installed Apps** (`HKCU`, zero UAC).
+- **Side-by-Side Edition Isolation:** Lite and Full use distinct default folders (`%LOCALAPPDATA%\Programs\Feather Lite` vs `Programs\Feather Full`), distinct Start Menu/Desktop shortcuts, and distinct HKCU Uninstall keys (`FeatherBrowserLite` vs `FeatherBrowserFull`) so both can coexist cleanly.
+- **Smart Version & Integrity Detection:** Queries each edition's HKCU Uninstall entry (`DisplayVersion`, `InstallLocation`, `PayloadSha256`) and hashes on-disk binaries to distinguish `Fresh`, `OlderVersion`, `WrongOrCorrupted`, and `UpToDate`.
+- **Safe Auto-Close Reinstall:** Enumerates only `feather.exe` / `feather-viewer.exe` processes residing inside that edition's install folder (`QueryFullProcessImageNameW`), sends graceful `WM_CLOSE` (3 s timeout + forced fallback), cleans stale binaries, writes atomically with retry handling, updates `config.json` (`engine` + `native_ui`), creates Shell `.lnk` shortcuts, and registers in **Installed Apps** (`HKCU`, zero UAC).
