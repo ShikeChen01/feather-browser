@@ -3,6 +3,8 @@ target/
 
 # Packaged release artifacts produced by tools/pack-release.ps1.
 /dist/
+# Local scratch artifacts, extra previews, and engineering notes kept in-repo.
+/artifacts/
 __pycache__/
 *.pyc
 
