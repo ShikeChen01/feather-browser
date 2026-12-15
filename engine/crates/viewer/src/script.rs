@@ -415,6 +415,11 @@ impl PageScript {
         self.runtime.release_compile_state();
     }
 
+    /// Advances the runtime's animation timeline to match a host frame tick.
+    pub fn tick_animations(&mut self) -> bool {
+        self.runtime.tick_animations()
+    }
+
     /// Where script scrolled the page to since the last call.
     pub fn take_scroll_request(&mut self) -> Option<(f64, f64)> {
         self.runtime.take_scroll_request()

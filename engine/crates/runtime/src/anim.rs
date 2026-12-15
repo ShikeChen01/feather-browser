@@ -90,8 +90,7 @@ pub(crate) fn update_rendering(cx: &mut Cx<'_>) -> JsResult<()> {
         if h.anim_external {
             return Ok(());
         }
-        let now = h.now_ms();
-        h.animations.tick(now);
+        h.tick_animations_now();
         crate::cssom::ensure_styles(h);
         prune(h);
         std::mem::take(&mut h.anim_events)

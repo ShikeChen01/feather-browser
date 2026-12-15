@@ -328,6 +328,9 @@ pub(crate) struct HostState {
     pub anim_events: Vec<feather_style::AnimationEvent>,
     /// The host renders and gives the events of its own timeline.
     pub anim_external: bool,
+    /// Bumps whenever advancing the animation clock actually changes at least
+    /// one running animation or transition.
+    pub anim_tick_epoch: u64,
     /// The script half of animations, once used.
     pub anim: Option<Box<crate::anim::AnimState>>,
     /// Custom element upgrade/lifecycle state by element node.
@@ -449,6 +452,7 @@ impl HostState {
             animations: feather_style::Animations::new(),
             anim_events: Vec::new(),
             anim_external: false,
+            anim_tick_epoch: 0,
             anim: None,
             custom_element_nodes: HashMap::new(),
             pending_slotchange: Vec::new(),
@@ -460,6 +464,35 @@ impl HostState {
 
     pub(crate) fn now_ms(&self) -> f64 {
         self.start.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// Advances the runtime's animation timeline to `now` and bumps
+    /// `anim_tick_epoch` only when at least one animated style actually moved.
+    pub(crate) fn tick_animations_now(&mut self) -> bool {
+        let now = self.now_ms();
+        let changed = !self.animations.tick(now).changed.is_empty();
+        if changed {
+            self.anim_tick_epoch = self.anim_tick_epoch.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// Advances an externally rendered timeline at most once per frame (~16 ms
+    /// after the cached styles were built) so repeated style reads inside a
+    /// script turn or rapid burst reuse the style cache.
+    pub(crate) fn maybe_tick_external_animations(&mut self) {
+        if !self.anim_external || self.animations.is_idle() {
+            return;
+        }
+        const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+        if self
+            .styles
+            .as_ref()
+            .is_some_and(|c| c.computed_at.elapsed() < FRAME)
+        {
+            return;
+        }
+        self.tick_animations_now();
     }
 
     pub(crate) fn realm_index_for_id(&self, realm: feather_js::RealmId) -> usize {

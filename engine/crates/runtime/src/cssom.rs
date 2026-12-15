@@ -10,6 +10,7 @@
 //! laid out with those styles; without one every element has no box.
 
 use std::rc::Rc;
+use std::time::Instant;
 
 use feather_dom::{NodeId, NodeKind, atom};
 use feather_js::{Args, Cx, JsResult, Value};
@@ -25,10 +26,11 @@ use crate::host::HostState;
 pub(crate) struct StyleCache {
     epoch: u64,
     cssom: u64,
-    /// What script did to animations, and the timeline's time.
+    /// What script did to animations, and the animation tick epoch.
     anim: u64,
-    time: f64,
+    anim_tick: u64,
     viewport: (u32, u32),
+    pub(crate) computed_at: Instant,
     styles: Styles,
 }
 
@@ -178,21 +180,20 @@ pub(crate) fn ensure_styles(h: &mut HostState) {
     let epoch = h.doc.mutation_epoch();
     let cssom = crate::sheets::epoch(h);
     let anim = crate::anim::epoch(h);
-    // The timeline moves at each rendering update; while nothing runs
-    // (or when the host renders), it keeps up with the clock so that what
-    // starts, starts now.
-    let idle = h.animations.is_idle();
-    if idle || h.anim_external {
+    // The timeline moves at each rendering update (or frame tick); while
+    // nothing runs, it keeps up with the clock so that what starts, starts
+    // now, without invalidating the cached styles.
+    if h.animations.is_idle() {
         let now = h.now_ms();
         h.animations.tick(now);
     }
-    let time = h.animations.time();
+    let anim_tick = h.anim_tick_epoch;
     if h.styles.as_ref().is_some_and(|c| {
         c.epoch == epoch
             && c.cssom == cssom
             && c.anim == anim
+            && c.anim_tick == anim_tick
             && c.viewport == h.viewport
-            && (idle || c.time == time)
     }) {
         return;
     }
@@ -227,8 +228,9 @@ pub(crate) fn ensure_styles(h: &mut HostState) {
         epoch,
         cssom,
         anim,
-        time,
+        anim_tick,
         viewport: h.viewport,
+        computed_at: Instant::now(),
         styles,
     });
 }

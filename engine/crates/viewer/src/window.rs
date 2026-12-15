@@ -618,6 +618,9 @@ impl View {
         {
             return Ok(());
         }
+        if let Some(script) = self.page.script.as_mut() {
+            script.tick_animations();
+        }
         let options = window_options(window);
         self.drawn = session
             .render_interactive(&self.page, &options, &mut self.cache, &self.interaction, None)

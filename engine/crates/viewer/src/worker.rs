@@ -1279,6 +1279,9 @@ impl ContentWorker {
         let mut fetcher = self.make_fetcher(CacheMode::Default, None);
         if let Some(page) = self.page.as_mut() {
             if let Some(script) = page.script.as_mut() {
+                if anim_changed {
+                    script.tick_animations();
+                }
                 if !anim_events.is_empty() {
                     script.dispatch_animation_events(&mut page.document, anim_events);
                 }

@@ -841,3 +841,54 @@ fn inner_text_skips_style_script_and_hidden_elements() {
         "x{}ok"
     );
 }
+
+#[test]
+fn running_css_animation_keeps_style_cache_warm_during_reads() {
+    let mut html = String::from(
+        "<style>@keyframes pulse { from { opacity: 0.2; } to { opacity: 1; } }\
+         #dot { animation: pulse 2s linear infinite; }\
+         .row { display: block; color: #123456; padding: 2px; }</style>\
+         <div id=dot></div>",
+    );
+    for i in 0..250 {
+        html.push_str(&format!("<div class=row id=r{i}>row {i}</div>"));
+    }
+    let (mut rt, mut doc) = load(&html);
+    rt.set_host_animations();
+
+    // Prime the animation once so it is actively running.
+    let initial_opacity = eval(&mut rt, &mut doc, "getComputedStyle(dot).opacity");
+    assert!(!initial_opacity.is_empty());
+
+    // Reading computed styles across all 250 elements in one evaluation must
+    // reuse StyleCache rather than restyling the entire page on every read.
+    let started = std::time::Instant::now();
+    let count = eval(
+        &mut rt,
+        &mut doc,
+        "(() => { \
+            const rows = document.querySelectorAll('.row'); \
+            let n = 0; \
+            for (let i = 0; i < rows.length; i++) { \
+                const cs = getComputedStyle(rows[i]); \
+                if (cs.display === 'block' && cs.visibility === 'visible') n++; \
+            } \
+            return n; \
+        })()",
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(count, "250");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "250 getComputedStyle reads while animating took {elapsed:?} (style cache defeated?)"
+    );
+
+    // Advancing the timeline explicitly across frames still updates animated styles.
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(rt.tick_animations());
+    let later_opacity = eval(&mut rt, &mut doc, "getComputedStyle(dot).opacity");
+    assert_ne!(
+        initial_opacity, later_opacity,
+        "explicit animation tick should advance animated computed style"
+    );
+}

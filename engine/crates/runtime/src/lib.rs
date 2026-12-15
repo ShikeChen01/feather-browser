@@ -674,6 +674,8 @@ impl Runtime {
                 finish(cx, r);
                 drain_jobs(cx);
             });
+        } else {
+            self.host.tick_animations_now();
         }
         if self.host.event_loop.pending_raf_count() == 0 {
             return 0;
@@ -748,6 +750,7 @@ impl Runtime {
     /// `feather_style::Animations::take_events`.
     pub fn dispatch_animation_events(&mut self, doc: &mut Document, events: Vec<feather_style::AnimationEvent>) {
         self.host.anim_external = true;
+        self.host.tick_animations_now();
         if events.is_empty() {
             return;
         }
@@ -758,6 +761,13 @@ impl Runtime {
         });
     }
 
+    /// Advances the runtime's animation timeline to `now` (for an embedder
+    /// driving its own animation frames). Returns whether any running
+    /// animation or transition moved.
+    pub fn tick_animations(&mut self) -> bool {
+        self.host.tick_animations_now()
+    }
+
     /// Whether the `load` event has been fired.
     pub fn load_fired(&self) -> bool {
         self.host.load_fired
@@ -765,6 +775,7 @@ impl Runtime {
 
     /// Runs `source` as a script and describes its completion value.
     pub fn evaluate(&mut self, doc: &mut Document, source: &str) -> Evaluation {
+        self.host.maybe_tick_external_animations();
         self.with_cx(doc, |cx| {
             let realm = cx.current_realm();
             if let Some(h) = binding::host_opt(cx) {
