@@ -53,6 +53,26 @@ Need programmatic fleet control without touching CDP? Hit Feather's loopback con
 
 ---
 
+## Official MCP Server (`mcp/`)
+
+Feather ships an officially supported [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server in [`mcp/`](mcp/) so AI agents (Claude Code, Antigravity, Cursor, Windsurf, Claude Desktop, and any stdio MCP client) can browse the web directly using Feather's pure-Rust headless engine (`--engine feather`) — with 21 tools, structured text-outline snapshots (`[Sign in](e4)`), viewport/full-page PNG screenshots, isolated temporary profiles, and zero Chromium/WebView2 overhead on Windows:
+
+```bash
+cd mcp
+npm install
+npm run build
+
+# Register with Claude Code (user-wide)
+claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/index.js
+
+# Register with Antigravity CLI
+agy mcp add feather node <path-to-feather-browser>/mcp/dist/index.js
+```
+
+See [`mcp/README.md`](mcp/README.md) for the complete 21-tool reference, JSON client config, environment variables, and smoke tests (`npm run smoke`).
+
+---
+
 ## Why AI Agents Run Better on Feather
 
 | Workload (10 Live Sites, Zero Chrome Extensions) | Feather Browser | Google Chrome 158 | Memory Saved |
@@ -73,11 +93,14 @@ Need programmatic fleet control without touching CDP? Hit Feather's loopback con
 
 ---
 
-## Docs & Building from Source
+## Docs, Contributing & Building from Source
 
+- **[Official MCP Server](mcp/README.md)** — 21 stdio MCP tools for Claude Code, Antigravity, Cursor, and AI agents using Feather's pure-Rust engine
 - **[Agent & Usage Guide](docs/USER_GUIDE.md)** — CLI flags, Playwright/MCP setup, HTTP control API, and installing on Windows/Linux/macOS
 - **[Benchmarks & Video](docs/BENCHMARKS.md)** — Live 10-site charts, still frames, and raw CSV/JSON telemetry
 - **[Architecture](docs/ARCHITECTURE.md)** — How Feather works on Windows, Linux, and macOS
 - **[Developer Guide](docs/DEVELOPER.md)** — Build from source (`cargo build --release` on Linux/macOS; `.\tools\pack-release.ps1 -Build` on Windows)
+- **[Contributing Guide](CONTRIBUTING.md)** — Chromium-style small CLs, atomic commits, code review, sandbox security invariants, and testing standards
+- **[Security Policy](SECURITY.md)** & **[Code of Conduct](CODE_OF_CONDUCT.md)** — Private vulnerability reporting and community standards
 
 MIT License — see [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
