@@ -172,7 +172,7 @@ fn set_attr(cx: &mut Cx<'_>, e: NodeId, name: &str, value: Option<&str>) {
 
 fn he_inner_text(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {
     let e = this_element(cx, this)?;
-    let text = descendant_text(&host!(cx).doc, e);
+    let text = crate::cssom::rendered_inner_text(host!(cx), e);
     Ok(cx.string(&text))
 }
 

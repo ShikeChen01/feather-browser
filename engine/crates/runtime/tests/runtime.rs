@@ -786,3 +786,58 @@ fn location_setters_reload_and_noscript_computed_style() {
             .all(|m| !m.text.contains("is not supported"))
     );
 }
+
+#[test]
+fn inner_text_skips_style_script_and_hidden_elements() {
+    let (mut rt, mut doc) = load(
+        "<style id=s>body { color: red; }</style>\
+         <script>window.__ignored = 1;</script>\
+         <noscript>no js</noscript>\
+         <div id=root>\
+           <style>.hidden { display: none }</style>\
+           <p>Hello <span>world</span></p>\
+           <p class=hidden>secret</p>\
+           <p style='visibility:hidden'>ghost<b style='visibility:visible'>visible</b></p>\
+           <div>line1<br>line2</div>\
+           <pre>  keep  spaces\n  here</pre>\
+           <span style='text-transform:uppercase'>loud</span>\
+         </div>",
+    );
+
+    let body_text = eval(&mut rt, &mut doc, "document.body.innerText");
+    assert!(
+        !body_text.contains("color: red") && !body_text.contains(".hidden"),
+        "innerText must exclude <style> text, got: {body_text:?}"
+    );
+    assert!(
+        !body_text.contains("__ignored"),
+        "innerText must exclude <script> text, got: {body_text:?}"
+    );
+    assert!(
+        !body_text.contains("no js"),
+        "innerText must exclude <noscript> when scripting is enabled, got: {body_text:?}"
+    );
+    assert!(
+        !body_text.contains("secret") && !body_text.contains("ghost"),
+        "innerText must exclude display:none and visibility:hidden text, got: {body_text:?}"
+    );
+    assert!(body_text.contains("Hello world"), "got: {body_text:?}");
+    assert!(body_text.contains("visible"), "got: {body_text:?}");
+    assert!(body_text.contains("line1\nline2"), "got: {body_text:?}");
+    assert!(body_text.contains("  keep  spaces\n  here"), "got: {body_text:?}");
+    assert!(body_text.contains("LOUD"), "got: {body_text:?}");
+
+    // Directly reading innerText on a non-rendered or detached element falls back to textContent.
+    assert_eq!(
+        eval(&mut rt, &mut doc, "document.getElementById('s').innerText"),
+        "body { color: red; }"
+    );
+    assert_eq!(
+        eval(
+            &mut rt,
+            &mut doc,
+            "(() => { const d = document.createElement('div'); d.innerHTML = '<style>x{}</style>ok'; return d.innerText; })()"
+        ),
+        "x{}ok"
+    );
+}

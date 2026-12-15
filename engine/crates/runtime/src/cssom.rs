@@ -1643,3 +1643,357 @@ pub(crate) fn forget_node(h: &mut HostState, node: NodeId) {
         h.element_scroll.remove(&node);
     }
 }
+
+// ----- innerText (HTML §8.1.7.4) -----
+
+enum InnerTextPiece {
+    Collapsible(String),
+    Preserved(String),
+    HardBreak,
+    Tab,
+    Break(usize),
+}
+
+fn apply_text_transform(text: &str, transform: &str) -> String {
+    match transform {
+        "uppercase" => text.to_uppercase(),
+        "lowercase" => text.to_lowercase(),
+        "capitalize" => {
+            let mut out = String::with_capacity(text.len());
+            let mut start_of_word = true;
+            for ch in text.chars() {
+                if ch.is_whitespace() {
+                    start_of_word = true;
+                    out.push(ch);
+                } else if start_of_word {
+                    start_of_word = false;
+                    for up in ch.to_uppercase() {
+                        out.push(up);
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        }
+        _ => text.to_string(),
+    }
+}
+
+fn collapse_ascii_ws(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_ws = false;
+    for ch in text.chars() {
+        if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0C') {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out
+}
+
+fn collapse_horizontal_ws(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_ws = false;
+    for ch in text.chars() {
+        if matches!(ch, ' ' | '\t' | '\x0C') {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out
+}
+
+fn is_block_display(display: &str) -> bool {
+    matches!(
+        display,
+        "block"
+            | "flow-root"
+            | "flex"
+            | "grid"
+            | "list-item"
+            | "table"
+            | "table-caption"
+            | "table-row"
+            | "table-row-group"
+            | "table-header-group"
+            | "table-footer-group"
+    )
+}
+
+fn skips_rendered_children(doc: &feather_dom::Document, node: NodeId) -> bool {
+    if doc.known_namespace(node) != Some(feather_dom::Namespace::Html) {
+        return false;
+    }
+    let Some(name) = doc.element_name(node) else {
+        return false;
+    };
+    matches!(
+        doc.atom_str(name.local),
+        "style"
+            | "script"
+            | "noscript"
+            | "template"
+            | "textarea"
+            | "input"
+            | "iframe"
+            | "canvas"
+            | "video"
+            | "audio"
+            | "object"
+            | "embed"
+            | "img"
+            | "noembed"
+            | "noframes"
+    )
+}
+
+/// Computes `HTMLElement.prototype.innerText` per HTML's rendered text
+/// collection steps: skips non-rendered elements (`<style>`, `<script>`,
+/// `<head>`, `display: none`, `visibility: hidden`, etc.), collapses
+/// whitespace according to `white-space`, and separates blocks with line
+/// breaks. Falls back to `textContent` when `element` itself is not being
+/// rendered.
+pub(crate) fn rendered_inner_text(h: &mut HostState, element: NodeId) -> String {
+    if !h.doc.is_connected(element) {
+        return crate::util::descendant_text(&h.doc, element);
+    }
+    ensure_styles(h);
+    let Some(styles) = h.styles.as_ref().map(|c| &c.styles) else {
+        return crate::util::descendant_text(&h.doc, element);
+    };
+    // If `element` or any ancestor has `display: none`, `element` is not being
+    // rendered: per HTML spec, return `textContent`.
+    let mut anc = Some(element);
+    let mut anc_steps = 0usize;
+    while let Some(a) = anc {
+        anc_steps += 1;
+        if anc_steps > 100_000 {
+            break;
+        }
+        if h.doc.kind(a) == NodeKind::Element {
+            let Some(st) = styles.try_get(a) else {
+                return crate::util::descendant_text(&h.doc, element);
+            };
+            if st.layout.display.as_css() == "none" {
+                return crate::util::descendant_text(&h.doc, element);
+            }
+        }
+        anc = h.doc.parent(a);
+    }
+
+    enum Step {
+        Visit(NodeId),
+        EndBreak(usize),
+        EndTab,
+    }
+
+    let doc = &h.doc;
+    let mut pieces: Vec<InnerTextPiece> = Vec::new();
+    let mut stack: Vec<Step> = Vec::new();
+    let mut child = doc.last_child(element);
+    while let Some(c) = child {
+        stack.push(Step::Visit(c));
+        child = doc.prev_sibling(c);
+    }
+
+    let mut visited = 0usize;
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::EndBreak(n) => pieces.push(InnerTextPiece::Break(n)),
+            Step::EndTab => pieces.push(InnerTextPiece::Tab),
+            Step::Visit(node) => {
+                visited += 1;
+                if visited > 1_000_000 {
+                    break;
+                }
+                match doc.kind(node) {
+                    NodeKind::Text => {
+                        let parent_style = doc
+                            .parent(node)
+                            .and_then(|p| styles.try_get(p));
+                        if let Some(st) = parent_style
+                            && st.text.visibility.as_css() != "visible"
+                        {
+                            continue;
+                        }
+                        let raw = doc.text(node).unwrap_or("");
+                        if raw.is_empty() {
+                            continue;
+                        }
+                        let transform = parent_style
+                            .map_or("none", |st| st.text.text_transform.as_css());
+                        let ws = parent_style
+                            .map_or("normal", |st| st.text.white_space.as_css());
+                        let transformed = apply_text_transform(raw, transform);
+                        match ws {
+                            "pre" | "pre-wrap" | "break-spaces" => {
+                                let norm = transformed.replace("\r\n", "\n").replace('\r', "\n");
+                                if !norm.is_empty() {
+                                    pieces.push(InnerTextPiece::Preserved(norm));
+                                }
+                            }
+                            "pre-line" => {
+                                let norm = transformed.replace("\r\n", "\n").replace('\r', "\n");
+                                for (idx, line) in norm.split('\n').enumerate() {
+                                    if idx > 0 {
+                                        pieces.push(InnerTextPiece::HardBreak);
+                                    }
+                                    let collapsed = collapse_horizontal_ws(line);
+                                    if !collapsed.is_empty() {
+                                        pieces.push(InnerTextPiece::Collapsible(collapsed));
+                                    }
+                                }
+                            }
+                            _ => {
+                                let collapsed = collapse_ascii_ws(&transformed);
+                                if !collapsed.is_empty() {
+                                    pieces.push(InnerTextPiece::Collapsible(collapsed));
+                                }
+                            }
+                        }
+                    }
+                    NodeKind::Element => {
+                        let Some(st) = styles.try_get(node) else {
+                            continue;
+                        };
+                        let display = st.layout.display.as_css();
+                        if display == "none" {
+                            continue;
+                        }
+                        if doc.is_html_element(node, atom::BR) {
+                            pieces.push(InnerTextPiece::HardBreak);
+                            continue;
+                        }
+                        if skips_rendered_children(doc, node) {
+                            continue;
+                        }
+                        let break_count = if doc.is_html_element(node, atom::P) && display != "inline" {
+                            2
+                        } else if doc.is_html_element(node, atom::OPTION) || is_block_display(display) {
+                            1
+                        } else {
+                            0
+                        };
+                        if break_count > 0 {
+                            pieces.push(InnerTextPiece::Break(break_count));
+                            stack.push(Step::EndBreak(break_count));
+                        } else if display == "table-cell" {
+                            let mut next = doc.next_sibling(node);
+                            let mut has_next_cell = false;
+                            while let Some(sib) = next {
+                                if doc.kind(sib) == NodeKind::Element
+                                    && let Some(sib_st) = styles.try_get(sib)
+                                    && sib_st.layout.display.as_css() == "table-cell"
+                                {
+                                    has_next_cell = true;
+                                    break;
+                                }
+                                next = doc.next_sibling(sib);
+                            }
+                            if has_next_cell {
+                                stack.push(Step::EndTab);
+                            }
+                        }
+                        let mut c = doc.last_child(node);
+                        while let Some(ch) = c {
+                            stack.push(Step::Visit(ch));
+                            c = doc.prev_sibling(ch);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Assemble pieces with HTML rendered-text line-break & whitespace normalization.
+    let mut out = String::new();
+    let mut pending_break: usize = 0;
+    let mut pending_space = false;
+    let mut at_line_start = true;
+    let mut has_content = false;
+
+    for piece in pieces {
+        match piece {
+            InnerTextPiece::Break(n) => {
+                if has_content {
+                    pending_break = pending_break.max(n);
+                    pending_space = false;
+                }
+            }
+            InnerTextPiece::HardBreak => {
+                if pending_break > 0 {
+                    for _ in 0..pending_break {
+                        out.push('\n');
+                    }
+                    pending_break = 0;
+                }
+                pending_space = false;
+                out.push('\n');
+                at_line_start = true;
+                has_content = true;
+            }
+            InnerTextPiece::Tab => {
+                if pending_break > 0 {
+                    for _ in 0..pending_break {
+                        out.push('\n');
+                    }
+                    pending_break = 0;
+                }
+                pending_space = false;
+                out.push('\t');
+                at_line_start = true;
+                has_content = true;
+            }
+            InnerTextPiece::Preserved(s) => {
+                if pending_break > 0 {
+                    for _ in 0..pending_break {
+                        out.push('\n');
+                    }
+                    pending_break = 0;
+                } else if pending_space {
+                    out.push(' ');
+                    pending_space = false;
+                }
+                out.push_str(&s);
+                at_line_start = s.ends_with('\n');
+                has_content = true;
+            }
+            InnerTextPiece::Collapsible(s) => {
+                let starts_ws = s.starts_with(' ');
+                let ends_ws = s.ends_with(' ');
+                let core = s.trim_matches(' ');
+                if core.is_empty() {
+                    if !at_line_start && pending_break == 0 {
+                        pending_space = true;
+                    }
+                    continue;
+                }
+                if pending_break > 0 {
+                    for _ in 0..pending_break {
+                        out.push('\n');
+                    }
+                    pending_break = 0;
+                } else if (pending_space || starts_ws) && !at_line_start {
+                    out.push(' ');
+                }
+                out.push_str(core);
+                at_line_start = false;
+                pending_space = ends_ws;
+                has_content = true;
+            }
+        }
+    }
+    out
+}
