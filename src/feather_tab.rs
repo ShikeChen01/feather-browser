@@ -240,6 +240,7 @@ pub struct FeatherTabSnapshot {
     pub blocked_count: u32,
     pub sleeping: bool,
     pub crashed: bool,
+    pub navigation_seq: u64,
     pub security: WorkerSecurityStatus,
 }
 
@@ -766,6 +767,7 @@ impl FeatherTab {
                 blocked_count: 0,
                 sleeping: false,
                 crashed: false,
+                navigation_seq: 0,
                 security: WorkerSecurityStatus {
                     is_app_container: false,
                     is_low_integrity: false,
@@ -1260,52 +1262,67 @@ fn run_tab_actor(
                 );
             }
             TabCmd::EvaluateJs { expression, reply } => {
-                let res = sandboxed.evaluate_js(&expression);
-                if matches!(res, Err(BrokerError::WorkerCrashed)) {
-                    crashed = true;
-                } else if res.is_ok() {
-                    let blocked_delta = profile
-                        .blocklist()
-                        .blocked_count()
-                        .saturating_sub(block_before);
-                    if blocked_delta > 0 {
-                        let mut snap = shared
-                            .snapshot
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        snap.blocked_count =
-                            snap.blocked_count.saturating_add(blocked_delta as u32);
+                match sandboxed.evaluate_js_with_meta(&expression) {
+                    Ok((eval, meta_opt)) => {
+                        let blocked_delta = profile
+                            .blocklist()
+                            .blocked_count()
+                            .saturating_sub(block_before);
+                        if let Some(meta) = meta_opt {
+                            let frame_changed = meta.generation != last_generation;
+                            if frame_changed
+                                && let Ok((hdr, rgba)) = sandboxed.read_frame()
+                            {
+                                last_generation = hdr.generation;
+                                store_latest_frame(
+                                    &shared,
+                                    hdr.generation,
+                                    hdr.width,
+                                    hdr.height,
+                                    rgba,
+                                );
+                            }
+                            let info_changed = {
+                                let mut snap = shared
+                                    .snapshot
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let changed = snap.url != meta.url
+                                    || snap.title != meta.title
+                                    || snap.navigation_seq != meta.navigation_seq;
+                                snap.url = meta.url.clone();
+                                snap.title = meta.title.clone();
+                                snap.can_back = meta.can_go_back;
+                                snap.can_forward = meta.can_go_forward;
+                                snap.cursor = meta.cursor;
+                                snap.memory_bytes = meta.memory_bytes;
+                                snap.navigation_seq = meta.navigation_seq;
+                                if blocked_delta > 0 {
+                                    snap.blocked_count =
+                                        snap.blocked_count.saturating_add(blocked_delta as u32);
+                                }
+                                changed
+                            };
+                            if frame_changed || info_changed {
+                                observer.on_frame(tab_id, &meta);
+                            }
+                        } else if blocked_delta > 0 {
+                            let mut snap = shared
+                                .snapshot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            snap.blocked_count =
+                                snap.blocked_count.saturating_add(blocked_delta as u32);
+                        }
+                        let _ = reply.send(Ok(eval));
                     }
-                    // If JS mutated the DOM and caused a repaint in SharedFrameSlot,
-                    // propagate the fresh frame to the GUI surface immediately.
-                    if let Ok((hdr, rgba)) = sandboxed.read_frame()
-                        && hdr.generation != last_generation
-                    {
-                        last_generation = hdr.generation;
-                        store_latest_frame(&shared, hdr.generation, hdr.width, hdr.height, rgba);
-                        let snap = shared
-                            .snapshot
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clone();
-                        let meta = TabFrameMeta {
-                            generation: hdr.generation,
-                            width: hdr.width,
-                            height: hdr.height,
-                            title: snap.title,
-                            url: snap.url,
-                            can_go_back: snap.can_back,
-                            can_go_forward: snap.can_forward,
-                            content_height: hdr.height as f32,
-                            cursor: snap.cursor,
-                            memory_bytes: sandboxed
-                                .memory_usage_bytes()
-                                .unwrap_or(snap.memory_bytes),
-                        };
-                        observer.on_frame(tab_id, &meta);
+                    Err(err) => {
+                        if err == BrokerError::WorkerCrashed {
+                            crashed = true;
+                        }
+                        let _ = reply.send(Err(err));
                     }
                 }
-                let _ = reply.send(res);
             }
             TabCmd::CompactMemory { reply } => {
                 // Drop any broker-side RGBA pixel duplicate immediately so
@@ -1449,6 +1466,7 @@ fn handle_frame_result(
                 snap.can_forward = meta.can_go_forward;
                 snap.cursor = meta.cursor;
                 snap.memory_bytes = meta.memory_bytes;
+                snap.navigation_seq = meta.navigation_seq;
                 if blocked_delta > 0 {
                     snap.blocked_count = snap.blocked_count.saturating_add(blocked_delta as u32);
                 }

@@ -2224,6 +2224,8 @@ impl EngineWorker {
                         let evaluation = script.evaluate(&mut page.document, expr);
                         script.run_due(&mut page.document, false);
                         let changed = script.changed(&page.document);
+                        let nav_url = script.take_navigation_request();
+                        let submission = script.take_submission();
                         let history_req = script.take_history_request();
                         let sheets_changed = tab.session.refresh_sheets(page);
                         tab.interaction.sync(page);
@@ -2240,6 +2242,8 @@ impl EngineWorker {
                             evaluation_json(&evaluation),
                             changed,
                             sheets_changed,
+                            nav_url,
+                            submission,
                             history_req,
                             info_dirty,
                         ))
@@ -2247,16 +2251,66 @@ impl EngineWorker {
                         None
                     };
 
-                    if let Some((reply, changed, sheets_changed, history_req, mut info_dirty)) =
-                        eval_out
+                    if let Some((
+                        reply,
+                        changed,
+                        sheets_changed,
+                        nav_url,
+                        submission,
+                        history_req,
+                        mut info_dirty,
+                    )) = eval_out
                     {
                         info_dirty |= tab.sync_script_url_and_history();
-                        let old_ctx = tab.execution_context_id;
-                        let navigated = if let Some(delta) = history_req {
-                            tab.navigate_history_delta(delta)?
+                        let submission_target = submission.filter(|sub| {
+                            tab.page
+                                .as_ref()
+                                .is_some_and(|p| crate::may_navigate(&p.url, &sub.url))
+                        });
+                        let nav_target = if submission_target.is_none() {
+                            nav_url.and_then(|addr| {
+                                let page = tab.page.as_ref()?;
+                                let url = page.base.join(&addr).ok()?;
+                                crate::may_navigate(&page.url, &url).then_some(url)
+                            })
                         } else {
-                            false
+                            None
                         };
+
+                        let old_ctx = tab.execution_context_id;
+                        let mut navigated = false;
+                        if let Some(sub) = submission_target {
+                            if let Err(err) = tab.submit_and_render(&sub) {
+                                if changed || sheets_changed {
+                                    let _ = tab.rerender();
+                                }
+                                return Err(err);
+                            }
+                            navigated = true;
+                        } else if let Some(url) = nav_target {
+                            if !tab.try_same_document_fragment(&url)? {
+                                if let Err(err) = tab.load_and_render(url.href(), false) {
+                                    if changed || sheets_changed {
+                                        let _ = tab.rerender();
+                                    }
+                                    return Err(err);
+                                }
+                                navigated = true;
+                            } else {
+                                info_dirty = true;
+                            }
+                        } else if let Some(delta) = history_req {
+                            match tab.navigate_history_delta(delta) {
+                                Ok(did) => navigated = did,
+                                Err(err) => {
+                                    if changed || sheets_changed {
+                                        let _ = tab.rerender();
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        }
+
                         if navigated {
                             tab.execution_context_id = tab.execution_context_id.saturating_add(1);
                             let transition = tab

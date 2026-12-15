@@ -565,6 +565,7 @@ struct ContentWorker {
     history: Vec<NavigationHistoryEntry>,
     history_index: Option<usize>,
     next_history_id: u64,
+    navigation_seq: u64,
     page: Option<Page>,
     cache: RenderCache,
     rendered: Option<Rendered>,
@@ -605,6 +606,7 @@ impl ContentWorker {
             history: Vec::new(),
             history_index: None,
             next_history_id: 1,
+            navigation_seq: 0,
             page: None,
             cache: RenderCache::new(),
             rendered: None,
@@ -808,6 +810,7 @@ impl ContentWorker {
             content_height: self.last_content_height,
             cursor: self.cursor,
             memory_bytes: worker_memory_bytes(),
+            navigation_seq: self.navigation_seq,
         }
     }
 
@@ -1000,6 +1003,7 @@ impl ContentWorker {
             page.url.hash().to_owned()
         };
 
+        self.navigation_seq = self.navigation_seq.saturating_add(1);
         self.url = final_url;
         self.title = page_title;
         self.cache = cache;
@@ -1422,9 +1426,9 @@ impl ContentWorker {
             None => (Outcome::default(), true),
         };
         let had_action = !matches!(outcome.action, Action::None);
-        let url_before = self.url.clone();
+        let nav_before = self.navigation_seq;
         let meta = self.apply_outcome(outcome)?;
-        if down && !had_action && !handled && self.url == url_before {
+        if down && !had_action && !handled && self.navigation_seq == nav_before {
             let page_size = self
                 .rendered
                 .as_ref()
@@ -1462,7 +1466,22 @@ impl ContentWorker {
         self.apply_outcome(outcome)
     }
 
-    fn handle_evaluate_js(&mut self, expression: &str) -> Result<JsEvalResult, String> {
+    fn handle_evaluate_js(
+        &mut self,
+        expression: &str,
+    ) -> Result<(JsEvalResult, Option<TabFrameMeta>), String> {
+        if self.page.is_none() {
+            return Ok((
+                JsEvalResult {
+                    ok: false,
+                    value_json: "null".to_owned(),
+                    exception: Some("no document loaded".to_owned()),
+                },
+                None,
+            ));
+        }
+        // If a scriptless page was compacted before its first JS evaluation,
+        // re-render once so lazy script attachment gets probed image metrics.
         if self.rendered.is_none()
             && self
                 .page
@@ -1471,6 +1490,7 @@ impl ContentWorker {
         {
             self.ensure_rendered()?;
         }
+
         let scripting = self.scripting();
         let ipc = self.ipc.clone();
         let session_fetcher = self.broker_fetcher.clone();
@@ -1481,11 +1501,14 @@ impl ContentWorker {
         let mut fetcher = self.make_fetcher(CacheMode::Default, None);
 
         let Some(page) = self.page.as_mut() else {
-            return Ok(JsEvalResult {
-                ok: false,
-                value_json: "null".to_owned(),
-                exception: Some("no document loaded".to_owned()),
-            });
+            return Ok((
+                JsEvalResult {
+                    ok: false,
+                    value_json: "null".to_owned(),
+                    exception: Some("no document loaded".to_owned()),
+                },
+                None,
+            ));
         };
 
         if page.script.is_none() && page.syntax == Syntax::Html {
@@ -1521,11 +1544,14 @@ impl ContentWorker {
         }
 
         let Some(script) = page.script.as_mut() else {
-            return Ok(JsEvalResult {
-                ok: false,
-                value_json: "null".to_owned(),
-                exception: Some("scripting is unavailable for this document".to_owned()),
-            });
+            return Ok((
+                JsEvalResult {
+                    ok: false,
+                    value_json: "null".to_owned(),
+                    exception: Some("scripting is unavailable for this document".to_owned()),
+                },
+                Some(self.frame_meta()),
+            ));
         };
 
         let eval = script.evaluate(&mut page.document, expression);
@@ -1539,6 +1565,8 @@ impl ContentWorker {
         self.interaction.sync(page);
         self.title = title(&page.document).unwrap_or_default();
         self.sync_script_url_and_history();
+
+        let js_result = evaluation_to_js_result(&eval);
 
         let submission_target = submission.filter(|sub| {
             self.page
@@ -1555,24 +1583,41 @@ impl ContentWorker {
             None
         };
 
-        if let Some(sub) = submission_target {
-            let (url, post) = crate::interact::submission_request(&sub);
-            let _ = match post {
-                Some((body, ct)) => self.load_url(
-                    url.href(),
-                    CacheMode::NoStore,
-                    Some((body, ct)),
-                    HistoryOp::Push,
-                ),
-                None => self.load_url(url.href(), CacheMode::Default, None, HistoryOp::Push),
+        let nav_result: Option<Result<TabFrameMeta, String>> =
+            if let Some(sub) = submission_target {
+                let (url, post) = crate::interact::submission_request(&sub);
+                Some(match post {
+                    Some((body, ct)) => self.load_url(
+                        url.href(),
+                        CacheMode::NoStore,
+                        Some((body, ct)),
+                        HistoryOp::Push,
+                    ),
+                    None => self.load_url(url.href(), CacheMode::Default, None, HistoryOp::Push),
+                })
+            } else if let Some(url) = nav_target {
+                if self.try_same_document_fragment(&url)? {
+                    None
+                } else {
+                    Some(self.load_url(url.href(), CacheMode::Default, None, HistoryOp::Push))
+                }
+            } else {
+                history_req.map(|delta| self.handle_history_delta(delta))
             };
-        } else if let Some(url) = nav_target {
-            if !self.try_same_document_fragment(&url)? {
-                let _ = self.load_url(url.href(), CacheMode::Default, None, HistoryOp::Push);
+
+        if let Some(res) = nav_result {
+            match res {
+                Ok(meta) => return Ok((js_result, Some(meta))),
+                Err(err) => {
+                    if changed || sheets_changed {
+                        let _ = self.rerender_and_publish();
+                    }
+                    return Err(err);
+                }
             }
-        } else if let Some(delta) = history_req {
-            let _ = self.handle_history_delta(delta);
-        } else if changed || sheets_changed {
+        }
+
+        if changed || sheets_changed {
             self.rerender_and_publish()?;
             if self.sync_script_scrolls() {
                 self.repaint_and_publish()?;
@@ -1583,7 +1628,7 @@ impl ContentWorker {
             self.repaint_and_publish()?;
         }
 
-        Ok(evaluation_to_js_result(&eval))
+        Ok((js_result, Some(self.frame_meta())))
     }
 
     fn handle_compact_memory(&mut self) -> CompactMemoryResult {
@@ -1809,7 +1854,7 @@ pub fn run_content_worker() -> Result<(), String> {
             BrokerMessage::TextInput { text } => wrap_frame(worker.handle_text_input(&text)),
             BrokerMessage::EvaluateJs { expression } => match worker.handle_evaluate_js(&expression)
             {
-                Ok(res) => WorkerMessage::EvalResult(res),
+                Ok((eval, meta)) => WorkerMessage::EvalResult { eval, meta },
                 Err(message) => WorkerMessage::Error { message },
             },
             BrokerMessage::CompactMemory => {

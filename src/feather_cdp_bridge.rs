@@ -512,6 +512,56 @@ impl<S: TargetStore> FeatherCdpBackend<S> {
         f(entry)
     }
 
+    fn notify_after_command(
+        &self,
+        tid: &str,
+        tab: &FeatherTabHandle,
+        before_nav: u64,
+        before_url: &str,
+        before_title: &str,
+    ) {
+        let mut after = tab.snapshot();
+        if after.navigation_seq != before_nav {
+            let scripts = self.with_state(tid, &after.url, &after.title, |st| {
+                st.scripts_on_new_document.clone()
+            });
+            let mut ran_script = false;
+            for (_, source) in &scripts {
+                if !source.trim().is_empty() {
+                    let _ = tab.evaluate_js_sync(source);
+                    ran_script = true;
+                }
+            }
+            if ran_script {
+                after = tab.snapshot();
+            }
+            let info = page_target_info(tid, after.title.clone(), after.url.clone());
+            let (loader_id, page_ev, lifecycle_ev, rt_transition) =
+                self.with_state(tid, &after.url, &after.title, |st| {
+                    let old_ctx = st.execution_context_id;
+                    st.record_navigation();
+                    let transition = st
+                        .runtime_events_enabled
+                        .then_some((old_ctx, st.execution_context_id));
+                    (
+                        format!("loader-{}", st.loader_seq),
+                        st.page_events_enabled,
+                        st.lifecycle_events_enabled,
+                        transition,
+                    )
+                });
+            self.emit_after_navigation(&info, &loader_id, page_ev, lifecycle_ev, rt_transition);
+        } else if (after.url != before_url || after.title != before_title)
+            && let Some(sink) = self.event_sink.get()
+        {
+            let info = self
+                .store
+                .target_info(tid)
+                .unwrap_or_else(|| page_target_info(tid, after.title, after.url));
+            sink.notify_target_info_changed(&info);
+        }
+    }
+
     fn execution_context_params(target_id: &str, ctx_id: i64, url: &str) -> JsonValue {
         Self::execution_context_params_for(target_id, ctx_id, url, "", true, target_id)
     }
@@ -1023,8 +1073,8 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                 let entry_id = u64::try_from(raw_id)
                     .map_err(|_| CdpError::invalid_params("No entry with passed id"))?;
                 let tab = self.store.resolve_tab(tid)?;
-                let before_url = tab.snapshot().url;
-                let meta = tab
+                let before = tab.snapshot();
+                let _meta = tab
                     .navigate_to_history_entry_sync(entry_id)
                     .map_err(|err| match err {
                         BrokerError::WorkerError(ref msg)
@@ -1034,30 +1084,13 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                         }
                         other => map_broker_err(other),
                     })?;
-                if meta.url != before_url {
-                    let info = page_target_info(tid, meta.title.clone(), meta.url.clone());
-                    let (loader_id, page_ev, lifecycle_ev, rt_transition) =
-                        self.with_state(tid, &meta.url, &meta.title, |st| {
-                            let old_ctx = st.execution_context_id;
-                            st.record_navigation();
-                            let transition = st
-                                .runtime_events_enabled
-                                .then_some((old_ctx, st.execution_context_id));
-                            (
-                                format!("loader-{}", st.loader_seq),
-                                st.page_events_enabled,
-                                st.lifecycle_events_enabled,
-                                transition,
-                            )
-                        });
-                    self.emit_after_navigation(
-                        &info,
-                        &loader_id,
-                        page_ev,
-                        lifecycle_ev,
-                        rt_transition,
-                    );
-                }
+                self.notify_after_command(
+                    tid,
+                    &tab,
+                    before.navigation_seq,
+                    &before.url,
+                    &before.title,
+                );
                 Ok(JsonValue::empty_object())
             }
             "Page.captureScreenshot" => {
@@ -1114,15 +1147,15 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                         CdpError::invalid_params("missing or invalid 'expression' parameter")
                     })?;
                 let tab = self.store.resolve_tab(tid)?;
-                let before_title = tab.snapshot().title;
+                let before = tab.snapshot();
                 let eval = tab.evaluate_js_sync(expr).map_err(map_broker_err)?;
-                let after = tab.snapshot();
-                if after.title != before_title
-                    && let Some(sink) = self.event_sink.get()
-                    && let Some(info) = self.store.target_info(tid)
-                {
-                    sink.notify_target_info_changed(&info);
-                }
+                self.notify_after_command(
+                    tid,
+                    &tab,
+                    before.navigation_seq,
+                    &before.url,
+                    &before.title,
+                );
                 Ok(js_eval_to_cdp_json(&eval))
             }
             "DOM.enable" | "DOM.disable" => {
@@ -1235,8 +1268,8 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                 };
                 let modifiers = cdp_modifiers(params);
                 let tab = self.store.resolve_tab(tid)?;
-                let before_url = tab.snapshot().url;
-                let meta = match event_type {
+                let before = tab.snapshot();
+                let _meta = match event_type {
                     "mousePressed" => tab
                         .pointer_sync(PointerKind::Down, x, y, button, modifiers)
                         .map_err(map_broker_err)?,
@@ -1266,30 +1299,13 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                         )));
                     }
                 };
-                if meta.url != before_url {
-                    let info = page_target_info(tid, meta.title.clone(), meta.url.clone());
-                    let (loader_id, page_ev, lifecycle_ev, rt_transition) =
-                        self.with_state(tid, &meta.url, &meta.title, |st| {
-                            let old_ctx = st.execution_context_id;
-                            st.record_navigation();
-                            let transition = st
-                                .runtime_events_enabled
-                                .then_some((old_ctx, st.execution_context_id));
-                            (
-                                format!("loader-{}", st.loader_seq),
-                                st.page_events_enabled,
-                                st.lifecycle_events_enabled,
-                                transition,
-                            )
-                        });
-                    self.emit_after_navigation(
-                        &info,
-                        &loader_id,
-                        page_ev,
-                        lifecycle_ev,
-                        rt_transition,
-                    );
-                }
+                self.notify_after_command(
+                    tid,
+                    &tab,
+                    before.navigation_seq,
+                    &before.url,
+                    &before.title,
+                );
                 Ok(JsonValue::empty_object())
             }
             "Input.dispatchKeyEvent" => {
@@ -1330,6 +1346,7 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     .unwrap_or(false);
                 let text = params.get("text").and_then(JsonValue::as_str).unwrap_or("");
                 let tab = self.store.resolve_tab(tid)?;
+                let before = tab.snapshot();
                 if matches!(event_type, "keyDown" | "rawKeyDown") && (vk != 0 || dom_key.is_some())
                 {
                     let _ = tab
@@ -1348,6 +1365,13 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                         .key_sync(false, dom_key, code, vk, mods, false)
                         .map_err(map_broker_err)?;
                 }
+                self.notify_after_command(
+                    tid,
+                    &tab,
+                    before.navigation_seq,
+                    &before.url,
+                    &before.title,
+                );
                 Ok(JsonValue::empty_object())
             }
             "Input.insertText" => {
@@ -1357,7 +1381,15 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     .and_then(JsonValue::as_str)
                     .ok_or_else(|| CdpError::invalid_params("missing 'text' parameter"))?;
                 let tab = self.store.resolve_tab(tid)?;
+                let before = tab.snapshot();
                 let _ = tab.text_input_sync(text).map_err(map_broker_err)?;
+                self.notify_after_command(
+                    tid,
+                    &tab,
+                    before.navigation_seq,
+                    &before.url,
+                    &before.title,
+                );
                 Ok(JsonValue::empty_object())
             }
             "Emulation.setDeviceMetricsOverride" => {
