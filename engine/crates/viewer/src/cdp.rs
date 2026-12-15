@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use feather_cdp::{
     BrowserVersion, CdpBackend, CdpError, CdpServer, CdpServerConfig, EventSink, JsonValue,
@@ -28,7 +28,8 @@ use crate::interact::{
     hit_at, key, scroll_key_target,
 };
 use crate::{
-    BrowserSession, MAX_HISTORY, Page, RenderCache, RenderOptions, Rendered, descendants, title,
+    BrowserSession, MAX_HISTORY, Page, PageScript, RenderCache, RenderOptions, Rendered,
+    descendants, title,
 };
 
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Feather/0.1";
@@ -889,6 +890,13 @@ impl TabState {
             script.set_history_length(self.history.len());
         }
         Ok(true)
+    }
+
+    fn script_wakeup(&self) -> Option<Duration> {
+        self.page
+            .as_ref()
+            .and_then(|p| p.script.as_ref())
+            .and_then(PageScript::wakeup)
     }
 
     /// Paints the tab's picture at its scroll position.
@@ -1860,6 +1868,8 @@ impl EngineWorker {
                         key_handled = handled;
                         navigated = tab.apply(outcome)?;
                     }
+                    // Unhandled scrolling keys (`PageDown`, `ArrowDown`, `End`,
+                    // `Home`, `Space`, etc.) scroll the viewport.
                     if !navigated
                         && !key_handled
                         && matches!(event_type, "keyDown" | "rawKeyDown")
@@ -2377,6 +2387,110 @@ impl EngineWorker {
             _ => Err(CdpError::method_not_found(method)),
         }
     }
+    fn next_script_wakeup(&self) -> Option<Duration> {
+        self.tabs.iter().filter_map(TabState::script_wakeup).min()
+    }
+
+    /// Advances due timers, `fetch()` callbacks, and `requestAnimationFrame`
+    /// callbacks across open CDP tabs even while no CDP command is arriving.
+    fn tick_tabs(&mut self, waited: Duration) {
+        let mut nav_events = Vec::new();
+        let mut info_events = Vec::new();
+        let threshold = waited.saturating_add(Duration::from_millis(3));
+        for tab in &mut self.tabs {
+            let Some(wakeup) = tab.script_wakeup() else {
+                continue;
+            };
+            // Skip tabs whose next timer is still well in the future.
+            if wakeup > threshold {
+                continue;
+            }
+            let tick_out = if let Some(page) = tab.page.as_mut()
+                && let Some(script) = page.script.as_mut()
+            {
+                let dirty = script.run_due(&mut page.document, true);
+                let nav_url = script.take_navigation_request();
+                let submission = script.take_submission();
+                let history_req = script.take_history_request();
+                let sheets_changed = tab.session.refresh_sheets(page);
+                tab.interaction.sync(page);
+                let mut info_dirty = false;
+                if dirty || sheets_changed {
+                    tab.node_map = build_node_map(&page.document);
+                    let new_title = title(&page.document).unwrap_or_default();
+                    if new_title != tab.title {
+                        tab.title = new_title;
+                        info_dirty = true;
+                    }
+                }
+                Some((dirty, sheets_changed, nav_url, submission, history_req, info_dirty))
+            } else {
+                None
+            };
+
+            let Some((dirty, sheets_changed, nav_url, submission, history_req, mut info_dirty)) =
+                tick_out
+            else {
+                continue;
+            };
+            info_dirty |= tab.sync_script_url_and_history();
+
+            let submission_target = submission.filter(|sub| {
+                tab.page
+                    .as_ref()
+                    .is_some_and(|p| crate::may_navigate(&p.url, &sub.url))
+            });
+            let nav_target = if submission_target.is_none() {
+                nav_url.and_then(|addr| {
+                    let page = tab.page.as_ref()?;
+                    let url = page.base.join(&addr).ok()?;
+                    crate::may_navigate(&page.url, &url).then_some(url)
+                })
+            } else {
+                None
+            };
+
+            let old_ctx = tab.execution_context_id;
+            let mut navigated = false;
+            if let Some(sub) = submission_target {
+                navigated = tab.submit_and_render(&sub).is_ok();
+            } else if let Some(url) = nav_target {
+                if tab.try_same_document_fragment(&url).unwrap_or(false) {
+                    info_dirty = true;
+                } else {
+                    navigated = tab.load_and_render(url.href(), false).is_ok();
+                }
+            } else if let Some(delta) = history_req {
+                navigated = tab.navigate_history_delta(delta).unwrap_or(false);
+            }
+
+            if navigated {
+                tab.execution_context_id = tab.execution_context_id.saturating_add(1);
+                let transition = tab
+                    .runtime_events_enabled
+                    .then(|| (old_ctx, tab.execution_context_params()));
+                nav_events.push((tab.target_info(), tab.page_events_enabled, transition));
+            } else {
+                if dirty || sheets_changed {
+                    let _ = tab.rerender();
+                    if tab.sync_script_scrolls() {
+                        let _ = tab.repaint();
+                    }
+                } else if tab.sync_script_scrolls() {
+                    let _ = tab.repaint();
+                }
+                if info_dirty {
+                    info_events.push(tab.target_info());
+                }
+            }
+        }
+        for (info, emit, transition) in nav_events {
+            self.emit_after_navigation(&info, emit, transition);
+        }
+        for info in info_events {
+            self.emit_target_info_changed(&info);
+        }
+    }
 }
 
 fn run_engine_worker(
@@ -2386,7 +2500,24 @@ fn run_engine_worker(
     blocklist: Option<Arc<DomainBlocklist>>,
 ) {
     let mut worker = EngineWorker::new(event_sink, profile_dir, blocklist);
-    while let Ok(request) = rx.recv() {
+    loop {
+        let request = match worker.next_script_wakeup() {
+            Some(wait) => {
+                let started = Instant::now();
+                match rx.recv_timeout(wait) {
+                    Ok(req) => req,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        worker.tick_tabs(started.elapsed());
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match rx.recv() {
+                Ok(req) => req,
+                Err(_) => break,
+            },
+        };
         match request {
             EngineRequest::ListTargets { reply } => {
                 let _ = reply.send(worker.list_targets());

@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use feather_fetch::{DomainBlocklist, Fetcher};
 use feather_viewer::{
@@ -331,6 +332,7 @@ enum TabCmd {
         reply: Option<mpsc::SyncSender<Result<CompactMemoryResult, BrokerError>>>,
     },
     Tick,
+    ScriptTick,
     CapturePng {
         reply: mpsc::SyncSender<Result<Vec<u8>, String>>,
     },
@@ -985,6 +987,10 @@ fn clamp_viewport_to_slot(
     (w, h, scale)
 }
 
+fn wakeup_deadline(ms: Option<u64>) -> Option<Instant> {
+    ms.map(|m| Instant::now() + Duration::from_millis(m))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_tab_actor(
     tab_id: u32,
@@ -998,12 +1004,30 @@ fn run_tab_actor(
 ) {
     let mut queue: VecDeque<TabCmd> = VecDeque::new();
     let mut last_generation: u64 = 0;
+    let mut next_wakeup: Option<Instant> = None;
 
     loop {
         if queue.is_empty() {
-            match rx.recv() {
-                Ok(cmd) => queue.push_back(cmd),
-                Err(_) => break,
+            if !shared.backgrounded.load(Ordering::Acquire)
+                && let Some(deadline) = next_wakeup
+            {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    queue.push_back(TabCmd::ScriptTick);
+                } else {
+                    match rx.recv_timeout(wait) {
+                        Ok(cmd) => queue.push_back(cmd),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            queue.push_back(TabCmd::ScriptTick);
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            } else {
+                match rx.recv() {
+                    Ok(cmd) => queue.push_back(cmd),
+                    Err(_) => break,
+                }
             }
         }
         while let Ok(more) = rx.try_recv() {
@@ -1025,7 +1049,12 @@ fn run_tab_actor(
                     queue.pop_back();
                     queue.push_back(more);
                 }
-                (TabCmd::Tick, Some(TabCmd::Tick)) => {}
+                (TabCmd::Tick, Some(TabCmd::Tick))
+                | (TabCmd::ScriptTick, Some(TabCmd::ScriptTick | TabCmd::Tick)) => {}
+                (TabCmd::Tick, Some(TabCmd::ScriptTick)) => {
+                    queue.pop_back();
+                    queue.push_back(more);
+                }
                 (TabCmd::Resize { reply: None, .. }, Some(TabCmd::Resize { reply: None, .. })) => {
                     queue.pop_back();
                     queue.push_back(more);
@@ -1070,6 +1099,7 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     reply,
@@ -1093,6 +1123,7 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     reply,
@@ -1109,6 +1140,7 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     reply,
@@ -1125,6 +1157,7 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     reply,
@@ -1148,6 +1181,7 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     Some(reply),
@@ -1177,6 +1211,7 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     reply,
@@ -1198,6 +1233,7 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     reply,
@@ -1219,6 +1255,7 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     reply,
@@ -1242,6 +1279,7 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     reply,
@@ -1256,6 +1294,7 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     reply,
@@ -1269,6 +1308,7 @@ fn run_tab_actor(
                             .blocked_count()
                             .saturating_sub(block_before);
                         if let Some(meta) = meta_opt {
+                            next_wakeup = wakeup_deadline(meta.next_wakeup_ms);
                             let frame_changed = meta.generation != last_generation;
                             if frame_changed
                                 && let Ok((hdr, rgba)) = sandboxed.read_frame()
@@ -1330,6 +1370,7 @@ fn run_tab_actor(
                 // `feather.exe` (SharedFrameSlot still keeps the last frame).
                 clear_cached_frame(&shared);
                 last_generation = 0;
+                next_wakeup = None;
                 let res = sandboxed.compact_memory();
                 match &res {
                     Ok(compact) => {
@@ -1357,6 +1398,22 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
+                    block_before,
+                    res,
+                    None,
+                );
+            }
+            TabCmd::ScriptTick => {
+                let res = sandboxed.script_tick();
+                crashed = handle_frame_result(
+                    tab_id,
+                    &sandboxed,
+                    &shared,
+                    &profile,
+                    &observer,
+                    &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     None,
@@ -1438,6 +1495,7 @@ fn handle_frame_result(
     profile: &Arc<FeatherProfile>,
     observer: &Arc<dyn FeatherTabObserver>,
     last_generation: &mut u64,
+    next_wakeup: &mut Option<Instant>,
     block_before: u64,
     res: Result<TabFrameMeta, BrokerError>,
     reply: Option<mpsc::SyncSender<Result<TabFrameMeta, BrokerError>>>,
@@ -1449,6 +1507,7 @@ fn handle_frame_result(
 
     match res {
         Ok(meta) => {
+            *next_wakeup = wakeup_deadline(meta.next_wakeup_ms);
             if meta.generation != *last_generation
                 && let Ok((hdr, rgba)) = sandboxed.read_frame()
             {
@@ -1479,6 +1538,9 @@ fn handle_frame_result(
         }
         Err(err) => {
             let crashed = err == BrokerError::WorkerCrashed;
+            if crashed {
+                *next_wakeup = None;
+            }
             if let Some(tx) = reply {
                 let _ = tx.send(Err(err));
             }

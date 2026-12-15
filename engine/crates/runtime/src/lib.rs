@@ -793,6 +793,12 @@ impl Runtime {
         self.host.tick_animations_now()
     }
 
+    /// Whether any asynchronous network request (`fetch`, `XHR`, WebSocket) is
+    /// still in flight or has unread events.
+    pub fn has_in_flight_net(&self) -> bool {
+        self.host.net.in_flight()
+    }
+
     /// Whether the `load` event has been fired.
     pub fn load_fired(&self) -> bool {
         self.host.load_fired

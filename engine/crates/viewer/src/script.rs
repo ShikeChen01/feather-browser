@@ -475,6 +475,12 @@ impl PageScript {
         self.runtime.tick_animations()
     }
 
+    /// Whether any script network request (`fetch`, `XHR`, WebSocket) is still
+    /// in flight or has unread events.
+    pub fn has_in_flight_net(&self) -> bool {
+        self.runtime.has_in_flight_net()
+    }
+
     /// The document's current address (including `pushState` / hash changes).
     pub fn url(&self) -> String {
         self.runtime.url()

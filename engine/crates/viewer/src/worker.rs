@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use feather_cdp::JsonValue;
 use feather_dom::{Document, NodeId, NodeKind, atom};
@@ -49,6 +49,9 @@ struct IpcState {
     in_command: bool,
     shutting_down: bool,
     next_fetch_id: u64,
+    waiting_fetches: usize,
+    active_fetches: usize,
+    completed_fetches: u64,
 }
 
 #[derive(Clone)]
@@ -65,6 +68,9 @@ impl SharedIpc {
                     in_command: false,
                     shutting_down: false,
                     next_fetch_id: 1,
+                    waiting_fetches: 0,
+                    active_fetches: 0,
+                    completed_fetches: 0,
                 }),
                 Condvar::new(),
             )),
@@ -136,12 +142,86 @@ impl SharedIpc {
         self.inner.1.notify_all();
     }
 
+    fn has_pending_fetches(&self) -> bool {
+        let guard = self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.waiting_fetches > 0 || guard.active_fetches > 0
+    }
+
+    /// Gives background JS `fetch()` / `XHR` helper threads an opportunity to
+    /// run their brokered IPC round-trip while `in_command` is active (so
+    /// `SandboxedTab::send_and_pump` services their `FetchRequest`s).
+    fn pump_fetches(&self, has_in_flight_net: bool) {
+        let mut guard = self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.in_command || guard.shutting_down {
+            return;
+        }
+        let start_completed = guard.completed_fetches;
+        if guard.waiting_fetches == 0 && guard.active_fetches == 0 && has_in_flight_net {
+            let deadline = Instant::now() + Duration::from_millis(15);
+            while guard.waiting_fetches == 0
+                && guard.active_fetches == 0
+                && guard.completed_fetches == start_completed
+                && !guard.shutting_down
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next_guard, timeout) = self
+                    .inner
+                    .1
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+        }
+        for _ in 0..8 {
+            let mut serviced = false;
+            while (guard.waiting_fetches > 0 || guard.active_fetches > 0) && !guard.shutting_down {
+                serviced = true;
+                let (next_guard, _) = self
+                    .inner
+                    .1
+                    .wait_timeout(guard, Duration::from_millis(100))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+            }
+            if !serviced || guard.shutting_down {
+                break;
+            }
+            // Brief window so the completed fetch thread can either deliver its
+            // NetEvent into the runtime or issue an HTTP redirect hop.
+            let (next_guard, _) = self
+                .inner
+                .1
+                .wait_timeout(guard, Duration::from_millis(2))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
+            if guard.waiting_fetches == 0 && guard.active_fetches == 0 {
+                break;
+            }
+        }
+    }
+
     fn broker_fetch(&self, mut req: BrokerFetchRequest) -> Result<BrokerFetchResponse, String> {
         let mut guard = self
             .inner
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.waiting_fetches = guard.waiting_fetches.saturating_add(1);
+        self.inner.1.notify_all();
         while !guard.in_command && !guard.shutting_down {
             guard = self
                 .inner
@@ -149,35 +229,45 @@ impl SharedIpc {
                 .wait(guard)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        guard.waiting_fetches = guard.waiting_fetches.saturating_sub(1);
         if guard.shutting_down {
+            self.inner.1.notify_all();
             return Err("content worker is shutting down".into());
         }
+        guard.active_fetches = guard.active_fetches.saturating_add(1);
         let id = guard.next_fetch_id;
         guard.next_fetch_id = guard.next_fetch_id.saturating_add(1);
         req.id = id;
 
-        let encoded = WorkerMessage::FetchRequest(req).encode();
-        guard
-            .channel
-            .send(&encoded)
-            .map_err(|e| format!("IPC FetchRequest send failed: {e}"))?;
+        let result = (|| -> Result<BrokerFetchResponse, String> {
+            let encoded = WorkerMessage::FetchRequest(req).encode();
+            guard
+                .channel
+                .send(&encoded)
+                .map_err(|e| format!("IPC FetchRequest send failed: {e}"))?;
 
-        let raw = guard
-            .channel
-            .recv()
-            .map_err(|e| format!("IPC FetchResponse recv failed: {e}"))?;
-        let decoded = BrokerMessage::decode(&raw)
-            .map_err(|e| format!("invalid FetchResponse from broker: {e}"))?;
-        match decoded {
-            BrokerMessage::FetchResponse(resp) if resp.id == id => Ok(resp),
-            BrokerMessage::FetchResponse(resp) => Err(format!(
-                "mismatched FetchResponse id: expected {id}, got {}",
-                resp.id
-            )),
-            other => Err(format!(
-                "unexpected message while waiting for FetchResponse: {other:?}"
-            )),
-        }
+            let raw = guard
+                .channel
+                .recv()
+                .map_err(|e| format!("IPC FetchResponse recv failed: {e}"))?;
+            let decoded = BrokerMessage::decode(&raw)
+                .map_err(|e| format!("invalid FetchResponse from broker: {e}"))?;
+            match decoded {
+                BrokerMessage::FetchResponse(resp) if resp.id == id => Ok(resp),
+                BrokerMessage::FetchResponse(resp) => Err(format!(
+                    "mismatched FetchResponse id: expected {id}, got {}",
+                    resp.id
+                )),
+                other => Err(format!(
+                    "unexpected message while waiting for FetchResponse: {other:?}"
+                )),
+            }
+        })();
+
+        guard.active_fetches = guard.active_fetches.saturating_sub(1);
+        guard.completed_fetches = guard.completed_fetches.saturating_add(1);
+        self.inner.1.notify_all();
+        result
     }
 }
 
@@ -676,6 +766,17 @@ impl ContentWorker {
         self.history_index = Some(self.history.len() - 1);
     }
 
+    fn script_wakeup_ms(&self) -> Option<u64> {
+        if self.ipc.has_pending_fetches() {
+            return Some(0);
+        }
+        self.page
+            .as_ref()
+            .and_then(|p| p.script.as_ref())
+            .and_then(PageScript::wakeup)
+            .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+    }
+
     fn sync_script_url_and_history(&mut self) {
         if let Some(page) = self.page.as_mut()
             && let Some(script) = page.script.as_mut()
@@ -810,6 +911,7 @@ impl ContentWorker {
             content_height: self.last_content_height,
             cursor: self.cursor,
             memory_bytes: worker_memory_bytes(),
+            next_wakeup_ms: self.script_wakeup_ms(),
             navigation_seq: self.navigation_seq,
         }
     }
@@ -1664,12 +1766,26 @@ impl ContentWorker {
         }
     }
 
-    fn handle_tick(&mut self) -> Result<TabFrameMeta, String> {
+    fn handle_tick(&mut self, animations: bool) -> Result<TabFrameMeta, String> {
         if self.page.is_none() {
             return Err("no page loaded".into());
         }
-        let anim_changed = self.cache.tick_animations();
-        let anim_events = self.cache.animations.take_events();
+        let (anim_changed, anim_events) = if animations {
+            let changed = self.cache.tick_animations();
+            let events = self.cache.animations.take_events();
+            (changed, events)
+        } else {
+            (false, Vec::new())
+        };
+
+        let has_in_flight_net = self
+            .page
+            .as_ref()
+            .and_then(|p| p.script.as_ref())
+            .is_some_and(PageScript::has_in_flight_net);
+        if has_in_flight_net || self.ipc.has_pending_fetches() {
+            self.ipc.pump_fetches(has_in_flight_net);
+        }
 
         let mut script_dirty = false;
         let mut nav_target: Option<Url> = None;
@@ -1680,7 +1796,7 @@ impl ContentWorker {
         let mut fetcher = self.make_fetcher(CacheMode::Default, None);
         if let Some(page) = self.page.as_mut() {
             if let Some(script) = page.script.as_mut() {
-                if anim_changed {
+                if animations && anim_changed {
                     script.tick_animations();
                 }
                 if !anim_events.is_empty() {
@@ -1860,7 +1976,7 @@ pub fn run_content_worker() -> Result<(), String> {
             BrokerMessage::CompactMemory => {
                 WorkerMessage::CompactResult(worker.handle_compact_memory())
             }
-            BrokerMessage::Tick => wrap_frame(worker.handle_tick()),
+            BrokerMessage::Tick { animations } => wrap_frame(worker.handle_tick(animations)),
             BrokerMessage::Shutdown => {
                 let _ = ipc.send_reply(&WorkerMessage::ShutdownAck);
                 break;

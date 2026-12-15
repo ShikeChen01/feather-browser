@@ -183,6 +183,10 @@ pub struct TabFrameMeta {
     pub content_height: f32,
     pub cursor: TabCursor,
     pub memory_bytes: u64,
+    /// Milliseconds until the page's scripts next need a tick (timers,
+    /// in-flight `fetch`/`XHR`, `requestAnimationFrame`, or media), or `None`
+    /// when scripts are idle.
+    pub next_wakeup_ms: Option<u64>,
     /// Monotonic counter bumped on every document navigation (distinct from
     /// same-document `pushState` / hash changes).
     pub navigation_seq: u64,
@@ -326,7 +330,9 @@ pub(crate) enum BrokerMessage {
         expression: String,
     },
     CompactMemory,
-    Tick,
+    Tick {
+        animations: bool,
+    },
     Shutdown,
     FetchResponse(BrokerFetchResponse),
 }
@@ -688,7 +694,10 @@ impl BrokerMessage {
             BrokerMessage::CompactMemory => {
                 JsonValue::obj([("type", JsonValue::from("CompactMemory"))])
             }
-            BrokerMessage::Tick => JsonValue::obj([("type", JsonValue::from("Tick"))]),
+            BrokerMessage::Tick { animations } => JsonValue::obj([
+                ("type", JsonValue::from("Tick")),
+                ("animations", JsonValue::Bool(*animations)),
+            ]),
             BrokerMessage::Shutdown => JsonValue::obj([("type", JsonValue::from("Shutdown"))]),
             BrokerMessage::FetchResponse(resp) => {
                 let mut obj = JsonValue::obj([
@@ -772,7 +781,12 @@ impl BrokerMessage {
                 expression: req_str(&obj, "expression")?.to_owned(),
             }),
             "CompactMemory" => Ok(BrokerMessage::CompactMemory),
-            "Tick" => Ok(BrokerMessage::Tick),
+            "Tick" => Ok(BrokerMessage::Tick {
+                animations: obj
+                    .get("animations")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(true),
+            }),
             "Shutdown" => Ok(BrokerMessage::Shutdown),
             "FetchResponse" => Ok(BrokerMessage::FetchResponse(BrokerFetchResponse {
                 id: req_u64(&obj, "id")?,
@@ -803,7 +817,7 @@ impl BrokerMessage {
 }
 
 fn frame_meta_to_json(meta: &TabFrameMeta) -> JsonValue {
-    JsonValue::obj([
+    let mut obj = JsonValue::obj([
         ("generation", JsonValue::from(meta.generation)),
         ("width", JsonValue::from(u64::from(meta.width))),
         ("height", JsonValue::from(u64::from(meta.height))),
@@ -818,7 +832,11 @@ fn frame_meta_to_json(meta: &TabFrameMeta) -> JsonValue {
         ("cursor", JsonValue::from(meta.cursor.as_str())),
         ("memory_bytes", JsonValue::from(meta.memory_bytes)),
         ("navigation_seq", JsonValue::from(meta.navigation_seq)),
-    ])
+    ]);
+    if let Some(ms) = meta.next_wakeup_ms {
+        obj.set("next_wakeup_ms", JsonValue::from(ms));
+    }
+    obj
 }
 
 fn frame_meta_from_json(obj: &JsonValue) -> Result<TabFrameMeta, String> {
@@ -843,6 +861,7 @@ fn frame_meta_from_json(obj: &JsonValue) -> Result<TabFrameMeta, String> {
             obj.get("cursor").and_then(JsonValue::as_str).unwrap_or("default"),
         ),
         memory_bytes: req_u64(obj, "memory_bytes")?,
+        next_wakeup_ms: obj.get("next_wakeup_ms").and_then(JsonValue::as_u64),
         navigation_seq: obj
             .get("navigation_seq")
             .and_then(JsonValue::as_u64)
@@ -1351,7 +1370,15 @@ impl SandboxedTab {
     /// Runs due timers, CSS animations, and `requestAnimationFrame` callbacks
     /// in the content worker, repainting into [`SharedFrameSlot`] if dirty.
     pub fn tick(&mut self) -> Result<TabFrameMeta, BrokerError> {
-        self.send_expect_frame(&BrokerMessage::Tick)
+        self.send_expect_frame(&BrokerMessage::Tick { animations: true })
+    }
+
+    /// Runs due script timers, pending `fetch`/`XHR` callbacks, and
+    /// `requestAnimationFrame` callbacks without advancing visual CSS animation
+    /// frames (used by headless/background timer wakeups so idle pages with
+    /// infinite CSS animations do not spin the renderer).
+    pub fn script_tick(&mut self) -> Result<TabFrameMeta, BrokerError> {
+        self.send_expect_frame(&BrokerMessage::Tick { animations: false })
     }
 
     /// Immediately terminates the sandboxed worker's Job Object. Subsequent
