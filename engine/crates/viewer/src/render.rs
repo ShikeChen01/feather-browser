@@ -66,6 +66,14 @@ pub struct Rendered {
     _fonts: Rc<FontLibrary>,
 }
 
+impl Rendered {
+    /// Shared font library (including `@font-face` web fonts) used to lay out
+    /// this rendered page.
+    pub(crate) fn fonts(&self) -> Rc<FontLibrary> {
+        Rc::clone(&self._fonts)
+    }
+}
+
 type FontSourceKey = (String, u16, Slant, Arc<[u8]>);
 type FontsReady = (Rc<FontLibrary>, Vec<(String, String)>);
 

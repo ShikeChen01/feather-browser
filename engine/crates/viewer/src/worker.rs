@@ -760,6 +760,7 @@ impl ContentWorker {
         )
         .map_err(|e| format!("render failed: {e}"))?;
         if let Some(script) = page.script.as_mut() {
+            script.sync_rendered(&page.document, &rendered);
             script.mark_drawn(&page.document);
         }
         self.title = title(&page.document).unwrap_or_default();
@@ -820,6 +821,7 @@ impl ContentWorker {
         )
         .map_err(|e| format!("render failed: {e}"))?;
         if let Some(script) = page.script.as_mut() {
+            script.sync_rendered(&page.document, &rendered);
             script.mark_drawn(&page.document);
         }
 
@@ -955,6 +957,7 @@ impl ContentWorker {
                 )
                 .map_err(|e| format!("render failed: {e}"))?;
                 if let Some(script) = page.script.as_mut() {
+                    script.sync_rendered(&page.document, &rendered);
                     script.mark_drawn(&page.document);
                 }
                 self.rendered = Some(rendered);
@@ -1157,6 +1160,14 @@ impl ContentWorker {
     }
 
     fn handle_evaluate_js(&mut self, expression: &str) -> Result<JsEvalResult, String> {
+        if self.rendered.is_none()
+            && self
+                .page
+                .as_ref()
+                .is_some_and(|p| p.script.is_none() && p.syntax == Syntax::Html)
+        {
+            self.ensure_rendered()?;
+        }
         let scripting = self.scripting();
         let ipc = self.ipc.clone();
         let session_fetcher = self.broker_fetcher.clone();
@@ -1189,6 +1200,12 @@ impl ContentWorker {
                 loader,
                 Some(network),
             );
+            if let Some(script) = page.script.as_mut() {
+                if let Some(rendered) = self.rendered.as_ref() {
+                    script.sync_rendered(&page.document, rendered);
+                }
+                script.mark_drawn(&page.document);
+            }
         }
 
         let Some(script) = page.script.as_mut() else {
@@ -1237,6 +1254,7 @@ impl ContentWorker {
             if let Some(script) = page.script.as_mut() {
                 script.collect_garbage(&mut page.document);
                 script.release_compile_state();
+                script.release_layout_fonts();
             }
             page.document.compact();
             page.document.shrink_to_fit();

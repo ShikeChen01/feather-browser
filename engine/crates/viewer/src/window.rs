@@ -359,6 +359,7 @@ impl View {
         let interaction = Interaction::for_page(&page);
         let drawn = draw(&page, session, window, &mut cache, &interaction)?;
         if let Some(script) = page.script.as_mut() {
+            script.sync_rendered(&page.document, &drawn);
             script.mark_drawn(&page.document);
         }
         Ok(View {
@@ -418,6 +419,7 @@ impl View {
             .map_err(|error| error.to_string())?;
         if redrawn {
             if let Some(script) = self.page.script.as_mut() {
+                script.sync_rendered(&self.page.document, &self.drawn);
                 script.mark_drawn(&self.page.document);
             }
             self.clamp_container_scrolls();
@@ -600,6 +602,7 @@ impl View {
                 )
                 .map_err(|error| error.to_string())?;
             if let Some(script) = self.page.script.as_mut() {
+                script.sync_rendered(&self.page.document, &self.drawn);
                 script.mark_drawn(&self.page.document);
             }
             self.clamp_container_scrolls();
@@ -947,6 +950,9 @@ pub fn show_session(
                             None,
                         )
                         .map_err(|error| error.to_string())?;
+                    if let Some(script) = view.page.script.as_mut() {
+                        script.sync_rendered(&view.page.document, &view.drawn);
+                    }
                     view.clamp_container_scrolls();
                     let furthest = (view.drawn.layout.size().1 - view.height()).max(0.0);
                     view.scroll = view.scroll.clamp(0.0, furthest);

@@ -560,6 +560,7 @@ impl TabState {
             .render_interactive(&page, &self.options, &mut cache, &interaction, None)
             .map_err(|e| CdpError::internal_error(format!("render failed: {e}")))?;
         if let Some(script) = page.script.as_mut() {
+            script.sync_rendered(&page.document, &rendered);
             script.mark_drawn(&page.document);
         }
 
@@ -650,6 +651,7 @@ impl TabState {
                 .map_err(|e| CdpError::internal_error(format!("render failed: {e}")))?;
             if redrawn {
                 if let Some(script) = page.script.as_mut() {
+                    script.sync_rendered(&page.document, rendered);
                     script.mark_drawn(&page.document);
                 }
                 let max_y = (rendered.layout.size().1 - self.options.height as f32).max(0.0);
@@ -673,13 +675,17 @@ impl TabState {
     }
 
     fn rerender(&mut self) -> Result<(), CdpError> {
-        let Some(page) = self.page.as_ref() else {
+        let Some(page) = self.page.as_mut() else {
             return Ok(());
         };
         let mut rendered = self
             .session
             .render_interactive(page, &self.options, &mut self.cache, &self.interaction, None)
             .map_err(|e| CdpError::internal_error(format!("render failed: {e}")))?;
+        if let Some(script) = page.script.as_mut() {
+            script.sync_rendered(&page.document, &rendered);
+            script.mark_drawn(&page.document);
+        }
         let max_y = (rendered.layout.size().1 - self.options.height as f32).max(0.0);
         self.scroll.1 = self.scroll.1.clamp(0.0, max_y);
         if self.scroll != (0.0, 0.0) {
@@ -1726,6 +1732,12 @@ impl EngineWorker {
                             scripting,
                             tab.interaction.forms.clone(),
                         );
+                        if let Some(script) = page.script.as_mut() {
+                            if let Some(rendered) = tab.rendered.as_ref() {
+                                script.sync_rendered(&page.document, rendered);
+                            }
+                            script.mark_drawn(&page.document);
+                        }
                     }
                     // A page with scripts: the engine evaluates it.
                     if let Some(page) = tab.page.as_mut()
