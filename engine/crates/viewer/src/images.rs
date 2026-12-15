@@ -141,7 +141,79 @@ pub struct PageImages {
     pub file_bytes: usize,
 }
 
+/// Lightweight header-only image, inline-SVG, and video dimensions snapshot
+/// handed to [`ScriptLayout`](crate::ScriptLayout) so CSSOM View geometry
+/// (`getBoundingClientRect`, `elementFromPoint`, `DOM.getBoxModel`,
+/// `scrollIntoView`) matches the painted layout without retaining decoded
+/// pixel bitmaps.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ImageMetrics {
+    by_address: HashMap<String, (u32, u32, bool)>,
+    inline_svgs: HashMap<NodeId, (u32, u32)>,
+    videos: HashMap<NodeId, (u32, u32)>,
+}
+
+impl feather_layout::Images for ImageMetrics {
+    fn image(&self, _address: &str) -> Option<&Image> {
+        None
+    }
+
+    fn image_size(&self, address: &str) -> Option<(u32, u32)> {
+        self.by_address
+            .get(address.trim())
+            .map(|&(w, h, _)| (w, h))
+    }
+
+    fn is_vector(&self, address: &str) -> bool {
+        self.by_address
+            .get(address.trim())
+            .is_some_and(|&(_, _, is_vec)| is_vec)
+    }
+
+    fn inline_svg_size(&self, node: NodeId) -> Option<(u32, u32)> {
+        self.inline_svgs.get(&node).copied()
+    }
+
+    fn video_size(&self, node: NodeId) -> Option<(u32, u32)> {
+        self.videos.get(&node).copied()
+    }
+}
+
 impl PageImages {
+    /// Exports a lightweight dimension-only snapshot for script layout.
+    pub(crate) fn metrics(&self) -> ImageMetrics {
+        let mut by_address = HashMap::with_capacity(self.by_address.len());
+        for (addr, &idx) in &self.by_address {
+            if let Some(entry) = self.entries.get(idx as usize) {
+                by_address.insert(
+                    addr.clone(),
+                    (entry.width, entry.height, entry.svg.is_some()),
+                );
+            }
+        }
+        let inline_svgs = self
+            .inline_svgs
+            .iter()
+            .map(|(&node, entry)| (node, (entry.width, entry.height)))
+            .collect();
+        let videos = self
+            .bitmaps
+            .iter()
+            .map(|(&node, frame)| (node, (frame.width, frame.height)))
+            .collect();
+        ImageMetrics {
+            by_address,
+            inline_svgs,
+            videos,
+        }
+    }
+
+    /// The intrinsic pixel size probed for `address`, if loaded.
+    pub(crate) fn intrinsic_size(&self, address: &str) -> Option<(u32, u32)> {
+        let entry = self.entry(address)?;
+        Some((entry.width, entry.height))
+    }
+
     /// What the page's canvases and videos show, for
     /// [`canvas_bitmap`](feather_layout::Images::canvas_bitmap).
     pub(crate) fn set_bitmaps(&mut self, bitmaps: HashMap<NodeId, feather_runtime::CanvasFrame>) {

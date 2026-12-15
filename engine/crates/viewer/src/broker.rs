@@ -183,6 +183,13 @@ pub struct TabFrameMeta {
     pub content_height: f32,
     pub cursor: TabCursor,
     pub memory_bytes: u64,
+    /// Milliseconds until the page's scripts next need a tick (timers,
+    /// in-flight `fetch`/`XHR`, `requestAnimationFrame`, or media), or `None`
+    /// when scripts are idle.
+    pub next_wakeup_ms: Option<u64>,
+    /// Monotonic counter bumped on every document navigation (distinct from
+    /// same-document `pushState` / hash changes).
+    pub navigation_seq: u64,
 }
 
 impl TabFrameMeta {
@@ -190,6 +197,21 @@ impl TabFrameMeta {
     pub const fn ready_notice(&self) -> FrameReadyNotice {
         FrameReadyNotice::new(self.generation, self.width, self.height)
     }
+}
+
+/// One entry in a tab's navigation history stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NavigationHistoryEntry {
+    pub id: u64,
+    pub url: String,
+    pub title: String,
+}
+
+/// Snapshot of a tab's navigation history stack (`Page.getNavigationHistory`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NavigationHistory {
+    pub current_index: Option<usize>,
+    pub entries: Vec<NavigationHistoryEntry>,
 }
 
 /// Result of [`SandboxedTab::evaluate_js`].
@@ -270,6 +292,10 @@ pub(crate) enum BrokerMessage {
     Reload,
     GoBack,
     GoForward,
+    GetNavigationHistory,
+    NavigateToHistoryEntry {
+        entry_id: u64,
+    },
     Resize {
         width: u32,
         height: u32,
@@ -304,7 +330,9 @@ pub(crate) enum BrokerMessage {
         expression: String,
     },
     CompactMemory,
-    Tick,
+    Tick {
+        animations: bool,
+    },
     Shutdown,
     FetchResponse(BrokerFetchResponse),
 }
@@ -314,7 +342,11 @@ pub(crate) enum WorkerMessage {
     Ready(WorkerSecurityStatus),
     FetchRequest(BrokerFetchRequest),
     FrameResult(TabFrameMeta),
-    EvalResult(JsEvalResult),
+    NavigationHistory(NavigationHistory),
+    EvalResult {
+        eval: JsEvalResult,
+        meta: Option<TabFrameMeta>,
+    },
     CompactResult(CompactMemoryResult),
     ShutdownAck,
     Error { message: String },
@@ -576,6 +608,13 @@ impl BrokerMessage {
             BrokerMessage::Reload => JsonValue::obj([("type", JsonValue::from("Reload"))]),
             BrokerMessage::GoBack => JsonValue::obj([("type", JsonValue::from("GoBack"))]),
             BrokerMessage::GoForward => JsonValue::obj([("type", JsonValue::from("GoForward"))]),
+            BrokerMessage::GetNavigationHistory => {
+                JsonValue::obj([("type", JsonValue::from("GetNavigationHistory"))])
+            }
+            BrokerMessage::NavigateToHistoryEntry { entry_id } => JsonValue::obj([
+                ("type", JsonValue::from("NavigateToHistoryEntry")),
+                ("entry_id", JsonValue::from(*entry_id)),
+            ]),
             BrokerMessage::Resize {
                 width,
                 height,
@@ -655,7 +694,10 @@ impl BrokerMessage {
             BrokerMessage::CompactMemory => {
                 JsonValue::obj([("type", JsonValue::from("CompactMemory"))])
             }
-            BrokerMessage::Tick => JsonValue::obj([("type", JsonValue::from("Tick"))]),
+            BrokerMessage::Tick { animations } => JsonValue::obj([
+                ("type", JsonValue::from("Tick")),
+                ("animations", JsonValue::Bool(*animations)),
+            ]),
             BrokerMessage::Shutdown => JsonValue::obj([("type", JsonValue::from("Shutdown"))]),
             BrokerMessage::FetchResponse(resp) => {
                 let mut obj = JsonValue::obj([
@@ -693,6 +735,10 @@ impl BrokerMessage {
             "Reload" => Ok(BrokerMessage::Reload),
             "GoBack" => Ok(BrokerMessage::GoBack),
             "GoForward" => Ok(BrokerMessage::GoForward),
+            "GetNavigationHistory" => Ok(BrokerMessage::GetNavigationHistory),
+            "NavigateToHistoryEntry" => Ok(BrokerMessage::NavigateToHistoryEntry {
+                entry_id: req_u64(&obj, "entry_id")?,
+            }),
             "Resize" => Ok(BrokerMessage::Resize {
                 width: req_u32(&obj, "width")?,
                 height: req_u32(&obj, "height")?,
@@ -735,7 +781,12 @@ impl BrokerMessage {
                 expression: req_str(&obj, "expression")?.to_owned(),
             }),
             "CompactMemory" => Ok(BrokerMessage::CompactMemory),
-            "Tick" => Ok(BrokerMessage::Tick),
+            "Tick" => Ok(BrokerMessage::Tick {
+                animations: obj
+                    .get("animations")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(true),
+            }),
             "Shutdown" => Ok(BrokerMessage::Shutdown),
             "FetchResponse" => Ok(BrokerMessage::FetchResponse(BrokerFetchResponse {
                 id: req_u64(&obj, "id")?,
@@ -763,6 +814,59 @@ impl BrokerMessage {
             other => Err(format!("unknown broker message type '{other}'")),
         }
     }
+}
+
+fn frame_meta_to_json(meta: &TabFrameMeta) -> JsonValue {
+    let mut obj = JsonValue::obj([
+        ("generation", JsonValue::from(meta.generation)),
+        ("width", JsonValue::from(u64::from(meta.width))),
+        ("height", JsonValue::from(u64::from(meta.height))),
+        ("title", JsonValue::from(meta.title.as_str())),
+        ("url", JsonValue::from(meta.url.as_str())),
+        ("can_go_back", JsonValue::Bool(meta.can_go_back)),
+        ("can_go_forward", JsonValue::Bool(meta.can_go_forward)),
+        (
+            "content_height",
+            JsonValue::from(f64::from(meta.content_height)),
+        ),
+        ("cursor", JsonValue::from(meta.cursor.as_str())),
+        ("memory_bytes", JsonValue::from(meta.memory_bytes)),
+        ("navigation_seq", JsonValue::from(meta.navigation_seq)),
+    ]);
+    if let Some(ms) = meta.next_wakeup_ms {
+        obj.set("next_wakeup_ms", JsonValue::from(ms));
+    }
+    obj
+}
+
+fn frame_meta_from_json(obj: &JsonValue) -> Result<TabFrameMeta, String> {
+    Ok(TabFrameMeta {
+        generation: req_u64(obj, "generation")?,
+        width: req_u32(obj, "width")?,
+        height: req_u32(obj, "height")?,
+        title: obj
+            .get("title")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        url: obj
+            .get("url")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        can_go_back: req_bool(obj, "can_go_back")?,
+        can_go_forward: req_bool(obj, "can_go_forward")?,
+        content_height: req_f32(obj, "content_height")?,
+        cursor: TabCursor::from_str_name(
+            obj.get("cursor").and_then(JsonValue::as_str).unwrap_or("default"),
+        ),
+        memory_bytes: req_u64(obj, "memory_bytes")?,
+        next_wakeup_ms: obj.get("next_wakeup_ms").and_then(JsonValue::as_u64),
+        navigation_seq: obj
+            .get("navigation_seq")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0),
+    })
 }
 
 impl WorkerMessage {
@@ -811,23 +915,31 @@ impl WorkerMessage {
                 }
                 obj
             }
-            WorkerMessage::FrameResult(meta) => JsonValue::obj([
-                ("type", JsonValue::from("FrameResult")),
-                ("generation", JsonValue::from(meta.generation)),
-                ("width", JsonValue::from(u64::from(meta.width))),
-                ("height", JsonValue::from(u64::from(meta.height))),
-                ("title", JsonValue::from(meta.title.as_str())),
-                ("url", JsonValue::from(meta.url.as_str())),
-                ("can_go_back", JsonValue::Bool(meta.can_go_back)),
-                ("can_go_forward", JsonValue::Bool(meta.can_go_forward)),
-                (
-                    "content_height",
-                    JsonValue::from(f64::from(meta.content_height)),
-                ),
-                ("cursor", JsonValue::from(meta.cursor.as_str())),
-                ("memory_bytes", JsonValue::from(meta.memory_bytes)),
-            ]),
-            WorkerMessage::EvalResult(eval) => {
+            WorkerMessage::FrameResult(meta) => {
+                let mut obj = frame_meta_to_json(meta);
+                obj.set("type", JsonValue::from("FrameResult"));
+                obj
+            }
+            WorkerMessage::NavigationHistory(hist) => {
+                let entries = hist
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        JsonValue::obj([
+                            ("id", JsonValue::from(e.id)),
+                            ("url", JsonValue::from(e.url.as_str())),
+                            ("title", JsonValue::from(e.title.as_str())),
+                        ])
+                    })
+                    .collect();
+                let current_index = hist.current_index.map_or(-1_i64, |i| i as i64);
+                JsonValue::obj([
+                    ("type", JsonValue::from("NavigationHistory")),
+                    ("current_index", JsonValue::from(current_index)),
+                    ("entries", JsonValue::Array(entries)),
+                ])
+            }
+            WorkerMessage::EvalResult { eval, meta } => {
                 let mut obj = JsonValue::obj([
                     ("type", JsonValue::from("EvalResult")),
                     ("ok", JsonValue::Bool(eval.ok)),
@@ -835,6 +947,9 @@ impl WorkerMessage {
                 ]);
                 if let Some(ex) = &eval.exception {
                     obj.set("exception", JsonValue::from(ex.as_str()));
+                }
+                if let Some(m) = meta {
+                    obj.set("meta", frame_meta_to_json(m));
                 }
                 obj
             }
@@ -901,40 +1016,54 @@ impl WorkerMessage {
                     .unwrap_or(false),
                 document_cookies: string_list_from_json(obj.get("document_cookies")),
             })),
-            "FrameResult" => Ok(WorkerMessage::FrameResult(TabFrameMeta {
-                generation: req_u64(&obj, "generation")?,
-                width: req_u32(&obj, "width")?,
-                height: req_u32(&obj, "height")?,
-                title: obj
-                    .get("title")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                url: obj
-                    .get("url")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                can_go_back: req_bool(&obj, "can_go_back")?,
-                can_go_forward: req_bool(&obj, "can_go_forward")?,
-                content_height: req_f32(&obj, "content_height")?,
-                cursor: TabCursor::from_str_name(
-                    obj.get("cursor").and_then(JsonValue::as_str).unwrap_or("default"),
-                ),
-                memory_bytes: req_u64(&obj, "memory_bytes")?,
-            })),
-            "EvalResult" => Ok(WorkerMessage::EvalResult(JsEvalResult {
-                ok: req_bool(&obj, "ok")?,
-                value_json: obj
-                    .get("value_json")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("null")
-                    .to_owned(),
-                exception: obj
-                    .get("exception")
-                    .and_then(JsonValue::as_str)
-                    .map(str::to_owned),
-            })),
+            "FrameResult" => Ok(WorkerMessage::FrameResult(frame_meta_from_json(&obj)?)),
+            "NavigationHistory" => {
+                let current_index = obj
+                    .get("current_index")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|i| usize::try_from(i).ok());
+                let mut entries = Vec::new();
+                if let Some(arr) = obj.get("entries").and_then(JsonValue::as_array) {
+                    for item in arr {
+                        entries.push(NavigationHistoryEntry {
+                            id: req_u64(item, "id")?,
+                            url: item
+                                .get("url")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            title: item
+                                .get("title")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                        });
+                    }
+                }
+                Ok(WorkerMessage::NavigationHistory(NavigationHistory {
+                    current_index,
+                    entries,
+                }))
+            }
+            "EvalResult" => {
+                let eval = JsEvalResult {
+                    ok: req_bool(&obj, "ok")?,
+                    value_json: obj
+                        .get("value_json")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("null")
+                        .to_owned(),
+                    exception: obj
+                        .get("exception")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_owned),
+                };
+                let meta = match obj.get("meta") {
+                    Some(m) if !matches!(m, JsonValue::Null) => Some(frame_meta_from_json(m)?),
+                    _ => None,
+                };
+                Ok(WorkerMessage::EvalResult { eval, meta })
+            }
             "CompactResult" => Ok(WorkerMessage::CompactResult(CompactMemoryResult {
                 before_bytes: req_u64(&obj, "before_bytes")?,
                 after_bytes: req_u64(&obj, "after_bytes")?,
@@ -1100,6 +1229,26 @@ impl SandboxedTab {
         self.send_expect_frame(&BrokerMessage::GoForward)
     }
 
+    /// Returns the tab's navigation history entries and active index.
+    pub fn navigation_history(&mut self) -> Result<NavigationHistory, BrokerError> {
+        match self.send_and_pump(&BrokerMessage::GetNavigationHistory)? {
+            WorkerMessage::NavigationHistory(hist) => Ok(hist),
+            WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
+            other => Err(BrokerError::Protocol(format!(
+                "expected NavigationHistory from worker, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Navigates to the history entry with `entry_id` without truncating
+    /// forward history.
+    pub fn navigate_to_history_entry(
+        &mut self,
+        entry_id: u64,
+    ) -> Result<TabFrameMeta, BrokerError> {
+        self.send_expect_frame(&BrokerMessage::NavigateToHistoryEntry { entry_id })
+    }
+
     /// Resizes the content worker's viewport to CSS `(width, height)` and DPI `scale`.
     pub fn resize(
         &mut self,
@@ -1186,10 +1335,19 @@ impl SandboxedTab {
 
     /// Evaluates a JavaScript `expression` inside the sandboxed page runtime.
     pub fn evaluate_js(&mut self, expression: &str) -> Result<JsEvalResult, BrokerError> {
+        self.evaluate_js_with_meta(expression).map(|(eval, _)| eval)
+    }
+
+    /// Evaluates a JavaScript `expression` inside the sandboxed page runtime
+    /// and returns updated frame/page metadata alongside the result.
+    pub fn evaluate_js_with_meta(
+        &mut self,
+        expression: &str,
+    ) -> Result<(JsEvalResult, Option<TabFrameMeta>), BrokerError> {
         match self.send_and_pump(&BrokerMessage::EvaluateJs {
             expression: expression.to_owned(),
         })? {
-            WorkerMessage::EvalResult(res) => Ok(res),
+            WorkerMessage::EvalResult { eval, meta } => Ok((eval, meta)),
             WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
             other => Err(BrokerError::Protocol(format!(
                 "expected EvalResult from worker, got {other:?}"
@@ -1212,7 +1370,15 @@ impl SandboxedTab {
     /// Runs due timers, CSS animations, and `requestAnimationFrame` callbacks
     /// in the content worker, repainting into [`SharedFrameSlot`] if dirty.
     pub fn tick(&mut self) -> Result<TabFrameMeta, BrokerError> {
-        self.send_expect_frame(&BrokerMessage::Tick)
+        self.send_expect_frame(&BrokerMessage::Tick { animations: true })
+    }
+
+    /// Runs due script timers, pending `fetch`/`XHR` callbacks, and
+    /// `requestAnimationFrame` callbacks without advancing visual CSS animation
+    /// frames (used by headless/background timer wakeups so idle pages with
+    /// infinite CSS animations do not spin the renderer).
+    pub fn script_tick(&mut self) -> Result<TabFrameMeta, BrokerError> {
+        self.send_expect_frame(&BrokerMessage::Tick { animations: false })
     }
 
     /// Immediately terminates the sandboxed worker's Job Object. Subsequent

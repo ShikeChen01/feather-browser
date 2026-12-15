@@ -1,0 +1,575 @@
+/**
+ * Self-check: starts the built server over stdio, drives a real headless
+ * Feather through every tool against pages served from this script, and exits
+ * non-zero on the first failure.
+ *
+ * Run with: npm run build && npm run smoke
+ */
+import { strict as assert } from "node:assert";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import zlib from "node:zlib";
+
+import { Client } from "@modelcontextprotocol/client";
+import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+
+const EXPECTED_TOOLS = [
+  "feather_clear_cookies",
+  "feather_click",
+  "feather_close_tab",
+  "feather_evaluate",
+  "feather_get_cookies",
+  "feather_go_back",
+  "feather_go_forward",
+  "feather_list_tabs",
+  "feather_navigate",
+  "feather_new_tab",
+  "feather_press_key",
+  "feather_reload",
+  "feather_screenshot",
+  "feather_scroll",
+  "feather_select_option",
+  "feather_select_tab",
+  "feather_snapshot",
+  "feather_status",
+  "feather_stop",
+  "feather_type",
+  "feather_wait_for"
+];
+
+// ---- Pages under test -------------------------------------------------------
+
+const HOME = `<!doctype html><html><head><title>Feather MCP test page</title></head><body style="margin:0">
+<h1>Test shop</h1>
+<nav aria-label="Main"><ul><li><a href="/page2">Second page</a></li><li><a href="/cookie">Cookie page</a></li></ul></nav>
+<form action="/result" method="get">
+  <label for="q">Query</label> <input id="q" name="q" placeholder="Search">
+  <label><input type="checkbox" id="agree" name="agree"> I agree</label>
+  <select id="size" name="size"><option value="s">Small</option><option value="m" selected>Medium</option><option value="l">Large</option></select>
+  <textarea id="notes" name="notes"></textarea>
+  <input type="password" id="pw" name="pw">
+  <button id="go" type="submit">Go</button>
+</form>
+<p>Plain paragraph with an <a href="/page2?from=inline">inline link</a> in it.</p>
+<p><a href="https://no-such-host.invalid/gone">Dead link</a></p>
+<table><tr><th>Name</th><th>Qty</th></tr><tr><td>Apple</td><td>3</td></tr></table>
+<div style="display:none">SECRET HIDDEN TEXT</div>
+<div id="later">waiting</div>
+<div id="fetched">not fetched</div>
+<button id="counter" onclick="this.textContent = 'Count ' + (++window.clicks)">Count 0</button>
+<input id="keys" placeholder="Keys">
+<div style="height:2600px">spacer</div>
+<button id="far" onclick="document.getElementById('far-out').textContent = 'far button pressed'">Far button</button>
+<div id="far-out">far button idle</div>
+<script>
+  window.clicks = 0;
+  setTimeout(function () { document.getElementById('later').textContent = 'timer content ready'; }, 400);
+  fetch('/api').then(function (r) { return r.text(); }).then(function (t) { document.getElementById('fetched').textContent = t; });
+</script>
+</body></html>`;
+
+/**
+ * Feather measures a page for script without its images, so an image with no
+ * width/height makes script geometry disagree with what is painted: here
+ * everything below the image is drawn 420 px lower than getBoundingClientRect
+ * says. The decoy is drawn exactly where script geometry puts the real button.
+ */
+const SHIFTED = `<!doctype html><html><head><title>Shifted page</title></head><body style="margin:0">
+<p>Above the image.</p>
+<img src="/tall.png" alt="tall banner">
+<p><button id="real" onclick="document.getElementById('out').textContent = 'real pressed ' + (++window.realCount)">Real button</button></p>
+<p><a href="/page2?from=shifted">Shifted link</a></p>
+<p><a href="https://no-such-host.invalid/gone">Dead link</a></p>
+<p><label for="note">Note</label> <input id="note" name="note"></p>
+<p id="out">nothing pressed</p>
+<button id="decoy" style="position:absolute;left:0;top:78px;width:300px;height:40px" onclick="document.getElementById('out').textContent = 'DECOY PRESSED'">Decoy</button>
+<script>window.realCount = 0;</script>
+</body></html>`;
+
+/** A plain grey PNG of the given size. */
+function png(width: number, height: number): Buffer {
+  const table = Array.from({ length: 256 }, (_, n) => {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    return c >>> 0;
+  });
+  const crc = (data: Buffer): number => {
+    let c = 0xffffffff;
+    for (const byte of data) c = (table[(c ^ byte) & 0xff] as number) ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type: string, data: Buffer): Buffer => {
+    const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length, 0);
+    const sum = Buffer.alloc(4);
+    sum.writeUInt32BE(crc(body), 0);
+    return Buffer.concat([length, body, sum]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8; // bits per channel
+  header[9] = 2; // RGB
+  const row = Buffer.alloc(1 + width * 3, 0x99);
+  row[0] = 0;
+  const pixels = Buffer.concat(Array.from({ length: height }, () => row));
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", header), chunk("IDAT", zlib.deflateSync(pixels)), chunk("IEND", Buffer.alloc(0))]);
+}
+
+/**
+ * A big page with one endless CSS animation. While an animation runs, Feather
+ * restyles the whole page for every style read, which without care makes
+ * reading this page take minutes.
+ */
+const animatedPage = (): string => {
+  const items: string[] = [];
+  for (let i = 1; i <= 2500; i++) items.push(`<li><a href="/page2?item=${i}">Item ${i}</a> <span class="${i % 50 === 0 ? "gone" : "kept"}">detail ${i}</span></li>`);
+  return `<!doctype html><title>Animated page</title><style>@keyframes pulse { from { opacity: 1 } to { opacity: 0.2 } } #dot { animation: pulse 2s infinite alternate; width: 10px; height: 10px; background: red } .gone { display: none }</style><h1>Animated</h1><div id="dot"></div><ul>${items.join("")}</ul><button id="after">After the list</button>`;
+};
+
+const longPage = (): string => {
+  const paragraphs: string[] = [];
+  for (let i = 1; i <= 400; i++) paragraphs.push(`<p>Paragraph ${i}: ${"lorem ipsum dolor sit amet ".repeat(4)}${i === 377 ? "NEEDLE-IN-HAYSTACK" : ""}</p>`);
+  return `<!doctype html><title>Long page</title><h1>Long</h1>${paragraphs.join("")}`;
+};
+
+const web = http.createServer((req, res) => {
+  const url = new URL(req.url ?? "/", "http://127.0.0.1");
+  const html = (body: string, headers: Record<string, string> = {}): void => {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", ...headers });
+    res.end(body);
+  };
+  if (url.pathname === "/") html(HOME);
+  else if (url.pathname === "/page2") html(`<!doctype html><title>Second page</title><h1>Second page</h1><p>from=${url.searchParams.get("from") ?? "nav"}</p><a href="/">Home</a>`);
+  else if (url.pathname === "/result") html(`<!doctype html><title>Results</title><h1>Results</h1><p id="echo">q=${url.searchParams.get("q")};agree=${url.searchParams.get("agree")};size=${url.searchParams.get("size")}</p>`);
+  else if (url.pathname === "/cookie") html("<!doctype html><title>Cookie page</title><p>cookie set</p>", { "Set-Cookie": "smoke_session=abc123; Path=/; HttpOnly" });
+  else if (url.pathname === "/long") html(longPage());
+  else if (url.pathname === "/animated") html(animatedPage());
+  else if (url.pathname === "/shifted") html(SHIFTED);
+  else if (url.pathname === "/tall.png") {
+    res.writeHead(200, { "Content-Type": "image/png" });
+    res.end(png(40, 420));
+  } else if (url.pathname === "/post") {
+    // Posts back to its own address: a new page each time, at an unchanged URL.
+    let body = "";
+    req.on("data", chunk => (body += String(chunk)));
+    req.on("end", () => {
+      const said = new URLSearchParams(body).get("say") ?? "";
+      html(`<!doctype html><title>Post page</title><h1>Post page</h1><p id="got">${req.method === "POST" ? `posted: ${said}` : "nothing posted yet"}</p><form method="post" action="/post"><input name="say" aria-label="Say"><button type="submit">Post it</button></form>`);
+    });
+  }
+  else if (url.pathname === "/api") {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("fetched from api");
+  } else if (url.pathname === "/slow") setTimeout(() => html("<title>Slow</title>slow"), 4000);
+  else {
+    res.writeHead(404, { "Content-Type": "text/html" });
+    res.end("<title>Not found</title>missing");
+  }
+});
+await new Promise<void>(resolve => web.listen(0, "127.0.0.1", resolve));
+const base = `http://127.0.0.1:${(web.address() as AddressInfo).port}`;
+
+// ---- Client -----------------------------------------------------------------
+
+const dataRoot = mkdtempSync(path.join(os.tmpdir(), "feather-mcp-smoke-"));
+const client = new Client({ name: "feather-mcp-smoke", version: "1.0.0" });
+const transport = new StdioClientTransport({
+  command: process.execPath,
+  args: ["dist/index.js"],
+  env: { ...getDefaultEnvironment(), FEATHER_MCP_DATA_ROOT: dataRoot, ...(process.env.FEATHER_BIN ? { FEATHER_BIN: process.env.FEATHER_BIN } : {}) },
+  stderr: "inherit"
+});
+await client.connect(transport);
+
+interface Called {
+  text: string;
+  isError: boolean;
+  images: Array<{ data: string; mimeType: string }>;
+  structured: Record<string, unknown> | undefined;
+}
+
+async function call(name: string, args: Record<string, unknown> = {}): Promise<Called> {
+  const started = Date.now();
+  const result = await client.callTool({ name, arguments: args });
+  const content = (result.content ?? []) as Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+  const text = content.filter(part => part.type === "text").map(part => part.text ?? "").join("\n");
+  const images = content.filter(part => part.type === "image").map(part => ({ data: part.data ?? "", mimeType: part.mimeType ?? "" }));
+  if (process.env.SMOKE_VERBOSE) console.error(`\n=== ${name} ${JSON.stringify(args)} [${Date.now() - started} ms]${result.isError ? " ERROR" : ""}\n${text}`);
+  return { text, isError: result.isError === true, images, structured: result.structuredContent as Record<string, unknown> | undefined };
+}
+
+async function ok(name: string, args: Record<string, unknown> = {}): Promise<Called> {
+  const result = await call(name, args);
+  assert.ok(!result.isError, `${name} failed: ${result.text}`);
+  return result;
+}
+
+async function fails(name: string, args: Record<string, unknown>, pattern: RegExp): Promise<void> {
+  const result = await call(name, args);
+  assert.ok(result.isError, `${name} ${JSON.stringify(args)} should have failed but returned: ${result.text}`);
+  assert.match(result.text, pattern);
+}
+
+let step = 0;
+function passed(what: string): void {
+  console.error(`  ok ${++step} - ${what}`);
+}
+
+function featherPids(): number[] {
+  const listed = execFileSync("tasklist", ["/FI", "IMAGENAME eq feather.exe", "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true });
+  return listed.split(/\r?\n/).map(line => Number(line.split('","')[1])).filter(Number.isInteger);
+}
+
+// Any Feather already running (the person's own browser) must come through this untouched.
+const bystanders = featherPids();
+
+try {
+  // ---- Before Feather starts ----
+  const { tools } = await client.listTools();
+  assert.deepEqual(tools.map(tool => tool.name).sort(), EXPECTED_TOOLS);
+  for (const tool of tools) {
+    assert.ok(tool.title, `${tool.name} has no title`);
+    assert.ok((tool.description ?? "").length > 60, `${tool.name} has a thin description`);
+    assert.ok(tool.annotations, `${tool.name} has no annotations`);
+  }
+  passed("lists 21 tools, each with title, description and annotations");
+
+  const idle = await ok("feather_status");
+  assert.match(idle.text, /not running/);
+  assert.match((await ok("feather_list_tabs")).text, /not running/);
+  assert.match((await ok("feather_stop")).text, /was not running/);
+  passed("status, list_tabs and stop do not start Feather");
+
+  // ---- Opening and reading ----
+  const home = await ok("feather_navigate", { url: base });
+  assert.match(home.text, /Page: Feather MCP test page/);
+  assert.match(home.text, /# Test shop/);
+  assert.match(home.text, /--- navigation: Main ---/);
+  assert.match(home.text, /- \[Second page\]\(e\d+\)/);
+  assert.match(home.text, /\[textbox: Query\]\(e\d+\)/);
+  assert.match(home.text, /\[checkbox: I agree \(unchecked\)\]\(e\d+\)/);
+  assert.match(home.text, /\[select: size = "Medium"\]\(e\d+\)/);
+  assert.match(home.text, /\[button: Go\]\(e\d+\)/);
+  assert.match(home.text, /Plain paragraph with an \[inline link\]\(e\d+\) in it\./);
+  assert.match(home.text, /\| Name \| Qty \|/);
+  assert.ok(!home.text.includes("SECRET HIDDEN TEXT"), "hidden text must not be in the outline");
+  passed("navigate returns a readable outline with controls marked");
+
+  const status = await ok("feather_status", { response_format: "json" });
+  assert.equal(status.structured?.running, true);
+  const featherPid = status.structured?.pid as number;
+  assert.ok(featherPids().includes(featherPid), "status reports a live feather.exe pid");
+  assert.match(String(status.structured?.cdpEndpoint), /^ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\//);
+  assert.ok(String(status.structured?.profileDir).startsWith(dataRoot), "profile lives under the data root");
+  const memory = status.structured?.memory as { totalBytes: number } | undefined;
+  assert.ok(memory && memory.totalBytes > 1_000_000, "status reports memory use");
+  assert.match((await ok("feather_status")).text, /Feather is running: Feather\/[\d.]+, process \d+/);
+  passed(`status reports the running engine (${(memory.totalBytes / 1048576).toFixed(1)} MB for one tab)`);
+
+  // ---- Timers and fetch only run during tool calls ----
+  const waited = await ok("feather_wait_for", { text: "timer content ready", timeout_ms: 5000 });
+  assert.match(waited.text, /Found after \d+ ms/);
+  assert.match((await ok("feather_snapshot", { contains: "fetched" })).text, /fetched from api/);
+  await fails("feather_wait_for", { text: "a", selector: "b" }, /at most one/);
+  const timedOut = await ok("feather_wait_for", { text: "this text never appears", timeout_ms: 400 });
+  assert.match(timedOut.text, /Timed out after/);
+  assert.match((await ok("feather_wait_for", { selector: "#far" })).text, /Found after/);
+  assert.match((await ok("feather_wait_for", { text_gone: "waiting", timeout_ms: 2000 })).text, /Found after/);
+  passed("wait_for sees timer- and fetch-driven content, and times out cleanly");
+
+  // ---- Snapshot variants ----
+  const controls = await ok("feather_snapshot", { mode: "controls" });
+  assert.match(controls.text, /e\d+ link "Second page" -> http:\/\/127\.0\.0\.1:\d+\/page2/);
+  assert.match(controls.text, /e\d+ select "size" = "Medium" options: Small \| Medium \| Large/);
+  const scoped = await ok("feather_snapshot", { selector: "nav" });
+  assert.match(scoped.text, /Second page/);
+  assert.ok(!scoped.text.includes("Plain paragraph"), "selector limits the outline");
+  const asJson = await ok("feather_snapshot", { response_format: "json", mode: "controls" });
+  assert.equal(asJson.structured?.title, "Feather MCP test page");
+  assert.ok(Array.isArray(asJson.structured?.controls) && (asJson.structured.controls as unknown[]).length >= 8);
+  await fails("feather_snapshot", { selector: "#nope" }, /No element matches selector #nope/);
+  await fails("feather_snapshot", { selector: "a[[" }, /Invalid CSS selector/);
+  passed("snapshot modes: controls, selector, json, and selector errors");
+
+  // ---- Clicking ----
+  const counted = await ok("feather_click", { label: "Count 0" });
+  assert.match(counted.text, /Clicked button "Count 0" \(e\d+\)/);
+  assert.match((await ok("feather_snapshot", { contains: "Count" })).text, /\[button: Count 1\]/);
+  await ok("feather_click", { selector: "#counter", double: true });
+  assert.match((await ok("feather_snapshot", { contains: "Count" })).text, /\[button: Count 3\]/);
+  passed("click by label and selector; double click presses twice");
+
+  const ticked = await ok("feather_click", { label: "I agree" });
+  assert.match(ticked.text, /Clicked/);
+  assert.match((await ok("feather_snapshot", { contains: "I agree" })).text, /\[checkbox: I agree \(checked\)\]/);
+  passed("clicking a checkbox ticks it");
+
+  // The far button is 2600 px down: it must be scrolled to with wheel input, then hit by a real pointer.
+  const far = await ok("feather_click", { label: "Far button" });
+  assert.ok(!/from script/.test(far.text), `far click should use a real pointer: ${far.text}`);
+  assert.match((await ok("feather_snapshot", { contains: "far button" })).text, /far button pressed/);
+  passed("click scrolls a far-away element into view and hits it with the pointer");
+
+  await fails("feather_click", { ref: "e99999" }, /No element has ref e99999.*feather_snapshot/s);
+  await fails("feather_click", { label: "No such thing anywhere" }, /No link, button or field is labelled/);
+  await fails("feather_click", {}, /exactly one of ref, selector or label/);
+  await fails("feather_click", { ref: "e1", label: "x" }, /exactly one of ref, selector or label/);
+  await fails("feather_click", { ref: "banana" }, /Refs look like/);
+  await fails("feather_click", { label: "Dead link" }, /Clicked link "Dead link", but the page that should have opened could not be loaded: .*still shows the page it was on/s);
+  assert.equal((await ok("feather_evaluate", { code: "document.title" })).text, "Feather MCP test page");
+  passed("click errors say how to recover; a link to an unreachable site reports the failed load");
+
+  // ---- Scrolling ----
+  const top = await ok("feather_scroll", { direction: "top" });
+  assert.match(top.text, /at the top of \d+ px/);
+  const down = await ok("feather_scroll", { direction: "down", pages: 2 });
+  assert.match(down.text, /Scrolled from 0 px to \d+ px/);
+  const toElement = await ok("feather_scroll", { selector: "#far" });
+  assert.match(toElement.text, /button "Far button" is in view\./);
+  assert.match((await ok("feather_scroll", { direction: "bottom" })).text, /at the bottom of|did not move/);
+  await ok("feather_scroll", { direction: "top" });
+  // After scrolling about, a click near the top must still land where it should.
+  await ok("feather_click", { selector: "#counter" });
+  assert.match((await ok("feather_snapshot", { contains: "Count" })).text, /\[button: Count 4\]/);
+  passed("scroll by screens, to an element and to the ends; clicks stay accurate afterwards");
+
+  // ---- Typing, keys, select, submit ----
+  const typed = await ok("feather_type", { label: "Query", text: "feather engine" });
+  assert.match(typed.text, /Typed into textbox "Query" = "feather engine"/);
+  const appended = await ok("feather_type", { selector: "#q", text: " rocks", clear: false });
+  assert.match(appended.text, /= "feather engine rocks"/);
+  const secret = await ok("feather_type", { selector: "#pw", text: "hunter2" });
+  assert.ok(!secret.text.includes("hunter2"), "password values must be masked");
+  await ok("feather_type", { selector: "#notes", text: "line one" });
+  await fails("feather_type", { label: "Go", text: "x" }, /is not a text field/);
+  passed("type replaces, appends, masks passwords and rejects non-fields");
+
+  await ok("feather_type", { selector: "#keys", text: "abc" });
+  await ok("feather_press_key", { key: "Backspace" });
+  await ok("feather_press_key", { key: "d" });
+  assert.match((await ok("feather_evaluate", { code: "document.getElementById('keys').value" })).text, /^abd$/);
+  await fails("feather_press_key", { key: "Hyper+Q" }, /Unknown modifier/);
+  await fails("feather_press_key", { key: "NotAKey" }, /Unknown key/);
+  passed("press_key edits the focused field and rejects unknown keys");
+
+  const chosen = await ok("feather_select_option", { selector: "#size", option: "large" });
+  assert.match(chosen.text, /select "size" = "Large"/);
+  assert.match((await ok("feather_select_option", { label: "size", index: 0 })).text, /= "Small"/);
+  await fails("feather_select_option", { selector: "#size", option: "Huge" }, /No such option\. Available: Small \| Medium \| Large/);
+  await fails("feather_select_option", { selector: "#q", option: "x" }, /is not a <select> list/);
+  await fails("feather_select_option", { selector: "#size" }, /either option .* or index/);
+  await ok("feather_select_option", { selector: "#size", option: "l" });
+  passed("select_option by text, index and value, with helpful errors");
+
+  const submitted = await ok("feather_type", { selector: "#q", text: "rust engine", submit: true });
+  assert.match(submitted.text, /The tab is now at a different address/);
+  assert.match(submitted.text, /Page: Results/);
+  assert.match(submitted.text, /q=rust engine;agree=on;size=l/);
+  passed("type with submit sends the form and returns the new page");
+
+  // ---- History ----
+  const back = await ok("feather_go_back");
+  assert.match(back.text, /Went back one page/);
+  assert.match(back.text, /Page: Feather MCP test page/);
+  assert.match((await ok("feather_go_forward")).text, /Page: Results/);
+  await fails("feather_go_forward", {}, /no later page/);
+  await ok("feather_go_back");
+  await fails("feather_go_back", {}, /no earlier page/);
+  assert.match((await ok("feather_reload", { include_snapshot: true })).text, /Reloaded the page[\s\S]*# Test shop/);
+  const followed = await ok("feather_click", { label: "inline link" });
+  assert.match(followed.text, /Page: Second page[\s\S]*from=inline/);
+  await ok("feather_go_back");
+  passed("back, forward and reload; following a link returns the new page");
+
+  // ---- Evaluate ----
+  assert.equal((await ok("feather_evaluate", { code: "6 * 7" })).text, "42");
+  assert.equal((await ok("feather_evaluate", { code: "document.title" })).text, "Feather MCP test page");
+  assert.deepEqual(JSON.parse((await ok("feather_evaluate", { code: "({a: 1, b: [true, null]})" })).text), { a: 1, b: [true, null] });
+  assert.match((await ok("feather_evaluate", { code: "document.querySelector('#go')" })).text, /button "Go" \(ref e\d+\)/);
+  assert.match((await ok("feather_evaluate", { code: "document.querySelectorAll('nav a')" })).text, /0: link "Second page" \(ref e\d+\)\n1: link "Cookie page"/);
+  assert.equal((await ok("feather_evaluate", { code: "new Promise(function (resolve) { setTimeout(function () { resolve('later value'); }, 300); })" })).text, "later value");
+  assert.equal((await ok("feather_evaluate", { code: "fetch('/api').then(function (r) { return r.text(); })" })).text, "fetched from api");
+  assert.equal((await ok("feather_evaluate", { code: "void 0" })).text, "undefined");
+  await fails("feather_evaluate", { code: "null.nothing" }, /The code threw: TypeError/);
+  await fails("feather_evaluate", { code: "new Promise(function () {})", timeout_ms: 300 }, /did not settle within/);
+  passed("evaluate returns values, JSON, elements, lists and settled promises; reports throws and timeouts");
+
+  // ---- Screenshots ----
+  const shot = await ok("feather_screenshot");
+  assert.equal(shot.images.length, 1);
+  assert.equal(shot.images[0]?.mimeType, "image/png");
+  assert.equal(Buffer.from(shot.images[0]?.data ?? "", "base64").subarray(1, 4).toString(), "PNG");
+  assert.match(shot.text, /1024x768 px PNG/);
+  const shotPath = path.join(dataRoot, "full.png");
+  const full = await ok("feather_screenshot", { full_page: true, save_to: shotPath });
+  assert.match(full.text, /1024x(\d{4}) px PNG/);
+  assert.ok(statSync(shotPath).size > 1000, "full-page screenshot was saved");
+  await fails("feather_screenshot", { save_to: shotPath }, /already exists and will not be overwritten/);
+  await fails("feather_screenshot", { save_to: "relative.png" }, /must be an absolute path/);
+  await fails("feather_screenshot", { save_to: path.join(dataRoot, "shot.jpg") }, /must end in \.png/);
+  // The viewport must be back to normal after a full-page capture.
+  assert.match((await ok("feather_screenshot")).text, /1024x768 px PNG/);
+  passed("screenshots: viewport, full page, saved to file, refusing to overwrite");
+
+  // ---- A page whose painted layout differs from its script geometry ----
+  await ok("feather_navigate", { url: `${base}/shifted` });
+  const realClick = await ok("feather_click", { label: "Real button" });
+  assert.match((await ok("feather_snapshot", { contains: "pressed" })).text, /real pressed 1/, `the real button, not the decoy, must be pressed: ${realClick.text}`);
+  await ok("feather_click", { selector: "#real", double: true });
+  assert.match((await ok("feather_snapshot", { contains: "pressed" })).text, /real pressed 3/);
+  const shiftedType = await ok("feather_type", { label: "Note", text: "typed below the image" });
+  assert.match(shiftedType.text, /= "typed below the image"/);
+  assert.match((await ok("feather_snapshot", { contains: "pressed" })).text, /real pressed 3/, "typing must not press anything");
+  // Clicking a dead link below an unsized image surfaces the navigation load error and preserves the current page.
+  await fails("feather_click", { label: "Dead link" }, /could not be loaded.*still shows the page it was on/i);
+  const shiftedScroll = await ok("feather_scroll", { label: "Shifted link" });
+  assert.match(shiftedScroll.text, /is in view\.|could not be confirmed in view/);
+  const shiftedLink = await ok("feather_click", { label: "Shifted link" });
+  assert.match(shiftedLink.text, /Page: Second page[\s\S]*from=shifted/);
+  passed("clicks and typing reach the right element below an unsized image, and dead links report errors");
+
+  // ---- A page with a running animation ----
+  const animatedStart = Date.now();
+  const animated = await ok("feather_navigate", { url: `${base}/animated` });
+  assert.match(animated.text, /2501 controls/);
+  assert.ok(!/may include menus/.test(animated.text), "hidden parts must still be filtered on an animated page");
+  const hiddenDetail = await ok("feather_snapshot", { contains: "[Item 50]" });
+  assert.match(hiddenDetail.text, /\[Item 50\]\(e\d+\)$/m, "text hidden by CSS stays out of the outline");
+  assert.match((await ok("feather_snapshot", { contains: "[Item 49]" })).text, /detail 49/);
+  await ok("feather_click", { label: "After the list" });
+  assert.match((await ok("feather_wait_for", { text: "Item 2500" })).text, /Found after/);
+  const animatedTook = Date.now() - animatedStart;
+  assert.ok(animatedTook < 20_000, `reading and using an animated page took ${animatedTook} ms`);
+  assert.equal((await ok("feather_evaluate", { code: "document.getAnimations().map(function (a) { return a.playState; }).join()" })).text, "running");
+  passed(`a large page with an endless animation is read at normal speed (${animatedTook} ms for six calls), and the animation is left running`);
+
+  // ---- A form that posts back to its own address ----
+  await ok("feather_navigate", { url: `${base}/post`, include_snapshot: false });
+  const posted = await ok("feather_type", { label: "Say", text: "hello post", submit: true });
+  assert.match(posted.text, /A new page loaded at the same address\./);
+  assert.match(posted.text, /posted: hello post/);
+  const postedAgain = await ok("feather_click", { label: "Post it" });
+  assert.match(postedAgain.text, /A new page loaded at the same address\.[\s\S]*posted:/);
+  const noChange = await ok("feather_click", { selector: "h1" });
+  assert.ok(!/new page loaded|different address/.test(noChange.text), "a click that loads nothing must not claim a page change");
+  passed("a form posting to its own address is reported as a new page, with its outline");
+
+  // ---- Long pages: paging and search ----
+  const long = await ok("feather_navigate", { url: `${base}/long` });
+  assert.match(long.text, /more lines?: call feather_snapshot with offset=(\d+)/);
+  const firstPart = await ok("feather_snapshot", { max_chars: 3000 });
+  const nextOffset = Number(/More: call again with offset=(\d+)/.exec(firstPart.text)?.[1]);
+  assert.ok(nextOffset > 0, "first part announces the next offset");
+  const secondPart = await ok("feather_snapshot", { max_chars: 3000, offset: nextOffset });
+  assert.match(secondPart.text, new RegExp(`Showing lines ${nextOffset + 1}-`));
+  assert.ok(!secondPart.text.includes("Paragraph 1:"), "second part does not repeat the first");
+  const found = await ok("feather_snapshot", { contains: "needle-in-haystack" });
+  assert.match(found.text, /Showing matching lines 1-1 of 1\. Each starts with its line number[^\n]*\n\n(\d+): Paragraph 377:/);
+  // That line number works as an offset into the full outline.
+  const foundAt = Number(/\n\n(\d+): Paragraph 377:/.exec(found.text)?.[1]);
+  assert.match((await ok("feather_snapshot", { offset: foundAt, max_chars: 500 })).text, /\n\nParagraph 377:/);
+  assert.match((await ok("feather_snapshot", { contains: "zzz-not-there" })).text, /No line contains "zzz-not-there"/);
+  assert.match((await ok("feather_snapshot", { offset: 99999 })).text, /is past the end/);
+  passed("long pages page by line offset and can be searched");
+
+  // ---- Tabs ----
+  const second = await ok("feather_new_tab", { url: `${base}/page2` });
+  const secondId = /in new tab (t\d+)/.exec(second.text)?.[1];
+  assert.ok(secondId, "new_tab names the new tab");
+  const listed = await ok("feather_list_tabs", { response_format: "json" });
+  const tabs = listed.structured?.tabs as Array<{ id: string; active: boolean; url: string }>;
+  assert.ok(tabs.length >= 2 && tabs.find(tab => tab.id === secondId)?.active, "the new tab is active");
+  const firstId = tabs.find(tab => tab.url.endsWith("/long"))?.id;
+  assert.ok(firstId, "the first tab still shows its page");
+  // tab_id acts on a tab without switching to it.
+  assert.equal((await ok("feather_evaluate", { code: "document.title", tab_id: firstId })).text, "Long page");
+  assert.equal((await ok("feather_evaluate", { code: "document.title" })).text, "Second page");
+  assert.match((await ok("feather_select_tab", { tab_id: firstId })).text, new RegExp(`Tab ${firstId} is now the active tab`));
+  assert.equal((await ok("feather_evaluate", { code: "document.title" })).text, "Long page");
+  const viaNavigate = await ok("feather_navigate", { url: `${base}/page2?from=third`, new_tab: true, include_snapshot: false });
+  const thirdId = /in new tab (t\d+)/.exec(viaNavigate.text)?.[1];
+  assert.ok(thirdId && thirdId !== secondId);
+  assert.match((await ok("feather_close_tab")).text, new RegExp(`Closed tab ${thirdId}`));
+  assert.match((await ok("feather_close_tab", { tab_id: secondId })).text, new RegExp(`Closed tab ${secondId}`));
+  await fails("feather_select_tab", { tab_id: secondId }, /There is no tab/);
+  await fails("feather_navigate", { url: base, tab_id: "t999" }, /There is no tab t999/);
+  assert.match((await ok("feather_new_tab")).text, /Opened blank tab t\d+/);
+  await ok("feather_close_tab");
+  passed("tabs: open, list, act on one without switching, switch, close");
+
+  // ---- Cookies ----
+  await ok("feather_navigate", { url: `${base}/cookie` });
+  const cookies = await ok("feather_get_cookies", { domain: "127.0.0.1" });
+  assert.match(cookies.text, /smoke_session \u2014 127\.0\.0\.1\/ \(http-only\)/);
+  assert.ok(!cookies.text.includes("abc123"), "cookie values are hidden by default");
+  const withValues = await ok("feather_get_cookies", { include_values: true, response_format: "json" });
+  assert.equal((withValues.structured?.cookies as Array<{ name: string; value: string }>).find(cookie => cookie.name === "smoke_session")?.value, "abc123");
+  await ok("feather_clear_cookies");
+  assert.match((await ok("feather_get_cookies")).text, /holds no cookies/);
+  passed("cookies: list without values, with values on request, clear");
+
+  // ---- Bad addresses ----
+  await fails("feather_navigate", { url: "file:///C:/Windows/win.ini" }, /can open http and https addresses/);
+  await fails("feather_navigate", { url: "javascript:alert(1)" }, /can open http and https addresses/);
+  await fails("feather_navigate", { url: "http://" }, /is not a web address/);
+  await fails("feather_navigate", { url: "https://no-such-host.invalid/" }, /Could not load https:\/\/no-such-host\.invalid\/.*previous page/s);
+  await fails("feather_navigate", { url: `${base}/slow`, timeout_ms: 600 }, /did not finish loading within/);
+  await fails("feather_navigate", { url: base, bogus: true } as Record<string, unknown>, /bogus|Unrecognized/i);
+  // The slow load above is still occupying its tab; a fresh tab must work straight away.
+  const recovered = await ok("feather_new_tab", { url: `${base}/page2` });
+  assert.match(recovered.text, /Page: Second page/);
+  const missing = await ok("feather_navigate", { url: `${base}/nope` });
+  assert.match(missing.text, /Page: Not found/);
+  passed("bad addresses, unreachable hosts and slow pages fail with usable messages");
+
+  // ---- Shutting down ----
+  assert.match((await ok("feather_stop")).text, /has been shut down/);
+  assert.ok(!featherPids().includes(featherPid), "feather.exe is gone after feather_stop");
+  assert.equal(readdirSync(path.join(dataRoot, "sessions")).length, 0, "the temporary profile was deleted");
+  assert.equal(readdirSync(path.join(dataRoot, "running")).length, 0, "the run record was deleted");
+  passed("stop ends the process and removes the temporary profile");
+
+  // Feather comes back on demand, and goes away with the client.
+  const again = await ok("feather_navigate", { url: `${base}/page2`, include_snapshot: false });
+  assert.match(again.text, /Page: Second page/);
+  const restartedPid = (await ok("feather_status", { response_format: "json" })).structured?.pid as number;
+  assert.ok(restartedPid !== featherPid && featherPids().includes(restartedPid));
+  passed("Feather restarts on demand after feather_stop");
+
+  // Feather dying under the server: the next call starts a new one and says what was lost, once.
+  execFileSync("taskkill", ["/PID", String(restartedPid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+  await new Promise(resolve => setTimeout(resolve, 800));
+  const afterCrash = await ok("feather_navigate", { url: `${base}/page2`, include_snapshot: false });
+  assert.match(afterCrash.text, /Feather exited unexpectedly .* started again, so the tabs that were open before are gone/);
+  assert.match(afterCrash.text, /Page: Second page/);
+  assert.ok(!/exited unexpectedly/.test((await ok("feather_snapshot")).text), "the restart is reported once");
+  const lastPid = (await ok("feather_status", { response_format: "json" })).structured?.pid as number;
+  assert.ok(lastPid !== restartedPid && featherPids().includes(lastPid));
+  passed("a Feather that dies mid-session is replaced on the next call, which says so");
+
+  await client.close();
+  let gone = false;
+  for (let attempt = 0; attempt < 50 && !gone; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 200));
+    gone = !featherPids().includes(lastPid);
+  }
+  assert.ok(gone, "feather.exe exits when the client disconnects");
+  assert.ok(bystanders.every(pid => featherPids().includes(pid)), "Feather processes that were already running must be left alone");
+  passed("Feather exits when the client disconnects; other Feather processes are untouched");
+
+  console.error(`\nSmoke test passed (${step} checks).`);
+} catch (error) {
+  console.error(`\nSmoke test FAILED after ${step} passing checks:\n${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
+  process.exitCode = 1;
+  await client.close().catch(() => undefined);
+} finally {
+  web.close();
+  web.closeAllConnections();
+  if (existsSync(dataRoot)) rmSync(dataRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+}

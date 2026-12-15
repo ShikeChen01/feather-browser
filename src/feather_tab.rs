@@ -21,11 +21,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use feather_fetch::{DomainBlocklist, Fetcher};
 use feather_viewer::{
     BrokerError, BrowserSession, CompactMemoryResult, DEFAULT_MAX_FRAME_HEIGHT,
-    DEFAULT_MAX_FRAME_WIDTH, JsEvalResult, Modifiers, PointerKind, SandboxedTab,
+    DEFAULT_MAX_FRAME_WIDTH, JsEvalResult, Modifiers, NavigationHistory, PointerKind, SandboxedTab,
     SandboxedTabConfig, TabCursor, TabFrameMeta, WorkerSecurityStatus,
 };
 
@@ -240,6 +241,7 @@ pub struct FeatherTabSnapshot {
     pub blocked_count: u32,
     pub sleeping: bool,
     pub crashed: bool,
+    pub navigation_seq: u64,
     pub security: WorkerSecurityStatus,
 }
 
@@ -279,6 +281,13 @@ enum TabCmd {
     },
     Forward {
         reply: Option<mpsc::SyncSender<Result<TabFrameMeta, BrokerError>>>,
+    },
+    GetNavigationHistory {
+        reply: mpsc::SyncSender<Result<NavigationHistory, BrokerError>>,
+    },
+    NavigateToHistoryEntry {
+        entry_id: u64,
+        reply: mpsc::SyncSender<Result<TabFrameMeta, BrokerError>>,
     },
     Resize {
         width: u32,
@@ -323,6 +332,7 @@ enum TabCmd {
         reply: Option<mpsc::SyncSender<Result<CompactMemoryResult, BrokerError>>>,
     },
     Tick,
+    ScriptTick,
     CapturePng {
         reply: mpsc::SyncSender<Result<Vec<u8>, String>>,
     },
@@ -515,6 +525,43 @@ impl FeatherTabHandle {
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx
             .send(TabCmd::Reload { reply: Some(reply) })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    #[allow(dead_code)]
+    pub fn go_back_sync(&self) -> Result<TabFrameMeta, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::Back { reply: Some(reply) })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    #[allow(dead_code)]
+    pub fn go_forward_sync(&self) -> Result<TabFrameMeta, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::Forward { reply: Some(reply) })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn navigation_history_sync(&self) -> Result<NavigationHistory, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::GetNavigationHistory { reply })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn navigate_to_history_entry_sync(
+        &self,
+        entry_id: u64,
+    ) -> Result<TabFrameMeta, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::NavigateToHistoryEntry { entry_id, reply })
             .map_err(|_| BrokerError::WorkerCrashed)?;
         rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
     }
@@ -722,6 +769,7 @@ impl FeatherTab {
                 blocked_count: 0,
                 sleeping: false,
                 crashed: false,
+                navigation_seq: 0,
                 security: WorkerSecurityStatus {
                     is_app_container: false,
                     is_low_integrity: false,
@@ -939,6 +987,10 @@ fn clamp_viewport_to_slot(
     (w, h, scale)
 }
 
+fn wakeup_deadline(ms: Option<u64>) -> Option<Instant> {
+    ms.map(|m| Instant::now() + Duration::from_millis(m))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_tab_actor(
     tab_id: u32,
@@ -952,12 +1004,30 @@ fn run_tab_actor(
 ) {
     let mut queue: VecDeque<TabCmd> = VecDeque::new();
     let mut last_generation: u64 = 0;
+    let mut next_wakeup: Option<Instant> = None;
 
     loop {
         if queue.is_empty() {
-            match rx.recv() {
-                Ok(cmd) => queue.push_back(cmd),
-                Err(_) => break,
+            if !shared.backgrounded.load(Ordering::Acquire)
+                && let Some(deadline) = next_wakeup
+            {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    queue.push_back(TabCmd::ScriptTick);
+                } else {
+                    match rx.recv_timeout(wait) {
+                        Ok(cmd) => queue.push_back(cmd),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            queue.push_back(TabCmd::ScriptTick);
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            } else {
+                match rx.recv() {
+                    Ok(cmd) => queue.push_back(cmd),
+                    Err(_) => break,
+                }
             }
         }
         while let Ok(more) = rx.try_recv() {
@@ -979,7 +1049,12 @@ fn run_tab_actor(
                     queue.pop_back();
                     queue.push_back(more);
                 }
-                (TabCmd::Tick, Some(TabCmd::Tick)) => {}
+                (TabCmd::Tick, Some(TabCmd::Tick))
+                | (TabCmd::ScriptTick, Some(TabCmd::ScriptTick | TabCmd::Tick)) => {}
+                (TabCmd::Tick, Some(TabCmd::ScriptTick)) => {
+                    queue.pop_back();
+                    queue.push_back(more);
+                }
                 (TabCmd::Resize { reply: None, .. }, Some(TabCmd::Resize { reply: None, .. })) => {
                     queue.pop_back();
                     queue.push_back(more);
@@ -1024,6 +1099,7 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     reply,
@@ -1047,6 +1123,7 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     reply,
@@ -1063,6 +1140,7 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     reply,
@@ -1079,9 +1157,34 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     reply,
+                );
+            }
+            TabCmd::GetNavigationHistory { reply } => {
+                let res = sandboxed.navigation_history();
+                if matches!(res, Err(BrokerError::WorkerCrashed)) {
+                    crashed = true;
+                }
+                let _ = reply.send(res);
+            }
+            TabCmd::NavigateToHistoryEntry { entry_id, reply } => {
+                observer.on_loading(tab_id, true);
+                let res = sandboxed.navigate_to_history_entry(entry_id);
+                observer.on_loading(tab_id, false);
+                crashed = handle_frame_result(
+                    tab_id,
+                    &sandboxed,
+                    &shared,
+                    &profile,
+                    &observer,
+                    &mut last_generation,
+                    &mut next_wakeup,
+                    block_before,
+                    res,
+                    Some(reply),
                 );
             }
             TabCmd::Resize {
@@ -1108,6 +1211,7 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     reply,
@@ -1129,6 +1233,7 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     reply,
@@ -1150,6 +1255,7 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     reply,
@@ -1173,6 +1279,7 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     reply,
@@ -1187,58 +1294,75 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     reply,
                 );
             }
             TabCmd::EvaluateJs { expression, reply } => {
-                let res = sandboxed.evaluate_js(&expression);
-                if matches!(res, Err(BrokerError::WorkerCrashed)) {
-                    crashed = true;
-                } else if res.is_ok() {
-                    let blocked_delta = profile
-                        .blocklist()
-                        .blocked_count()
-                        .saturating_sub(block_before);
-                    if blocked_delta > 0 {
-                        let mut snap = shared
-                            .snapshot
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        snap.blocked_count =
-                            snap.blocked_count.saturating_add(blocked_delta as u32);
+                match sandboxed.evaluate_js_with_meta(&expression) {
+                    Ok((eval, meta_opt)) => {
+                        let blocked_delta = profile
+                            .blocklist()
+                            .blocked_count()
+                            .saturating_sub(block_before);
+                        if let Some(meta) = meta_opt {
+                            next_wakeup = wakeup_deadline(meta.next_wakeup_ms);
+                            let frame_changed = meta.generation != last_generation;
+                            if frame_changed
+                                && let Ok((hdr, rgba)) = sandboxed.read_frame()
+                            {
+                                last_generation = hdr.generation;
+                                store_latest_frame(
+                                    &shared,
+                                    hdr.generation,
+                                    hdr.width,
+                                    hdr.height,
+                                    rgba,
+                                );
+                            }
+                            let info_changed = {
+                                let mut snap = shared
+                                    .snapshot
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let changed = snap.url != meta.url
+                                    || snap.title != meta.title
+                                    || snap.navigation_seq != meta.navigation_seq;
+                                snap.url = meta.url.clone();
+                                snap.title = meta.title.clone();
+                                snap.can_back = meta.can_go_back;
+                                snap.can_forward = meta.can_go_forward;
+                                snap.cursor = meta.cursor;
+                                snap.memory_bytes = meta.memory_bytes;
+                                snap.navigation_seq = meta.navigation_seq;
+                                if blocked_delta > 0 {
+                                    snap.blocked_count =
+                                        snap.blocked_count.saturating_add(blocked_delta as u32);
+                                }
+                                changed
+                            };
+                            if frame_changed || info_changed {
+                                observer.on_frame(tab_id, &meta);
+                            }
+                        } else if blocked_delta > 0 {
+                            let mut snap = shared
+                                .snapshot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            snap.blocked_count =
+                                snap.blocked_count.saturating_add(blocked_delta as u32);
+                        }
+                        let _ = reply.send(Ok(eval));
                     }
-                    // If JS mutated the DOM and caused a repaint in SharedFrameSlot,
-                    // propagate the fresh frame to the GUI surface immediately.
-                    if let Ok((hdr, rgba)) = sandboxed.read_frame()
-                        && hdr.generation != last_generation
-                    {
-                        last_generation = hdr.generation;
-                        store_latest_frame(&shared, hdr.generation, hdr.width, hdr.height, rgba);
-                        let snap = shared
-                            .snapshot
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clone();
-                        let meta = TabFrameMeta {
-                            generation: hdr.generation,
-                            width: hdr.width,
-                            height: hdr.height,
-                            title: snap.title,
-                            url: snap.url,
-                            can_go_back: snap.can_back,
-                            can_go_forward: snap.can_forward,
-                            content_height: hdr.height as f32,
-                            cursor: snap.cursor,
-                            memory_bytes: sandboxed
-                                .memory_usage_bytes()
-                                .unwrap_or(snap.memory_bytes),
-                        };
-                        observer.on_frame(tab_id, &meta);
+                    Err(err) => {
+                        if err == BrokerError::WorkerCrashed {
+                            crashed = true;
+                        }
+                        let _ = reply.send(Err(err));
                     }
                 }
-                let _ = reply.send(res);
             }
             TabCmd::CompactMemory { reply } => {
                 // Drop any broker-side RGBA pixel duplicate immediately so
@@ -1246,6 +1370,7 @@ fn run_tab_actor(
                 // `feather.exe` (SharedFrameSlot still keeps the last frame).
                 clear_cached_frame(&shared);
                 last_generation = 0;
+                next_wakeup = None;
                 let res = sandboxed.compact_memory();
                 match &res {
                     Ok(compact) => {
@@ -1273,6 +1398,22 @@ fn run_tab_actor(
                     &profile,
                     &observer,
                     &mut last_generation,
+                    &mut next_wakeup,
+                    block_before,
+                    res,
+                    None,
+                );
+            }
+            TabCmd::ScriptTick => {
+                let res = sandboxed.script_tick();
+                crashed = handle_frame_result(
+                    tab_id,
+                    &sandboxed,
+                    &shared,
+                    &profile,
+                    &observer,
+                    &mut last_generation,
+                    &mut next_wakeup,
                     block_before,
                     res,
                     None,
@@ -1354,6 +1495,7 @@ fn handle_frame_result(
     profile: &Arc<FeatherProfile>,
     observer: &Arc<dyn FeatherTabObserver>,
     last_generation: &mut u64,
+    next_wakeup: &mut Option<Instant>,
     block_before: u64,
     res: Result<TabFrameMeta, BrokerError>,
     reply: Option<mpsc::SyncSender<Result<TabFrameMeta, BrokerError>>>,
@@ -1365,6 +1507,7 @@ fn handle_frame_result(
 
     match res {
         Ok(meta) => {
+            *next_wakeup = wakeup_deadline(meta.next_wakeup_ms);
             if meta.generation != *last_generation
                 && let Ok((hdr, rgba)) = sandboxed.read_frame()
             {
@@ -1382,6 +1525,7 @@ fn handle_frame_result(
                 snap.can_forward = meta.can_go_forward;
                 snap.cursor = meta.cursor;
                 snap.memory_bytes = meta.memory_bytes;
+                snap.navigation_seq = meta.navigation_seq;
                 if blocked_delta > 0 {
                     snap.blocked_count = snap.blocked_count.saturating_add(blocked_delta as u32);
                 }
@@ -1394,6 +1538,9 @@ fn handle_frame_result(
         }
         Err(err) => {
             let crashed = err == BrokerError::WorkerCrashed;
+            if crashed {
+                *next_wakeup = None;
+            }
             if let Some(tx) = reply {
                 let _ = tx.send(Err(err));
             }

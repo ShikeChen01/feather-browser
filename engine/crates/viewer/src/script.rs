@@ -2,10 +2,12 @@
 //! `feather-runtime`, and a page keeps its runtime so timers, animation
 //! frames and DevTools' `Runtime.evaluate` go on running against it.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use feather_dom::{Document, NodeId};
+use feather_dom::{Document, NodeId, atom};
 use feather_net::Client;
 use feather_forms::{FormState, FormSubmission};
 use feather_runtime::{
@@ -13,6 +15,9 @@ use feather_runtime::{
     RuntimeOptions, ScriptLoader,
 };
 use feather_url::Url;
+
+use crate::images::ImageMetrics;
+use crate::render::Rendered;
 
 /// How long [`load`](crate::load_scripted) lets a page's timers run before
 /// the page is drawn: a timer due within this time has run.
@@ -97,12 +102,22 @@ impl ScriptLoader for PageScriptLoader {
     }
 }
 
+/// Shared image dimensions and font library fed from the latest [`Rendered`]
+/// page into [`ScriptLayout`] so script geometry agrees with the painted page.
+#[derive(Default)]
+struct ScriptLayoutAssets {
+    images: ImageMetrics,
+    fonts: Option<Rc<feather_gfx::FontLibrary>>,
+    version: u64,
+}
+
 /// A page's script state.
 pub struct PageScript {
     runtime: Runtime,
     /// The document's mutation epoch, the form state epoch and the
     /// canvas and video epoch when the page was last drawn.
     drawn: (u64, u64, u64),
+    layout_assets: Rc<RefCell<ScriptLayoutAssets>>,
 }
 
 impl PageScript {
@@ -151,8 +166,9 @@ impl PageScript {
             task_time: SCRIPT_TIME,
             ..RuntimeOptions::default()
         };
+        let layout_assets = Rc::new(RefCell::new(ScriptLayoutAssets::default()));
         let mut runtime = Runtime::new(options, Some(loader)).ok()?;
-        runtime.set_layout(Box::new(ScriptLayout::new()));
+        runtime.set_layout(Box::new(ScriptLayout::with_assets(Rc::clone(&layout_assets))));
         // The window runs the animations it draws and gives their events.
         runtime.set_host_animations();
         runtime.set_network(network);
@@ -161,6 +177,7 @@ impl PageScript {
         let mut script = PageScript {
             runtime,
             drawn: (0, 0, 0),
+            layout_assets,
         };
         script.settle(&mut document, settle);
         Some((document, script))
@@ -200,8 +217,9 @@ impl PageScript {
             task_time: SCRIPT_TIME,
             ..RuntimeOptions::default()
         };
+        let layout_assets = Rc::new(RefCell::new(ScriptLayoutAssets::default()));
         let mut runtime = Runtime::attach(options, Some(loader), forms).ok()?;
-        runtime.set_layout(Box::new(ScriptLayout::new()));
+        runtime.set_layout(Box::new(ScriptLayout::with_assets(Rc::clone(&layout_assets))));
         // The window runs the animations it draws and gives their events.
         runtime.set_host_animations();
         if let Some(net) = network {
@@ -210,6 +228,7 @@ impl PageScript {
         Some(PageScript {
             runtime,
             drawn: (0, 0, 0),
+            layout_assets,
         })
     }
 
@@ -415,6 +434,85 @@ impl PageScript {
         self.runtime.release_compile_state();
     }
 
+    /// Supplies probed image sizes and the page's font library from `rendered`
+    /// to [`ScriptLayout`] (and updates `<img>` natural dimensions) so
+    /// `getBoundingClientRect`, `elementFromPoint`, and `DOM.getBoxModel`
+    /// match what is painted.
+    pub fn sync_rendered(&mut self, document: &Document, rendered: &Rendered) {
+        let metrics = rendered.images.metrics();
+        let fonts = rendered.fonts();
+        {
+            let mut assets = self.layout_assets.borrow_mut();
+            let fonts_changed = assets
+                .fonts
+                .as_ref()
+                .is_none_or(|prev| !Rc::ptr_eq(prev, &fonts));
+            if assets.images != metrics || fonts_changed {
+                assets.images = metrics;
+                assets.fonts = Some(fonts);
+                assets.version = assets.version.wrapping_add(1);
+            }
+        }
+        for node in crate::elements(document) {
+            if document.is_html_element(node, atom::IMG)
+                && let Some(src) = document.attribute(node, atom::SRC)
+                && let Some((w, h)) = rendered.images.intrinsic_size(src)
+            {
+                self.runtime.set_image_dimensions(node, w, h);
+            }
+        }
+    }
+
+    /// Drops retained font references from script layout (for background
+    /// memory compaction) while keeping lightweight probed image dimensions.
+    pub(crate) fn release_layout_fonts(&mut self) {
+        let mut assets = self.layout_assets.borrow_mut();
+        assets.fonts = None;
+    }
+
+    /// Advances the runtime's animation timeline to match a host frame tick.
+    pub fn tick_animations(&mut self) -> bool {
+        self.runtime.tick_animations()
+    }
+
+    /// Whether any script network request (`fetch`, `XHR`, WebSocket) is still
+    /// in flight or has unread events.
+    pub fn has_in_flight_net(&self) -> bool {
+        self.runtime.has_in_flight_net()
+    }
+
+    /// The document's current address (including `pushState` / hash changes).
+    pub fn url(&self) -> String {
+        self.runtime.url()
+    }
+
+    /// A cross-document history traversal script asked for (`history.back()`,
+    /// `history.forward()`, `history.go(delta)`), or `Some(0)` for reload.
+    pub fn take_history_request(&mut self) -> Option<i32> {
+        self.runtime.take_history_request()
+    }
+
+    /// Updates `history.length` reported to page scripts.
+    pub fn set_history_length(&mut self, len: usize) {
+        self.runtime.set_history_length(len);
+    }
+
+    /// Updates the runtime's viewport dimensions in CSS pixels.
+    pub fn set_viewport(&mut self, viewport: (u32, u32)) {
+        self.runtime.set_viewport(viewport);
+    }
+
+    /// Synchronizes a scroll position into the runtime without firing a
+    /// `scroll` event.
+    pub fn set_scroll_silent(&mut self, element: Option<NodeId>, position: (f64, f64)) {
+        self.runtime.set_scroll_silent(element, position);
+    }
+
+    /// Element scroll positions changed by script since the last call.
+    pub fn take_element_scroll_requests(&mut self) -> Vec<(NodeId, (f64, f64))> {
+        self.runtime.take_element_scroll_requests()
+    }
+
     /// Where script scrolled the page to since the last call.
     pub fn take_scroll_request(&mut self) -> Option<(f64, f64)> {
         self.runtime.take_scroll_request()
@@ -422,44 +520,67 @@ impl PageScript {
 }
 
 /// The layout script reads geometry from (CSSOM View): the page laid out
-/// with the styles the runtime computed, made only when script asks and
-/// again only after the page changed. Fonts are the machine's.
+/// with the styles the runtime computed, the probed image dimensions, and the
+/// page's fonts, made only when script asks and again only after the page or
+/// its assets changed.
 #[derive(Default)]
 pub struct ScriptLayout {
     fonts: Option<feather_gfx::FontLibrary>,
     page: Option<feather_layout::Page>,
     generation: u64,
+    assets: Rc<RefCell<ScriptLayoutAssets>>,
+    assets_version: u64,
 }
 
 impl ScriptLayout {
     pub fn new() -> ScriptLayout {
         ScriptLayout::default()
     }
+
+    fn with_assets(assets: Rc<RefCell<ScriptLayoutAssets>>) -> ScriptLayout {
+        ScriptLayout {
+            fonts: None,
+            page: None,
+            generation: 0,
+            assets,
+            assets_version: 0,
+        }
+    }
 }
 
 impl feather_runtime::PageLayout for ScriptLayout {
     fn update(&mut self, document: &Document, styles: &feather_style::Styles, viewport: (u32, u32), generation: u64) {
-        if self.page.is_some() && self.generation == generation {
+        let assets = self.assets.borrow();
+        if self.page.is_some()
+            && self.generation == generation
+            && self.assets_version == assets.version
+        {
             return;
         }
-        if self.fonts.is_none() {
-            self.fonts = feather_gfx::FontLibrary::new().ok();
-        }
-        let Some(fonts) = self.fonts.as_ref() else {
-            return;
+        let fonts: &feather_gfx::FontLibrary = if let Some(shared) = assets.fonts.as_deref() {
+            shared
+        } else {
+            if self.fonts.is_none() {
+                self.fonts = feather_gfx::FontLibrary::new().ok();
+            }
+            let Some(local) = self.fonts.as_ref() else {
+                return;
+            };
+            local
         };
         let input = feather_layout::Input {
             document,
             styles,
             viewport: (viewport.0 as f32, viewport.1 as f32),
             fonts,
-            images: &feather_layout::NoImages,
+            images: &assets.images,
             forms: None,
             focus: None,
             keep_text: false,
         };
         self.page = Some(feather_layout::layout(&input));
         self.generation = generation;
+        self.assets_version = assets.version;
     }
 
     fn boxes(&self, node: feather_dom::NodeId) -> Vec<[f32; 4]> {

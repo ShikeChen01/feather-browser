@@ -541,12 +541,31 @@ fn loc_set_part(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
         let old = h.url.href().to_string();
         let mut url = h.url.clone();
         url.set_hash(&value);
+        let hash = url.hash().to_string();
         if url.href() != old {
             h.url = url;
             let new = h.url.href().to_string();
             h.pending_hashchange.push((old, new));
             h.event_loop.post_task(TaskSource::DomManipulation, Task::HashChange);
         }
+        crate::cssom::scroll_to_fragment(h, &hash);
+        return Ok(Value::UNDEFINED);
+    }
+    if which == 0
+        && h.realm.frame.is_none()
+        && let Ok(url) = h.url.join(value.trim())
+        && url.href_without_fragment() == h.url.href_without_fragment()
+        && (!url.hash().is_empty() || value.trim().starts_with('#'))
+    {
+        let old = h.url.href().to_string();
+        let hash = url.hash().to_string();
+        if url.href() != old {
+            h.url = url;
+            let new = h.url.href().to_string();
+            h.pending_hashchange.push((old, new));
+            h.event_loop.post_task(TaskSource::DomManipulation, Task::HashChange);
+        }
+        crate::cssom::scroll_to_fragment(h, &hash);
         return Ok(Value::UNDEFINED);
     }
     let base = match h.realm.frame.and(h.realm.doc) {
@@ -685,29 +704,107 @@ pub(crate) static NAVIGATOR: Interface = Interface {
     ..Interface::new("Navigator", None)
 };
 
-fn hist_length(_cx: &mut Cx<'_>, _this: Value, _: Args) -> JsResult<Value> {
-    Ok(Value::int(1))
+fn hist_length(cx: &mut Cx<'_>, _this: Value, _: Args) -> JsResult<Value> {
+    let len = host!(cx).history_length.max(1).min(u32::MAX as usize) as u32;
+    Ok(Value::from_u32(len))
 }
 
 fn hist_state(cx: &mut Cx<'_>, _this: Value, _: Args) -> JsResult<Value> {
     Ok(host!(cx).history_state)
 }
 
-fn hist_push(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+fn hist_update_state(cx: &mut Cx<'_>, args: &Args, push: bool) -> JsResult<Value> {
     let state = args.get(cx, 0);
     let url = args.get(cx, 2);
     let url = if url.is_nullish() { None } else { Some(cx.to_rust_string(url)?) };
     let h = host!(cx);
-    if let Some(u) = url {
+    let next_url = if let Some(u) = url {
         match h.url.join(&u) {
-            Ok(new) if new.origin() == h.url.origin() => h.url = new,
+            Ok(new) if new.origin() == h.url.origin() => new,
             _ => {
                 return Err(crate::util::dom_error(cx, "SecurityError", "The URL cannot be used in this document."));
             }
         }
+    } else {
+        h.url.clone()
+    };
+    h.url = next_url.clone();
+    h.history_state = state;
+    if push {
+        let forward_dropped = h.history_entries.len().saturating_sub(h.history_index + 1);
+        h.history_entries.truncate(h.history_index + 1);
+        h.history_entries.push((next_url, state));
+        h.history_index = h.history_entries.len() - 1;
+        h.history_length = h.history_length.saturating_sub(forward_dropped).saturating_add(1);
+    } else if let Some(entry) = h.history_entries.get_mut(h.history_index) {
+        *entry = (next_url, state);
+    } else {
+        h.history_entries.push((next_url, state));
+        h.history_index = h.history_entries.len() - 1;
     }
-    host!(cx).history_state = state;
     Ok(Value::UNDEFINED)
+}
+
+fn hist_push(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    hist_update_state(cx, &args, true)
+}
+
+fn hist_replace(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    hist_update_state(cx, &args, false)
+}
+
+fn hist_travel(cx: &mut Cx<'_>, delta: i32) -> JsResult<Value> {
+    let h = host!(cx);
+    if delta == 0 {
+        h.history_request = Some(0);
+        return Ok(Value::UNDEFINED);
+    }
+    let cur = h.history_index as isize;
+    let target = cur.saturating_add(delta as isize);
+    let len = h.history_entries.len() as isize;
+    if target >= 0 && target < len {
+        let old = h.url.href().to_string();
+        let old_base = h.url.href_without_fragment().to_string();
+        h.history_index = target as usize;
+        let (new_url, new_state) = h.history_entries[h.history_index].clone();
+        let new = new_url.href().to_string();
+        let new_base = new_url.href_without_fragment().to_string();
+        let new_hash = new_url.hash().to_string();
+        h.url = new_url;
+        h.history_state = new_state;
+        h.pending_popstate.push(new_state);
+        h.event_loop.post_task(TaskSource::DomManipulation, Task::PopState);
+        if new != old && new_base == old_base {
+            h.pending_hashchange.push((old, new));
+            h.event_loop.post_task(TaskSource::DomManipulation, Task::HashChange);
+            crate::cssom::scroll_to_fragment(h, &new_hash);
+        }
+    } else {
+        let cross_delta = if target < 0 {
+            target.clamp(i32::MIN as isize, i32::MAX as isize) as i32
+        } else {
+            (target - (len - 1)).clamp(i32::MIN as isize, i32::MAX as isize) as i32
+        };
+        h.history_request = Some(cross_delta);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn hist_back(cx: &mut Cx<'_>, _this: Value, _: Args) -> JsResult<Value> {
+    hist_travel(cx, -1)
+}
+
+fn hist_forward(cx: &mut Cx<'_>, _this: Value, _: Args) -> JsResult<Value> {
+    hist_travel(cx, 1)
+}
+
+fn hist_go(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    let delta = if args.is_empty() || args.get(cx, 0).is_undefined() {
+        0
+    } else {
+        cx.to_int32(args.get(cx, 0))?
+    };
+    hist_travel(cx, delta)
 }
 
 fn hist_noop(_cx: &mut Cx<'_>, _this: Value, _: Args) -> JsResult<Value> {
@@ -726,10 +823,10 @@ pub(crate) static HISTORY: Interface = Interface {
     ],
     methods: &[
         op!("pushState", 2, hist_push),
-        op!("replaceState", 2, hist_push),
-        op!("back", 0, hist_noop),
-        op!("forward", 0, hist_noop),
-        op!("go", 0, hist_noop),
+        op!("replaceState", 2, hist_replace),
+        op!("back", 0, hist_back),
+        op!("forward", 0, hist_forward),
+        op!("go", 0, hist_go),
     ],
     ..Interface::new("History", None)
 };

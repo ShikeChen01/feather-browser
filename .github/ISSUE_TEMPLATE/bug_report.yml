@@ -1,0 +1,76 @@
+name: Bug Report
+description: Report a bug in Feather Browser, the pure-Rust engine, the official MCP server, or the installer
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities, please **do not** open a public issue — use [GitHub Security Advisories](https://github.com/ShikeChen01/feather-browser/security/advisories/new) instead (see `SECURITY.md`).
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of Feather Browser is affected?
+      options:
+        - Pure-Rust Engine (`--engine feather`)
+        - Official MCP Server (`mcp/`)
+        - Browser Shell / CLI / Control API (`src/`)
+        - CDP Bridge / Playwright / Puppeteer compatibility
+        - Windows Installer (`FeatherSetup.exe`)
+        - Ad & Tracker Blocker / Memory Budget
+        - Documentation
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - Linux (x64)
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x64)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Feather Version & Commit
+      description: Output of `feather --version` (or commit SHA if built from source) and Node.js version if reporting an MCP issue.
+      placeholder: "e.g., feather 1.1.0 (or git SHA), Node v22.14.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction Steps
+      description: Provide exact CLI flags, MCP tool calls, or a minimal HTML/CSS/JS snippet that reproduces the bug.
+      placeholder: |
+        1. Run `feather.exe --engine feather --headless --remote-debugging-port 9222`
+        2. Navigate to ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen?
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Behavior & Logs
+      description: Include error messages, stack traces, CDP responses, or screenshots.
+      render: text
+    validations:
+      required: true

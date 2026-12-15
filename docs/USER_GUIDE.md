@@ -57,7 +57,27 @@ const browser = await chromium.connectOverCDP('http://127.0.0.1:9222');
 
 ---
 
-## 3. CLI Flags & Loopback Control API
+## 3. Official MCP Server (`mcp/`)
+
+Feather includes an official stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server under [`mcp/`](../mcp/) that drives Feather's pure-Rust headless engine (`--engine feather`, Windows + Node.js 22+) with 21 browsing tools:
+
+```bash
+cd mcp
+npm install
+npm run build
+
+# Register with Claude Code
+claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/index.js
+
+# Register with Antigravity CLI
+agy mcp add feather node <path-to-feather-browser>/mcp/dist/index.js
+```
+
+Each MCP server starts a private headless Feather process lazily on the first tool call with an isolated temporary profile (or a persistent profile via `FEATHER_MCP_PROFILE_DIR`) and shuts it down cleanly on disconnect. See [`mcp/README.md`](../mcp/README.md) for the full tool catalog, configuration variables, and troubleshooting.
+
+---
+
+## 4. CLI Flags & Loopback Control API
 
 | Flag | Default | Purpose |
 | --- | --- | --- |

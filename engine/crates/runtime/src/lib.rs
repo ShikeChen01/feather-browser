@@ -357,6 +357,7 @@ fn run_task(cx: &mut Cx<'_>, task: Task) {
         Task::Fire(FireEvent::Scroll(element)) => fire_scroll(cx, element),
         Task::Message(slot) => frames::deliver_message(cx, slot),
         Task::HashChange => hash_change(cx),
+        Task::PopState => pop_state(cx),
         Task::FrameLoad(frame) => frames::load(cx, frame),
         Task::Net(id) => net::deliver(cx, id),
         Task::Socket => net::deliver_socket(cx),
@@ -411,6 +412,30 @@ fn hash_change(cx: &mut Cx<'_>) -> JsResult<()> {
     let n = cx.string(&new);
     let key = cx.key("newURL");
     cx.create_data_property_or_throw(init, key, n)?;
+    if let Some(e) = event.as_object() {
+        cx.set_host_slot(e, 0, Value::object(init));
+    }
+    let result = event::dispatch(cx, slot, TargetKey::Window);
+    cx.reset_roots(mark);
+    result.map(|_| ())
+}
+
+fn pop_state(cx: &mut Cx<'_>) -> JsResult<()> {
+    let Some(h) = binding::host_opt(cx) else {
+        return Ok(());
+    };
+    if h.pending_popstate.is_empty() {
+        return Ok(());
+    }
+    let state = h.pending_popstate.remove(0);
+    let mark = cx.roots_mark();
+    cx.root(state);
+    let (slot, event) = event::new_event(cx, binding::Iface::PopStateEvent, "popstate", false, false)?;
+    cx.root(event);
+    let init = cx.new_object();
+    cx.root(Value::object(init));
+    let key = cx.key("state");
+    cx.create_data_property_or_throw(init, key, state)?;
     if let Some(e) = event.as_object() {
         cx.set_host_slot(e, 0, Value::object(init));
     }
@@ -674,6 +699,8 @@ impl Runtime {
                 finish(cx, r);
                 drain_jobs(cx);
             });
+        } else {
+            self.host.tick_animations_now();
         }
         if self.host.event_loop.pending_raf_count() == 0 {
             return 0;
@@ -748,6 +775,7 @@ impl Runtime {
     /// `feather_style::Animations::take_events`.
     pub fn dispatch_animation_events(&mut self, doc: &mut Document, events: Vec<feather_style::AnimationEvent>) {
         self.host.anim_external = true;
+        self.host.tick_animations_now();
         if events.is_empty() {
             return;
         }
@@ -758,6 +786,19 @@ impl Runtime {
         });
     }
 
+    /// Advances the runtime's animation timeline to `now` (for an embedder
+    /// driving its own animation frames). Returns whether any running
+    /// animation or transition moved.
+    pub fn tick_animations(&mut self) -> bool {
+        self.host.tick_animations_now()
+    }
+
+    /// Whether any asynchronous network request (`fetch`, `XHR`, WebSocket) is
+    /// still in flight or has unread events.
+    pub fn has_in_flight_net(&self) -> bool {
+        self.host.net.in_flight()
+    }
+
     /// Whether the `load` event has been fired.
     pub fn load_fired(&self) -> bool {
         self.host.load_fired
@@ -765,6 +806,7 @@ impl Runtime {
 
     /// Runs `source` as a script and describes its completion value.
     pub fn evaluate(&mut self, doc: &mut Document, source: &str) -> Evaluation {
+        self.host.maybe_tick_external_animations();
         self.with_cx(doc, |cx| {
             let realm = cx.current_realm();
             if let Some(h) = binding::host_opt(cx) {
@@ -955,6 +997,48 @@ impl Runtime {
     /// A navigation script asked for (`location.href = ...`), if any.
     pub fn take_navigation_request(&mut self) -> Option<String> {
         self.host.navigation_request.take()
+    }
+
+    /// A cross-document history traversal script asked for (`history.back()`,
+    /// `history.forward()`, `history.go(delta)`), or `Some(0)` for reload.
+    pub fn take_history_request(&mut self) -> Option<i32> {
+        self.host.history_request.take()
+    }
+
+    /// Updates the reported `history.length` from the embedder's tab history.
+    pub fn set_history_length(&mut self, len: usize) {
+        let extra = self.host.history_entries.len().saturating_sub(1);
+        self.host.history_length = len.max(1).saturating_add(extra);
+    }
+
+    /// Updates the viewport size in CSS pixels (`innerWidth` / `innerHeight`,
+    /// media queries, CSSOM View layout).
+    pub fn set_viewport(&mut self, viewport: (u32, u32)) {
+        if self.host.viewport != viewport {
+            self.host.viewport = viewport;
+            self.host.style_generation = self.host.style_generation.wrapping_add(1);
+        }
+    }
+
+    /// Synchronizes the stored scroll position without queuing a `scroll`
+    /// event (for clamping or initializing a lazily attached runtime).
+    pub fn set_scroll_silent(&mut self, element: Option<NodeId>, position: (f64, f64)) {
+        match element {
+            None => self.host.scroll = position,
+            Some(e) => {
+                if position == (0.0, 0.0) {
+                    self.host.element_scroll.remove(&e);
+                } else {
+                    self.host.element_scroll.insert(e, position);
+                }
+            }
+        }
+    }
+
+    /// Element scroll changes script made since the last call, for the
+    /// embedder to paint and hit-test with.
+    pub fn take_element_scroll_requests(&mut self) -> Vec<(NodeId, (f64, f64))> {
+        self.host.element_scroll_requests.drain().collect()
     }
 
     /// Changes to form control state that layout does not see in the

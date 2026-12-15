@@ -786,3 +786,235 @@ fn location_setters_reload_and_noscript_computed_style() {
             .all(|m| !m.text.contains("is not supported"))
     );
 }
+
+#[test]
+fn inner_text_skips_style_script_and_hidden_elements() {
+    let (mut rt, mut doc) = load(
+        "<style id=s>body { color: red; }</style>\
+         <script>window.__ignored = 1;</script>\
+         <noscript>no js</noscript>\
+         <div id=root>\
+           <style>.hidden { display: none }</style>\
+           <p>Hello <span>world</span></p>\
+           <p class=hidden>secret</p>\
+           <p style='visibility:hidden'>ghost<b style='visibility:visible'>visible</b></p>\
+           <div>line1<br>line2</div>\
+           <pre>  keep  spaces\n  here</pre>\
+           <span style='text-transform:uppercase'>loud</span>\
+         </div>",
+    );
+
+    let body_text = eval(&mut rt, &mut doc, "document.body.innerText");
+    assert!(
+        !body_text.contains("color: red") && !body_text.contains(".hidden"),
+        "innerText must exclude <style> text, got: {body_text:?}"
+    );
+    assert!(
+        !body_text.contains("__ignored"),
+        "innerText must exclude <script> text, got: {body_text:?}"
+    );
+    assert!(
+        !body_text.contains("no js"),
+        "innerText must exclude <noscript> when scripting is enabled, got: {body_text:?}"
+    );
+    assert!(
+        !body_text.contains("secret") && !body_text.contains("ghost"),
+        "innerText must exclude display:none and visibility:hidden text, got: {body_text:?}"
+    );
+    assert!(body_text.contains("Hello world"), "got: {body_text:?}");
+    assert!(body_text.contains("visible"), "got: {body_text:?}");
+    assert!(body_text.contains("line1\nline2"), "got: {body_text:?}");
+    assert!(body_text.contains("  keep  spaces\n  here"), "got: {body_text:?}");
+    assert!(body_text.contains("LOUD"), "got: {body_text:?}");
+
+    // Directly reading innerText on a non-rendered or detached element falls back to textContent.
+    assert_eq!(
+        eval(&mut rt, &mut doc, "document.getElementById('s').innerText"),
+        "body { color: red; }"
+    );
+    assert_eq!(
+        eval(
+            &mut rt,
+            &mut doc,
+            "(() => { const d = document.createElement('div'); d.innerHTML = '<style>x{}</style>ok'; return d.innerText; })()"
+        ),
+        "x{}ok"
+    );
+}
+
+#[test]
+fn running_css_animation_keeps_style_cache_warm_during_reads() {
+    let mut html = String::from(
+        "<style>@keyframes pulse { from { opacity: 0.2; } to { opacity: 1; } }\
+         #dot { animation: pulse 2s linear infinite; }\
+         .row { display: block; color: #123456; padding: 2px; }</style>\
+         <div id=dot></div>",
+    );
+    for i in 0..250 {
+        html.push_str(&format!("<div class=row id=r{i}>row {i}</div>"));
+    }
+    let (mut rt, mut doc) = load(&html);
+    rt.set_host_animations();
+
+    // Prime the animation once so it is actively running.
+    let initial_opacity = eval(&mut rt, &mut doc, "getComputedStyle(dot).opacity");
+    assert!(!initial_opacity.is_empty());
+
+    // Reading computed styles across all 250 elements in one evaluation must
+    // reuse StyleCache rather than restyling the entire page on every read.
+    let started = std::time::Instant::now();
+    let count = eval(
+        &mut rt,
+        &mut doc,
+        "(() => { \
+            const rows = document.querySelectorAll('.row'); \
+            let n = 0; \
+            for (let i = 0; i < rows.length; i++) { \
+                const cs = getComputedStyle(rows[i]); \
+                if (cs.display === 'block' && cs.visibility === 'visible') n++; \
+            } \
+            return n; \
+        })()",
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(count, "250");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "250 getComputedStyle reads while animating took {elapsed:?} (style cache defeated?)"
+    );
+
+    // Advancing the timeline explicitly across frames still updates animated styles.
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(rt.tick_animations());
+    let later_opacity = eval(&mut rt, &mut doc, "getComputedStyle(dot).opacity");
+    assert_ne!(
+        initial_opacity, later_opacity,
+        "explicit animation tick should advance animated computed style"
+    );
+}
+
+#[test]
+fn history_push_state_popstate_and_cross_document_requests() {
+    let (mut rt, mut doc) = load("<div id=out></div>");
+    rt.set_history_length(2);
+    assert_eq!(eval(&mut rt, &mut doc, "history.length"), "2");
+
+    eval(
+        &mut rt,
+        &mut doc,
+        "window.events = []; \
+         window.addEventListener('popstate', e => events.push('pop:' + JSON.stringify(e.state) + ':' + location.pathname + location.hash)); \
+         window.addEventListener('hashchange', e => events.push('hash:' + location.hash));",
+    );
+
+    // Same-document pushState + replaceState + in-document back/forward.
+    eval(
+        &mut rt,
+        &mut doc,
+        "history.pushState({ step: 1 }, '', '/dir/step1#s1'); \
+         history.replaceState({ step: 2 }, '', '/dir/step2#s2'); \
+         history.pushState({ step: 3 }, '', '/dir/step2#s3');",
+    );
+    assert_eq!(eval(&mut rt, &mut doc, "location.pathname + location.hash"), "/dir/step2#s3");
+    assert_eq!(eval(&mut rt, &mut doc, "history.state.step"), "3");
+    assert_eq!(eval(&mut rt, &mut doc, "history.length"), "4");
+    assert_eq!(rt.take_history_request(), None);
+
+    // Same-pathname fragment transition fires both popstate and hashchange.
+    eval(&mut rt, &mut doc, "history.back()");
+    settle(&mut rt, &mut doc);
+    assert_eq!(rt.take_history_request(), None, "in-document back must not request cross-doc nav");
+    assert_eq!(eval(&mut rt, &mut doc, "location.pathname + location.hash"), "/dir/step2#s2");
+    assert_eq!(eval(&mut rt, &mut doc, "history.state.step"), "2");
+    let log = eval(&mut rt, &mut doc, "events.join('|')");
+    assert!(log.contains("pop:{\"step\":2}:/dir/step2#s2"), "expected popstate, got: {log}");
+    assert!(log.contains("hash:#s2"), "expected hashchange, got: {log}");
+
+    // Pathname transition back to initial entry fires popstate.
+    eval(&mut rt, &mut doc, "history.back()");
+    settle(&mut rt, &mut doc);
+    assert_eq!(rt.take_history_request(), None);
+    assert_eq!(eval(&mut rt, &mut doc, "location.pathname"), "/dir/page.html");
+    assert_eq!(eval(&mut rt, &mut doc, "String(history.state)"), "null");
+
+    // Going back past the initial in-document entry requests cross-document traversal.
+    eval(&mut rt, &mut doc, "history.back()");
+    assert_eq!(rt.take_history_request(), Some(-1));
+
+    // Going forward returns to the pushed in-document entry.
+    eval(&mut rt, &mut doc, "history.forward()");
+    settle(&mut rt, &mut doc);
+    assert_eq!(rt.take_history_request(), None);
+    assert_eq!(eval(&mut rt, &mut doc, "location.pathname + location.hash"), "/dir/step2#s2");
+    assert_eq!(eval(&mut rt, &mut doc, "history.state.step"), "2");
+
+    // Going forward past the end requests cross-document forward.
+    eval(&mut rt, &mut doc, "history.go(2)");
+    assert_eq!(rt.take_history_request(), Some(1));
+
+    // history.go(0) requests reload (delta 0).
+    eval(&mut rt, &mut doc, "history.go(0)");
+    assert_eq!(rt.take_history_request(), Some(0));
+}
+
+#[test]
+fn fragment_links_and_location_hash_request_scroll() {
+    struct TargetLayout {
+        target_id: Option<feather_dom::NodeId>,
+    }
+    impl feather_runtime::PageLayout for TargetLayout {
+        fn update(
+            &mut self,
+            document: &Document,
+            _styles: &feather_style::Styles,
+            _viewport: (u32, u32),
+            _generation: u64,
+        ) {
+            self.target_id = None;
+            let mut stack = vec![document.root()];
+            while let Some(n) = stack.pop() {
+                if document.attribute(n, feather_dom::atom::ID) == Some("target") {
+                    self.target_id = Some(n);
+                    break;
+                }
+                let mut child = document.first_child(n);
+                while let Some(c) = child {
+                    stack.push(c);
+                    child = document.next_sibling(c);
+                }
+            }
+        }
+        fn boxes(&self, node: feather_dom::NodeId) -> Vec<[f32; 4]> {
+            if Some(node) == self.target_id {
+                vec![[0.0, 950.0, 200.0, 40.0]]
+            } else {
+                vec![[0.0, 0.0, 200.0, 20.0]]
+            }
+        }
+        fn element_at(
+            &self,
+            _x: f32,
+            _y: f32,
+            _scroll: (f32, f32),
+            _scrolls: &[(feather_dom::NodeId, (f32, f32))],
+        ) -> Option<feather_dom::NodeId> {
+            None
+        }
+        fn page_size(&self) -> (f32, f32) {
+            (1024.0, 2000.0)
+        }
+        fn scroll_area(&self, _node: feather_dom::NodeId) -> Option<([f32; 4], (f32, f32))> {
+            None
+        }
+    }
+
+    let (mut rt, mut doc) = load("<a id=jump href='#target'>Jump</a><div id=target>Here</div>");
+    rt.set_layout(Box::new(TargetLayout { target_id: None }));
+
+    eval(&mut rt, &mut doc, "document.getElementById('jump').click()");
+    assert_eq!(rt.take_scroll_request(), Some((0.0, 950.0)));
+    assert_eq!(eval(&mut rt, &mut doc, "location.hash"), "#target");
+
+    eval(&mut rt, &mut doc, "location.hash = '#top'");
+    assert_eq!(rt.take_scroll_request(), Some((0.0, 0.0)));
+}

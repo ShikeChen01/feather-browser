@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 use feather_dom::NodeId;
 use feather_net::Client;
 
-use crate::interact::{Action, Interaction, Key, Modifiers, Outcome, Pointer, PointerKind, hit_at};
+use crate::interact::{
+    Action, Interaction, Key, Modifiers, Outcome, Pointer, PointerKind, fragment_scroll_target,
+    hit_at,
+};
 use crate::{BrowserSession, Page, RenderCache, RenderOptions, Rendered, find_link_at, title};
 
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Feather/0.1";
@@ -358,10 +361,15 @@ impl View {
         cache.start_animation_clock();
         let interaction = Interaction::for_page(&page);
         let drawn = draw(&page, session, window, &mut cache, &interaction)?;
+        let options = window_options(window);
         if let Some(script) = page.script.as_mut() {
+            script.sync_rendered(&page.document, &drawn);
+            script.set_viewport((options.width, options.height));
+            script.set_history_length(session.history().len());
             script.mark_drawn(&page.document);
         }
-        Ok(View {
+        let initial_fragment = page.url.hash().to_owned();
+        let mut view = View {
             page,
             cache,
             drawn,
@@ -369,7 +377,90 @@ impl View {
             container_scrolls: HashMap::new(),
             interaction,
             script_frames: 0,
-        })
+        };
+        let mut scrolled = view.sync_script_scrolls();
+        if !scrolled
+            && !initial_fragment.is_empty()
+            && let Some((_, y)) =
+                fragment_scroll_target(&view.page.document, &view.drawn.layout, &initial_fragment)
+        {
+            let furthest = (view.drawn.layout.size().1 - view.height()).max(0.0);
+            view.scroll = y.clamp(0.0, furthest);
+            if view.scroll > 0.0 {
+                if let Some(script) = view.page.script.as_mut() {
+                    script.set_scroll_silent(None, (0.0, f64::from(view.scroll)));
+                }
+                scrolled = true;
+            }
+        }
+        if scrolled {
+            let scrolls = view.container_scroll_pairs();
+            let _ = view.drawn.layout.paint_document_with_scrolls(
+                &view.page.document,
+                &mut view.drawn.surface,
+                (0.0, view.scroll),
+                &scrolls,
+            );
+        }
+        Ok(view)
+    }
+
+    fn sync_script_scrolls(&mut self) -> bool {
+        let (vp_req, el_reqs) = match self.page.script.as_mut() {
+            Some(script) => (
+                script.take_scroll_request(),
+                script.take_element_scroll_requests(),
+            ),
+            None => return false,
+        };
+        if vp_req.is_none() && el_reqs.is_empty() {
+            return false;
+        }
+        let prev_scroll = self.scroll;
+        let prev_containers = self.container_scrolls.clone();
+        if let Some((_, y)) = vp_req {
+            let furthest = (self.drawn.layout.size().1 - self.height()).max(0.0);
+            self.scroll = (y as f32).clamp(0.0, furthest);
+        }
+        for (node, (sx, sy)) in &el_reqs {
+            let off = (*sx as f32, *sy as f32);
+            if off.0 <= 0.0 && off.1 <= 0.0 {
+                self.container_scrolls.remove(node);
+            } else {
+                self.container_scrolls.insert(*node, off);
+            }
+        }
+        self.clamp_container_scrolls();
+        if let Some(script) = self.page.script.as_mut() {
+            if vp_req.is_some() {
+                script.set_scroll_silent(None, (0.0, f64::from(self.scroll)));
+            }
+            for (node, _) in &el_reqs {
+                let clamped = self
+                    .container_scrolls
+                    .get(node)
+                    .copied()
+                    .unwrap_or((0.0, 0.0));
+                script.set_scroll_silent(
+                    Some(*node),
+                    (f64::from(clamped.0), f64::from(clamped.1)),
+                );
+            }
+        }
+        (self.scroll - prev_scroll).abs() > 0.001 || self.container_scrolls != prev_containers
+    }
+
+    fn handle_history_delta(
+        &self,
+        delta: i32,
+        session: &mut BrowserSession,
+    ) -> Option<Page> {
+        if delta == 0 {
+            return session.reload().and_then(Result::ok);
+        }
+        let current = session.history_index()?;
+        let target = usize::try_from((current as isize).saturating_add(delta as isize)).ok()?;
+        session.go_to(target).and_then(Result::ok)
     }
 
     /// A pointer at device coordinates `(x, y)`.
@@ -418,16 +509,39 @@ impl View {
             .map_err(|error| error.to_string())?;
         if redrawn {
             if let Some(script) = self.page.script.as_mut() {
+                script.sync_rendered(&self.page.document, &self.drawn);
                 script.mark_drawn(&self.page.document);
             }
             self.clamp_container_scrolls();
             let furthest = (self.drawn.layout.size().1 - self.height()).max(0.0);
             self.scroll = self.scroll.clamp(0.0, furthest);
+            let _ = self.sync_script_scrolls();
+            self.repaint(window)?;
+        } else if self.sync_script_scrolls() {
             self.repaint(window)?;
         }
+        let history_req = self
+            .page
+            .script
+            .as_mut()
+            .and_then(crate::PageScript::take_history_request);
         Ok(match outcome.action {
-            Action::None => None,
-            Action::Navigate(url) => session.navigate(url.href()).ok(),
+            Action::None => history_req.and_then(|d| self.handle_history_delta(d, session)),
+            Action::Navigate(url) => {
+                if !url.hash().is_empty()
+                    && url.href_without_fragment() == self.page.url.href_without_fragment()
+                {
+                    if let Some((_, y)) =
+                        fragment_scroll_target(&self.page.document, &self.drawn.layout, url.hash())
+                    {
+                        self.page.url = url;
+                        self.scroll_to(y, window)?;
+                    }
+                    None
+                } else {
+                    session.navigate(url.href()).ok()
+                }
+            }
             Action::Submit(submission) => session.submit(&submission).ok(),
         })
     }
@@ -570,22 +684,18 @@ impl View {
         &mut self,
         session: &mut BrowserSession,
         window: &Window,
-    ) -> Result<Option<String>, String> {
-        let page = &mut self.page;
-        let Some(script) = page.script.as_mut() else {
-            return Ok(None);
+    ) -> Result<Option<Page>, String> {
+        let (changed, navigation, submission, history_req) = {
+            let page = &mut self.page;
+            let Some(script) = page.script.as_mut() else {
+                return Ok(None);
+            };
+            let changed = script.run_due(&mut page.document, true);
+            let navigation = script.take_navigation_request();
+            let submission = script.take_submission();
+            let history_req = script.take_history_request();
+            (changed, navigation, submission, history_req)
         };
-        let changed = script.run_due(&mut page.document, true);
-        let navigation = script.take_navigation_request();
-        let scrolled = script.take_scroll_request();
-        if let Some((_, y)) = scrolled {
-            self.scroll = y as f32;
-            if !changed {
-                let furthest = (self.drawn.layout.size().1 - self.height()).max(0.0);
-                self.scroll = self.scroll.clamp(0.0, furthest);
-                self.repaint(window)?;
-            }
-        }
         if changed {
             self.script_frames += 1;
             session.refresh_sheets(&mut self.page);
@@ -600,15 +710,44 @@ impl View {
                 )
                 .map_err(|error| error.to_string())?;
             if let Some(script) = self.page.script.as_mut() {
+                script.sync_rendered(&self.page.document, &self.drawn);
                 script.mark_drawn(&self.page.document);
             }
             self.clamp_container_scrolls();
             let furthest = (self.drawn.layout.size().1 - self.height()).max(0.0);
             self.scroll = self.scroll.clamp(0.0, furthest);
+            let _ = self.sync_script_scrolls();
             self.repaint(window)?;
             window.set_title(&window_title(&self.page));
+        } else if self.sync_script_scrolls() {
+            self.repaint(window)?;
         }
-        Ok(navigation)
+        if let Some(sub) = submission
+            && crate::may_navigate(&self.page.url, &sub.url)
+        {
+            return Ok(session.submit(&sub).ok());
+        }
+        if let Some(address) = navigation
+            && let Ok(target) = self.page.base.join(&address)
+            && crate::may_navigate(&self.page.url, &target)
+        {
+            if !target.hash().is_empty()
+                && target.href_without_fragment() == self.page.url.href_without_fragment()
+            {
+                if let Some((_, y)) =
+                    fragment_scroll_target(&self.page.document, &self.drawn.layout, target.hash())
+                {
+                    self.page.url = target;
+                    self.scroll_to(y, window)?;
+                }
+                return Ok(None);
+            }
+            return Ok(session.navigate(target.href()).ok());
+        }
+        if let Some(delta) = history_req {
+            return Ok(self.handle_history_delta(delta, session));
+        }
+        Ok(None)
     }
 
     /// Draws the page again if its CSS animations moved on.
@@ -617,6 +756,9 @@ impl View {
             || !self.cache.tick_animations()
         {
             return Ok(());
+        }
+        if let Some(script) = self.page.script.as_mut() {
+            script.tick_animations();
         }
         let options = window_options(window);
         self.drawn = session
@@ -877,11 +1019,7 @@ pub fn show_session(
         let frames = view.script_frames;
         view.run_animations(session, &window)?;
         view.send_animation_events();
-        if let Some(address) = view.run_scripts(session, &window)?
-            && let Ok(target) = view.page.base.join(&address)
-            && crate::may_navigate(&view.page.url, &target)
-            && let Ok(next) = session.navigate(target.href())
-        {
+        if let Some(next) = view.run_scripts(session, &window)? {
             view = show_page(next, session, &window)?;
             active = Instant::now();
             trimmed = false;
@@ -935,15 +1073,22 @@ pub fn show_session(
                 let unchanged = (surface.width(), surface.height()) == (width, height)
                     && surface.scale() == scale;
                 if width > 0 && height > 0 && !unchanged {
+                    let opts = window_options(&window);
+                    if let Some(script) = view.page.script.as_mut() {
+                        script.set_viewport((opts.width, opts.height));
+                    }
                     view.drawn = session
                         .render_interactive(
                             &view.page,
-                            &window_options(&window),
+                            &opts,
                             &mut view.cache,
                             &view.interaction,
                             None,
                         )
                         .map_err(|error| error.to_string())?;
+                    if let Some(script) = view.page.script.as_mut() {
+                        script.sync_rendered(&view.page.document, &view.drawn);
+                    }
                     view.clamp_container_scrolls();
                     let furthest = (view.drawn.layout.size().1 - view.height()).max(0.0);
                     view.scroll = view.scroll.clamp(0.0, furthest);

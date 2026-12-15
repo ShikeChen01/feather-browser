@@ -1720,3 +1720,222 @@ fn sandboxed_worker_js_redirect_cookie_sync_and_noscript_hidden() {
 
     tab.shutdown();
 }
+
+#[test]
+fn sandboxed_worker_timers_fetch_scroll_history_images_and_eval_nav_errors() {
+    let png_bytes = feather_gfx::Surface::new(200, 180, 1.0)
+        .expect("create surface")
+        .encode_png()
+        .expect("encode png");
+    let dead_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let png_for_srv = png_bytes.clone();
+    let server = TestHttpServer::start(move |req| match req.path.as_str() {
+        "/banner.png" => HttpReply::new("200 OK", "image/png", png_for_srv.clone()),
+        "/api" => HttpReply::new("200 OK", "text/plain; charset=utf-8", b"worker-fetch-ok".to_vec())
+            .header("Cache-Control", "no-store"),
+        "/scriptless" => HttpReply::new(
+            "200 OK",
+            "text/html; charset=utf-8",
+            r#"<!doctype html><html><head><title>Scriptless</title><style>
+                html, body { margin: 0; padding: 0; }
+                img { display: block; }
+                #below { display: block; width: 200px; height: 40px; background: #00aa44; }
+            </style></head><body><img src="/banner.png"><a id="below" href="/page2">Next</a></body></html>"#,
+        ),
+        "/page1" => HttpReply::new(
+            "200 OK",
+            "text/html; charset=utf-8",
+            format!(
+                r#"<!doctype html><html><head><title>Worker One</title><style>
+                    html, body {{ margin: 0; padding: 0; background: #ffffff; }}
+                    img {{ display: block; }}
+                    #below {{ display: block; width: 200px; height: 40px; background: #00aa44; }}
+                    .spacer {{ height: 900px; background: #eeeeee; }}
+                    #target {{ display: block; width: 200px; height: 60px; background: #cc2222; }}
+                </style></head><body>
+                    <img src="/banner.png">
+                    <a id="below" href="/page2">Go Two</a>
+                    <a id="bad" href="http://127.0.0.1:{dead_port}/fail">Broken</a>
+                    <div class="spacer"></div>
+                    <button id="target" onclick="window.__hit = true;">Hit Me</button>
+                    <script>
+                      window.__timer = false;
+                      window.__fetched = '';
+                    </script>
+                </body></html>"#
+            ),
+        ),
+        "/page2" => HttpReply::new(
+            "200 OK",
+            "text/html; charset=utf-8",
+            r#"<!doctype html><html><head><title>Worker Two</title></head><body><p>Two</p></body></html>"#,
+        ),
+        _ => HttpReply::new("404 Not Found", "text/plain", b"404".to_vec()),
+    });
+
+    let session = BrowserSession::new("Feather-EngineFixesTest/0.1").unwrap();
+    let worker_exe = Path::new(env!("CARGO_BIN_EXE_feather-viewer"));
+    let mut tab = SandboxedTab::spawn(worker_exe, SandboxedTabConfig::default(), session)
+        .expect("spawn sandboxed worker");
+
+    // Issue 4 (scriptless page with lazy PageScript attach): unsized <img> pushes #below to y >= 180.
+    let scriptless_url = format!("{}/scriptless", server.origin());
+    let _ = tab.navigate(&scriptless_url, 320, 300, 1.0).unwrap();
+    let scriptless_top: f64 = tab
+        .evaluate_js("document.getElementById('below').getBoundingClientRect().top")
+        .unwrap()
+        .value_json
+        .parse()
+        .expect("numeric top");
+    assert!(
+        scriptless_top >= 179.0,
+        "lazy script attach must see probed 180px image height, got top={scriptless_top}"
+    );
+
+    // Navigate to scripted /page1.
+    let page1_url = format!("{}/page1", server.origin());
+    let page2_url = format!("{}/page2", server.origin());
+    let _ = tab.navigate(&page1_url, 320, 300, 1.0).unwrap();
+
+    // Issue 4 (scripted page): #below rect agrees with painted 180px image.
+    let scripted_top: f64 = tab
+        .evaluate_js("document.getElementById('below').getBoundingClientRect().top")
+        .unwrap()
+        .value_json
+        .parse()
+        .expect("numeric top");
+    assert!(
+        scripted_top >= 179.0,
+        "scripted page getBoundingClientRect must include 180px unsized image, got {scripted_top}"
+    );
+
+    // Issue 1: script_tick() advances both setTimeout and brokered fetch() callbacks.
+    let (_, meta_after_eval) = tab
+        .evaluate_js_with_meta(
+            "setTimeout(function() { window.__timer = true; }, 25); \
+             fetch('/api').then(function(r) { return r.text(); }).then(function(t) { window.__fetched = t; }); \
+             'started'",
+        )
+        .unwrap();
+    assert!(
+        meta_after_eval
+            .as_ref()
+            .and_then(|m| m.next_wakeup_ms)
+            .is_some(),
+        "pending timer/fetch must report next_wakeup_ms"
+    );
+    let mut async_done = false;
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(15));
+        let _ = tab.script_tick().unwrap();
+        let st = tab
+            .evaluate_js("window.__timer + ':' + window.__fetched")
+            .unwrap();
+        if st.value_json == "\"true:worker-fetch-ok\"" {
+            async_done = true;
+            break;
+        }
+    }
+    assert!(async_done, "script_tick must drive both timer and fetch callbacks");
+
+    // Issue 2: scrollIntoView + key scrolling move painted pixels and pointer hit-testing.
+    let frame_top: Vec<u8> = tab.read_frame().unwrap().1.to_vec();
+    let _ = tab
+        .evaluate_js("document.getElementById('target').scrollIntoView()")
+        .unwrap();
+    let frame_scrolled: Vec<u8> = tab.read_frame().unwrap().1.to_vec();
+    assert_ne!(frame_top, frame_scrolled, "scrollIntoView must update painted pixels");
+    let target_y: f64 = tab
+        .evaluate_js(
+            "(() => { const r = document.getElementById('target').getBoundingClientRect(); return r.top + r.height / 2; })()",
+        )
+        .unwrap()
+        .value_json
+        .parse()
+        .expect("target center y");
+    let _ = tab
+        .pointer(PointerKind::Down, 50.0, target_y as f32, 0, Modifiers::default())
+        .unwrap();
+    let _ = tab
+        .pointer(PointerKind::Up, 50.0, target_y as f32, 0, Modifiers::default())
+        .unwrap();
+    assert_eq!(
+        tab.evaluate_js("Boolean(window.__hit)").unwrap().value_json,
+        "true",
+        "pointer click after scrollIntoView must hit-test scrolled target"
+    );
+    let _ = tab
+        .key(true, Some("Home"), Some("Home"), feather_viewer::key::HOME, Modifiers::default(), false)
+        .unwrap();
+    assert_eq!(
+        tab.evaluate_js("window.scrollY").unwrap().value_json,
+        "0",
+        "Home key must scroll back to top"
+    );
+    let _ = tab
+        .key(
+            true,
+            Some("PageDown"),
+            Some("PageDown"),
+            feather_viewer::key::PAGE_DOWN,
+            Modifiers::default(),
+            false,
+        )
+        .unwrap();
+    let pgdn_y: f64 = tab
+        .evaluate_js("window.scrollY")
+        .unwrap()
+        .value_json
+        .parse()
+        .expect("scrollY");
+    assert!(pgdn_y > 100.0, "PageDown key must scroll down, got {pgdn_y}");
+    let _ = tab.evaluate_js("window.scrollTo(0, 0)").unwrap();
+
+    // Issue 6: element.click() to an unreachable host must return BrokerError::WorkerError and preserve /page1.
+    let err = tab
+        .evaluate_js("document.getElementById('bad').click()")
+        .expect_err("unreachable element.click() must return an error");
+    assert!(
+        matches!(err, BrokerError::WorkerError(_)),
+        "expected WorkerError for unreachable click, got {err:?}"
+    );
+    assert_eq!(
+        tab.evaluate_js("location.href").unwrap().value_json,
+        format!("\"{page1_url}\"")
+    );
+
+    // Issue 4 + clicking #below at getBoundingClientRect center navigates to /page2.
+    let _ = tab
+        .pointer(PointerKind::Down, 50.0, (scripted_top + 20.0) as f32, 0, Modifiers::default())
+        .unwrap();
+    let nav_meta = tab
+        .pointer(PointerKind::Up, 50.0, (scripted_top + 20.0) as f32, 0, Modifiers::default())
+        .unwrap();
+    assert_eq!(nav_meta.url, page2_url);
+
+    // Issue 3: navigation_history, navigate_to_history_entry, and history.back()/forward().
+    let hist = tab.navigation_history().unwrap();
+    assert_eq!(hist.entries.len(), 3);
+    assert_eq!(hist.current_index, Some(2));
+    let page1_entry_id = hist.entries[1].id;
+
+    let back_meta = tab.navigate_to_history_entry(page1_entry_id).unwrap();
+    assert_eq!(back_meta.url, page1_url);
+    assert!(back_meta.can_go_back);
+    assert!(back_meta.can_go_forward);
+
+    let (_, fwd_meta) = tab.evaluate_js_with_meta("history.forward()").unwrap();
+    assert_eq!(fwd_meta.unwrap().url, page2_url);
+
+    let (_, back2_meta) = tab.evaluate_js_with_meta("history.back()").unwrap();
+    assert_eq!(back2_meta.unwrap().url, page1_url);
+
+    let bad_entry = tab.navigate_to_history_entry(999_999);
+    assert!(matches!(bad_entry, Err(BrokerError::WorkerError(_))));
+
+    tab.shutdown();
+}

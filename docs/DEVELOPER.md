@@ -1,6 +1,6 @@
 # Feather Browser — Developer & Release Guide
 
-Build, test, and release Feather Browser across **Windows, Linux, and macOS**.
+Build, test, and release Feather Browser across **Windows, Linux, and macOS**. Before opening a pull request, please read [`CONTRIBUTING.md`](../CONTRIBUTING.md) for our Chromium-style atomic commit, code review, sandbox security, and testing standards.
 
 ---
 
@@ -19,11 +19,27 @@ cargo build --release
 # Build feather-viewer.exe, feather.exe, FeatherSetup.exe, Feather-win64.zip, and SHA256SUMS.txt into dist\
 .\tools\pack-release.ps1 -Build
 
+# Lint & test the pure-Rust engine workspace (engine/)
+Push-Location engine
+cargo clippy -p feather-runtime -p feather-viewer --all-targets -- -D warnings
+cargo test -p feather-runtime
+cargo test -p feather-viewer
+Pop-Location
+
 # Lint & test browser shell + native installer
 cargo clippy --all-targets -- -D warnings
 cargo test -- --test-threads=1
 cargo clippy --manifest-path installer\Cargo.toml --target-dir target\installer --all-targets -- -D warnings
 cargo test --manifest-path installer\Cargo.toml --target-dir target\installer
+```
+
+### Official MCP Server (`mcp/`, Node.js 22+)
+```powershell
+Push-Location mcp
+npm ci
+npm run build
+npm run smoke   # 29 end-to-end tool checks against headless Feather
+Pop-Location
 ```
 
 ---

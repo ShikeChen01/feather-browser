@@ -435,13 +435,6 @@ impl TargetStore for HeadlessTargetStore {
 }
 
 #[derive(Clone)]
-struct HistoryRecord {
-    id: u64,
-    url: String,
-    title: String,
-}
-
-#[derive(Clone)]
 struct TargetProtocolState {
     page_events_enabled: bool,
     lifecycle_events_enabled: bool,
@@ -450,19 +443,11 @@ struct TargetProtocolState {
     loader_seq: u64,
     scripts_on_new_document: Vec<(String, String)>,
     next_script_id: u64,
-    history: Vec<HistoryRecord>,
-    history_index: Option<usize>,
-    next_history_id: u64,
     viewport: (u32, u32, f32),
 }
 
 impl TargetProtocolState {
-    fn new(initial_url: &str, initial_title: &str) -> Self {
-        let url = if initial_url.is_empty() {
-            "about:blank".to_owned()
-        } else {
-            initial_url.to_owned()
-        };
+    fn new() -> Self {
         Self {
             page_events_enabled: false,
             lifecycle_events_enabled: false,
@@ -471,43 +456,13 @@ impl TargetProtocolState {
             loader_seq: 1,
             scripts_on_new_document: Vec::new(),
             next_script_id: 1,
-            history: vec![HistoryRecord {
-                id: 1,
-                url,
-                title: initial_title.to_owned(),
-            }],
-            history_index: Some(0),
-            next_history_id: 2,
             viewport: (DEFAULT_VIEWPORT_WIDTH, DEFAULT_VIEWPORT_HEIGHT, 1.0),
         }
     }
 
-    fn record_navigation(&mut self, url: &str, title: &str, is_reload: bool) {
+    fn record_navigation(&mut self) {
         self.loader_seq = self.loader_seq.saturating_add(1);
         self.execution_context_id = self.execution_context_id.saturating_add(1);
-        if is_reload {
-            if let Some(idx) = self.history_index
-                && let Some(entry) = self.history.get_mut(idx)
-            {
-                entry.url = url.to_owned();
-                entry.title = title.to_owned();
-            }
-            return;
-        }
-        if let Some(idx) = self.history_index {
-            self.history.truncate(idx + 1);
-        }
-        if self.history.len() >= 1024 {
-            self.history.remove(0);
-        }
-        let id = self.next_history_id;
-        self.next_history_id = self.next_history_id.saturating_add(1);
-        self.history.push(HistoryRecord {
-            id,
-            url: url.to_owned(),
-            title: title.to_owned(),
-        });
-        self.history_index = Some(self.history.len() - 1);
     }
 }
 
@@ -543,8 +498,8 @@ impl<S: TargetStore> FeatherCdpBackend<S> {
     fn with_state<R>(
         &self,
         target_id: &str,
-        fallback_url: &str,
-        fallback_title: &str,
+        _fallback_url: &str,
+        _fallback_title: &str,
         f: impl FnOnce(&mut TargetProtocolState) -> R,
     ) -> R {
         let mut map = self
@@ -553,8 +508,58 @@ impl<S: TargetStore> FeatherCdpBackend<S> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map
             .entry(target_id.to_owned())
-            .or_insert_with(|| TargetProtocolState::new(fallback_url, fallback_title));
+            .or_insert_with(TargetProtocolState::new);
         f(entry)
+    }
+
+    fn notify_after_command(
+        &self,
+        tid: &str,
+        tab: &FeatherTabHandle,
+        before_nav: u64,
+        before_url: &str,
+        before_title: &str,
+    ) {
+        let mut after = tab.snapshot();
+        if after.navigation_seq != before_nav {
+            let scripts = self.with_state(tid, &after.url, &after.title, |st| {
+                st.scripts_on_new_document.clone()
+            });
+            let mut ran_script = false;
+            for (_, source) in &scripts {
+                if !source.trim().is_empty() {
+                    let _ = tab.evaluate_js_sync(source);
+                    ran_script = true;
+                }
+            }
+            if ran_script {
+                after = tab.snapshot();
+            }
+            let info = page_target_info(tid, after.title.clone(), after.url.clone());
+            let (loader_id, page_ev, lifecycle_ev, rt_transition) =
+                self.with_state(tid, &after.url, &after.title, |st| {
+                    let old_ctx = st.execution_context_id;
+                    st.record_navigation();
+                    let transition = st
+                        .runtime_events_enabled
+                        .then_some((old_ctx, st.execution_context_id));
+                    (
+                        format!("loader-{}", st.loader_seq),
+                        st.page_events_enabled,
+                        st.lifecycle_events_enabled,
+                        transition,
+                    )
+                });
+            self.emit_after_navigation(&info, &loader_id, page_ev, lifecycle_ev, rt_transition);
+        } else if (after.url != before_url || after.title != before_title)
+            && let Some(sink) = self.event_sink.get()
+        {
+            let info = self
+                .store
+                .target_info(tid)
+                .unwrap_or_else(|| page_target_info(tid, after.title, after.url));
+            sink.notify_target_info_changed(&info);
+        }
     }
 
     fn execution_context_params(target_id: &str, ctx_id: i64, url: &str) -> JsonValue {
@@ -986,7 +991,7 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                 let (loader_id, page_ev, lifecycle_ev, rt_transition) =
                     self.with_state(tid, &meta.url, &meta.title, |st| {
                         let old_ctx = st.execution_context_id;
-                        st.record_navigation(&meta.url, &meta.title, false);
+                        st.record_navigation();
                         let transition = st
                             .runtime_events_enabled
                             .then_some((old_ctx, st.execution_context_id));
@@ -1020,7 +1025,7 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                 let (loader_id, page_ev, lifecycle_ev, rt_transition) =
                     self.with_state(tid, &meta.url, &meta.title, |st| {
                         let old_ctx = st.execution_context_id;
-                        st.record_navigation(&meta.url, &meta.title, true);
+                        st.record_navigation();
                         let transition = st
                             .runtime_events_enabled
                             .then_some((old_ctx, st.execution_context_id));
@@ -1037,28 +1042,56 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
             "Page.getNavigationHistory" => {
                 let tid = self.require_target(target_id)?;
                 let tab = self.store.resolve_tab(tid)?;
-                let snap = tab.snapshot();
-                let (current_index, entries) = self.with_state(tid, &snap.url, &snap.title, |st| {
-                    let idx = st.history_index.map_or(-1_i64, |i| i as i64);
-                    let entries: Vec<JsonValue> = st
-                        .history
-                        .iter()
-                        .map(|entry| {
-                            JsonValue::obj([
-                                ("id", JsonValue::from(entry.id)),
-                                ("url", JsonValue::from(entry.url.as_str())),
-                                ("userTypedURL", JsonValue::from(entry.url.as_str())),
-                                ("title", JsonValue::from(entry.title.as_str())),
-                                ("transitionType", JsonValue::from("typed")),
-                            ])
-                        })
-                        .collect();
-                    (idx, entries)
-                });
+                let hist = tab.navigation_history_sync().map_err(map_broker_err)?;
+                let current_index = hist.current_index.map_or(-1_i64, |i| i as i64);
+                let entries: Vec<JsonValue> = hist
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        JsonValue::obj([
+                            ("id", JsonValue::from(entry.id)),
+                            ("url", JsonValue::from(entry.url.as_str())),
+                            ("userTypedURL", JsonValue::from(entry.url.as_str())),
+                            ("title", JsonValue::from(entry.title.as_str())),
+                            ("transitionType", JsonValue::from("typed")),
+                        ])
+                    })
+                    .collect();
                 Ok(JsonValue::obj([
                     ("currentIndex", JsonValue::from(current_index)),
                     ("entries", JsonValue::Array(entries)),
                 ]))
+            }
+            "Page.navigateToHistoryEntry" => {
+                let tid = self.require_target(target_id)?;
+                let raw_id = params
+                    .get("entryId")
+                    .and_then(JsonValue::as_i64)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing integer 'entryId' parameter")
+                    })?;
+                let entry_id = u64::try_from(raw_id)
+                    .map_err(|_| CdpError::invalid_params("No entry with passed id"))?;
+                let tab = self.store.resolve_tab(tid)?;
+                let before = tab.snapshot();
+                let _meta = tab
+                    .navigate_to_history_entry_sync(entry_id)
+                    .map_err(|err| match err {
+                        BrokerError::WorkerError(ref msg)
+                            if msg == "No entry with passed id" =>
+                        {
+                            CdpError::invalid_params(msg.clone())
+                        }
+                        other => map_broker_err(other),
+                    })?;
+                self.notify_after_command(
+                    tid,
+                    &tab,
+                    before.navigation_seq,
+                    &before.url,
+                    &before.title,
+                );
+                Ok(JsonValue::empty_object())
             }
             "Page.captureScreenshot" => {
                 if let Some(format) = params.get("format").and_then(JsonValue::as_str)
@@ -1114,15 +1147,15 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                         CdpError::invalid_params("missing or invalid 'expression' parameter")
                     })?;
                 let tab = self.store.resolve_tab(tid)?;
-                let before_title = tab.snapshot().title;
+                let before = tab.snapshot();
                 let eval = tab.evaluate_js_sync(expr).map_err(map_broker_err)?;
-                let after = tab.snapshot();
-                if after.title != before_title
-                    && let Some(sink) = self.event_sink.get()
-                    && let Some(info) = self.store.target_info(tid)
-                {
-                    sink.notify_target_info_changed(&info);
-                }
+                self.notify_after_command(
+                    tid,
+                    &tab,
+                    before.navigation_seq,
+                    &before.url,
+                    &before.title,
+                );
                 Ok(js_eval_to_cdp_json(&eval))
             }
             "DOM.enable" | "DOM.disable" => {
@@ -1235,8 +1268,8 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                 };
                 let modifiers = cdp_modifiers(params);
                 let tab = self.store.resolve_tab(tid)?;
-                let before_url = tab.snapshot().url;
-                let meta = match event_type {
+                let before = tab.snapshot();
+                let _meta = match event_type {
                     "mousePressed" => tab
                         .pointer_sync(PointerKind::Down, x, y, button, modifiers)
                         .map_err(map_broker_err)?,
@@ -1266,30 +1299,13 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                         )));
                     }
                 };
-                if meta.url != before_url {
-                    let info = page_target_info(tid, meta.title.clone(), meta.url.clone());
-                    let (loader_id, page_ev, lifecycle_ev, rt_transition) =
-                        self.with_state(tid, &meta.url, &meta.title, |st| {
-                            let old_ctx = st.execution_context_id;
-                            st.record_navigation(&meta.url, &meta.title, false);
-                            let transition = st
-                                .runtime_events_enabled
-                                .then_some((old_ctx, st.execution_context_id));
-                            (
-                                format!("loader-{}", st.loader_seq),
-                                st.page_events_enabled,
-                                st.lifecycle_events_enabled,
-                                transition,
-                            )
-                        });
-                    self.emit_after_navigation(
-                        &info,
-                        &loader_id,
-                        page_ev,
-                        lifecycle_ev,
-                        rt_transition,
-                    );
-                }
+                self.notify_after_command(
+                    tid,
+                    &tab,
+                    before.navigation_seq,
+                    &before.url,
+                    &before.title,
+                );
                 Ok(JsonValue::empty_object())
             }
             "Input.dispatchKeyEvent" => {
@@ -1330,6 +1346,7 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     .unwrap_or(false);
                 let text = params.get("text").and_then(JsonValue::as_str).unwrap_or("");
                 let tab = self.store.resolve_tab(tid)?;
+                let before = tab.snapshot();
                 if matches!(event_type, "keyDown" | "rawKeyDown") && (vk != 0 || dom_key.is_some())
                 {
                     let _ = tab
@@ -1348,6 +1365,13 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                         .key_sync(false, dom_key, code, vk, mods, false)
                         .map_err(map_broker_err)?;
                 }
+                self.notify_after_command(
+                    tid,
+                    &tab,
+                    before.navigation_seq,
+                    &before.url,
+                    &before.title,
+                );
                 Ok(JsonValue::empty_object())
             }
             "Input.insertText" => {
@@ -1357,7 +1381,15 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     .and_then(JsonValue::as_str)
                     .ok_or_else(|| CdpError::invalid_params("missing 'text' parameter"))?;
                 let tab = self.store.resolve_tab(tid)?;
+                let before = tab.snapshot();
                 let _ = tab.text_input_sync(text).map_err(map_broker_err)?;
+                self.notify_after_command(
+                    tid,
+                    &tab,
+                    before.navigation_seq,
+                    &before.url,
+                    &before.title,
+                );
                 Ok(JsonValue::empty_object())
             }
             "Emulation.setDeviceMetricsOverride" => {
@@ -1702,6 +1734,8 @@ fn virtual_key_from_dom_name(name: &str) -> Option<u32> {
         "Enter" => key::ENTER,
         "Escape" => key::ESCAPE,
         " " => key::SPACE,
+        "PageUp" => key::PAGE_UP,
+        "PageDown" => key::PAGE_DOWN,
         "End" => key::END,
         "Home" => key::HOME,
         "ArrowLeft" => key::LEFT,
@@ -2214,5 +2248,379 @@ mod tests {
         assert!(escaped.contains("\\\""));
         assert!(escaped.contains("\\u2028"));
         assert!(escaped.contains("\\n"));
+    }
+
+    #[test]
+    fn headless_cdp_bridge_timers_scroll_history_images_errors_and_inner_text() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+        use std::thread;
+        use std::time::Duration;
+
+        let worker_exe = crate::feather_tab::discover_worker_exe(None)
+            .expect("locate built feather-viewer.exe");
+
+        // Build a real 200x180 RGBA PNG using feather_canvas::encode_png.
+        let pixels = vec![0x33u8; 200 * 180 * 4];
+        let png_bytes = feather_canvas::encode_png(200, 180, &pixels).expect("encode png");
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test HTTP server");
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let png_srv = png_bytes.clone();
+        let server_thread = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (ct, body): (&str, Vec<u8>) = match path {
+                    "/banner.png" => ("image/png", png_srv.clone()),
+                    "/api" => ("text/plain; charset=utf-8", b"bridge-fetch-ok".to_vec()),
+                    "/page1" => (
+                        "text/html; charset=utf-8",
+                        format!(
+                            r#"<!doctype html><html><head><title>Bridge One</title>
+<style>
+  html, body {{ margin: 0; padding: 0; }}
+  img {{ display: block; }}
+  #below {{ display: block; width: 200px; height: 40px; background: #00aa44; }}
+  .spacer {{ height: 1400px; }}
+  #bottom {{ display: block; width: 200px; height: 60px; }}
+</style></head><body>
+  <style>.inline-only {{ color: blue; }}</style>
+  <img src="/banner.png">
+  <a id="below" href="/page2">Go Page 2</a>
+  <a id="bad" href="http://127.0.0.1:{dead_port}/nope">Broken</a>
+  <div class="spacer"></div>
+  <button id="bottom" onclick="window.__clickedBottom = true;">Bottom</button>
+  <script>
+    window.__timerOk = false;
+    window.__fetchVal = '';
+    setTimeout(function() {{ window.__timerOk = true; }}, 40);
+    fetch('/api').then(function(r) {{ return r.text(); }}).then(function(t) {{ window.__fetchVal = t; }});
+  </script>
+</body></html>"#
+                        )
+                        .into_bytes(),
+                    ),
+                    "/page2" => (
+                        "text/html; charset=utf-8",
+                        b"<!doctype html><html><head><title>Bridge Two</title></head><body><h1>Two</h1></body></html>"
+                            .to_vec(),
+                    ),
+                    _ => ("text/plain", b"not found".to_vec()),
+                };
+                let status = if path == "/banner.png"
+                    || path == "/api"
+                    || path == "/page1"
+                    || path == "/page2"
+                {
+                    "200 OK"
+                } else {
+                    "404 Not Found"
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "feather-cdp-bridge-fixes-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let profile = FeatherProfile::open(
+            tmp_dir.clone(),
+            worker_exe,
+            true,
+            crate::BUILTIN_BLOCKLIST,
+            None,
+        )
+        .expect("open FeatherProfile");
+
+        let backend = FeatherCdpBackend::new(
+            HeadlessTargetStore::new(Arc::clone(&profile)),
+            Arc::clone(&profile),
+            Arc::new(OnceLock::new()),
+        );
+        let page1_url = format!("http://{addr}/page1");
+        let page2_url = format!("http://{addr}/page2");
+        let target = backend.create_target(&page1_url).expect("create target");
+        let tid = target.target_id.as_str();
+
+        let eval = |expr: &str| -> Result<JsonValue, CdpError> {
+            backend.dispatch_command(
+                Some(tid),
+                "Runtime.evaluate",
+                &JsonValue::obj([("expression", JsonValue::from(expr))]),
+            )
+        };
+
+        // Issue 1: wait with ZERO CDP traffic — tab actor must auto-tick setTimeout + fetch().
+        let mut async_ready = false;
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(80));
+            let res = eval("window.__timerOk + ':' + window.__fetchVal").unwrap();
+            if res
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str)
+                == Some("true:bridge-fetch-ok")
+            {
+                async_ready = true;
+                break;
+            }
+        }
+        assert!(
+            async_ready,
+            "headless tab actor must advance timers and fetch callbacks without CDP traffic"
+        );
+
+        // Issue 7: innerText must exclude <style> text.
+        let inner = eval("document.body.innerText").unwrap();
+        let inner_str = inner
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        assert!(
+            !inner_str.contains(".inline-only") && inner_str.contains("Go Page 2"),
+            "innerText must exclude <style> text, got: {inner_str:?}"
+        );
+
+        // Issue 4: DOM.getBoxModel below unsized 200x180 <img> matches painted layout (top >= 180).
+        let q = backend
+            .dispatch_command(
+                Some(tid),
+                "DOM.querySelector",
+                &JsonValue::obj([("selector", JsonValue::from("#below"))]),
+            )
+            .unwrap();
+        let node_id = q.get("nodeId").and_then(JsonValue::as_i64).unwrap();
+        let bm = backend
+            .dispatch_command(
+                Some(tid),
+                "DOM.getBoxModel",
+                &JsonValue::obj([("nodeId", JsonValue::from(node_id))]),
+            )
+            .unwrap();
+        let border = bm
+            .get("model")
+            .and_then(|m| m.get("border"))
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        let below_top = border[1].as_f64().unwrap();
+        assert!(
+            below_top >= 179.0,
+            "DOM.getBoxModel top={below_top} must account for 180px unsized image"
+        );
+
+        // Issue 2: scrollIntoView + click hits the scrolled button, and PageDown scrolls.
+        let _ = eval("document.getElementById('bottom').scrollIntoView()").unwrap();
+        let btn_y = eval(
+            "(() => { const r = document.getElementById('bottom').getBoundingClientRect(); return r.top + r.height / 2; })()",
+        )
+        .unwrap()
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(JsonValue::as_f64)
+        .unwrap();
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Input.dispatchMouseEvent",
+                &JsonValue::obj([
+                    ("type", JsonValue::from("mousePressed")),
+                    ("x", JsonValue::from(50.0)),
+                    ("y", JsonValue::from(btn_y)),
+                    ("button", JsonValue::from("left")),
+                ]),
+            )
+            .unwrap();
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Input.dispatchMouseEvent",
+                &JsonValue::obj([
+                    ("type", JsonValue::from("mouseReleased")),
+                    ("x", JsonValue::from(50.0)),
+                    ("y", JsonValue::from(btn_y)),
+                    ("button", JsonValue::from("left")),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            eval("Boolean(window.__clickedBottom)")
+                .unwrap()
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        let _ = eval("window.scrollTo(0, 0)").unwrap();
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Input.dispatchKeyEvent",
+                &JsonValue::obj([
+                    ("type", JsonValue::from("keyDown")),
+                    ("key", JsonValue::from("PageDown")),
+                ]),
+            )
+            .unwrap();
+        let scrolled_y = eval("window.scrollY")
+            .unwrap()
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(JsonValue::as_f64)
+            .unwrap();
+        assert!(scrolled_y > 100.0, "PageDown must scroll viewport, got {scrolled_y}");
+        let _ = eval("window.scrollTo(0, 0)").unwrap();
+
+        // Issue 6: element.click() to an unreachable host returns an error and preserves page1.
+        let bad_res = eval("document.getElementById('bad').click()");
+        assert!(
+            bad_res.is_err(),
+            "element.click() to unreachable host must return CDP error, got {bad_res:?}"
+        );
+        assert_eq!(
+            eval("location.href")
+                .unwrap()
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str),
+            Some(page1_url.as_str())
+        );
+
+        // Click #below using DOM.getBoxModel coordinates to navigate to /page2.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Input.dispatchMouseEvent",
+                &JsonValue::obj([
+                    ("type", JsonValue::from("mousePressed")),
+                    ("x", JsonValue::from(50.0)),
+                    ("y", JsonValue::from(below_top + 20.0)),
+                    ("button", JsonValue::from("left")),
+                ]),
+            )
+            .unwrap();
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Input.dispatchMouseEvent",
+                &JsonValue::obj([
+                    ("type", JsonValue::from("mouseReleased")),
+                    ("x", JsonValue::from(50.0)),
+                    ("y", JsonValue::from(below_top + 20.0)),
+                    ("button", JsonValue::from("left")),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            eval("location.href")
+                .unwrap()
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str),
+            Some(page2_url.as_str())
+        );
+
+        // Issue 3: Page.getNavigationHistory, Page.navigateToHistoryEntry, and history.back()/forward().
+        let hist = backend
+            .dispatch_command(
+                Some(tid),
+                "Page.getNavigationHistory",
+                &JsonValue::empty_object(),
+            )
+            .unwrap();
+        let entries = hist.get("entries").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(hist.get("currentIndex").and_then(JsonValue::as_i64), Some(1));
+        let entry0_id = entries[0].get("id").and_then(JsonValue::as_i64).unwrap();
+
+        assert!(
+            backend
+                .dispatch_command(
+                    Some(tid),
+                    "Page.navigateToHistoryEntry",
+                    &JsonValue::obj([("entryId", JsonValue::from(999_999_i64))]),
+                )
+                .is_err()
+        );
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Page.navigateToHistoryEntry",
+                &JsonValue::obj([("entryId", JsonValue::from(entry0_id))]),
+            )
+            .unwrap();
+        let hist_back = backend
+            .dispatch_command(
+                Some(tid),
+                "Page.getNavigationHistory",
+                &JsonValue::empty_object(),
+            )
+            .unwrap();
+        assert_eq!(
+            hist_back.get("currentIndex").and_then(JsonValue::as_i64),
+            Some(0)
+        );
+        assert_eq!(
+            hist_back
+                .get("entries")
+                .and_then(JsonValue::as_array)
+                .map(<[_]>::len),
+            Some(2)
+        );
+
+        let _ = eval("history.forward()").unwrap();
+        assert_eq!(
+            eval("location.href")
+                .unwrap()
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str),
+            Some(page2_url.as_str())
+        );
+        let _ = eval("history.back()").unwrap();
+        assert_eq!(
+            eval("location.href")
+                .unwrap()
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str),
+            Some(page1_url.as_str())
+        );
+
+        backend.shutdown_store();
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server_thread.join();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

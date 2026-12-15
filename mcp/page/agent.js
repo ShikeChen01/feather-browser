@@ -1,0 +1,905 @@
+/*
+ * In-page helper for feather-mcp-server.
+ *
+ * The server evaluates this file inside the page through CDP Runtime.evaluate.
+ * It installs window.__fmcp once per document; after that the server calls
+ * window.__fmcp.call(name, args), which always returns a JSON string.
+ *
+ * Plain ES5 on purpose: it runs unchanged in Feather's own JavaScript engine,
+ * and nothing here depends on a build step.
+ *
+ * It never scrolls the page. Feather renders and hit-tests with its native
+ * scroll offset, which only wheel input moves, so the server does the
+ * scrolling and this file only measures.
+ *
+ * Its measurements are a hint, not the truth: Feather lays the page out a
+ * second time for script, without images, so getBoundingClientRect can
+ * disagree with what is painted. The server therefore checks every pointer
+ * target with a real hover (see probe) before it presses.
+ */
+(function () {
+  var VERSION = 10;
+  if (window.__fmcp && window.__fmcp.v === VERSION) return "ok";
+
+  var S = {
+    v: VERSION,
+    next: 1,
+    byRef: {},
+    ids: typeof WeakMap === "function" ? new WeakMap() : null,
+    pending: {},
+    nextPending: 1,
+    /* Tells one loaded document from the next, even at the same address. */
+    doc: String(new Date().getTime()) + "-" + String(Math.random()).slice(2, 10),
+    hover: null,
+    hoverOn: false
+  };
+
+  var SKIP = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, HEAD: 1, META: 1, LINK: 1, TITLE: 1, BASE: 1, PARAM: 1, SOURCE: 1, TRACK: 1, OPTION: 1, OPTGROUP: 1, DATALIST: 1 };
+  var BLOCK = { ADDRESS: 1, ARTICLE: 1, ASIDE: 1, BLOCKQUOTE: 1, BODY: 1, CAPTION: 1, DD: 1, DETAILS: 1, DIALOG: 1, DIV: 1, DL: 1, DT: 1, FIELDSET: 1, FIGCAPTION: 1, FIGURE: 1, FOOTER: 1, FORM: 1, H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1, HEADER: 1, HR: 1, HTML: 1, LEGEND: 1, LI: 1, MAIN: 1, NAV: 1, OL: 1, P: 1, SECTION: 1, SUMMARY: 1, TABLE: 1, TBODY: 1, TFOOT: 1, THEAD: 1, TR: 1, UL: 1 };
+  var LANDMARK_TAG = { NAV: "navigation", MAIN: "main", HEADER: "banner", FOOTER: "contentinfo", ASIDE: "complementary", FORM: "form", DIALOG: "dialog" };
+  var LANDMARK_ROLE = { navigation: 1, main: 1, banner: 1, contentinfo: 1, complementary: 1, search: 1, form: 1, dialog: 1, alertdialog: 1, alert: 1 };
+  var ACTION_ROLE = { button: 1, link: 1, checkbox: 1, radio: 1, tab: 1, menuitem: 1, menuitemcheckbox: 1, menuitemradio: 1, option: 1, "switch": 1, combobox: 1, textbox: 1, searchbox: 1, slider: 1, spinbutton: 1, treeitem: 1 };
+  var BUTTON_INPUT = { button: 1, submit: 1, reset: 1, image: 1 };
+  var TOGGLE = { checkbox: 1, radio: 1, "switch": 1, menuitemcheckbox: 1, menuitemradio: 1 };
+  var MAX_LABEL = 100;
+
+  function norm(s) {
+    return String(s === null || s === undefined ? "" : s).replace(/\s+/g, " ").replace(/^ | $/g, "");
+  }
+  function clip(s, n) {
+    s = norm(s);
+    return s.length > n ? s.slice(0, n - 1) + "\u2026" : s;
+  }
+  function attr(el, name) {
+    if (!el || !el.getAttribute) return "";
+    var v = el.getAttribute(name);
+    return v === null || v === undefined ? "" : String(v);
+  }
+  function tagOf(el) {
+    return String((el && (el.tagName || el.nodeName)) || "").toUpperCase();
+  }
+  function bracketSafe(s) {
+    return String(s).replace(/\[/g, "(").replace(/\]/g, ")");
+  }
+
+  /*
+   * Style reads are the one costly thing this file does, so each helper call
+   * gets a time allowance for them. Once it is used up, only an element's own
+   * attributes say whether it is hidden; the result then carries styleLimited
+   * so the caller can say that hidden parts may have slipped through.
+   */
+  var STYLE_ALLOWANCE_MS = 3000;
+  var budget = { until: 0, reads: 0, spent: false };
+
+  function isHidden(el, tag) {
+    if (el.hasAttribute && el.hasAttribute("hidden")) return true;
+    if (attr(el, "aria-hidden").toLowerCase() === "true") return true;
+    if (tag === "INPUT" && attr(el, "type").toLowerCase() === "hidden") return true;
+    if (!budget.spent && (++budget.reads & 15) === 0 && new Date().getTime() > budget.until) budget.spent = true;
+    if (budget.spent) return /(^|;)\s*(display\s*:\s*none|visibility\s*:\s*(hidden|collapse))/i.test(attr(el, "style"));
+    try {
+      var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse")) return true;
+    } catch (e) { /* treat as visible */ }
+    return false;
+  }
+
+  /*
+   * While a CSS animation is running, Feather restyles the whole page for
+   * every getComputedStyle or getBoundingClientRect: one pulsing dot on a
+   * large page made each read take 70 ms, and a page outline half a minute.
+   * So running animations are held still for the length of one helper call
+   * and released before it returns, from where they stopped.
+   */
+  function holdAnimations() {
+    var held = [];
+    try {
+      var all = document.getAnimations ? document.getAnimations() : [];
+      for (var i = 0; i < all.length; i++) {
+        if (all[i].playState === "running") {
+          all[i].pause();
+          held.push(all[i]);
+        }
+      }
+    } catch (e) { /* no animations API: nothing to hold */ }
+    return held;
+  }
+  function releaseAnimations(held) {
+    for (var i = 0; i < held.length; i++) {
+      try { held[i].play(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  /* What an element is to an agent: a control kind, or "" for plain content. */
+  function kindOf(el, tag) {
+    var role = attr(el, "role").toLowerCase().replace(/^\s+|\s+$/g, "");
+    if (tag === "A") {
+      if (el.hasAttribute && el.hasAttribute("href")) return role && ACTION_ROLE[role] ? role : "link";
+    } else if (tag === "BUTTON") {
+      return role && ACTION_ROLE[role] ? role : "button";
+    } else if (tag === "INPUT") {
+      var t = (attr(el, "type") || "text").toLowerCase();
+      if (BUTTON_INPUT[t]) return "button";
+      if (t === "checkbox") return role === "switch" ? "switch" : "checkbox";
+      if (t === "radio") return "radio";
+      if (t === "file") return "file";
+      if (t === "range") return "slider";
+      return "textbox";
+    } else if (tag === "TEXTAREA") {
+      return "textbox";
+    } else if (tag === "SELECT") {
+      return "select";
+    } else if (tag === "SUMMARY") {
+      return "button";
+    }
+    if (role && ACTION_ROLE[role]) return role;
+    var ce = attr(el, "contenteditable").toLowerCase();
+    if (el.hasAttribute && el.hasAttribute("contenteditable") && ce !== "false") return "textbox";
+    if (el.hasAttribute && el.hasAttribute("onclick")) return "clickable";
+    if (el.hasAttribute && el.hasAttribute("tabindex") && tag !== "BODY" && tag !== "HTML") {
+      var ti = parseInt(attr(el, "tabindex"), 10);
+      if (!isNaN(ti) && ti >= 0) return "clickable";
+    }
+    return "";
+  }
+
+  function textOfIds(ids) {
+    var parts = String(ids).split(/\s+/), out = [];
+    for (var i = 0; i < parts.length; i++) {
+      if (!parts[i]) continue;
+      var n = document.getElementById(parts[i]);
+      if (n) out.push(norm(n.textContent));
+    }
+    return out.join(" ");
+  }
+
+  function labelFor(el, tag, kind) {
+    var v = norm(attr(el, "aria-label"));
+    if (v) return clip(v, MAX_LABEL);
+    v = attr(el, "aria-labelledby");
+    if (v) {
+      v = textOfIds(v);
+      if (v) return clip(v, MAX_LABEL);
+    }
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+      if (tag === "INPUT" && BUTTON_INPUT[(attr(el, "type") || "").toLowerCase()]) {
+        v = norm(el.value || attr(el, "value") || attr(el, "alt") || attr(el, "title"));
+        return clip(v || (attr(el, "type") || "button"), MAX_LABEL);
+      }
+      var id = attr(el, "id");
+      if (id) {
+        try {
+          var labels = document.getElementsByTagName("label");
+          for (var i = 0; i < labels.length; i++) {
+            if (attr(labels[i], "for") === id) {
+              v = norm(labels[i].textContent);
+              if (v) return clip(v, MAX_LABEL);
+            }
+          }
+        } catch (e) { /* ignore */ }
+      }
+      var p = el.parentNode, hops = 0;
+      while (p && hops < 4) {
+        if (tagOf(p) === "LABEL") {
+          v = norm(p.textContent);
+          if (v) return clip(v, MAX_LABEL);
+        }
+        p = p.parentNode;
+        hops++;
+      }
+      v = norm(attr(el, "placeholder") || attr(el, "title") || attr(el, "name") || attr(el, "id"));
+      return clip(v, MAX_LABEL);
+    }
+    v = norm(el.textContent);
+    if (v) return clip(v, MAX_LABEL);
+    try {
+      var img = el.querySelector ? el.querySelector("img[alt], svg[aria-label], [title]") : null;
+      if (img) {
+        v = norm(attr(img, "alt") || attr(img, "aria-label") || attr(img, "title"));
+        if (v) return clip(v, MAX_LABEL);
+      }
+    } catch (e2) { /* ignore */ }
+    v = norm(attr(el, "title") || attr(el, "value") || attr(el, "name"));
+    if (v) return clip(v, MAX_LABEL);
+    if (kind === "link") {
+      v = attr(el, "href").replace(/[?#].*$/, "").replace(/\/+$/, "");
+      v = v.slice(v.lastIndexOf("/") + 1);
+      if (v) return clip(v, MAX_LABEL);
+    }
+    return "";
+  }
+
+  function isAttached(el) {
+    if (!el) return false;
+    if (typeof el.isConnected === "boolean") return el.isConnected;
+    try { return document.documentElement.contains(el); } catch (e) { return true; }
+  }
+
+  function refFor(el) {
+    var id = S.ids ? S.ids.get(el) : el.__fmcpRef;
+    if (!id) {
+      id = "e" + S.next++;
+      if (S.ids) S.ids.set(el, id);
+      else { try { el.__fmcpRef = id; } catch (e) { /* ignore */ } }
+    }
+    S.byRef[id] = el;
+    return id;
+  }
+
+  /* Forget refs whose elements have left the page, so the table cannot grow without bound. */
+  function pruneRefs() {
+    var keep = {};
+    for (var id in S.byRef) {
+      if (Object.prototype.hasOwnProperty.call(S.byRef, id) && isAttached(S.byRef[id])) keep[id] = S.byRef[id];
+    }
+    S.byRef = keep;
+  }
+
+  function currentValue(el, tag) {
+    if (tag === "SELECT") {
+      try {
+        var idx = el.selectedIndex;
+        if (idx >= 0 && el.options && el.options[idx]) return norm(el.options[idx].textContent || el.options[idx].value);
+      } catch (e) { /* ignore */ }
+      return norm(el.value);
+    }
+    if (tag === "INPUT" || tag === "TEXTAREA") {
+      var v = el.value === undefined || el.value === null ? attr(el, "value") : String(el.value);
+      if (tag === "INPUT" && (attr(el, "type") || "").toLowerCase() === "password") {
+        return v ? "\u2022\u2022\u2022\u2022" : "";
+      }
+      return v;
+    }
+    return norm(el.textContent);
+  }
+
+  function isChecked(el) {
+    if (el.checked === true) return true;
+    var a = attr(el, "aria-checked").toLowerCase();
+    if (a === "true") return true;
+    return attr(el, "aria-selected").toLowerCase() === "true" || attr(el, "aria-pressed").toLowerCase() === "true";
+  }
+  function isDisabled(el) {
+    return el.disabled === true || attr(el, "aria-disabled").toLowerCase() === "true";
+  }
+
+  /* One control, described for an agent. */
+  function describe(el) {
+    var tag = tagOf(el), kind = kindOf(el, tag) || "element";
+    var d = { ref: refFor(el), kind: kind, label: labelFor(el, tag, kind), tag: tag.toLowerCase() };
+    if (kind === "textbox" || kind === "select" || kind === "slider" || kind === "spinbutton" || kind === "combobox" || kind === "searchbox") {
+      d.value = clip(currentValue(el, tag), 200);
+      if (tag === "INPUT") {
+        var t = (attr(el, "type") || "text").toLowerCase();
+        if (t !== "text") d.type = t;
+      }
+    }
+    if (TOGGLE[kind] || kind === "tab" || kind === "option") d.checked = isChecked(el);
+    if (isDisabled(el)) d.disabled = true;
+    if (kind === "link") {
+      try { d.href = String(el.href || attr(el, "href")); } catch (e) { d.href = attr(el, "href"); }
+    }
+    if (kind === "select") {
+      var opts = [];
+      try {
+        for (var i = 0; i < el.options.length && i < 30; i++) opts.push(clip(el.options[i].textContent || el.options[i].value, 60));
+        if (el.options.length > 30) opts.push("\u2026 " + (el.options.length - 30) + " more");
+      } catch (e2) { /* ignore */ }
+      d.options = opts;
+    }
+    return d;
+  }
+
+  function summary(d) {
+    var s = d.kind + ' "' + d.label + '"';
+    if (d.value !== undefined && d.value !== "") s += ' = "' + d.value + '"';
+    if (d.checked === true) s += " (checked)";
+    if (d.disabled) s += " (disabled)";
+    return s;
+  }
+
+  /* Inline marker used in the page outline, e.g. [Sign in](e4). */
+  function token(d) {
+    var label = bracketSafe(d.label || "");
+    var body;
+    if (d.kind === "link") {
+      body = label || "link";
+    } else {
+      var k = d.type ? d.kind + "(" + d.type + ")" : d.kind;
+      body = k + (label ? ": " + label : "");
+      if (d.value !== undefined && d.value !== "") body += ' = "' + bracketSafe(d.value) + '"';
+      if (d.checked === true) body += " (checked)";
+      else if (d.checked === false && TOGGLE[d.kind]) body += " (unchecked)";
+    }
+    if (d.disabled) body += " (disabled)";
+    return "[" + body + "](" + d.ref + ")";
+  }
+
+  function hasNestedControls(el) {
+    try {
+      return !!(el.querySelector && el.querySelector("a[href], button, input, select, textarea"));
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function pageInfo() {
+    var de = document.documentElement || {};
+    var body = document.body || {};
+    return {
+      title: String(document.title || ""),
+      url: String(location.href),
+      doc: S.doc,
+      readyState: String(document.readyState || ""),
+      scrollX: Math.round(window.scrollX || window.pageXOffset || 0),
+      scrollY: Math.round(window.scrollY || window.pageYOffset || 0),
+      scrollHeight: Math.round(Math.max(de.scrollHeight || 0, body.scrollHeight || 0)),
+      scrollWidth: Math.round(Math.max(de.scrollWidth || 0, body.scrollWidth || 0)),
+      viewportWidth: Math.round(window.innerWidth || de.clientWidth || 0),
+      viewportHeight: Math.round(window.innerHeight || de.clientHeight || 0)
+    };
+  }
+
+  /*
+   * Page outline: readable text in document order, with every control marked
+   * inline as [label](eN). Iterative walk; never recurses.
+   */
+  function snapshot(args) {
+    args = args || {};
+    var maxElements = args.maxElements || 30000;
+    var maxChars = args.maxChars || 400000;
+    var root = document.body || document.documentElement;
+    if (args.selector) {
+      try { root = document.querySelector(args.selector); } catch (e) { return { error: "invalid_selector", message: "Invalid CSS selector: " + args.selector }; }
+      if (!root) return { error: "no_match", message: "No element matches selector " + args.selector };
+    }
+    if (!root) return { error: "no_document", message: "The page has no document yet." };
+    pruneRefs();
+    var lines = [], controls = [], buf = "", chars = 0, visited = 0, truncated = false;
+    var listDepth = 0, rows = [], prefixNext = "", tokenEnd = -1;
+
+    function emit(line) {
+      if (!line) return;
+      lines.push(line);
+      chars += line.length + 1;
+    }
+    function rowLine(row) {
+      if (row.cell) { row.cells.push(row.cell); row.cell = ""; }
+      var kept = [];
+      for (var i = 0; i < row.cells.length; i++) if (row.cells[i]) kept.push(row.cells[i]);
+      row.cells = [];
+      return kept.length ? "| " + kept.join(" | ") + " |" : "";
+    }
+    /* Adds a control's marker; two markers with nothing between them get a space. */
+    function addToken(tok) {
+      if (buf.length === tokenEnd) buf += " ";
+      buf += tok;
+      tokenEnd = buf.length;
+    }
+    function flush() {
+      var t = norm(buf);
+      buf = "";
+      tokenEnd = -1;
+      if (!t) return;
+      if (rows.length) {
+        var row = rows[rows.length - 1];
+        row.cell += (row.cell ? " " : "") + prefixNext + t;
+      } else {
+        emit(prefixNext + t);
+      }
+      prefixNext = "";
+    }
+
+    var stack = [{ n: root, close: false }];
+    while (stack.length) {
+      if (visited > maxElements || chars > maxChars) { truncated = true; break; }
+      var item = stack.pop(), node = item.n;
+      if (item.close) {
+        var ctag = item.tag;
+        if (ctag === "TD" || ctag === "TH") {
+          flush();
+          if (rows.length) { var cr = rows[rows.length - 1]; cr.cells.push(cr.cell); cr.cell = ""; }
+        } else if (ctag === "TR") {
+          flush();
+          var done = rows.pop();
+          if (done) emit(rowLine(done));
+        } else if (ctag === "UL" || ctag === "OL") {
+          flush();
+          listDepth = listDepth > 0 ? listDepth - 1 : 0;
+        } else if (/^H[1-6]$/.test(ctag)) {
+          var ht = norm(buf);
+          buf = "";
+          tokenEnd = -1;
+          prefixNext = "";
+          if (ht) emit(new Array(Number(ctag.charAt(1)) + 1).join("#") + " " + ht);
+        } else {
+          flush();
+        }
+        continue;
+      }
+      var nt = node.nodeType;
+      if (nt === 3) {
+        buf += String(node.nodeValue || node.textContent || "");
+        continue;
+      }
+      if (nt !== 1) continue;
+      visited++;
+      var tag = tagOf(node);
+      if (SKIP[tag]) continue;
+      if (node !== root && isHidden(node, tag)) continue;
+      if (tag === "BR") { flush(); continue; }
+      if (tag === "HR") { flush(); emit("---"); continue; }
+      if (tag === "IMG") {
+        var alt = norm(attr(node, "alt"));
+        if (alt) buf += " ![" + bracketSafe(clip(alt, 80)) + "] ";
+        continue;
+      }
+      if (tag === "SVG" || tag === "CANVAS" || tag === "VIDEO" || tag === "AUDIO" || tag === "OBJECT" || tag === "EMBED" || tag === "MATH") {
+        var al = norm(attr(node, "aria-label") || attr(node, "title"));
+        if (al) buf += " ![" + bracketSafe(clip(al, 80)) + "] ";
+        continue;
+      }
+      if (tag === "IFRAME" || tag === "FRAME") {
+        flush();
+        emit("[iframe: " + clip(attr(node, "src") || attr(node, "title") || "embedded frame", 200) + "] (contents not included)");
+        continue;
+      }
+      if (tag === "PRE") {
+        flush();
+        var code = String(node.textContent || "").replace(/\r/g, "");
+        if (code.length > 4000) code = code.slice(0, 4000) + "\n\u2026 (" + (code.length - 4000) + " more characters)";
+        if (norm(code)) emit("```\n" + code.replace(/\n+$/, "") + "\n```");
+        continue;
+      }
+
+      var kind = kindOf(node, tag);
+      if (kind) {
+        var d = describe(node);
+        controls.push(d);
+        addToken(token(d));
+        if (!(kind === "clickable" && hasNestedControls(node))) continue;
+      }
+
+      var isBlock = !!BLOCK[tag];
+      var role = attr(node, "role").toLowerCase();
+      var landmark = LANDMARK_TAG[tag] || (LANDMARK_ROLE[role] ? role : "");
+      if (isBlock || landmark || tag === "TD" || tag === "TH") flush();
+      if (tag === "TR") {
+        /* A row inside a row is a layout table: finish what the outer row has so far, then start afresh. */
+        if (rows.length) emit(rowLine(rows[rows.length - 1]));
+        rows.push({ cells: [], cell: "" });
+      }
+      if (landmark && node !== root) {
+        if (rows.length) emit(rowLine(rows[rows.length - 1]));
+        var lname = norm(attr(node, "aria-label"));
+        emit("--- " + landmark + (lname ? ": " + clip(lname, 80) : "") + " ---");
+      }
+      if (tag === "UL" || tag === "OL") listDepth++;
+      if (tag === "LI") prefixNext = new Array(listDepth > 1 ? listDepth : 1).join("  ") + "- ";
+      if (tag === "BLOCKQUOTE") prefixNext = "> ";
+      if (tag === "DD") prefixNext = "  ";
+
+      if (isBlock || tag === "TD" || tag === "TH") stack.push({ n: node, close: true, tag: tag });
+      var kids = node.childNodes;
+      if (kids) for (var i = kids.length - 1; i >= 0; i--) stack.push({ n: kids[i], close: false });
+    }
+    flush();
+    while (rows.length) emit(rowLine(rows.pop()));
+
+    var out = pageInfo();
+    out.lines = lines;
+    out.controls = controls;
+    out.truncated = truncated;
+    out.styleLimited = budget.spent;
+    return out;
+  }
+
+  function contains(list, item) {
+    for (var i = 0; i < list.length; i++) if (list[i] === item) return true;
+    return false;
+  }
+
+  /* The form field a <label> belongs to, if any. */
+  function fieldOf(label) {
+    var field = null;
+    try { field = label.control || null; } catch (e) { /* ignore */ }
+    if (!field) {
+      var id = attr(label, "for");
+      if (id) field = document.getElementById(id);
+    }
+    if (!field) {
+      try { field = label.querySelector("input, select, textarea, button"); } catch (e2) { /* ignore */ }
+    }
+    return field || null;
+  }
+
+  /* Finds the element a tool call points at: {ref} | {selector} | {label}. */
+  function resolve(target) {
+    target = target || {};
+    if (target.ref) {
+      var el = S.byRef[String(target.ref)];
+      if (!el) return { error: "unknown_ref", message: "No element has ref " + target.ref + " on this page." };
+      if (!isAttached(el)) return { error: "stale_ref", message: "The element with ref " + target.ref + " is no longer on the page." };
+      return { el: el };
+    }
+    if (target.selector) {
+      var found;
+      try { found = document.querySelector(String(target.selector)); } catch (e) { return { error: "invalid_selector", message: "Invalid CSS selector: " + target.selector }; }
+      if (!found) return { error: "no_match", message: "No element matches selector " + target.selector };
+      return { el: found };
+    }
+    if (target.label) {
+      var want = norm(target.label).toLowerCase();
+      var all, exact = [], partial = [];
+      try { all = document.querySelectorAll("a[href], button, input, select, textarea, summary, [role], [onclick], [tabindex], [contenteditable], label"); } catch (e2) { all = []; }
+      for (var i = 0; i < all.length; i++) {
+        var c = all[i], ctag = tagOf(c), ck = kindOf(c, ctag);
+        if (!ck && ctag !== "LABEL") continue;
+        if (isHidden(c, ctag)) continue;
+        var lab = (ctag === "LABEL" ? norm(c.textContent) : labelFor(c, ctag, ck)).toLowerCase();
+        if (!lab) continue;
+        if (ctag === "LABEL") {
+          /* A label stands for its field, unless the field is hidden behind a styled stand-in: then the label is the thing to press. */
+          var field = fieldOf(c);
+          if (field && !isHidden(field, tagOf(field))) c = field;
+        }
+        var into = lab === want ? exact : lab.indexOf(want) >= 0 ? partial : null;
+        if (into && !contains(into, c)) into.push(c);
+      }
+      var pool = exact.length ? exact : partial;
+      if (!pool.length) return { error: "no_match", message: 'No link, button or field is labelled "' + target.label + '".' };
+      return { el: pool[0], matches: pool.length };
+    }
+    return { error: "no_target", message: "Give one of ref, selector or label." };
+  }
+
+  function boxOf(el) {
+    var r = null;
+    try {
+      /* A link that wraps over two lines has a bounding box whose centre can miss it: prefer its first line box. */
+      var rects = el.getClientRects ? el.getClientRects() : null;
+      if (rects && rects.length > 1 && rects[0].width > 0 && rects[0].height > 0) r = rects[0];
+    } catch (e) { /* ignore */ }
+    try { if (!r) r = el.getBoundingClientRect(); } catch (e2) { /* ignore */ }
+    if (!r) return { left: 0, top: 0, width: 0, height: 0 };
+    return { left: Number(r.left) || 0, top: Number(r.top) || 0, width: Number(r.width) || 0, height: Number(r.height) || 0 };
+  }
+
+  function watchHover() {
+    S.hover = null;
+    if (S.hoverOn) return;
+    S.hoverOn = true;
+    try { window.addEventListener("mousemove", function (e) { S.hover = e.target || null; }, true); } catch (e) { /* ignore */ }
+  }
+
+  function labelAbove(node) {
+    for (var hops = 0; node && hops < 6; hops++, node = node.parentNode) if (tagOf(node) === "LABEL") return node;
+    return null;
+  }
+
+  /*
+   * After the server has moved the real pointer to where locate() put the
+   * target: did the engine find the target there? This is the engine's own
+   * hit test, so it holds even when script geometry and paint disagree.
+   */
+  function probe(args) {
+    var res = resolve(args);
+    if (res.error) return res;
+    var el = res.el, top = S.hover;
+    S.hover = null;
+    var out = { hit: false };
+    if (!top) return out;
+    if (top.nodeType === 3) top = top.parentNode;
+    if (top === el || (el.contains && el.contains(top))) { out.hit = true; return out; }
+    var label = labelAbove(top);
+    if (label && fieldOf(label) === el) { out.hit = true; return out; }
+    out.under = tagOf(top).toLowerCase() + (attr(top, "id") ? "#" + attr(top, "id") : "");
+    return out;
+  }
+
+  /* Where script geometry puts the target right now. Also arms the hover probe. */
+  function locate(args) {
+    var res = resolve(args);
+    if (res.error) return res;
+    var el = res.el;
+    var vw = window.innerWidth || 0, vh = window.innerHeight || 0;
+    var r = boxOf(el);
+    var x = r.left + r.width / 2, y = r.top + r.height / 2;
+    var out = { desc: summary(describe(el)), ref: refFor(el), x: x, y: y, width: r.width, height: r.height, viewportWidth: vw, viewportHeight: vh, matches: res.matches };
+    out.sized = r.width > 0 && r.height > 0;
+    out.inView = out.sized && x >= 1 && y >= 1 && x <= vw - 1 && y <= vh - 1;
+    if (isDisabled(el)) out.disabled = true;
+    watchHover();
+    return out;
+  }
+
+  function fire(el, type) {
+    try {
+      var ev;
+      if (typeof Event === "function") ev = new Event(type, { bubbles: true, cancelable: true });
+      else { ev = document.createEvent("Event"); ev.initEvent(type, true, true); }
+      el.dispatchEvent(ev);
+    } catch (e) { /* ignore */ }
+  }
+
+  function setValue(el, value) {
+    var tag = tagOf(el);
+    if (tag === "INPUT" || tag === "TEXTAREA") {
+      var done = false;
+      try {
+        /* The prototype setter, so frameworks that wrap the instance property still see the change. */
+        var proto = tag === "INPUT" ? window.HTMLInputElement && window.HTMLInputElement.prototype : window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype;
+        var desc = proto && Object.getOwnPropertyDescriptor ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+        if (desc && desc.set) { desc.set.call(el, value); done = true; }
+      } catch (e) { /* fall through */ }
+      if (!done) el.value = value;
+    } else {
+      el.textContent = value;
+    }
+  }
+
+  function rawValue(el) {
+    var tag = tagOf(el);
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return String(el.value === undefined || el.value === null ? "" : el.value);
+    return String(el.textContent || "");
+  }
+
+  function mouse(el, type, ctor, init) {
+    try {
+      var E = window[ctor] || window.MouseEvent;
+      el.dispatchEvent(new E(type, init));
+    } catch (e) { /* the engine lacks this event type: skip it */ }
+  }
+
+  /*
+   * A click delivered to exactly this element from script, for targets the
+   * real pointer cannot be trusted to reach. Sends the press sequence pages
+   * listen for, then click() for the default action (follow the link, submit
+   * the form, tick the box).
+   */
+  function jsClick(args) {
+    var res = resolve(args);
+    if (res.error) return res;
+    var el = res.el, times = args.double ? 2 : 1;
+    /* Measured with animations held; released again before any of the page's own handlers run. */
+    var held = holdAnimations(), r = boxOf(el);
+    releaseAnimations(held);
+    var init = { bubbles: true, cancelable: true, view: window, button: 0, buttons: 1, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, detail: 1, pointerId: 1, pointerType: "mouse", isPrimary: true };
+    try {
+      for (var n = 1; n <= times; n++) {
+        init.detail = n;
+        init.buttons = 1;
+        mouse(el, "pointerdown", "PointerEvent", init);
+        mouse(el, "mousedown", "MouseEvent", init);
+        try { if (el.focus && document.activeElement !== el) el.focus(); } catch (e0) { /* ignore */ }
+        init.buttons = 0;
+        mouse(el, "pointerup", "PointerEvent", init);
+        mouse(el, "mouseup", "MouseEvent", init);
+        if (el.click) el.click();
+        else mouse(el, "click", "MouseEvent", init);
+      }
+      if (times === 2) mouse(el, "dblclick", "MouseEvent", init);
+    } catch (e) {
+      return { error: "click_failed", message: String(e && e.message || e) };
+    }
+    /* The engine says nothing when a page opened this way fails to load, so tell the server where a link was meant to lead. */
+    var out = { ok: true, doc: S.doc };
+    for (var hops = 0, a = el; a && hops < 6; hops++, a = a.parentNode) {
+      if (tagOf(a) !== "A" || !a.hasAttribute || !a.hasAttribute("href")) continue;
+      var href = "";
+      try { href = String(a.href || ""); } catch (e1) { /* ignore */ }
+      if (/^https?:\/\//i.test(href) && href.replace(/#.*$/, "") !== String(location.href).replace(/#.*$/, "")) out.href = href;
+      break;
+    }
+    return out;
+  }
+
+  /* Focuses a field (and optionally empties it) ahead of typed input. */
+  function prepareInput(args) {
+    var res = resolve(args);
+    if (res.error) return res;
+    var el = res.el, tag = tagOf(el), kind = kindOf(el, tag);
+    if (kind !== "textbox" && kind !== "searchbox" && kind !== "combobox" && kind !== "spinbutton") {
+      return { error: "not_editable", message: summary(describe(el)) + " is not a text field." };
+    }
+    if (isDisabled(el) || el.readOnly === true) return { error: "not_editable", message: summary(describe(el)) + " is disabled or read-only." };
+    /* probe: only answer whether text can go here, before anything is clicked or focused. */
+    if (args.probe) return { ok: true, focused: document.activeElement === el, before: rawValue(el) };
+    try { if (document.activeElement !== el && el.focus) el.focus(); } catch (e) { /* ignore */ }
+    if (args.clear && rawValue(el) !== "") {
+      setValue(el, "");
+      fire(el, "input");
+    }
+    return { ok: true, focused: document.activeElement === el, before: rawValue(el) };
+  }
+
+  /* Reads a field back; sets it directly when typed input did not land. */
+  function finishInput(args) {
+    var res = resolve(args);
+    if (res.error) return res;
+    var el = res.el, now = rawValue(el), forced = false;
+    if (now !== args.expected) {
+      setValue(el, args.expected);
+      fire(el, "input");
+      now = rawValue(el);
+      forced = true;
+    }
+    fire(el, "change");
+    return { ok: now === args.expected, forced: forced, desc: summary(describe(el)) };
+  }
+
+  function selectOption(args) {
+    var res = resolve(args);
+    if (res.error) return res;
+    var el = res.el;
+    if (tagOf(el) !== "SELECT") return { error: "not_select", message: summary(describe(el)) + " is not a <select> list." };
+    if (isDisabled(el)) return { error: "not_select", message: summary(describe(el)) + " is disabled." };
+    var opts = el.options || [], pick = -1, i;
+    var wantText = args.option === undefined || args.option === null ? "" : norm(args.option).toLowerCase();
+    if (typeof args.index === "number") pick = args.index;
+    if (pick < 0 && wantText) for (i = 0; i < opts.length; i++) if (norm(opts[i].textContent).toLowerCase() === wantText) { pick = i; break; }
+    if (pick < 0 && args.option !== undefined) for (i = 0; i < opts.length; i++) if (String(opts[i].value) === String(args.option)) { pick = i; break; }
+    if (pick < 0 && wantText) for (i = 0; i < opts.length; i++) if (norm(opts[i].textContent).toLowerCase().indexOf(wantText) >= 0) { pick = i; break; }
+    if (pick < 0 || pick >= opts.length) {
+      var names = [];
+      for (i = 0; i < opts.length && i < 40; i++) names.push(clip(opts[i].textContent || opts[i].value, 60));
+      return { error: "no_option", message: "No such option. Available: " + names.join(" | ") };
+    }
+    el.selectedIndex = pick;
+    try { opts[pick].selected = true; } catch (e2) { /* ignore */ }
+    fire(el, "input");
+    fire(el, "change");
+    return { ok: true, desc: summary(describe(el)) };
+  }
+
+  /* The text a reader could see, lower-cased, with single spaces. */
+  function visibleText() {
+    var root = document.body || document.documentElement;
+    if (!root) return "";
+    var parts = [], stack = [root], visited = 0;
+    while (stack.length && visited < 60000) {
+      var node = stack.pop();
+      if (node === 0) { parts.push(" "); continue; }
+      var nt = node.nodeType;
+      if (nt === 3) { parts.push(String(node.nodeValue || "")); continue; }
+      if (nt !== 1) continue;
+      visited++;
+      var tag = tagOf(node);
+      if (SKIP[tag] || isHidden(node, tag)) continue;
+      if (tag === "INPUT" || tag === "TEXTAREA") {
+        if (attr(node, "type").toLowerCase() !== "password") parts.push(" " + String(node.value || "") + " ");
+        continue;
+      }
+      /* Words in neighbouring blocks and cells are separate words. */
+      var apart = BLOCK[tag] || tag === "BR" || tag === "TD" || tag === "TH";
+      if (apart) { parts.push(" "); stack.push(0); }
+      var kids = node.childNodes;
+      if (kids) for (var i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
+    return norm(parts.join("")).toLowerCase();
+  }
+
+  function waitCheck(args) {
+    var out = { found: false };
+    if (args.selector) {
+      try { out.found = !!document.querySelector(args.selector); } catch (e) { return { error: "invalid_selector", message: "Invalid CSS selector: " + args.selector }; }
+    } else {
+      var wanted = norm(args.text || args.textGone || "").toLowerCase();
+      if (!wanted) return out;
+      /* Cheap first: text that is nowhere in the markup cannot be on screen. Only then pay for the visibility walk. */
+      var raw = String((document.body && document.body.textContent) || "").toLowerCase().replace(/\s+/g, "");
+      var present = raw.indexOf(wanted.replace(/\s+/g, "")) >= 0 && visibleText().indexOf(wanted) >= 0;
+      out.found = args.text ? present : !present;
+    }
+    return out;
+  }
+
+  /* A cheap fingerprint of the page; the server compares two to tell when it has stopped changing. */
+  function signature() {
+    var b = document.body;
+    var n = 0, t = 0;
+    try { n = b ? b.getElementsByTagName("*").length : 0; } catch (e) { /* ignore */ }
+    try { t = b ? String(b.textContent || "").length : 0; } catch (e2) { /* ignore */ }
+    return { sig: String(location.href) + "|" + String(document.title || "") + "|" + n + "|" + t };
+  }
+
+  function holdsNodes(v) {
+    try {
+      for (var i = 0; i < v.length && i < 50; i++) {
+        var item = v[i];
+        if (item && typeof item === "object" && typeof item.nodeType === "number") return true;
+      }
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+
+  /* Encodes any JS value for the trip back to the server. */
+  function encode(v, depth) {
+    var t = typeof v;
+    if (v === null) return { t: "null" };
+    if (t === "undefined") return { t: "undefined" };
+    if (t === "string") return { t: "string", v: v };
+    if (t === "number") return isFinite(v) ? { t: "number", v: v } : { t: "other", s: String(v) };
+    if (t === "boolean") return { t: "boolean", v: v };
+    if (t === "function") return { t: "other", s: String(v).slice(0, 200) };
+    if (t === "bigint" || t === "symbol") return { t: "other", s: String(v) };
+    if (typeof v.then === "function") return { t: "other", s: "[Promise]" };
+    if (v.nodeType === 1) return { t: "element", s: summary(describe(v)), ref: refFor(v) };
+    if (typeof v.nodeType === "number") return { t: "other", s: String(v.nodeName) + ": " + clip(v.textContent, 200) };
+    if (v instanceof Error) return { t: "other", s: String(v.name || "Error") + ": " + String(v.message || "") };
+    var listLike = false;
+    try { listLike = typeof v.length === "number" && v.length >= 0 && t !== "function"; } catch (e0) { /* ignore */ }
+    if (listLike && !depth && holdsNodes(v)) {
+      var arr = [];
+      for (var i = 0; i < v.length && i < 200; i++) arr.push(encode(v[i], 1));
+      return { t: "list", items: arr, total: v.length };
+    }
+    try {
+      var json = JSON.stringify(v);
+      if (json !== undefined) return { t: "json", j: json };
+    } catch (e) { /* cyclic or exotic: fall through */ }
+    return { t: "other", s: String(v) };
+  }
+
+  /* Runs caller-supplied code; a returned promise is parked and polled with `settled`. */
+  function evaluate(args) {
+    var value;
+    try {
+      value = (0, eval)(String(args.code));
+    } catch (e) {
+      return { thrown: String(e && e.name ? e.name + ": " + e.message : e) };
+    }
+    if (value && typeof value.then === "function") {
+      var id = "p" + S.nextPending++;
+      var slot = { done: false };
+      S.pending[id] = slot;
+      try {
+        value.then(function (r) { slot.done = true; slot.value = encode(r); }, function (err) { slot.done = true; slot.thrown = String(err && err.name ? err.name + ": " + err.message : err); });
+      } catch (e2) {
+        delete S.pending[id];
+        return { thrown: String(e2) };
+      }
+      return { pending: id };
+    }
+    return { value: encode(value) };
+  }
+
+  function settled(args) {
+    var slot = S.pending[args.id];
+    if (!slot) return { thrown: "The pending result was lost because the page changed." };
+    if (!slot.done) return { pending: args.id };
+    delete S.pending[args.id];
+    return slot.thrown !== undefined ? { thrown: slot.thrown } : { value: slot.value };
+  }
+
+  function abandon(args) {
+    delete S.pending[args.id];
+    return { ok: true };
+  }
+
+  var API = { snapshot: snapshot, info: pageInfo, locate: locate, probe: probe, jsClick: jsClick, prepareInput: prepareInput, finishInput: finishInput, selectOption: selectOption, waitCheck: waitCheck, signature: signature, evaluate: evaluate, settled: settled, abandon: abandon };
+
+  /* Helpers that read styles or geometry and run none of the page's own code. */
+  var MEASURES = { snapshot: 1, info: 1, locate: 1, prepareInput: 1, finishInput: 1, selectOption: 1, waitCheck: 1 };
+
+  S.call = function (name, args) {
+    var out, held = null;
+    budget = { until: new Date().getTime() + STYLE_ALLOWANCE_MS, reads: 0, spent: false };
+    try {
+      var fn = API[name];
+      if (fn && MEASURES[name]) held = holdAnimations();
+      out = fn ? fn(args || {}) : { error: "unknown_call", message: "No page helper named " + name };
+    } catch (e) {
+      out = { error: "page_error", message: String(e && e.message || e) };
+    }
+    if (held) releaseAnimations(held);
+    try {
+      return JSON.stringify(out === undefined ? null : out);
+    } catch (e2) {
+      return JSON.stringify({ error: "page_error", message: "The result could not be serialized." });
+    }
+  };
+
+  window.__fmcp = S;
+  return "ok";
+})()

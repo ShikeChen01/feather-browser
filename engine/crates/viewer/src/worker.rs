@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use feather_cdp::JsonValue;
 use feather_dom::{Document, NodeId, NodeKind, atom};
@@ -21,11 +21,13 @@ use feather_url::Url;
 
 use crate::broker::{
     BrokerFetchRequest, BrokerFetchResponse, BrokerMessage, CompactMemoryResult, JsEvalResult,
-    MAX_BROKER_FETCH_BODY_BYTES, TabCursor, TabFrameMeta, WorkerMessage, WorkerSecurityStatus,
-    export_document_cookies_for_url, ingest_response_cookies,
+    MAX_BROKER_FETCH_BODY_BYTES, NavigationHistory, NavigationHistoryEntry, TabCursor,
+    TabFrameMeta, WorkerMessage, WorkerSecurityStatus, export_document_cookies_for_url,
+    ingest_response_cookies,
 };
 use crate::interact::{
-    Action, Interaction, Key, Modifiers, Outcome, Pointer, PointerKind, hit_at, needs_restyle,
+    Action, Interaction, Key, Modifiers, Outcome, Pointer, PointerKind, fragment_scroll_target,
+    hit_at, needs_restyle, scroll_key_target,
 };
 use crate::render::{render_state, restyle};
 use crate::resource::{FetchedDocument, Resource, ResourceFetcher, fetch_data_url};
@@ -47,6 +49,9 @@ struct IpcState {
     in_command: bool,
     shutting_down: bool,
     next_fetch_id: u64,
+    waiting_fetches: usize,
+    active_fetches: usize,
+    completed_fetches: u64,
 }
 
 #[derive(Clone)]
@@ -63,6 +68,9 @@ impl SharedIpc {
                     in_command: false,
                     shutting_down: false,
                     next_fetch_id: 1,
+                    waiting_fetches: 0,
+                    active_fetches: 0,
+                    completed_fetches: 0,
                 }),
                 Condvar::new(),
             )),
@@ -134,12 +142,86 @@ impl SharedIpc {
         self.inner.1.notify_all();
     }
 
+    fn has_pending_fetches(&self) -> bool {
+        let guard = self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.waiting_fetches > 0 || guard.active_fetches > 0
+    }
+
+    /// Gives background JS `fetch()` / `XHR` helper threads an opportunity to
+    /// run their brokered IPC round-trip while `in_command` is active (so
+    /// `SandboxedTab::send_and_pump` services their `FetchRequest`s).
+    fn pump_fetches(&self, has_in_flight_net: bool) {
+        let mut guard = self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.in_command || guard.shutting_down {
+            return;
+        }
+        let start_completed = guard.completed_fetches;
+        if guard.waiting_fetches == 0 && guard.active_fetches == 0 && has_in_flight_net {
+            let deadline = Instant::now() + Duration::from_millis(15);
+            while guard.waiting_fetches == 0
+                && guard.active_fetches == 0
+                && guard.completed_fetches == start_completed
+                && !guard.shutting_down
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next_guard, timeout) = self
+                    .inner
+                    .1
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+        }
+        for _ in 0..8 {
+            let mut serviced = false;
+            while (guard.waiting_fetches > 0 || guard.active_fetches > 0) && !guard.shutting_down {
+                serviced = true;
+                let (next_guard, _) = self
+                    .inner
+                    .1
+                    .wait_timeout(guard, Duration::from_millis(100))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+            }
+            if !serviced || guard.shutting_down {
+                break;
+            }
+            // Brief window so the completed fetch thread can either deliver its
+            // NetEvent into the runtime or issue an HTTP redirect hop.
+            let (next_guard, _) = self
+                .inner
+                .1
+                .wait_timeout(guard, Duration::from_millis(2))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
+            if guard.waiting_fetches == 0 && guard.active_fetches == 0 {
+                break;
+            }
+        }
+    }
+
     fn broker_fetch(&self, mut req: BrokerFetchRequest) -> Result<BrokerFetchResponse, String> {
         let mut guard = self
             .inner
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.waiting_fetches = guard.waiting_fetches.saturating_add(1);
+        self.inner.1.notify_all();
         while !guard.in_command && !guard.shutting_down {
             guard = self
                 .inner
@@ -147,35 +229,45 @@ impl SharedIpc {
                 .wait(guard)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        guard.waiting_fetches = guard.waiting_fetches.saturating_sub(1);
         if guard.shutting_down {
+            self.inner.1.notify_all();
             return Err("content worker is shutting down".into());
         }
+        guard.active_fetches = guard.active_fetches.saturating_add(1);
         let id = guard.next_fetch_id;
         guard.next_fetch_id = guard.next_fetch_id.saturating_add(1);
         req.id = id;
 
-        let encoded = WorkerMessage::FetchRequest(req).encode();
-        guard
-            .channel
-            .send(&encoded)
-            .map_err(|e| format!("IPC FetchRequest send failed: {e}"))?;
+        let result = (|| -> Result<BrokerFetchResponse, String> {
+            let encoded = WorkerMessage::FetchRequest(req).encode();
+            guard
+                .channel
+                .send(&encoded)
+                .map_err(|e| format!("IPC FetchRequest send failed: {e}"))?;
 
-        let raw = guard
-            .channel
-            .recv()
-            .map_err(|e| format!("IPC FetchResponse recv failed: {e}"))?;
-        let decoded = BrokerMessage::decode(&raw)
-            .map_err(|e| format!("invalid FetchResponse from broker: {e}"))?;
-        match decoded {
-            BrokerMessage::FetchResponse(resp) if resp.id == id => Ok(resp),
-            BrokerMessage::FetchResponse(resp) => Err(format!(
-                "mismatched FetchResponse id: expected {id}, got {}",
-                resp.id
-            )),
-            other => Err(format!(
-                "unexpected message while waiting for FetchResponse: {other:?}"
-            )),
-        }
+            let raw = guard
+                .channel
+                .recv()
+                .map_err(|e| format!("IPC FetchResponse recv failed: {e}"))?;
+            let decoded = BrokerMessage::decode(&raw)
+                .map_err(|e| format!("invalid FetchResponse from broker: {e}"))?;
+            match decoded {
+                BrokerMessage::FetchResponse(resp) if resp.id == id => Ok(resp),
+                BrokerMessage::FetchResponse(resp) => Err(format!(
+                    "mismatched FetchResponse id: expected {id}, got {}",
+                    resp.id
+                )),
+                other => Err(format!(
+                    "unexpected message while waiting for FetchResponse: {other:?}"
+                )),
+            }
+        })();
+
+        guard.active_fetches = guard.active_fetches.saturating_sub(1);
+        guard.completed_fetches = guard.completed_fetches.saturating_add(1);
+        self.inner.1.notify_all();
+        result
     }
 }
 
@@ -547,14 +639,23 @@ fn parse_content_type_headers(headers: &[(String, String)]) -> (Option<String>, 
 // Worker Engine Loop
 // =========================================================================
 
+#[derive(Clone, Copy)]
+enum HistoryOp {
+    Push,
+    ReplaceCurrent,
+    GoTo(usize),
+}
+
 struct ContentWorker {
     ipc: SharedIpc,
     slot: SharedFrameSlot,
     broker_fetcher: Option<Fetcher>,
     transport_cookie_fetcher: Arc<Mutex<Option<Fetcher>>>,
     local_storage: feather_runtime::SharedStorage,
-    history: Vec<String>,
+    history: Vec<NavigationHistoryEntry>,
     history_index: Option<usize>,
+    next_history_id: u64,
+    navigation_seq: u64,
     page: Option<Page>,
     cache: RenderCache,
     rendered: Option<Rendered>,
@@ -594,6 +695,8 @@ impl ContentWorker {
             local_storage,
             history: Vec::new(),
             history_index: None,
+            next_history_id: 1,
+            navigation_seq: 0,
             page: None,
             cache: RenderCache::new(),
             rendered: None,
@@ -643,18 +746,157 @@ impl ContentWorker {
 
     fn current_url(&self) -> Option<&str> {
         let idx = self.history_index?;
-        self.history.get(idx).map(String::as_str)
+        self.history.get(idx).map(|e| e.url.as_str())
     }
 
-    fn push_history(&mut self, url: &str) {
+    fn push_history(&mut self, url: &str, page_title: &str) {
         if let Some(idx) = self.history_index {
             self.history.truncate(idx + 1);
         }
         if self.history.len() >= MAX_HISTORY {
             self.history.remove(0);
         }
-        self.history.push(url.to_owned());
+        let id = self.next_history_id;
+        self.next_history_id = self.next_history_id.saturating_add(1);
+        self.history.push(NavigationHistoryEntry {
+            id,
+            url: url.to_owned(),
+            title: page_title.to_owned(),
+        });
         self.history_index = Some(self.history.len() - 1);
+    }
+
+    fn script_wakeup_ms(&self) -> Option<u64> {
+        if self.ipc.has_pending_fetches() {
+            return Some(0);
+        }
+        self.page
+            .as_ref()
+            .and_then(|p| p.script.as_ref())
+            .and_then(PageScript::wakeup)
+            .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+    }
+
+    fn sync_script_url_and_history(&mut self) {
+        if let Some(page) = self.page.as_mut()
+            && let Some(script) = page.script.as_mut()
+        {
+            let script_url = script.url();
+            if !script_url.is_empty() && script_url != self.url {
+                self.url = script_url.clone();
+                if let Ok(parsed) = Url::parse(&script_url, None) {
+                    page.url = parsed;
+                }
+            }
+            script.set_history_length(self.history.len());
+        }
+        if let Some(idx) = self.history_index
+            && let Some(entry) = self.history.get_mut(idx)
+        {
+            entry.url = self.url.clone();
+            entry.title = self.title.clone();
+        }
+    }
+
+    /// Applies any viewport or element scroll requests produced by scripts
+    /// (`window.scrollTo`, `scrollIntoView`, `el.scrollTop = ...`, `#fragment`),
+    /// clamping them against the latest layout and writing the clamped values
+    /// back into the runtime so `window.scrollY` / `el.scrollTop` agree with
+    /// the rendered and hit-tested view.
+    fn sync_script_scrolls(&mut self) -> bool {
+        let (vp_req, el_reqs) = match self.page.as_mut().and_then(|p| p.script.as_mut()) {
+            Some(script) => (
+                script.take_scroll_request(),
+                script.take_element_scroll_requests(),
+            ),
+            None => return false,
+        };
+        if vp_req.is_none() && el_reqs.is_empty() {
+            return false;
+        }
+        let prev_scroll = self.scroll;
+        let prev_containers = self.container_scrolls.clone();
+
+        if let Some((sx, sy)) = vp_req {
+            self.scroll = (sx as f32, sy as f32);
+        }
+        for (node, (sx, sy)) in &el_reqs {
+            let off = (*sx as f32, *sy as f32);
+            if off.0 <= 0.0 && off.1 <= 0.0 {
+                self.container_scrolls.remove(node);
+            } else {
+                self.container_scrolls.insert(*node, off);
+            }
+        }
+        self.clamp_scrolls();
+
+        if let Some(page) = self.page.as_mut()
+            && let Some(script) = page.script.as_mut()
+        {
+            if vp_req.is_some() {
+                script.set_scroll_silent(None, (f64::from(self.scroll.0), f64::from(self.scroll.1)));
+            }
+            for (node, _) in &el_reqs {
+                let clamped = self
+                    .container_scrolls
+                    .get(node)
+                    .copied()
+                    .unwrap_or((0.0, 0.0));
+                script.set_scroll_silent(
+                    Some(*node),
+                    (f64::from(clamped.0), f64::from(clamped.1)),
+                );
+            }
+        }
+
+        (self.scroll.0 - prev_scroll.0).abs() > 0.001
+            || (self.scroll.1 - prev_scroll.1).abs() > 0.001
+            || self.container_scrolls != prev_containers
+    }
+
+    fn try_same_document_fragment(&mut self, target: &Url) -> Result<bool, String> {
+        let is_same_doc = self.page.as_ref().is_some_and(|p| {
+            !target.hash().is_empty()
+                && target.href_without_fragment() == p.url.href_without_fragment()
+        });
+        if !is_same_doc {
+            return Ok(false);
+        }
+        self.ensure_rendered()?;
+        let hash = target.hash().to_owned();
+        let next_pos = match (self.page.as_ref(), self.rendered.as_ref()) {
+            (Some(page), Some(rendered)) => {
+                fragment_scroll_target(&page.document, &rendered.layout, &hash)
+            }
+            _ => None,
+        };
+        let href = target.href().to_owned();
+        let url_changed = href != self.url;
+        if let Some(page) = self.page.as_mut() {
+            page.url = target.clone();
+        }
+        self.url = href.clone();
+        if url_changed {
+            let page_title = self.title.clone();
+            self.push_history(&href, &page_title);
+        }
+        if let Some(pos) = next_pos {
+            let prev = self.scroll;
+            self.scroll = pos;
+            self.clamp_scrolls();
+            if (self.scroll.0 - prev.0).abs() > 0.001 || (self.scroll.1 - prev.1).abs() > 0.001 {
+                if let Some(page) = self.page.as_mut() {
+                    self.interaction.scrolled(page, None, self.scroll);
+                }
+                self.repaint_and_publish()?;
+            }
+        }
+        if let Some(page) = self.page.as_mut()
+            && let Some(script) = page.script.as_mut()
+        {
+            script.set_history_length(self.history.len());
+        }
+        Ok(true)
     }
 
     fn frame_meta(&self) -> TabFrameMeta {
@@ -669,6 +911,8 @@ impl ContentWorker {
             content_height: self.last_content_height,
             cursor: self.cursor,
             memory_bytes: worker_memory_bytes(),
+            next_wakeup_ms: self.script_wakeup_ms(),
+            navigation_seq: self.navigation_seq,
         }
     }
 
@@ -760,11 +1004,13 @@ impl ContentWorker {
         )
         .map_err(|e| format!("render failed: {e}"))?;
         if let Some(script) = page.script.as_mut() {
+            script.sync_rendered(&page.document, &rendered);
             script.mark_drawn(&page.document);
         }
         self.title = title(&page.document).unwrap_or_default();
         self.rendered = Some(rendered);
         self.clamp_scrolls();
+        self.sync_script_url_and_history();
         if self.scroll != (0.0, 0.0) || !self.container_scrolls.is_empty() {
             let scrolls = self.container_scroll_pairs();
             if let (Some(page), Some(rendered)) = (self.page.as_ref(), self.rendered.as_mut()) {
@@ -787,7 +1033,7 @@ impl ContentWorker {
         raw_url: &str,
         cache_mode: CacheMode,
         post: Option<(&[u8], &str)>,
-        push_history: bool,
+        history_op: HistoryOp,
     ) -> Result<TabFrameMeta, String> {
         let trimmed = raw_url.trim();
         let is_blank = trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank");
@@ -820,6 +1066,7 @@ impl ContentWorker {
         )
         .map_err(|e| format!("render failed: {e}"))?;
         if let Some(script) = page.script.as_mut() {
+            script.sync_rendered(&page.document, &rendered);
             script.mark_drawn(&page.document);
         }
 
@@ -830,14 +1077,35 @@ impl ContentWorker {
         };
         let page_title = title(&page.document).unwrap_or_default();
 
-        if push_history {
-            self.push_history(&final_url);
-        } else if let Some(idx) = self.history_index
-            && let Some(slot_url) = self.history.get_mut(idx)
-        {
-            *slot_url = final_url.clone();
+        match history_op {
+            HistoryOp::Push => self.push_history(&final_url, &page_title),
+            HistoryOp::GoTo(idx) => {
+                self.history_index = Some(idx);
+                if let Some(entry) = self.history.get_mut(idx) {
+                    entry.url = final_url.clone();
+                    entry.title = page_title.clone();
+                }
+            }
+            HistoryOp::ReplaceCurrent => {
+                if let Some(idx) = self.history_index
+                    && let Some(entry) = self.history.get_mut(idx)
+                {
+                    entry.url = final_url.clone();
+                    entry.title = page_title.clone();
+                }
+            }
+        }
+        if let Some(script) = page.script.as_mut() {
+            script.set_history_length(self.history.len());
         }
 
+        let initial_fragment = if is_blank {
+            String::new()
+        } else {
+            page.url.hash().to_owned()
+        };
+
+        self.navigation_seq = self.navigation_seq.saturating_add(1);
         self.url = final_url;
         self.title = page_title;
         self.cache = cache;
@@ -848,7 +1116,35 @@ impl ContentWorker {
         self.container_scrolls.clear();
         self.cursor = TabCursor::Default;
 
-        self.publish_frame()?;
+        // Honor any scroll requested by initial load scripts (`window.scrollTo`
+        // / `scrollIntoView`) or a URL `#fragment`.
+        let mut initial_scrolled = self.sync_script_scrolls();
+        if !initial_scrolled
+            && !initial_fragment.is_empty()
+            && let (Some(page), Some(rendered)) = (self.page.as_ref(), self.rendered.as_ref())
+            && let Some(pos) =
+                fragment_scroll_target(&page.document, &rendered.layout, &initial_fragment)
+        {
+            self.scroll = pos;
+            self.clamp_scrolls();
+            if self.scroll != (0.0, 0.0) {
+                if let Some(page) = self.page.as_mut()
+                    && let Some(script) = page.script.as_mut()
+                {
+                    script.set_scroll_silent(
+                        None,
+                        (f64::from(self.scroll.0), f64::from(self.scroll.1)),
+                    );
+                }
+                initial_scrolled = true;
+            }
+        }
+
+        if initial_scrolled {
+            self.repaint_and_publish()?;
+        } else {
+            self.publish_frame()?;
+        }
         Ok(self.frame_meta())
     }
 
@@ -876,6 +1172,7 @@ impl ContentWorker {
 
     fn apply_outcome(&mut self, outcome: Outcome) -> Result<TabFrameMeta, String> {
         let mut action = outcome.action;
+        let mut history_req: Option<i32> = None;
         let mut script_changed = false;
         let mut sheets_changed = false;
 
@@ -893,6 +1190,8 @@ impl ContentWorker {
                         && crate::may_navigate(&page.url, &url)
                     {
                         action = Action::Navigate(url);
+                    } else {
+                        history_req = script.take_history_request();
                     }
                 }
                 script_changed = script.changed(&page.document);
@@ -901,21 +1200,31 @@ impl ContentWorker {
             self.interaction.sync(page);
             self.title = title(&page.document).unwrap_or_default();
         }
+        self.sync_script_url_and_history();
 
         match action {
             Action::Navigate(url) => {
-                return self.load_url(url.href(), CacheMode::Default, None, true);
+                if self.try_same_document_fragment(&url)? {
+                    return Ok(self.frame_meta());
+                }
+                return self.load_url(url.href(), CacheMode::Default, None, HistoryOp::Push);
             }
             Action::Submit(submission) => {
                 let (url, post) = crate::interact::submission_request(&submission);
                 return match post {
-                    Some((body, ct)) => {
-                        self.load_url(url.href(), CacheMode::NoStore, Some((body, ct)), true)
-                    }
-                    None => self.load_url(url.href(), CacheMode::Default, None, true),
+                    Some((body, ct)) => self.load_url(
+                        url.href(),
+                        CacheMode::NoStore,
+                        Some((body, ct)),
+                        HistoryOp::Push,
+                    ),
+                    None => self.load_url(url.href(), CacheMode::Default, None, HistoryOp::Push),
                 };
             }
             Action::None => {}
+        }
+        if let Some(delta) = history_req {
+            return self.handle_history_delta(delta);
         }
 
         let needs_redraw = if sheets_changed || script_changed {
@@ -926,8 +1235,10 @@ impl ContentWorker {
             false
         };
 
+        let mut redrawn = false;
         if needs_redraw {
             let mut styles_override = None;
+            let mut skip_render = false;
             if !sheets_changed
                 && !script_changed
                 && !outcome.changes.forms
@@ -938,33 +1249,45 @@ impl ContentWorker {
                     .map_err(|e| format!("restyle failed: {e}"))?;
                 if fresh.same_as(&rendered.styles) {
                     rendered.styles = fresh;
-                    return Ok(self.frame_meta());
+                    skip_render = true;
+                } else {
+                    styles_override = Some(fresh);
                 }
-                styles_override = Some(fresh);
             }
 
-            let mut fetcher = self.make_fetcher(CacheMode::Default, None);
-            if let Some(page) = self.page.as_mut() {
-                let rendered = render_state(
-                    page,
-                    &mut fetcher,
-                    &self.options,
-                    &mut self.cache,
-                    Some(&self.interaction),
-                    styles_override,
-                )
-                .map_err(|e| format!("render failed: {e}"))?;
-                if let Some(script) = page.script.as_mut() {
-                    script.mark_drawn(&page.document);
-                }
-                self.rendered = Some(rendered);
-                self.clamp_scrolls();
-                if self.scroll != (0.0, 0.0) || !self.container_scrolls.is_empty() {
-                    self.repaint_and_publish()?;
-                } else {
-                    self.publish_frame()?;
+            if !skip_render {
+                let mut fetcher = self.make_fetcher(CacheMode::Default, None);
+                if let Some(page) = self.page.as_mut() {
+                    let rendered = render_state(
+                        page,
+                        &mut fetcher,
+                        &self.options,
+                        &mut self.cache,
+                        Some(&self.interaction),
+                        styles_override,
+                    )
+                    .map_err(|e| format!("render failed: {e}"))?;
+                    if let Some(script) = page.script.as_mut() {
+                        script.sync_rendered(&page.document, &rendered);
+                        script.mark_drawn(&page.document);
+                    }
+                    self.rendered = Some(rendered);
+                    self.clamp_scrolls();
+                    let _ = self.sync_script_scrolls();
+                    if self.scroll != (0.0, 0.0) || !self.container_scrolls.is_empty() {
+                        self.repaint_and_publish()?;
+                    } else {
+                        self.publish_frame()?;
+                    }
+                    redrawn = true;
                 }
             }
+        }
+
+        if !redrawn && self.sync_script_scrolls() {
+            self.ensure_rendered()?;
+            self.clamp_scrolls();
+            self.repaint_and_publish()?;
         }
 
         Ok(self.frame_meta())
@@ -986,42 +1309,57 @@ impl ContentWorker {
                 1.0
             },
         };
-        self.load_url(url, CacheMode::Default, None, true)
+        self.load_url(url, CacheMode::Default, None, HistoryOp::Push)
     }
 
     fn handle_reload(&mut self) -> Result<TabFrameMeta, String> {
         let Some(url) = self.current_url().map(str::to_owned) else {
             return Err("no page loaded to reload".into());
         };
-        self.load_url(&url, CacheMode::Reload, None, false)
+        self.load_url(&url, CacheMode::Reload, None, HistoryOp::ReplaceCurrent)
     }
 
     fn handle_go_back(&mut self) -> Result<TabFrameMeta, String> {
-        let Some(current) = self.history_index else {
-            return Err("no page loaded".into());
-        };
-        let Some(target) = current.checked_sub(1) else {
-            return Ok(self.frame_meta());
-        };
-        let Some(url) = self.history.get(target).cloned() else {
-            return Ok(self.frame_meta());
-        };
-        self.history_index = Some(target);
-        self.load_url(&url, CacheMode::Default, None, false)
+        self.handle_history_delta(-1)
     }
 
     fn handle_go_forward(&mut self) -> Result<TabFrameMeta, String> {
+        self.handle_history_delta(1)
+    }
+
+    fn handle_history_delta(&mut self, delta: i32) -> Result<TabFrameMeta, String> {
         let Some(current) = self.history_index else {
             return Err("no page loaded".into());
         };
-        let Some(target) = current.checked_add(1) else {
+        if delta == 0 {
+            return self.handle_reload();
+        }
+        let target_isize = (current as isize).saturating_add(delta as isize);
+        let Ok(target) = usize::try_from(target_isize) else {
             return Ok(self.frame_meta());
         };
-        let Some(url) = self.history.get(target).cloned() else {
+        let Some(url) = self.history.get(target).map(|e| e.url.clone()) else {
             return Ok(self.frame_meta());
         };
-        self.history_index = Some(target);
-        self.load_url(&url, CacheMode::Default, None, false)
+        self.load_url(&url, CacheMode::Default, None, HistoryOp::GoTo(target))
+    }
+
+    fn handle_get_navigation_history(&self) -> NavigationHistory {
+        NavigationHistory {
+            current_index: self.history_index,
+            entries: self.history.clone(),
+        }
+    }
+
+    fn handle_navigate_to_history_entry(&mut self, entry_id: u64) -> Result<TabFrameMeta, String> {
+        let Some(target) = self.history.iter().position(|e| e.id == entry_id) else {
+            return Err("No entry with passed id".into());
+        };
+        if self.history_index == Some(target) {
+            return Ok(self.frame_meta());
+        }
+        let url = self.history[target].url.clone();
+        self.load_url(&url, CacheMode::Default, None, HistoryOp::GoTo(target))
     }
 
     fn handle_resize(&mut self, width: u32, height: u32, scale: f32) -> Result<TabFrameMeta, String> {
@@ -1034,6 +1372,11 @@ impl ContentWorker {
                 1.0
             },
         };
+        if let Some(page) = self.page.as_mut()
+            && let Some(script) = page.script.as_mut()
+        {
+            script.set_viewport((self.options.width, self.options.height));
+        }
         if self.page.is_none() {
             return Err("no page loaded".into());
         }
@@ -1098,18 +1441,61 @@ impl ContentWorker {
         if had_action || prevented {
             return Ok(meta);
         }
-        if let Some(rendered) = self.rendered.as_ref() {
-            let (page_w, page_h) = rendered.layout.size();
-            let max_x = (page_w - self.options.width as f32).max(0.0);
-            let max_y = (page_h - self.options.height as f32).max(0.0);
-            let next_x = (self.scroll.0 + delta_x).clamp(0.0, max_x);
-            let next_y = (self.scroll.1 + delta_y).clamp(0.0, max_y);
-            if (next_x - self.scroll.0).abs() > 0.001 || (next_y - self.scroll.1).abs() > 0.001 {
-                self.scroll = (next_x, next_y);
-                if let Some(page) = self.page.as_mut() {
-                    self.interaction.scrolled(page, None, self.scroll);
+        let wheel_info = self.rendered.as_ref().map(|rendered| {
+            let scrolls = self.container_scroll_pairs();
+            let container = rendered
+                .layout
+                .scroll_container_at(x, y, self.scroll, &scrolls)
+                .and_then(|sc_node| {
+                    rendered
+                        .layout
+                        .scroll_containers()
+                        .iter()
+                        .find(|c| c.node == sc_node)
+                        .map(|sc| {
+                            let max_x = (sc.content_size.0 - sc.viewport[2]).max(0.0);
+                            let max_y = (sc.content_size.1 - sc.viewport[3]).max(0.0);
+                            (sc_node, max_x, max_y)
+                        })
+                });
+            (container, rendered.layout.size())
+        });
+        if let Some((container, (page_w, page_h))) = wheel_info {
+            let mut scrolled_container = false;
+            if let Some((sc_node, max_x, max_y)) = container {
+                let (cur_x, cur_y) = self
+                    .container_scrolls
+                    .get(&sc_node)
+                    .copied()
+                    .unwrap_or((0.0, 0.0));
+                let next_x = (cur_x + delta_x).clamp(0.0, max_x);
+                let next_y = (cur_y + delta_y).clamp(0.0, max_y);
+                if (next_x - cur_x).abs() > 0.001 || (next_y - cur_y).abs() > 0.001 {
+                    if next_x > 0.0 || next_y > 0.0 {
+                        self.container_scrolls.insert(sc_node, (next_x, next_y));
+                    } else {
+                        self.container_scrolls.remove(&sc_node);
+                    }
+                    if let Some(page) = self.page.as_mut() {
+                        self.interaction
+                            .scrolled(page, Some(sc_node), (next_x, next_y));
+                    }
+                    self.repaint_and_publish()?;
+                    scrolled_container = true;
                 }
-                self.repaint_and_publish()?;
+            }
+            if !scrolled_container {
+                let max_x = (page_w - self.options.width as f32).max(0.0);
+                let max_y = (page_h - self.options.height as f32).max(0.0);
+                let next_x = (self.scroll.0 + delta_x).clamp(0.0, max_x);
+                let next_y = (self.scroll.1 + delta_y).clamp(0.0, max_y);
+                if (next_x - self.scroll.0).abs() > 0.001 || (next_y - self.scroll.1).abs() > 0.001 {
+                    self.scroll = (next_x, next_y);
+                    if let Some(page) = self.page.as_mut() {
+                        self.interaction.scrolled(page, None, self.scroll);
+                    }
+                    self.repaint_and_publish()?;
+                }
             }
         }
         Ok(self.frame_meta())
@@ -1130,18 +1516,44 @@ impl ContentWorker {
         self.ensure_rendered()?;
         let input = Key {
             vk,
-            key: key_name,
+            key: key_name.clone(),
             code,
             location: 0,
             repeat,
             modifiers,
         };
-        let outcome = match self.page.as_mut() {
-            Some(page) if down => self.interaction.key(page, &input).0,
-            Some(page) => self.interaction.key_up(page, &input),
-            None => Outcome::default(),
+        let (outcome, handled) = match self.page.as_mut() {
+            Some(page) if down => self.interaction.key(page, &input),
+            Some(page) => (self.interaction.key_up(page, &input), true),
+            None => (Outcome::default(), true),
         };
-        self.apply_outcome(outcome)
+        let had_action = !matches!(outcome.action, Action::None);
+        let nav_before = self.navigation_seq;
+        let meta = self.apply_outcome(outcome)?;
+        if down && !had_action && !handled && self.navigation_seq == nav_before {
+            let page_size = self
+                .rendered
+                .as_ref()
+                .map_or((0.0, 0.0), |r| r.layout.size());
+            if let Some((next_x, next_y)) = scroll_key_target(
+                vk,
+                key_name.as_deref(),
+                modifiers,
+                self.scroll,
+                (self.options.width as f32, self.options.height as f32),
+                page_size,
+            ) && ((next_x - self.scroll.0).abs() > 0.001
+                || (next_y - self.scroll.1).abs() > 0.001)
+            {
+                self.scroll = (next_x, next_y);
+                if let Some(page) = self.page.as_mut() {
+                    self.interaction.scrolled(page, None, self.scroll);
+                }
+                self.repaint_and_publish()?;
+                return Ok(self.frame_meta());
+            }
+        }
+        Ok(meta)
     }
 
     fn handle_text_input(&mut self, text: &str) -> Result<TabFrameMeta, String> {
@@ -1156,19 +1568,49 @@ impl ContentWorker {
         self.apply_outcome(outcome)
     }
 
-    fn handle_evaluate_js(&mut self, expression: &str) -> Result<JsEvalResult, String> {
+    fn handle_evaluate_js(
+        &mut self,
+        expression: &str,
+    ) -> Result<(JsEvalResult, Option<TabFrameMeta>), String> {
+        if self.page.is_none() {
+            return Ok((
+                JsEvalResult {
+                    ok: false,
+                    value_json: "null".to_owned(),
+                    exception: Some("no document loaded".to_owned()),
+                },
+                None,
+            ));
+        }
+        // If a scriptless page was compacted before its first JS evaluation,
+        // re-render once so lazy script attachment gets probed image metrics.
+        if self.rendered.is_none()
+            && self
+                .page
+                .as_ref()
+                .is_some_and(|p| p.script.is_none() && p.syntax == Syntax::Html)
+        {
+            self.ensure_rendered()?;
+        }
+
         let scripting = self.scripting();
         let ipc = self.ipc.clone();
         let session_fetcher = self.broker_fetcher.clone();
         let local_storage = Arc::clone(&self.local_storage);
+        let history_len = self.history.len();
+        let cur_scroll = self.scroll;
+        let cur_containers = self.container_scroll_pairs();
         let mut fetcher = self.make_fetcher(CacheMode::Default, None);
 
         let Some(page) = self.page.as_mut() else {
-            return Ok(JsEvalResult {
-                ok: false,
-                value_json: "null".to_owned(),
-                exception: Some("no document loaded".to_owned()),
-            });
+            return Ok((
+                JsEvalResult {
+                    ok: false,
+                    value_json: "null".to_owned(),
+                    exception: Some("no document loaded".to_owned()),
+                },
+                None,
+            ));
         };
 
         if page.script.is_none() && page.syntax == Syntax::Html {
@@ -1189,14 +1631,29 @@ impl ContentWorker {
                 loader,
                 Some(network),
             );
+            if let Some(script) = page.script.as_mut() {
+                script.set_viewport((self.options.width, self.options.height));
+                script.set_history_length(history_len);
+                script.set_scroll_silent(None, (f64::from(cur_scroll.0), f64::from(cur_scroll.1)));
+                for &(node, (sx, sy)) in &cur_containers {
+                    script.set_scroll_silent(Some(node), (f64::from(sx), f64::from(sy)));
+                }
+                if let Some(rendered) = self.rendered.as_ref() {
+                    script.sync_rendered(&page.document, rendered);
+                }
+                script.mark_drawn(&page.document);
+            }
         }
 
         let Some(script) = page.script.as_mut() else {
-            return Ok(JsEvalResult {
-                ok: false,
-                value_json: "null".to_owned(),
-                exception: Some("scripting is unavailable for this document".to_owned()),
-            });
+            return Ok((
+                JsEvalResult {
+                    ok: false,
+                    value_json: "null".to_owned(),
+                    exception: Some("scripting is unavailable for this document".to_owned()),
+                },
+                Some(self.frame_meta()),
+            ));
         };
 
         let eval = script.evaluate(&mut page.document, expression);
@@ -1204,31 +1661,76 @@ impl ContentWorker {
         let changed = script.changed(&page.document);
         let nav_url = script.take_navigation_request();
         let submission = script.take_submission();
+        let history_req = script.take_history_request();
 
         let sheets_changed = refresh_sheets_with_fetcher(&mut fetcher, page);
         self.interaction.sync(page);
         self.title = title(&page.document).unwrap_or_default();
+        self.sync_script_url_and_history();
 
-        if let Some(sub) = submission
-            && crate::may_navigate(&page.url, &sub.url)
-        {
-            let (url, post) = crate::interact::submission_request(&sub);
-            let _ = match post {
-                Some((body, ct)) => {
-                    self.load_url(url.href(), CacheMode::NoStore, Some((body, ct)), true)
+        let js_result = evaluation_to_js_result(&eval);
+
+        let submission_target = submission.filter(|sub| {
+            self.page
+                .as_ref()
+                .is_some_and(|p| crate::may_navigate(&p.url, &sub.url))
+        });
+        let nav_target = if submission_target.is_none() {
+            nav_url.and_then(|addr| {
+                let page = self.page.as_ref()?;
+                let url = page.base.join(&addr).ok()?;
+                crate::may_navigate(&page.url, &url).then_some(url)
+            })
+        } else {
+            None
+        };
+
+        let nav_result: Option<Result<TabFrameMeta, String>> =
+            if let Some(sub) = submission_target {
+                let (url, post) = crate::interact::submission_request(&sub);
+                Some(match post {
+                    Some((body, ct)) => self.load_url(
+                        url.href(),
+                        CacheMode::NoStore,
+                        Some((body, ct)),
+                        HistoryOp::Push,
+                    ),
+                    None => self.load_url(url.href(), CacheMode::Default, None, HistoryOp::Push),
+                })
+            } else if let Some(url) = nav_target {
+                if self.try_same_document_fragment(&url)? {
+                    None
+                } else {
+                    Some(self.load_url(url.href(), CacheMode::Default, None, HistoryOp::Push))
                 }
-                None => self.load_url(url.href(), CacheMode::Default, None, true),
+            } else {
+                history_req.map(|delta| self.handle_history_delta(delta))
             };
-        } else if let Some(addr) = nav_url
-            && let Ok(url) = page.base.join(&addr)
-            && crate::may_navigate(&page.url, &url)
-        {
-            let _ = self.load_url(url.href(), CacheMode::Default, None, true);
-        } else if changed || sheets_changed {
-            self.rerender_and_publish()?;
+
+        if let Some(res) = nav_result {
+            match res {
+                Ok(meta) => return Ok((js_result, Some(meta))),
+                Err(err) => {
+                    if changed || sheets_changed {
+                        let _ = self.rerender_and_publish();
+                    }
+                    return Err(err);
+                }
+            }
         }
 
-        Ok(evaluation_to_js_result(&eval))
+        if changed || sheets_changed {
+            self.rerender_and_publish()?;
+            if self.sync_script_scrolls() {
+                self.repaint_and_publish()?;
+            }
+        } else if self.sync_script_scrolls() {
+            self.ensure_rendered()?;
+            self.clamp_scrolls();
+            self.repaint_and_publish()?;
+        }
+
+        Ok((js_result, Some(self.frame_meta())))
     }
 
     fn handle_compact_memory(&mut self) -> CompactMemoryResult {
@@ -1237,6 +1739,7 @@ impl ContentWorker {
             if let Some(script) = page.script.as_mut() {
                 script.collect_garbage(&mut page.document);
                 script.release_compile_state();
+                script.release_layout_fonts();
             }
             page.document.compact();
             page.document.shrink_to_fit();
@@ -1263,22 +1766,39 @@ impl ContentWorker {
         }
     }
 
-    fn handle_tick(&mut self) -> Result<TabFrameMeta, String> {
+    fn handle_tick(&mut self, animations: bool) -> Result<TabFrameMeta, String> {
         if self.page.is_none() {
             return Err("no page loaded".into());
         }
-        let anim_changed = self.cache.tick_animations();
-        let anim_events = self.cache.animations.take_events();
+        let (anim_changed, anim_events) = if animations {
+            let changed = self.cache.tick_animations();
+            let events = self.cache.animations.take_events();
+            (changed, events)
+        } else {
+            (false, Vec::new())
+        };
+
+        let has_in_flight_net = self
+            .page
+            .as_ref()
+            .and_then(|p| p.script.as_ref())
+            .is_some_and(PageScript::has_in_flight_net);
+        if has_in_flight_net || self.ipc.has_pending_fetches() {
+            self.ipc.pump_fetches(has_in_flight_net);
+        }
 
         let mut script_dirty = false;
         let mut nav_target: Option<Url> = None;
         let mut submission_target: Option<feather_forms::FormSubmission> = None;
-        let mut scroll_target: Option<(f64, f64)> = None;
+        let mut history_target: Option<i32> = None;
         let mut sheets_changed = false;
 
         let mut fetcher = self.make_fetcher(CacheMode::Default, None);
         if let Some(page) = self.page.as_mut() {
             if let Some(script) = page.script.as_mut() {
+                if animations && anim_changed {
+                    script.tick_animations();
+                }
                 if !anim_events.is_empty() {
                     script.dispatch_animation_events(&mut page.document, anim_events);
                 }
@@ -1292,39 +1812,54 @@ impl ContentWorker {
                     && crate::may_navigate(&page.url, &url)
                 {
                     nav_target = Some(url);
+                } else {
+                    history_target = script.take_history_request();
                 }
-                scroll_target = script.take_scroll_request();
             }
             sheets_changed = refresh_sheets_with_fetcher(&mut fetcher, page);
             self.interaction.sync(page);
             self.title = title(&page.document).unwrap_or_default();
         }
+        self.sync_script_url_and_history();
 
         if let Some(sub) = submission_target {
             let (url, post) = crate::interact::submission_request(&sub);
-            return match post {
-                Some((body, ct)) => {
-                    self.load_url(url.href(), CacheMode::NoStore, Some((body, ct)), true)
-                }
-                None => self.load_url(url.href(), CacheMode::Default, None, true),
+            let res = match post {
+                Some((body, ct)) => self.load_url(
+                    url.href(),
+                    CacheMode::NoStore,
+                    Some((body, ct)),
+                    HistoryOp::Push,
+                ),
+                None => self.load_url(url.href(), CacheMode::Default, None, HistoryOp::Push),
+            };
+            return match res {
+                Ok(meta) => Ok(meta),
+                Err(_) => Ok(self.frame_meta()),
             };
         }
         if let Some(url) = nav_target {
-            return self.load_url(url.href(), CacheMode::Default, None, true);
-        }
-
-        let mut scrolled = false;
-        if let Some((sx, sy)) = scroll_target {
-            let next = (sx as f32, sy as f32);
-            if (next.0 - self.scroll.0).abs() > 0.001 || (next.1 - self.scroll.1).abs() > 0.001 {
-                self.scroll = next;
-                scrolled = true;
+            if self.try_same_document_fragment(&url)? {
+                return Ok(self.frame_meta());
             }
+            return match self.load_url(url.href(), CacheMode::Default, None, HistoryOp::Push) {
+                Ok(meta) => Ok(meta),
+                Err(_) => Ok(self.frame_meta()),
+            };
+        }
+        if let Some(delta) = history_target {
+            return match self.handle_history_delta(delta) {
+                Ok(meta) => Ok(meta),
+                Err(_) => Ok(self.frame_meta()),
+            };
         }
 
         if anim_changed || script_dirty || sheets_changed {
             self.rerender_and_publish()?;
-        } else if scrolled {
+            if self.sync_script_scrolls() {
+                self.repaint_and_publish()?;
+            }
+        } else if self.sync_script_scrolls() {
             self.ensure_rendered()?;
             self.clamp_scrolls();
             self.repaint_and_publish()?;
@@ -1399,6 +1934,12 @@ pub fn run_content_worker() -> Result<(), String> {
             BrokerMessage::Reload => wrap_frame(worker.handle_reload()),
             BrokerMessage::GoBack => wrap_frame(worker.handle_go_back()),
             BrokerMessage::GoForward => wrap_frame(worker.handle_go_forward()),
+            BrokerMessage::GetNavigationHistory => {
+                WorkerMessage::NavigationHistory(worker.handle_get_navigation_history())
+            }
+            BrokerMessage::NavigateToHistoryEntry { entry_id } => {
+                wrap_frame(worker.handle_navigate_to_history_entry(entry_id))
+            }
             BrokerMessage::Resize {
                 width,
                 height,
@@ -1429,13 +1970,13 @@ pub fn run_content_worker() -> Result<(), String> {
             BrokerMessage::TextInput { text } => wrap_frame(worker.handle_text_input(&text)),
             BrokerMessage::EvaluateJs { expression } => match worker.handle_evaluate_js(&expression)
             {
-                Ok(res) => WorkerMessage::EvalResult(res),
+                Ok((eval, meta)) => WorkerMessage::EvalResult { eval, meta },
                 Err(message) => WorkerMessage::Error { message },
             },
             BrokerMessage::CompactMemory => {
                 WorkerMessage::CompactResult(worker.handle_compact_memory())
             }
-            BrokerMessage::Tick => wrap_frame(worker.handle_tick()),
+            BrokerMessage::Tick { animations } => wrap_frame(worker.handle_tick(animations)),
             BrokerMessage::Shutdown => {
                 let _ = ipc.send_reply(&WorkerMessage::ShutdownAck);
                 break;

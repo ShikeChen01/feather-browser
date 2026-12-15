@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use feather_cdp::{
     BrowserVersion, CdpBackend, CdpError, CdpServer, CdpServerConfig, EventSink, JsonValue,
@@ -23,9 +23,13 @@ use feather_dom::{Document, Namespace, NodeId, NodeKind, QuirksMode};
 use feather_fetch::DomainBlocklist;
 use feather_url::Url;
 
-use crate::interact::{Action, Interaction, Key, Modifiers, Outcome, Pointer, PointerKind, hit_at, key};
+use crate::interact::{
+    Action, Interaction, Key, Modifiers, Outcome, Pointer, PointerKind, fragment_scroll_target,
+    hit_at, key, scroll_key_target,
+};
 use crate::{
-    BrowserSession, MAX_HISTORY, Page, RenderCache, RenderOptions, Rendered, descendants, title,
+    BrowserSession, MAX_HISTORY, Page, PageScript, RenderCache, RenderOptions, Rendered,
+    descendants, title,
 };
 
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Feather/0.1";
@@ -377,6 +381,13 @@ struct HistoryEntry {
     title: String,
 }
 
+#[derive(Clone, Copy)]
+enum InstallHistory {
+    Push,
+    Reload,
+    GoTo(usize),
+}
+
 struct TabState {
     id: String,
     url: String,
@@ -394,6 +405,7 @@ struct TabState {
     scripts_on_new_document: Vec<(String, String)>,
     next_new_doc_script_id: u64,
     scroll: (f32, f32),
+    container_scrolls: HashMap<NodeId, (f32, f32)>,
     history: Vec<HistoryEntry>,
     history_index: Option<usize>,
     next_history_id: u64,
@@ -421,6 +433,7 @@ impl TabState {
             scripts_on_new_document: Vec::new(),
             next_new_doc_script_id: 1,
             scroll: (0.0, 0.0),
+            container_scrolls: HashMap::new(),
             history: Vec::new(),
             history_index: None,
             next_history_id: 1,
@@ -512,7 +525,59 @@ impl TabState {
                 .navigate(trimmed)
                 .map_err(|e| CdpError::server_error(format!("navigation failed: {e}")))?
         };
-        self.install(page, is_blank, is_reload)
+        let mode = if is_reload {
+            InstallHistory::Reload
+        } else {
+            InstallHistory::Push
+        };
+        self.install(page, is_blank, mode)
+    }
+
+    fn navigate_to_history_index(&mut self, target: usize) -> Result<bool, CdpError> {
+        let Some(entry_url) = self.history.get(target).map(|e| e.url.clone()) else {
+            return Ok(false);
+        };
+        if self.history_index == Some(target) {
+            return Ok(false);
+        }
+        let is_blank =
+            entry_url.trim().is_empty() || entry_url.trim().eq_ignore_ascii_case("about:blank");
+        let page = if is_blank {
+            let mut blank = self
+                .session
+                .load(ABOUT_BLANK_DATA_URL)
+                .map_err(|e| CdpError::internal_error(format!("about:blank load failed: {e}")))?;
+            if let Ok(about_url) = Url::parse("about:blank", None) {
+                blank.url = about_url.clone();
+                blank.base = about_url;
+            }
+            blank
+        } else {
+            self.session
+                .load(&entry_url)
+                .map_err(|e| CdpError::server_error(format!("history navigation failed: {e}")))?
+        };
+        self.install(page, is_blank, InstallHistory::GoTo(target))?;
+        Ok(true)
+    }
+
+    fn navigate_history_delta(&mut self, delta: i32) -> Result<bool, CdpError> {
+        let Some(current) = self.history_index else {
+            return Ok(false);
+        };
+        if delta == 0 {
+            let current_url = self.url.clone();
+            self.load_and_render(&current_url, true)?;
+            return Ok(true);
+        }
+        let target_isize = (current as isize).saturating_add(delta as isize);
+        let Ok(target) = usize::try_from(target_isize) else {
+            return Ok(false);
+        };
+        if target >= self.history.len() {
+            return Ok(false);
+        }
+        self.navigate_to_history_index(target)
     }
 
     /// Sends a form and shows the page that answers.
@@ -524,11 +589,16 @@ impl TabState {
             .session
             .submit(submission)
             .map_err(|e| CdpError::server_error(format!("form submission failed: {e}")))?;
-        self.install(page, false, false)
+        self.install(page, false, InstallHistory::Push)
     }
 
     /// Draws a page just loaded and makes it the tab's page.
-    fn install(&mut self, mut page: Page, is_blank: bool, is_reload: bool) -> Result<(), CdpError> {
+    fn install(
+        &mut self,
+        mut page: Page,
+        is_blank: bool,
+        history_mode: InstallHistory,
+    ) -> Result<(), CdpError> {
         // Run any non-empty `Page.addScriptToEvaluateOnNewDocument` scripts before painting.
         let has_non_empty_script = self
             .scripts_on_new_document
@@ -560,6 +630,7 @@ impl TabState {
             .render_interactive(&page, &self.options, &mut cache, &interaction, None)
             .map_err(|e| CdpError::internal_error(format!("render failed: {e}")))?;
         if let Some(script) = page.script.as_mut() {
+            script.sync_rendered(&page.document, &rendered);
             script.mark_drawn(&page.document);
         }
 
@@ -571,27 +642,49 @@ impl TabState {
         let page_title = title(&page.document).unwrap_or_default();
         let node_map = build_node_map(&page.document);
 
-        if !is_reload {
-            if let Some(idx) = self.history_index {
-                self.history.truncate(idx + 1);
+        match history_mode {
+            InstallHistory::Push => {
+                if let Some(idx) = self.history_index {
+                    self.history.truncate(idx + 1);
+                }
+                if self.history.len() >= MAX_HISTORY {
+                    self.history.remove(0);
+                }
+                let entry_id = self.next_history_id;
+                self.next_history_id = self.next_history_id.saturating_add(1);
+                self.history.push(HistoryEntry {
+                    id: entry_id,
+                    url: final_url.clone(),
+                    title: page_title.clone(),
+                });
+                self.history_index = Some(self.history.len() - 1);
             }
-            if self.history.len() >= MAX_HISTORY {
-                self.history.remove(0);
+            InstallHistory::GoTo(idx) => {
+                self.history_index = Some(idx);
+                if let Some(entry) = self.history.get_mut(idx) {
+                    entry.url = final_url.clone();
+                    entry.title = page_title.clone();
+                }
             }
-            let entry_id = self.next_history_id;
-            self.next_history_id = self.next_history_id.saturating_add(1);
-            self.history.push(HistoryEntry {
-                id: entry_id,
-                url: final_url.clone(),
-                title: page_title.clone(),
-            });
-            self.history_index = Some(self.history.len() - 1);
-        } else if let Some(idx) = self.history_index
-            && let Some(entry) = self.history.get_mut(idx)
-        {
-            entry.url = final_url.clone();
-            entry.title = page_title.clone();
+            InstallHistory::Reload => {
+                if let Some(idx) = self.history_index
+                    && let Some(entry) = self.history.get_mut(idx)
+                {
+                    entry.url = final_url.clone();
+                    entry.title = page_title.clone();
+                }
+            }
         }
+        if let Some(script) = page.script.as_mut() {
+            script.set_history_length(self.history.len());
+            script.set_viewport((self.options.width, self.options.height));
+        }
+
+        let initial_fragment = if is_blank {
+            String::new()
+        } else {
+            page.url.hash().to_owned()
+        };
 
         // Preserve `page` cleanly now that everything succeeded.
         if is_blank && let Ok(about_url) = Url::parse("about:blank", None) {
@@ -604,19 +697,222 @@ impl TabState {
         self.rendered = Some(rendered);
         self.page = Some(page);
         self.scroll = (0.0, 0.0);
+        self.container_scrolls.clear();
         self.interaction = interaction;
         self.loader_seq = self.loader_seq.saturating_add(1);
+
+        let mut scrolled = self.sync_script_scrolls();
+        if !scrolled
+            && !initial_fragment.is_empty()
+            && let (Some(page), Some(rendered)) = (self.page.as_ref(), self.rendered.as_ref())
+            && let Some(pos) =
+                fragment_scroll_target(&page.document, &rendered.layout, &initial_fragment)
+        {
+            self.scroll = pos;
+            self.clamp_scrolls();
+            if self.scroll != (0.0, 0.0) {
+                if let Some(page) = self.page.as_mut()
+                    && let Some(script) = page.script.as_mut()
+                {
+                    script.set_scroll_silent(
+                        None,
+                        (f64::from(self.scroll.0), f64::from(self.scroll.1)),
+                    );
+                }
+                scrolled = true;
+            }
+        }
+        if scrolled {
+            self.repaint()?;
+        }
         Ok(())
+    }
+
+    fn container_scroll_pairs(&self) -> Vec<(NodeId, (f32, f32))> {
+        self.container_scrolls
+            .iter()
+            .map(|(&node, &offset)| (node, offset))
+            .collect()
+    }
+
+    fn clamp_scrolls(&mut self) {
+        let Some(rendered) = self.rendered.as_ref() else {
+            return;
+        };
+        let (page_w, page_h) = rendered.layout.size();
+        let max_x = (page_w - self.options.width as f32).max(0.0);
+        let max_y = (page_h - self.options.height as f32).max(0.0);
+        self.scroll.0 = self.scroll.0.clamp(0.0, max_x);
+        self.scroll.1 = self.scroll.1.clamp(0.0, max_y);
+
+        let containers = rendered.layout.scroll_containers();
+        self.container_scrolls.retain(|node, offset| {
+            let Some(c) = containers.iter().find(|c| c.node == *node) else {
+                return false;
+            };
+            let cx = (c.content_size.0 - c.viewport[2]).max(0.0);
+            let cy = (c.content_size.1 - c.viewport[3]).max(0.0);
+            offset.0 = offset.0.clamp(0.0, cx);
+            offset.1 = offset.1.clamp(0.0, cy);
+            offset.0 > 0.0 || offset.1 > 0.0
+        });
+    }
+
+    fn sync_script_url_and_history(&mut self) -> bool {
+        let mut info_changed = false;
+        if let Some(page) = self.page.as_mut()
+            && let Some(script) = page.script.as_mut()
+        {
+            let script_url = script.url();
+            if !script_url.is_empty() && script_url != self.url {
+                self.url = script_url.clone();
+                if let Ok(parsed) = Url::parse(&script_url, None) {
+                    page.url = parsed;
+                }
+                info_changed = true;
+            }
+            script.set_history_length(self.history.len());
+        }
+        if let Some(idx) = self.history_index
+            && let Some(entry) = self.history.get_mut(idx)
+        {
+            entry.url = self.url.clone();
+            entry.title = self.title.clone();
+        }
+        info_changed
+    }
+
+    fn sync_script_scrolls(&mut self) -> bool {
+        let (vp_req, el_reqs) = match self.page.as_mut().and_then(|p| p.script.as_mut()) {
+            Some(script) => (
+                script.take_scroll_request(),
+                script.take_element_scroll_requests(),
+            ),
+            None => return false,
+        };
+        if vp_req.is_none() && el_reqs.is_empty() {
+            return false;
+        }
+        let prev_scroll = self.scroll;
+        let prev_containers = self.container_scrolls.clone();
+
+        if let Some((sx, sy)) = vp_req {
+            self.scroll = (sx as f32, sy as f32);
+        }
+        for (node, (sx, sy)) in &el_reqs {
+            let off = (*sx as f32, *sy as f32);
+            if off.0 <= 0.0 && off.1 <= 0.0 {
+                self.container_scrolls.remove(node);
+            } else {
+                self.container_scrolls.insert(*node, off);
+            }
+        }
+        self.clamp_scrolls();
+
+        if let Some(page) = self.page.as_mut()
+            && let Some(script) = page.script.as_mut()
+        {
+            if vp_req.is_some() {
+                script.set_scroll_silent(
+                    None,
+                    (f64::from(self.scroll.0), f64::from(self.scroll.1)),
+                );
+            }
+            for (node, _) in &el_reqs {
+                let clamped = self
+                    .container_scrolls
+                    .get(node)
+                    .copied()
+                    .unwrap_or((0.0, 0.0));
+                script.set_scroll_silent(
+                    Some(*node),
+                    (f64::from(clamped.0), f64::from(clamped.1)),
+                );
+            }
+        }
+
+        (self.scroll.0 - prev_scroll.0).abs() > 0.001
+            || (self.scroll.1 - prev_scroll.1).abs() > 0.001
+            || self.container_scrolls != prev_containers
+    }
+
+    fn try_same_document_fragment(&mut self, target: &Url) -> Result<bool, CdpError> {
+        let is_same_doc = self.page.as_ref().is_some_and(|p| {
+            !target.hash().is_empty()
+                && target.href_without_fragment() == p.url.href_without_fragment()
+        });
+        if !is_same_doc {
+            return Ok(false);
+        }
+        let hash = target.hash().to_owned();
+        let next_pos = match (self.page.as_ref(), self.rendered.as_ref()) {
+            (Some(page), Some(rendered)) => {
+                fragment_scroll_target(&page.document, &rendered.layout, &hash)
+            }
+            _ => None,
+        };
+        let href = target.href().to_owned();
+        let url_changed = href != self.url;
+        if let Some(page) = self.page.as_mut() {
+            page.url = target.clone();
+        }
+        self.url = href.clone();
+        if url_changed {
+            if let Some(idx) = self.history_index {
+                self.history.truncate(idx + 1);
+            }
+            if self.history.len() >= MAX_HISTORY {
+                self.history.remove(0);
+            }
+            let entry_id = self.next_history_id;
+            self.next_history_id = self.next_history_id.saturating_add(1);
+            self.history.push(HistoryEntry {
+                id: entry_id,
+                url: href,
+                title: self.title.clone(),
+            });
+            self.history_index = Some(self.history.len() - 1);
+        }
+        if let Some(pos) = next_pos {
+            let prev = self.scroll;
+            self.scroll = pos;
+            self.clamp_scrolls();
+            if (self.scroll.0 - prev.0).abs() > 0.001 || (self.scroll.1 - prev.1).abs() > 0.001 {
+                if let Some(page) = self.page.as_mut() {
+                    self.interaction.scrolled(page, None, self.scroll);
+                }
+                self.repaint()?;
+            }
+        }
+        if let Some(page) = self.page.as_mut()
+            && let Some(script) = page.script.as_mut()
+        {
+            script.set_history_length(self.history.len());
+        }
+        Ok(true)
+    }
+
+    fn script_wakeup(&self) -> Option<Duration> {
+        self.page
+            .as_ref()
+            .and_then(|p| p.script.as_ref())
+            .and_then(PageScript::wakeup)
     }
 
     /// Paints the tab's picture at its scroll position.
     fn repaint(&mut self) -> Result<(), CdpError> {
+        let scrolls = self.container_scroll_pairs();
         if let Some(rendered) = self.rendered.as_mut()
             && let Some(page) = self.page.as_ref()
         {
             rendered
                 .layout
-                .paint_document_with_scrolls(&page.document, &mut rendered.surface, self.scroll, &[])
+                .paint_document_with_scrolls(
+                    &page.document,
+                    &mut rendered.surface,
+                    self.scroll,
+                    &scrolls,
+                )
                 .map_err(|e| CdpError::internal_error(format!("repaint failed: {e}")))?;
         }
         Ok(())
@@ -624,9 +920,10 @@ impl TabState {
 
     /// What is at viewport point `(x, y)`.
     fn hit(&self, x: f32, y: f32) -> crate::Hit {
+        let scrolls = self.container_scroll_pairs();
         match (self.page.as_ref(), self.rendered.as_ref()) {
             (Some(page), Some(rendered)) => {
-                hit_at(&page.document, &rendered.layout, x, y, self.scroll, &[])
+                hit_at(&page.document, &rendered.layout, x, y, self.scroll, &scrolls)
             }
             _ => crate::Hit::default(),
         }
@@ -636,8 +933,66 @@ impl TabState {
     /// follows the link or sends the form it asked for. Returns whether a
     /// new page was loaded.
     fn apply(&mut self, outcome: Outcome) -> Result<bool, CdpError> {
-        if let (Some(page), Some(rendered)) = (self.page.as_mut(), self.rendered.as_mut()) {
-            let redrawn = self
+        let mut action = outcome.action;
+        let mut history_req: Option<i32> = None;
+        let mut script_changed = false;
+        let mut sheets_changed = false;
+
+        if let Some(page) = self.page.as_mut() {
+            if let Some(script) = page.script.as_mut() {
+                script.run_due(&mut page.document, false);
+                if matches!(action, Action::None) {
+                    if let Some(submission) = script.take_submission()
+                        && crate::may_navigate(&page.url, &submission.url)
+                    {
+                        action = Action::Submit(submission);
+                    } else if let Some(addr) = script.take_navigation_request()
+                        && let Ok(url) = page.base.join(&addr)
+                        && crate::may_navigate(&page.url, &url)
+                    {
+                        action = Action::Navigate(url);
+                    } else {
+                        history_req = script.take_history_request();
+                    }
+                }
+                script_changed = script.changed(&page.document);
+            }
+            sheets_changed = self.session.refresh_sheets(page);
+            self.interaction.sync(page);
+            if script_changed || sheets_changed {
+                self.node_map = build_node_map(&page.document);
+                self.title = title(&page.document).unwrap_or_default();
+            }
+        }
+        let _ = self.sync_script_url_and_history();
+
+        match action {
+            Action::None => {}
+            Action::Navigate(url) => {
+                if self.try_same_document_fragment(&url)? {
+                    return Ok(false);
+                }
+                self.load_and_render(url.href(), false)?;
+                return Ok(true);
+            }
+            Action::Submit(submission) => {
+                self.submit_and_render(&submission)?;
+                return Ok(true);
+            }
+        }
+        if let Some(delta) = history_req {
+            return self.navigate_history_delta(delta);
+        }
+
+        let mut redrawn = false;
+        if script_changed || sheets_changed {
+            self.rerender()?;
+            if self.sync_script_scrolls() {
+                self.repaint()?;
+            }
+            redrawn = true;
+        } else if let (Some(page), Some(rendered)) = (self.page.as_mut(), self.rendered.as_mut()) {
+            let did = self
                 .session
                 .refresh(
                     page,
@@ -648,47 +1003,45 @@ impl TabState {
                     outcome.changes,
                 )
                 .map_err(|e| CdpError::internal_error(format!("render failed: {e}")))?;
-            if redrawn {
+            if did {
                 if let Some(script) = page.script.as_mut() {
+                    script.sync_rendered(&page.document, rendered);
                     script.mark_drawn(&page.document);
                 }
-                let max_y = (rendered.layout.size().1 - self.options.height as f32).max(0.0);
-                self.scroll.1 = self.scroll.1.clamp(0.0, max_y);
-                if self.scroll != (0.0, 0.0) {
+                self.clamp_scrolls();
+                let _ = self.sync_script_scrolls();
+                if self.scroll != (0.0, 0.0) || !self.container_scrolls.is_empty() {
                     self.repaint()?;
                 }
+                redrawn = true;
             }
         }
-        match outcome.action {
-            Action::None => Ok(false),
-            Action::Navigate(url) => {
-                self.load_and_render(url.href(), false)?;
-                Ok(true)
-            }
-            Action::Submit(submission) => {
-                self.submit_and_render(&submission)?;
-                Ok(true)
-            }
+        if !redrawn && self.sync_script_scrolls() {
+            self.repaint()?;
         }
+        Ok(false)
     }
 
     fn rerender(&mut self) -> Result<(), CdpError> {
-        let Some(page) = self.page.as_ref() else {
-            return Ok(());
-        };
-        let mut rendered = self
-            .session
-            .render_interactive(page, &self.options, &mut self.cache, &self.interaction, None)
-            .map_err(|e| CdpError::internal_error(format!("render failed: {e}")))?;
-        let max_y = (rendered.layout.size().1 - self.options.height as f32).max(0.0);
-        self.scroll.1 = self.scroll.1.clamp(0.0, max_y);
-        if self.scroll != (0.0, 0.0) {
+        let rendered = {
+            let Some(page) = self.page.as_mut() else {
+                return Ok(());
+            };
+            let rendered = self
+                .session
+                .render_interactive(page, &self.options, &mut self.cache, &self.interaction, None)
+                .map_err(|e| CdpError::internal_error(format!("render failed: {e}")))?;
+            if let Some(script) = page.script.as_mut() {
+                script.sync_rendered(&page.document, &rendered);
+                script.mark_drawn(&page.document);
+            }
             rendered
-                .layout
-                .paint_document_with_scrolls(&page.document, &mut rendered.surface, self.scroll, &[])
-                .map_err(|e| CdpError::internal_error(format!("repaint failed: {e}")))?;
-        }
+        };
         self.rendered = Some(rendered);
+        self.clamp_scrolls();
+        if self.scroll != (0.0, 0.0) || !self.container_scrolls.is_empty() {
+            self.repaint()?;
+        }
         Ok(())
     }
 
@@ -1011,6 +1364,37 @@ impl EngineWorker {
                     ("entries", JsonValue::Array(entries)),
                 ]))
             }
+            "Page.navigateToHistoryEntry" => {
+                let raw_id = params
+                    .get("entryId")
+                    .and_then(JsonValue::as_i64)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing integer 'entryId' parameter")
+                    })?;
+                let entry_id = u64::try_from(raw_id)
+                    .map_err(|_| CdpError::invalid_params("No entry with passed id"))?;
+                let nav = {
+                    let tab = self.find_tab_mut(target_id)?;
+                    let Some(target) = tab.history.iter().position(|e| e.id == entry_id) else {
+                        return Err(CdpError::invalid_params("No entry with passed id"));
+                    };
+                    let old_ctx = tab.execution_context_id;
+                    let navigated = tab.navigate_to_history_index(target)?;
+                    if navigated {
+                        tab.execution_context_id = tab.execution_context_id.saturating_add(1);
+                        let transition = tab
+                            .runtime_events_enabled
+                            .then(|| (old_ctx, tab.execution_context_params()));
+                        Some((tab.target_info(), tab.page_events_enabled, transition))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((info, emit, transition)) = nav {
+                    self.emit_after_navigation(&info, emit, transition);
+                }
+                Ok(JsonValue::empty_object())
+            }
             "Page.captureScreenshot" => {
                 if let Some(format) = params.get("format").and_then(JsonValue::as_str)
                     && !format.eq_ignore_ascii_case("png")
@@ -1075,12 +1459,28 @@ impl EngineWorker {
                     height,
                     scale,
                 };
+                if let Some(scripting) = tab.session.scripting.as_mut() {
+                    scripting.viewport = (width, height);
+                }
+                if let Some(page) = tab.page.as_mut()
+                    && let Some(script) = page.script.as_mut()
+                {
+                    script.set_viewport((width, height));
+                }
                 tab.rerender()?;
                 Ok(JsonValue::empty_object())
             }
             "Emulation.clearDeviceMetricsOverride" => {
                 let tab = self.find_tab_mut(target_id)?;
                 tab.options = RenderOptions::default();
+                if let Some(scripting) = tab.session.scripting.as_mut() {
+                    scripting.viewport = (tab.options.width, tab.options.height);
+                }
+                if let Some(page) = tab.page.as_mut()
+                    && let Some(script) = page.script.as_mut()
+                {
+                    script.set_viewport((tab.options.width, tab.options.height));
+                }
                 tab.rerender()?;
                 Ok(JsonValue::empty_object())
             }
@@ -1207,10 +1607,10 @@ impl EngineWorker {
                     .max(tab.options.width as f32)
                     .max(1.0);
 
-                let bx0 = rect.x;
-                let by0 = rect.y;
-                let bx1 = rect.x + rect.width;
-                let by1 = rect.y + rect.height;
+                let bx0 = rect.x - tab.scroll.0;
+                let by0 = rect.y - tab.scroll.1;
+                let bx1 = bx0 + rect.width;
+                let by1 = by0 + rect.height;
 
                 let px0 = (bx0 + style.border.left.width.max(0.0)).min(bx1);
                 let py0 = (by0 + style.border.top.width.max(0.0)).min(by1);
@@ -1328,16 +1728,66 @@ impl EngineWorker {
                             let navigated = tab.apply(outcome)?;
                             if !navigated
                                 && !prevented
-                                && let Some(rendered) = tab.rendered.as_mut()
+                                && let Some(rendered) = tab.rendered.as_ref()
                             {
-                                let max_y =
-                                    (rendered.layout.size().1 - tab.options.height as f32).max(0.0);
-                                let next_y = (tab.scroll.1 + delta_y).clamp(0.0, max_y);
-                                if (next_y - tab.scroll.1).abs() > 0.001 {
-                                    tab.scroll.1 = next_y;
-                                    tab.repaint()?;
-                                    if let Some(page) = tab.page.as_mut() {
-                                        tab.interaction.scrolled(page, None, tab.scroll);
+                                let scrolls = tab.container_scroll_pairs();
+                                let mut scrolled_container = false;
+                                if let Some(sc_node) = rendered.layout.scroll_container_at(
+                                    x as f32,
+                                    y as f32,
+                                    tab.scroll,
+                                    &scrolls,
+                                ) && let Some(sc) = rendered
+                                    .layout
+                                    .scroll_containers()
+                                    .iter()
+                                    .find(|c| c.node == sc_node)
+                                {
+                                    let max_x = (sc.content_size.0 - sc.viewport[2]).max(0.0);
+                                    let max_y = (sc.content_size.1 - sc.viewport[3]).max(0.0);
+                                    let (cur_x, cur_y) = tab
+                                        .container_scrolls
+                                        .get(&sc_node)
+                                        .copied()
+                                        .unwrap_or((0.0, 0.0));
+                                    let next_x = (cur_x + delta_x).clamp(0.0, max_x);
+                                    let next_y = (cur_y + delta_y).clamp(0.0, max_y);
+                                    if (next_x - cur_x).abs() > 0.001
+                                        || (next_y - cur_y).abs() > 0.001
+                                    {
+                                        if next_x > 0.0 || next_y > 0.0 {
+                                            tab.container_scrolls
+                                                .insert(sc_node, (next_x, next_y));
+                                        } else {
+                                            tab.container_scrolls.remove(&sc_node);
+                                        }
+                                        tab.repaint()?;
+                                        if let Some(page) = tab.page.as_mut() {
+                                            tab.interaction.scrolled(
+                                                page,
+                                                Some(sc_node),
+                                                (next_x, next_y),
+                                            );
+                                        }
+                                        scrolled_container = true;
+                                    }
+                                }
+                                if !scrolled_container
+                                    && let Some(rendered) = tab.rendered.as_ref()
+                                {
+                                    let (page_w, page_h) = rendered.layout.size();
+                                    let max_x = (page_w - tab.options.width as f32).max(0.0);
+                                    let max_y = (page_h - tab.options.height as f32).max(0.0);
+                                    let next_x = (tab.scroll.0 + delta_x).clamp(0.0, max_x);
+                                    let next_y = (tab.scroll.1 + delta_y).clamp(0.0, max_y);
+                                    if (next_x - tab.scroll.0).abs() > 0.001
+                                        || (next_y - tab.scroll.1).abs() > 0.001
+                                    {
+                                        tab.scroll = (next_x, next_y);
+                                        tab.repaint()?;
+                                        if let Some(page) = tab.page.as_mut() {
+                                            tab.interaction.scrolled(page, None, tab.scroll);
+                                        }
                                     }
                                 }
                             }
@@ -1409,12 +1859,41 @@ impl EngineWorker {
                     let tab = self.find_tab_mut(target_id)?;
                     let old_ctx = tab.execution_context_id;
                     let mut navigated = false;
+                    let mut key_handled = false;
                     if matches!(event_type, "keyDown" | "rawKeyDown")
                         && (vk.is_some() || input.key.is_some())
                         && let Some(page) = tab.page.as_mut()
                     {
-                        let (outcome, _) = tab.interaction.key(page, &input);
+                        let (outcome, handled) = tab.interaction.key(page, &input);
+                        key_handled = handled;
                         navigated = tab.apply(outcome)?;
+                    }
+                    // Unhandled scrolling keys (`PageDown`, `ArrowDown`, `End`,
+                    // `Home`, `Space`, etc.) scroll the viewport.
+                    if !navigated
+                        && !key_handled
+                        && matches!(event_type, "keyDown" | "rawKeyDown")
+                    {
+                        let page_size = tab
+                            .rendered
+                            .as_ref()
+                            .map_or((0.0, 0.0), |r| r.layout.size());
+                        if let Some((next_x, next_y)) = scroll_key_target(
+                            input.vk,
+                            input.key.as_deref(),
+                            mods,
+                            tab.scroll,
+                            (tab.options.width as f32, tab.options.height as f32),
+                            page_size,
+                        ) && ((next_x - tab.scroll.0).abs() > 0.001
+                            || (next_y - tab.scroll.1).abs() > 0.001)
+                        {
+                            tab.scroll = (next_x, next_y);
+                            if let Some(page) = tab.page.as_mut() {
+                                tab.interaction.scrolled(page, None, tab.scroll);
+                            }
+                            tab.repaint()?;
+                        }
                     }
                     // `keyDown` with text types it (as Chrome does); so does
                     // a `char` event. Ctrl or Alt held means a shortcut.
@@ -1712,10 +2191,13 @@ impl EngineWorker {
                     .ok_or_else(|| {
                         CdpError::invalid_params("missing or invalid 'expression' parameter")
                     })?;
-                let (eval_reply, title_changed_info) = {
+                let (eval_reply, nav_event, info_changed) = {
                     let tab = self.find_tab_mut(target_id)?;
                     // A page whose text has no script got no runtime when it
                     // loaded: it gets one now, as a complete document.
+                    let history_len = tab.history.len();
+                    let cur_scroll = tab.scroll;
+                    let cur_containers = tab.container_scroll_pairs();
                     if let Some(page) = tab.page.as_mut()
                         && page.script.is_none()
                         && page.syntax == crate::Syntax::Html
@@ -1726,33 +2208,151 @@ impl EngineWorker {
                             scripting,
                             tab.interaction.forms.clone(),
                         );
+                        if let Some(script) = page.script.as_mut() {
+                            script.set_viewport((tab.options.width, tab.options.height));
+                            script.set_history_length(history_len);
+                            script.set_scroll_silent(
+                                None,
+                                (f64::from(cur_scroll.0), f64::from(cur_scroll.1)),
+                            );
+                            for &(node, (sx, sy)) in &cur_containers {
+                                script.set_scroll_silent(
+                                    Some(node),
+                                    (f64::from(sx), f64::from(sy)),
+                                );
+                            }
+                            if let Some(rendered) = tab.rendered.as_ref() {
+                                script.sync_rendered(&page.document, rendered);
+                            }
+                            script.mark_drawn(&page.document);
+                        }
                     }
                     // A page with scripts: the engine evaluates it.
-                    if let Some(page) = tab.page.as_mut()
+                    let eval_out = if let Some(page) = tab.page.as_mut()
                         && let Some(script) = page.script.as_mut()
                     {
                         let evaluation = script.evaluate(&mut page.document, expr);
                         script.run_due(&mut page.document, false);
                         let changed = script.changed(&page.document);
-                        let mut title_changed = None;
-                        if changed {
-                            script.mark_drawn(&page.document);
-                            tab.session.refresh_sheets(page);
-                            tab.interaction.sync(page);
+                        let nav_url = script.take_navigation_request();
+                        let submission = script.take_submission();
+                        let history_req = script.take_history_request();
+                        let sheets_changed = tab.session.refresh_sheets(page);
+                        tab.interaction.sync(page);
+                        let mut info_dirty = false;
+                        if changed || sheets_changed {
                             tab.node_map = build_node_map(&page.document);
                             let new_title = title(&page.document).unwrap_or_default();
                             if new_title != tab.title {
                                 tab.title = new_title;
-                                title_changed = Some(tab.target_info());
+                                info_dirty = true;
                             }
-                            tab.rerender()?;
                         }
-                        (Some(evaluation_json(&evaluation)), title_changed)
+                        Some((
+                            evaluation_json(&evaluation),
+                            changed,
+                            sheets_changed,
+                            nav_url,
+                            submission,
+                            history_req,
+                            info_dirty,
+                        ))
                     } else {
-                        (None, None)
+                        None
+                    };
+
+                    if let Some((
+                        reply,
+                        changed,
+                        sheets_changed,
+                        nav_url,
+                        submission,
+                        history_req,
+                        mut info_dirty,
+                    )) = eval_out
+                    {
+                        info_dirty |= tab.sync_script_url_and_history();
+                        let submission_target = submission.filter(|sub| {
+                            tab.page
+                                .as_ref()
+                                .is_some_and(|p| crate::may_navigate(&p.url, &sub.url))
+                        });
+                        let nav_target = if submission_target.is_none() {
+                            nav_url.and_then(|addr| {
+                                let page = tab.page.as_ref()?;
+                                let url = page.base.join(&addr).ok()?;
+                                crate::may_navigate(&page.url, &url).then_some(url)
+                            })
+                        } else {
+                            None
+                        };
+
+                        let old_ctx = tab.execution_context_id;
+                        let mut navigated = false;
+                        if let Some(sub) = submission_target {
+                            if let Err(err) = tab.submit_and_render(&sub) {
+                                if changed || sheets_changed {
+                                    let _ = tab.rerender();
+                                }
+                                return Err(err);
+                            }
+                            navigated = true;
+                        } else if let Some(url) = nav_target {
+                            if !tab.try_same_document_fragment(&url)? {
+                                if let Err(err) = tab.load_and_render(url.href(), false) {
+                                    if changed || sheets_changed {
+                                        let _ = tab.rerender();
+                                    }
+                                    return Err(err);
+                                }
+                                navigated = true;
+                            } else {
+                                info_dirty = true;
+                            }
+                        } else if let Some(delta) = history_req {
+                            match tab.navigate_history_delta(delta) {
+                                Ok(did) => navigated = did,
+                                Err(err) => {
+                                    if changed || sheets_changed {
+                                        let _ = tab.rerender();
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        }
+
+                        if navigated {
+                            tab.execution_context_id = tab.execution_context_id.saturating_add(1);
+                            let transition = tab
+                                .runtime_events_enabled
+                                .then(|| (old_ctx, tab.execution_context_params()));
+                            (
+                                Some(reply),
+                                Some((tab.target_info(), tab.page_events_enabled, transition)),
+                                None,
+                            )
+                        } else {
+                            if changed || sheets_changed {
+                                tab.rerender()?;
+                                if tab.sync_script_scrolls() {
+                                    tab.repaint()?;
+                                }
+                            } else if tab.sync_script_scrolls() {
+                                tab.repaint()?;
+                            }
+                            (
+                                Some(reply),
+                                None,
+                                info_dirty.then(|| tab.target_info()),
+                            )
+                        }
+                    } else {
+                        (None, None, None)
                     }
                 };
-                if let Some(info) = title_changed_info {
+                if let Some((info, emit, transition)) = nav_event {
+                    self.emit_after_navigation(&info, emit, transition);
+                } else if let Some(info) = info_changed {
                     self.emit_target_info_changed(&info);
                 }
                 if let Some(reply) = eval_reply {
@@ -1787,6 +2387,110 @@ impl EngineWorker {
             _ => Err(CdpError::method_not_found(method)),
         }
     }
+    fn next_script_wakeup(&self) -> Option<Duration> {
+        self.tabs.iter().filter_map(TabState::script_wakeup).min()
+    }
+
+    /// Advances due timers, `fetch()` callbacks, and `requestAnimationFrame`
+    /// callbacks across open CDP tabs even while no CDP command is arriving.
+    fn tick_tabs(&mut self, waited: Duration) {
+        let mut nav_events = Vec::new();
+        let mut info_events = Vec::new();
+        let threshold = waited.saturating_add(Duration::from_millis(3));
+        for tab in &mut self.tabs {
+            let Some(wakeup) = tab.script_wakeup() else {
+                continue;
+            };
+            // Skip tabs whose next timer is still well in the future.
+            if wakeup > threshold {
+                continue;
+            }
+            let tick_out = if let Some(page) = tab.page.as_mut()
+                && let Some(script) = page.script.as_mut()
+            {
+                let dirty = script.run_due(&mut page.document, true);
+                let nav_url = script.take_navigation_request();
+                let submission = script.take_submission();
+                let history_req = script.take_history_request();
+                let sheets_changed = tab.session.refresh_sheets(page);
+                tab.interaction.sync(page);
+                let mut info_dirty = false;
+                if dirty || sheets_changed {
+                    tab.node_map = build_node_map(&page.document);
+                    let new_title = title(&page.document).unwrap_or_default();
+                    if new_title != tab.title {
+                        tab.title = new_title;
+                        info_dirty = true;
+                    }
+                }
+                Some((dirty, sheets_changed, nav_url, submission, history_req, info_dirty))
+            } else {
+                None
+            };
+
+            let Some((dirty, sheets_changed, nav_url, submission, history_req, mut info_dirty)) =
+                tick_out
+            else {
+                continue;
+            };
+            info_dirty |= tab.sync_script_url_and_history();
+
+            let submission_target = submission.filter(|sub| {
+                tab.page
+                    .as_ref()
+                    .is_some_and(|p| crate::may_navigate(&p.url, &sub.url))
+            });
+            let nav_target = if submission_target.is_none() {
+                nav_url.and_then(|addr| {
+                    let page = tab.page.as_ref()?;
+                    let url = page.base.join(&addr).ok()?;
+                    crate::may_navigate(&page.url, &url).then_some(url)
+                })
+            } else {
+                None
+            };
+
+            let old_ctx = tab.execution_context_id;
+            let mut navigated = false;
+            if let Some(sub) = submission_target {
+                navigated = tab.submit_and_render(&sub).is_ok();
+            } else if let Some(url) = nav_target {
+                if tab.try_same_document_fragment(&url).unwrap_or(false) {
+                    info_dirty = true;
+                } else {
+                    navigated = tab.load_and_render(url.href(), false).is_ok();
+                }
+            } else if let Some(delta) = history_req {
+                navigated = tab.navigate_history_delta(delta).unwrap_or(false);
+            }
+
+            if navigated {
+                tab.execution_context_id = tab.execution_context_id.saturating_add(1);
+                let transition = tab
+                    .runtime_events_enabled
+                    .then(|| (old_ctx, tab.execution_context_params()));
+                nav_events.push((tab.target_info(), tab.page_events_enabled, transition));
+            } else {
+                if dirty || sheets_changed {
+                    let _ = tab.rerender();
+                    if tab.sync_script_scrolls() {
+                        let _ = tab.repaint();
+                    }
+                } else if tab.sync_script_scrolls() {
+                    let _ = tab.repaint();
+                }
+                if info_dirty {
+                    info_events.push(tab.target_info());
+                }
+            }
+        }
+        for (info, emit, transition) in nav_events {
+            self.emit_after_navigation(&info, emit, transition);
+        }
+        for info in info_events {
+            self.emit_target_info_changed(&info);
+        }
+    }
 }
 
 fn run_engine_worker(
@@ -1796,7 +2500,24 @@ fn run_engine_worker(
     blocklist: Option<Arc<DomainBlocklist>>,
 ) {
     let mut worker = EngineWorker::new(event_sink, profile_dir, blocklist);
-    while let Ok(request) = rx.recv() {
+    loop {
+        let request = match worker.next_script_wakeup() {
+            Some(wait) => {
+                let started = Instant::now();
+                match rx.recv_timeout(wait) {
+                    Ok(req) => req,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        worker.tick_tabs(started.elapsed());
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match rx.recv() {
+                Ok(req) => req,
+                Err(_) => break,
+            },
+        };
         match request {
             EngineRequest::ListTargets { reply } => {
                 let _ = reply.send(worker.list_targets());
@@ -1858,6 +2579,8 @@ fn virtual_key(name: &str) -> Option<u32> {
         "Enter" => key::ENTER,
         "Escape" => key::ESCAPE,
         " " => key::SPACE,
+        "PageUp" => key::PAGE_UP,
+        "PageDown" => key::PAGE_DOWN,
         "End" => key::END,
         "Home" => key::HOME,
         "ArrowLeft" => key::LEFT,

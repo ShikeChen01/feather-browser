@@ -103,6 +103,8 @@ pub(crate) enum Task {
     Message(u32),
     /// A `hashchange` event (from `pending_hashchange`).
     HashChange,
+    /// A `popstate` event (from `pending_popstate`).
+    PopState,
     /// A frame's navigation (its `src` or `srcdoc`).
     FrameLoad(u32),
     /// A network answer for script (`net::deliver`).
@@ -252,10 +254,20 @@ pub(crate) struct HostState {
     pub viewport: (u32, u32),
     pub window_name: String,
     pub history_state: Value,
+    /// In-document session history entries (`pushState` / `replaceState`).
+    pub history_entries: Vec<(Url, Value)>,
+    /// Active index in `history_entries`.
+    pub history_index: usize,
+    /// Total session history length (embedder stack + in-document entries).
+    pub history_length: usize,
+    /// Pending cross-document history traversal delta (`history.back()` /
+    /// `forward()` / `go(n)`), or `0` for `history.go(0)` reload.
+    pub history_request: Option<i32>,
     pub time_origin: f64,
     pub load_fired: bool,
     pub navigation_request: Option<String>,
     pub pending_hashchange: Vec<(String, String)>,
+    pub pending_popstate: Vec<Value>,
     pub scripts_run: usize,
     /// `window.event`: the event whose listener is running.
     pub window_event: Value,
@@ -285,6 +297,8 @@ pub(crate) struct HostState {
     pub style_generation: u64,
     /// Scroll positions script gave elements.
     pub element_scroll: HashMap<NodeId, (f64, f64)>,
+    /// Element scroll changes requested by script since the last poll.
+    pub element_scroll_requests: HashMap<NodeId, (f64, f64)>,
     /// Where script scrolled the page, for the embedder.
     pub scroll_request: Option<(f64, f64)>,
     /// Documents opened by `document.open()` (or a `write` after
@@ -328,6 +342,9 @@ pub(crate) struct HostState {
     pub anim_events: Vec<feather_style::AnimationEvent>,
     /// The host renders and gives the events of its own timeline.
     pub anim_external: bool,
+    /// Bumps whenever advancing the animation clock actually changes at least
+    /// one running animation or transition.
+    pub anim_tick_epoch: u64,
     /// The script half of animations, once used.
     pub anim: Option<Box<crate::anim::AnimState>>,
     /// Custom element upgrade/lifecycle state by element node.
@@ -343,6 +360,7 @@ pub(crate) struct HostState {
 
 impl HostState {
     pub(crate) fn new(url: Url, user_agent: String) -> HostState {
+        let initial_url = url.clone();
         HostState {
             doc: Document::new(),
             url,
@@ -410,12 +428,17 @@ impl HostState {
             viewport: (1280, 720),
             window_name: String::new(),
             history_state: Value::NULL,
+            history_entries: vec![(initial_url, Value::NULL)],
+            history_index: 0,
+            history_length: 1,
+            history_request: None,
             time_origin: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0.0, |d| d.as_secs_f64() * 1000.0),
             load_fired: false,
             navigation_request: None,
             pending_hashchange: Vec::new(),
+            pending_popstate: Vec::new(),
             scripts_run: 0,
             window_event: Value::UNDEFINED,
             docs: IdMap::default(),
@@ -429,6 +452,7 @@ impl HostState {
             sheet_texts: HashMap::new(),
             style_generation: 0,
             element_scroll: HashMap::new(),
+            element_scroll_requests: HashMap::new(),
             scroll_request: None,
             open_writes: HashMap::new(),
             flushing_writes: false,
@@ -449,6 +473,7 @@ impl HostState {
             animations: feather_style::Animations::new(),
             anim_events: Vec::new(),
             anim_external: false,
+            anim_tick_epoch: 0,
             anim: None,
             custom_element_nodes: HashMap::new(),
             pending_slotchange: Vec::new(),
@@ -460,6 +485,35 @@ impl HostState {
 
     pub(crate) fn now_ms(&self) -> f64 {
         self.start.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// Advances the runtime's animation timeline to `now` and bumps
+    /// `anim_tick_epoch` only when at least one animated style actually moved.
+    pub(crate) fn tick_animations_now(&mut self) -> bool {
+        let now = self.now_ms();
+        let changed = !self.animations.tick(now).changed.is_empty();
+        if changed {
+            self.anim_tick_epoch = self.anim_tick_epoch.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// Advances an externally rendered timeline at most once per frame (~16 ms
+    /// after the cached styles were built) so repeated style reads inside a
+    /// script turn or rapid burst reuse the style cache.
+    pub(crate) fn maybe_tick_external_animations(&mut self) {
+        if !self.anim_external || self.animations.is_idle() {
+            return;
+        }
+        const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+        if self
+            .styles
+            .as_ref()
+            .is_some_and(|c| c.computed_at.elapsed() < FRAME)
+        {
+            return;
+        }
+        self.tick_animations_now();
     }
 
     pub(crate) fn realm_index_for_id(&self, realm: feather_js::RealmId) -> usize {
@@ -656,6 +710,12 @@ impl Host for HostState {
             mark(Value::object(object));
         }
         mark(self.history_state);
+        for (_, state) in &self.history_entries {
+            mark(*state);
+        }
+        for state in &self.pending_popstate {
+            mark(*state);
+        }
         mark(self.window_event);
         if let Some(c) = &self.cssom {
             c.trace(mark);

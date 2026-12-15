@@ -1485,3 +1485,311 @@ fn cdp_input_events_type_into_forms_and_target_ids_are_unguessable() {
     ws.close();
     cdp.shutdown();
 }
+
+#[test]
+fn cdp_timers_scroll_history_images_and_script_nav_errors() {
+    // Build a real 200x180 PNG to test unsized `<img>` geometry (Issue 4).
+    let png_bytes = feather_gfx::Surface::new(200, 180, 1.0)
+        .expect("create surface")
+        .encode_png()
+        .expect("encode png");
+
+    // Pick an unreachable local port for Issue 6 (bind & immediately drop).
+    let dead_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let png_for_srv = png_bytes.clone();
+    let site = TestHttpServer::start(move |path| match path {
+        "/banner.png" => HttpReply::new("200 OK", "image/png", png_for_srv.clone()),
+        "/api" => HttpReply::new("200 OK", "text/plain; charset=utf-8", b"async-ok".to_vec()),
+        "/page1" => HttpReply::new(
+            "200 OK",
+            "text/html; charset=utf-8",
+            format!(
+                r#"<!doctype html>
+<html>
+<head>
+<title>Page One</title>
+<style>
+  html, body {{ margin: 0; padding: 0; background: #ffffff; }}
+  img {{ display: block; }}
+  #below {{ display: block; height: 40px; width: 200px; background: #00aa44; }}
+  #bad {{ display: block; height: 20px; }}
+  .spacer {{ height: 1400px; background: #eeeeee; }}
+  #bottom-btn {{ display: block; width: 200px; height: 60px; background: #cc2222; color: #fff; }}
+</style>
+</head>
+<body>
+  <img src="/banner.png">
+  <a id="below" href="/page2">Go Page 2</a>
+  <a id="bad" href="http://127.0.0.1:{dead_port}/unreachable">Broken</a>
+  <div class="spacer"></div>
+  <button id="bottom-btn" onclick="window.__bottomClicked = true;">Bottom</button>
+  <script>
+    window.__timerFired = false;
+    window.__fetchValue = '';
+    setTimeout(function() {{ window.__timerFired = true; }}, 40);
+    fetch('/api').then(function(r) {{ return r.text(); }}).then(function(t) {{ window.__fetchValue = t; }});
+  </script>
+</body>
+</html>"#
+            ),
+        ),
+        "/page2" => HttpReply::new(
+            "200 OK",
+            "text/html; charset=utf-8",
+            r#"<!doctype html><html><head><title>Page Two</title></head><body><h1>Two</h1></body></html>"#,
+        ),
+        _ => HttpReply::new("404 Not Found", "text/plain", b"404".to_vec()),
+    });
+
+    let page1_url = format!("{}/page1", site.origin());
+    let page2_url = format!("{}/page2", site.origin());
+    let cdp = start_cdp_server(0, Some(&page1_url)).unwrap();
+    let port = cdp.port();
+
+    let list = http_get_json(port, "/json/list");
+    let target_id = list.as_array().unwrap()[0]
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_owned();
+    let version = http_get_json(port, "/json/version");
+    let ws_url = version
+        .get("webSocketDebuggerUrl")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_owned();
+    let ws_path = ws_url.split_once(&format!("127.0.0.1:{port}")).unwrap().1;
+    let mut ws = WsTestClient::connect(port, ws_path);
+    let attach = ws.send_rpc(
+        "Target.attachToTarget",
+        JsonValue::obj([
+            ("targetId", JsonValue::from(target_id.as_str())),
+            ("flatten", JsonValue::Bool(true)),
+        ]),
+        None,
+    );
+    let sid = attach
+        .get("result")
+        .and_then(|r| r.get("sessionId"))
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_owned();
+
+    let eval_val = |ws: &mut WsTestClient, expr: &str| -> JsonValue {
+        ws.send_rpc(
+            "Runtime.evaluate",
+            JsonValue::obj([("expression", JsonValue::from(expr))]),
+            Some(&sid),
+        )
+    };
+
+    // Issue 1: wait without sending ANY CDP commands; both setTimeout and fetch() must complete.
+    std::thread::sleep(Duration::from_millis(200));
+    let async_state = eval_val(&mut ws, "window.__timerFired + ':' + window.__fetchValue");
+    assert_eq!(
+        async_state
+            .get("result")
+            .and_then(|r| r.get("result"))
+            .and_then(|r| r.get("value"))
+            .and_then(JsonValue::as_str),
+        Some("true:async-ok"),
+        "headless timers and fetch callbacks must advance without CDP traffic: {async_state}"
+    );
+
+    // Issue 4: ScriptLayout must include the unsized 200x180 <img>, so #below starts at y >= 180
+    // and agrees with DOM.getBoxModel.
+    let js_top = eval_val(&mut ws, "document.getElementById('below').getBoundingClientRect().top")
+        .get("result")
+        .and_then(|r| r.get("result"))
+        .and_then(|r| r.get("value"))
+        .and_then(JsonValue::as_f64)
+        .expect("numeric top");
+    let box_center = element_center(&mut ws, &sid, "#below");
+    assert!(
+        js_top >= 179.0 && (box_center.1 - (js_top + 20.0)).abs() <= 2.0,
+        "getBoundingClientRect().top={js_top} must account for 180px unsized image and match DOM.getBoxModel center={box_center:?}"
+    );
+
+    // Issue 2: scrollTo, scrollIntoView, and keyboard keys move both painted view and hit-testing.
+    let top_shot = screenshot(&mut ws, &sid);
+    let _ = eval_val(&mut ws, "document.getElementById('bottom-btn').scrollIntoView()");
+    let scrolled_shot = screenshot(&mut ws, &sid);
+    assert_ne!(
+        top_shot, scrolled_shot,
+        "scrollIntoView must move the rendered viewport"
+    );
+    let btn_rect_y = eval_val(
+        &mut ws,
+        "(() => { const r = document.getElementById('bottom-btn').getBoundingClientRect(); return r.top + r.height / 2; })()",
+    )
+    .get("result")
+    .and_then(|r| r.get("result"))
+    .and_then(|r| r.get("value"))
+    .and_then(JsonValue::as_f64)
+    .expect("button center y");
+    assert!(
+        (0.0..=768.0).contains(&btn_rect_y),
+        "scrolled button center must lie inside viewport, got {btn_rect_y}"
+    );
+    mouse(&mut ws, &sid, "mousePressed", (50.0, btn_rect_y));
+    mouse(&mut ws, &sid, "mouseReleased", (50.0, btn_rect_y));
+    let clicked = eval_val(&mut ws, "Boolean(window.__bottomClicked)")
+        .get("result")
+        .and_then(|r| r.get("result"))
+        .and_then(|r| r.get("value"))
+        .and_then(JsonValue::as_bool);
+    assert_eq!(
+        clicked,
+        Some(true),
+        "clicking button scrolled into view must hit-test against the scrolled position"
+    );
+
+    // Keyboard Home scrolls back to y = 0, and PageDown scrolls down.
+    key_event(
+        &mut ws,
+        &sid,
+        JsonValue::obj([
+            ("type", JsonValue::from("keyDown")),
+            ("key", JsonValue::from("Home")),
+        ]),
+    );
+    let y_home = eval_val(&mut ws, "window.scrollY")
+        .get("result")
+        .and_then(|r| r.get("result"))
+        .and_then(|r| r.get("value"))
+        .and_then(JsonValue::as_f64)
+        .unwrap();
+    assert!(y_home < 1.0, "Home key must scroll back to top, got {y_home}");
+    assert_eq!(
+        screenshot(&mut ws, &sid),
+        top_shot,
+        "Home key must restore top-of-page pixels"
+    );
+    key_event(
+        &mut ws,
+        &sid,
+        JsonValue::obj([
+            ("type", JsonValue::from("keyDown")),
+            ("key", JsonValue::from("PageDown")),
+        ]),
+    );
+    let y_pgdn = eval_val(&mut ws, "window.scrollY")
+        .get("result")
+        .and_then(|r| r.get("result"))
+        .and_then(|r| r.get("value"))
+        .and_then(JsonValue::as_f64)
+        .unwrap();
+    assert!(y_pgdn > 100.0, "PageDown must scroll down, got {y_pgdn}");
+    assert_ne!(
+        screenshot(&mut ws, &sid),
+        top_shot,
+        "PageDown must update painted pixels"
+    );
+    let _ = eval_val(&mut ws, "window.scrollTo(0, 0)");
+
+    // Issue 6: element.click() on an unreachable link must return a CDP error and keep page1 intact.
+    let bad_click = eval_val(&mut ws, "document.getElementById('bad').click()");
+    assert!(
+        bad_click.get("error").is_some(),
+        "element.click() to unreachable host must return an error, got: {bad_click}"
+    );
+    assert_eq!(
+        eval_val(&mut ws, "location.href")
+            .get("result")
+            .and_then(|r| r.get("result"))
+            .and_then(|r| r.get("value"))
+            .and_then(JsonValue::as_str),
+        Some(page1_url.as_str())
+    );
+
+    // Issue 4 + clicking #below via getBoundingClientRect coordinates navigates to /page2.
+    mouse(&mut ws, &sid, "mousePressed", (50.0, js_top + 20.0));
+    mouse(&mut ws, &sid, "mouseReleased", (50.0, js_top + 20.0));
+    assert_eq!(
+        eval_val(&mut ws, "location.href")
+            .get("result")
+            .and_then(|r| r.get("result"))
+            .and_then(|r| r.get("value"))
+            .and_then(JsonValue::as_str),
+        Some(page2_url.as_str())
+    );
+
+    // Issue 3: Page.getNavigationHistory, Page.navigateToHistoryEntry, and history.back()/forward().
+    let hist = ws.send_rpc("Page.getNavigationHistory", JsonValue::empty_object(), Some(&sid));
+    let entries = hist
+        .get("result")
+        .and_then(|r| r.get("entries"))
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert_eq!(entries.len(), 2, "expected 2 history entries: {hist}");
+    assert_eq!(
+        hist.get("result")
+            .and_then(|r| r.get("currentIndex"))
+            .and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    let entry0_id = entries[0].get("id").and_then(JsonValue::as_i64).unwrap();
+
+    // Invalid entryId must fail with an error.
+    let invalid_entry = ws.send_rpc(
+        "Page.navigateToHistoryEntry",
+        JsonValue::obj([("entryId", JsonValue::from(999_999_i64))]),
+        Some(&sid),
+    );
+    assert!(
+        invalid_entry.get("error").is_some(),
+        "invalid entryId must error: {invalid_entry}"
+    );
+
+    // Navigate back to entry 0 via Page.navigateToHistoryEntry; forward entry must remain!
+    let nav_entry = ws.send_rpc(
+        "Page.navigateToHistoryEntry",
+        JsonValue::obj([("entryId", JsonValue::from(entry0_id))]),
+        Some(&sid),
+    );
+    assert!(nav_entry.get("result").is_some(), "navigateToHistoryEntry failed: {nav_entry}");
+    let hist_after = ws.send_rpc("Page.getNavigationHistory", JsonValue::empty_object(), Some(&sid));
+    assert_eq!(
+        hist_after
+            .get("result")
+            .and_then(|r| r.get("currentIndex"))
+            .and_then(JsonValue::as_i64),
+        Some(0)
+    );
+    assert_eq!(
+        hist_after
+            .get("result")
+            .and_then(|r| r.get("entries"))
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(2),
+        "navigateToHistoryEntry must not truncate forward history"
+    );
+
+    // history.forward() and history.back() must traverse history instead of being no-ops.
+    let _ = eval_val(&mut ws, "history.forward()");
+    assert_eq!(
+        eval_val(&mut ws, "location.href")
+            .get("result")
+            .and_then(|r| r.get("result"))
+            .and_then(|r| r.get("value"))
+            .and_then(JsonValue::as_str),
+        Some(page2_url.as_str())
+    );
+    let _ = eval_val(&mut ws, "history.back()");
+    assert_eq!(
+        eval_val(&mut ws, "location.href")
+            .get("result")
+            .and_then(|r| r.get("result"))
+            .and_then(|r| r.get("value"))
+            .and_then(JsonValue::as_str),
+        Some(page1_url.as_str())
+    );
+
+    ws.close();
+    cdp.shutdown();
+}

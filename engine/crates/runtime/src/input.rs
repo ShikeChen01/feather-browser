@@ -1067,11 +1067,20 @@ pub(crate) fn text_input(cx: &mut Cx<'_>, text: &str, modifiers: KeyModifiers) -
 /// The embedder scrolled the viewport (`None`) or an element: `scroll`
 /// is fired in a task.
 pub(crate) fn scrolled(h: &mut HostState, element: Option<NodeId>, position: (f64, f64)) {
-    if element.is_none() {
-        if h.scroll == position {
-            return;
+    match element {
+        None => {
+            if h.scroll == position {
+                return;
+            }
+            h.scroll = position;
         }
-        h.scroll = position;
+        Some(e) => {
+            if position == (0.0, 0.0) {
+                h.element_scroll.remove(&e);
+            } else {
+                h.element_scroll.insert(e, position);
+            }
+        }
     }
     h.event_loop.post_task(
         feather_webcore::TaskSource::UserInteraction,
