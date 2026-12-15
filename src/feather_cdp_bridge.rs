@@ -2249,4 +2249,378 @@ mod tests {
         assert!(escaped.contains("\\u2028"));
         assert!(escaped.contains("\\n"));
     }
+
+    #[test]
+    fn headless_cdp_bridge_timers_scroll_history_images_errors_and_inner_text() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+        use std::thread;
+        use std::time::Duration;
+
+        let worker_exe = crate::feather_tab::discover_worker_exe(None)
+            .expect("locate built feather-viewer.exe");
+
+        // Build a real 200x180 RGBA PNG using feather_canvas::encode_png.
+        let pixels = vec![0x33u8; 200 * 180 * 4];
+        let png_bytes = feather_canvas::encode_png(200, 180, &pixels).expect("encode png");
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test HTTP server");
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let png_srv = png_bytes.clone();
+        let server_thread = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (ct, body): (&str, Vec<u8>) = match path {
+                    "/banner.png" => ("image/png", png_srv.clone()),
+                    "/api" => ("text/plain; charset=utf-8", b"bridge-fetch-ok".to_vec()),
+                    "/page1" => (
+                        "text/html; charset=utf-8",
+                        format!(
+                            r#"<!doctype html><html><head><title>Bridge One</title>
+<style>
+  html, body {{ margin: 0; padding: 0; }}
+  img {{ display: block; }}
+  #below {{ display: block; width: 200px; height: 40px; background: #00aa44; }}
+  .spacer {{ height: 1400px; }}
+  #bottom {{ display: block; width: 200px; height: 60px; }}
+</style></head><body>
+  <style>.inline-only {{ color: blue; }}</style>
+  <img src="/banner.png">
+  <a id="below" href="/page2">Go Page 2</a>
+  <a id="bad" href="http://127.0.0.1:{dead_port}/nope">Broken</a>
+  <div class="spacer"></div>
+  <button id="bottom" onclick="window.__clickedBottom = true;">Bottom</button>
+  <script>
+    window.__timerOk = false;
+    window.__fetchVal = '';
+    setTimeout(function() {{ window.__timerOk = true; }}, 40);
+    fetch('/api').then(function(r) {{ return r.text(); }}).then(function(t) {{ window.__fetchVal = t; }});
+  </script>
+</body></html>"#
+                        )
+                        .into_bytes(),
+                    ),
+                    "/page2" => (
+                        "text/html; charset=utf-8",
+                        b"<!doctype html><html><head><title>Bridge Two</title></head><body><h1>Two</h1></body></html>"
+                            .to_vec(),
+                    ),
+                    _ => ("text/plain", b"not found".to_vec()),
+                };
+                let status = if path == "/banner.png"
+                    || path == "/api"
+                    || path == "/page1"
+                    || path == "/page2"
+                {
+                    "200 OK"
+                } else {
+                    "404 Not Found"
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "feather-cdp-bridge-fixes-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let profile = FeatherProfile::open(
+            tmp_dir.clone(),
+            worker_exe,
+            true,
+            crate::BUILTIN_BLOCKLIST,
+            None,
+        )
+        .expect("open FeatherProfile");
+
+        let backend = FeatherCdpBackend::new(
+            HeadlessTargetStore::new(Arc::clone(&profile)),
+            Arc::clone(&profile),
+            Arc::new(OnceLock::new()),
+        );
+        let page1_url = format!("http://{addr}/page1");
+        let page2_url = format!("http://{addr}/page2");
+        let target = backend.create_target(&page1_url).expect("create target");
+        let tid = target.target_id.as_str();
+
+        let eval = |expr: &str| -> Result<JsonValue, CdpError> {
+            backend.dispatch_command(
+                Some(tid),
+                "Runtime.evaluate",
+                &JsonValue::obj([("expression", JsonValue::from(expr))]),
+            )
+        };
+
+        // Issue 1: wait with ZERO CDP traffic — tab actor must auto-tick setTimeout + fetch().
+        let mut async_ready = false;
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(80));
+            let res = eval("window.__timerOk + ':' + window.__fetchVal").unwrap();
+            if res
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str)
+                == Some("true:bridge-fetch-ok")
+            {
+                async_ready = true;
+                break;
+            }
+        }
+        assert!(
+            async_ready,
+            "headless tab actor must advance timers and fetch callbacks without CDP traffic"
+        );
+
+        // Issue 7: innerText must exclude <style> text.
+        let inner = eval("document.body.innerText").unwrap();
+        let inner_str = inner
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        assert!(
+            !inner_str.contains(".inline-only") && inner_str.contains("Go Page 2"),
+            "innerText must exclude <style> text, got: {inner_str:?}"
+        );
+
+        // Issue 4: DOM.getBoxModel below unsized 200x180 <img> matches painted layout (top >= 180).
+        let q = backend
+            .dispatch_command(
+                Some(tid),
+                "DOM.querySelector",
+                &JsonValue::obj([("selector", JsonValue::from("#below"))]),
+            )
+            .unwrap();
+        let node_id = q.get("nodeId").and_then(JsonValue::as_i64).unwrap();
+        let bm = backend
+            .dispatch_command(
+                Some(tid),
+                "DOM.getBoxModel",
+                &JsonValue::obj([("nodeId", JsonValue::from(node_id))]),
+            )
+            .unwrap();
+        let border = bm
+            .get("model")
+            .and_then(|m| m.get("border"))
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        let below_top = border[1].as_f64().unwrap();
+        assert!(
+            below_top >= 179.0,
+            "DOM.getBoxModel top={below_top} must account for 180px unsized image"
+        );
+
+        // Issue 2: scrollIntoView + click hits the scrolled button, and PageDown scrolls.
+        let _ = eval("document.getElementById('bottom').scrollIntoView()").unwrap();
+        let btn_y = eval(
+            "(() => { const r = document.getElementById('bottom').getBoundingClientRect(); return r.top + r.height / 2; })()",
+        )
+        .unwrap()
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(JsonValue::as_f64)
+        .unwrap();
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Input.dispatchMouseEvent",
+                &JsonValue::obj([
+                    ("type", JsonValue::from("mousePressed")),
+                    ("x", JsonValue::from(50.0)),
+                    ("y", JsonValue::from(btn_y)),
+                    ("button", JsonValue::from("left")),
+                ]),
+            )
+            .unwrap();
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Input.dispatchMouseEvent",
+                &JsonValue::obj([
+                    ("type", JsonValue::from("mouseReleased")),
+                    ("x", JsonValue::from(50.0)),
+                    ("y", JsonValue::from(btn_y)),
+                    ("button", JsonValue::from("left")),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            eval("Boolean(window.__clickedBottom)")
+                .unwrap()
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        let _ = eval("window.scrollTo(0, 0)").unwrap();
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Input.dispatchKeyEvent",
+                &JsonValue::obj([
+                    ("type", JsonValue::from("keyDown")),
+                    ("key", JsonValue::from("PageDown")),
+                ]),
+            )
+            .unwrap();
+        let scrolled_y = eval("window.scrollY")
+            .unwrap()
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(JsonValue::as_f64)
+            .unwrap();
+        assert!(scrolled_y > 100.0, "PageDown must scroll viewport, got {scrolled_y}");
+        let _ = eval("window.scrollTo(0, 0)").unwrap();
+
+        // Issue 6: element.click() to an unreachable host returns an error and preserves page1.
+        let bad_res = eval("document.getElementById('bad').click()");
+        assert!(
+            bad_res.is_err(),
+            "element.click() to unreachable host must return CDP error, got {bad_res:?}"
+        );
+        assert_eq!(
+            eval("location.href")
+                .unwrap()
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str),
+            Some(page1_url.as_str())
+        );
+
+        // Click #below using DOM.getBoxModel coordinates to navigate to /page2.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Input.dispatchMouseEvent",
+                &JsonValue::obj([
+                    ("type", JsonValue::from("mousePressed")),
+                    ("x", JsonValue::from(50.0)),
+                    ("y", JsonValue::from(below_top + 20.0)),
+                    ("button", JsonValue::from("left")),
+                ]),
+            )
+            .unwrap();
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Input.dispatchMouseEvent",
+                &JsonValue::obj([
+                    ("type", JsonValue::from("mouseReleased")),
+                    ("x", JsonValue::from(50.0)),
+                    ("y", JsonValue::from(below_top + 20.0)),
+                    ("button", JsonValue::from("left")),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            eval("location.href")
+                .unwrap()
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str),
+            Some(page2_url.as_str())
+        );
+
+        // Issue 3: Page.getNavigationHistory, Page.navigateToHistoryEntry, and history.back()/forward().
+        let hist = backend
+            .dispatch_command(
+                Some(tid),
+                "Page.getNavigationHistory",
+                &JsonValue::empty_object(),
+            )
+            .unwrap();
+        let entries = hist.get("entries").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(hist.get("currentIndex").and_then(JsonValue::as_i64), Some(1));
+        let entry0_id = entries[0].get("id").and_then(JsonValue::as_i64).unwrap();
+
+        assert!(
+            backend
+                .dispatch_command(
+                    Some(tid),
+                    "Page.navigateToHistoryEntry",
+                    &JsonValue::obj([("entryId", JsonValue::from(999_999_i64))]),
+                )
+                .is_err()
+        );
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Page.navigateToHistoryEntry",
+                &JsonValue::obj([("entryId", JsonValue::from(entry0_id))]),
+            )
+            .unwrap();
+        let hist_back = backend
+            .dispatch_command(
+                Some(tid),
+                "Page.getNavigationHistory",
+                &JsonValue::empty_object(),
+            )
+            .unwrap();
+        assert_eq!(
+            hist_back.get("currentIndex").and_then(JsonValue::as_i64),
+            Some(0)
+        );
+        assert_eq!(
+            hist_back
+                .get("entries")
+                .and_then(JsonValue::as_array)
+                .map(<[_]>::len),
+            Some(2)
+        );
+
+        let _ = eval("history.forward()").unwrap();
+        assert_eq!(
+            eval("location.href")
+                .unwrap()
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str),
+            Some(page2_url.as_str())
+        );
+        let _ = eval("history.back()").unwrap();
+        assert_eq!(
+            eval("location.href")
+                .unwrap()
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str),
+            Some(page1_url.as_str())
+        );
+
+        backend.shutdown_store();
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server_thread.join();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
