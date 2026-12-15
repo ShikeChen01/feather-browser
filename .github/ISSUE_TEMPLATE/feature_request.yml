@@ -1,0 +1,56 @@
+name: Feature Request / Design Proposal
+description: Propose a new feature, web platform API, MCP tool, or architectural improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For larger architectural changes (new crates, sandbox/IPC protocol changes, or new MCP tool groups), please include enough detail for a Chromium-style design review (see `CONTRIBUTING.md`).
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Pure-Rust Engine (`engine/`)
+        - Official MCP Server (`mcp/`)
+        - Browser Shell / CLI / Control API (`src/`)
+        - CDP Protocol Coverage
+        - Performance / Memory Optimization
+        - Packaging / Installer / CI
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement & Motivation
+      description: What real-world workflow or agent task is blocked or made harder today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design / Behavior
+      description: Describe the proposed CLI flag, API, web standard behavior, or MCP tool interface. Note any explicit non-goals.
+    validations:
+      required: true
+
+  - type: textarea
+    id: impact
+    attributes:
+      label: Security, Sandbox & Memory Impact
+      description: Does this touch sandbox boundaries, broker IPC, loopback endpoints, or memory/process budgets?
+      placeholder: "e.g., Runs strictly inside the content worker; no new IPC privileges; negligible memory overhead."
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: What other approaches or workarounds did you consider?
+    validations:
+      required: false
