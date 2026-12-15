@@ -1,0 +1,42 @@
+{
+  "name": "feather-mcp-server",
+  "version": "1.0.0",
+  "description": "MCP server that lets AI agents browse the web with the Feather browser engine (headless, sandboxed, low memory)",
+  "type": "module",
+  "bin": { "feather-mcp-server": "dist/index.js" },
+  "files": ["dist", "page"],
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "smoke": "tsx scripts/smoke.ts"
+  },
+  "engines": { "node": ">=22" },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ShikeChen01/feather-browser.git",
+    "directory": "mcp"
+  },
+  "homepage": "https://github.com/ShikeChen01/feather-browser/tree/main/mcp",
+  "bugs": {
+    "url": "https://github.com/ShikeChen01/feather-browser/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "browser",
+    "feather",
+    "automation",
+    "ai-agent"
+  ],
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.5.0",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "^2.5.0",
+    "@types/node": "^24.0.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.9.3"
+  }
+}
