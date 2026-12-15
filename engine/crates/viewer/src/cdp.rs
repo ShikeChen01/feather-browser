@@ -380,6 +380,13 @@ struct HistoryEntry {
     title: String,
 }
 
+#[derive(Clone, Copy)]
+enum InstallHistory {
+    Push,
+    Reload,
+    GoTo(usize),
+}
+
 struct TabState {
     id: String,
     url: String,
@@ -517,7 +524,59 @@ impl TabState {
                 .navigate(trimmed)
                 .map_err(|e| CdpError::server_error(format!("navigation failed: {e}")))?
         };
-        self.install(page, is_blank, is_reload)
+        let mode = if is_reload {
+            InstallHistory::Reload
+        } else {
+            InstallHistory::Push
+        };
+        self.install(page, is_blank, mode)
+    }
+
+    fn navigate_to_history_index(&mut self, target: usize) -> Result<bool, CdpError> {
+        let Some(entry_url) = self.history.get(target).map(|e| e.url.clone()) else {
+            return Ok(false);
+        };
+        if self.history_index == Some(target) {
+            return Ok(false);
+        }
+        let is_blank =
+            entry_url.trim().is_empty() || entry_url.trim().eq_ignore_ascii_case("about:blank");
+        let page = if is_blank {
+            let mut blank = self
+                .session
+                .load(ABOUT_BLANK_DATA_URL)
+                .map_err(|e| CdpError::internal_error(format!("about:blank load failed: {e}")))?;
+            if let Ok(about_url) = Url::parse("about:blank", None) {
+                blank.url = about_url.clone();
+                blank.base = about_url;
+            }
+            blank
+        } else {
+            self.session
+                .load(&entry_url)
+                .map_err(|e| CdpError::server_error(format!("history navigation failed: {e}")))?
+        };
+        self.install(page, is_blank, InstallHistory::GoTo(target))?;
+        Ok(true)
+    }
+
+    fn navigate_history_delta(&mut self, delta: i32) -> Result<bool, CdpError> {
+        let Some(current) = self.history_index else {
+            return Ok(false);
+        };
+        if delta == 0 {
+            let current_url = self.url.clone();
+            self.load_and_render(&current_url, true)?;
+            return Ok(true);
+        }
+        let target_isize = (current as isize).saturating_add(delta as isize);
+        let Ok(target) = usize::try_from(target_isize) else {
+            return Ok(false);
+        };
+        if target >= self.history.len() {
+            return Ok(false);
+        }
+        self.navigate_to_history_index(target)
     }
 
     /// Sends a form and shows the page that answers.
@@ -529,11 +588,16 @@ impl TabState {
             .session
             .submit(submission)
             .map_err(|e| CdpError::server_error(format!("form submission failed: {e}")))?;
-        self.install(page, false, false)
+        self.install(page, false, InstallHistory::Push)
     }
 
     /// Draws a page just loaded and makes it the tab's page.
-    fn install(&mut self, mut page: Page, is_blank: bool, is_reload: bool) -> Result<(), CdpError> {
+    fn install(
+        &mut self,
+        mut page: Page,
+        is_blank: bool,
+        history_mode: InstallHistory,
+    ) -> Result<(), CdpError> {
         // Run any non-empty `Page.addScriptToEvaluateOnNewDocument` scripts before painting.
         let has_non_empty_script = self
             .scripts_on_new_document
@@ -577,29 +641,41 @@ impl TabState {
         let page_title = title(&page.document).unwrap_or_default();
         let node_map = build_node_map(&page.document);
 
-        if !is_reload {
-            if let Some(idx) = self.history_index {
-                self.history.truncate(idx + 1);
+        match history_mode {
+            InstallHistory::Push => {
+                if let Some(idx) = self.history_index {
+                    self.history.truncate(idx + 1);
+                }
+                if self.history.len() >= MAX_HISTORY {
+                    self.history.remove(0);
+                }
+                let entry_id = self.next_history_id;
+                self.next_history_id = self.next_history_id.saturating_add(1);
+                self.history.push(HistoryEntry {
+                    id: entry_id,
+                    url: final_url.clone(),
+                    title: page_title.clone(),
+                });
+                self.history_index = Some(self.history.len() - 1);
             }
-            if self.history.len() >= MAX_HISTORY {
-                self.history.remove(0);
+            InstallHistory::GoTo(idx) => {
+                self.history_index = Some(idx);
+                if let Some(entry) = self.history.get_mut(idx) {
+                    entry.url = final_url.clone();
+                    entry.title = page_title.clone();
+                }
             }
-            let entry_id = self.next_history_id;
-            self.next_history_id = self.next_history_id.saturating_add(1);
-            self.history.push(HistoryEntry {
-                id: entry_id,
-                url: final_url.clone(),
-                title: page_title.clone(),
-            });
-            self.history_index = Some(self.history.len() - 1);
-        } else if let Some(idx) = self.history_index
-            && let Some(entry) = self.history.get_mut(idx)
-        {
-            entry.url = final_url.clone();
-            entry.title = page_title.clone();
+            InstallHistory::Reload => {
+                if let Some(idx) = self.history_index
+                    && let Some(entry) = self.history.get_mut(idx)
+                {
+                    entry.url = final_url.clone();
+                    entry.title = page_title.clone();
+                }
+            }
         }
-
         if let Some(script) = page.script.as_mut() {
+            script.set_history_length(self.history.len());
             script.set_viewport((self.options.width, self.options.height));
         }
 
@@ -679,6 +755,30 @@ impl TabState {
             offset.1 = offset.1.clamp(0.0, cy);
             offset.0 > 0.0 || offset.1 > 0.0
         });
+    }
+
+    fn sync_script_url_and_history(&mut self) -> bool {
+        let mut info_changed = false;
+        if let Some(page) = self.page.as_mut()
+            && let Some(script) = page.script.as_mut()
+        {
+            let script_url = script.url();
+            if !script_url.is_empty() && script_url != self.url {
+                self.url = script_url.clone();
+                if let Ok(parsed) = Url::parse(&script_url, None) {
+                    page.url = parsed;
+                }
+                info_changed = true;
+            }
+            script.set_history_length(self.history.len());
+        }
+        if let Some(idx) = self.history_index
+            && let Some(entry) = self.history.get_mut(idx)
+        {
+            entry.url = self.url.clone();
+            entry.title = self.title.clone();
+        }
+        info_changed
     }
 
     fn sync_script_scrolls(&mut self) -> bool {
@@ -783,6 +883,11 @@ impl TabState {
                 self.repaint()?;
             }
         }
+        if let Some(page) = self.page.as_mut()
+            && let Some(script) = page.script.as_mut()
+        {
+            script.set_history_length(self.history.len());
+        }
         Ok(true)
     }
 
@@ -820,8 +925,65 @@ impl TabState {
     /// follows the link or sends the form it asked for. Returns whether a
     /// new page was loaded.
     fn apply(&mut self, outcome: Outcome) -> Result<bool, CdpError> {
+        let mut action = outcome.action;
+        let mut history_req: Option<i32> = None;
+        let mut script_changed = false;
+        let mut sheets_changed = false;
+
+        if let Some(page) = self.page.as_mut() {
+            if let Some(script) = page.script.as_mut() {
+                script.run_due(&mut page.document, false);
+                if matches!(action, Action::None) {
+                    if let Some(submission) = script.take_submission()
+                        && crate::may_navigate(&page.url, &submission.url)
+                    {
+                        action = Action::Submit(submission);
+                    } else if let Some(addr) = script.take_navigation_request()
+                        && let Ok(url) = page.base.join(&addr)
+                        && crate::may_navigate(&page.url, &url)
+                    {
+                        action = Action::Navigate(url);
+                    } else {
+                        history_req = script.take_history_request();
+                    }
+                }
+                script_changed = script.changed(&page.document);
+            }
+            sheets_changed = self.session.refresh_sheets(page);
+            self.interaction.sync(page);
+            if script_changed || sheets_changed {
+                self.node_map = build_node_map(&page.document);
+                self.title = title(&page.document).unwrap_or_default();
+            }
+        }
+        let _ = self.sync_script_url_and_history();
+
+        match action {
+            Action::None => {}
+            Action::Navigate(url) => {
+                if self.try_same_document_fragment(&url)? {
+                    return Ok(false);
+                }
+                self.load_and_render(url.href(), false)?;
+                return Ok(true);
+            }
+            Action::Submit(submission) => {
+                self.submit_and_render(&submission)?;
+                return Ok(true);
+            }
+        }
+        if let Some(delta) = history_req {
+            return self.navigate_history_delta(delta);
+        }
+
         let mut redrawn = false;
-        if let (Some(page), Some(rendered)) = (self.page.as_mut(), self.rendered.as_mut()) {
+        if script_changed || sheets_changed {
+            self.rerender()?;
+            if self.sync_script_scrolls() {
+                self.repaint()?;
+            }
+            redrawn = true;
+        } else if let (Some(page), Some(rendered)) = (self.page.as_mut(), self.rendered.as_mut()) {
             let did = self
                 .session
                 .refresh(
@@ -849,20 +1011,7 @@ impl TabState {
         if !redrawn && self.sync_script_scrolls() {
             self.repaint()?;
         }
-        match outcome.action {
-            Action::None => Ok(false),
-            Action::Navigate(url) => {
-                if self.try_same_document_fragment(&url)? {
-                    return Ok(false);
-                }
-                self.load_and_render(url.href(), false)?;
-                Ok(true)
-            }
-            Action::Submit(submission) => {
-                self.submit_and_render(&submission)?;
-                Ok(true)
-            }
-        }
+        Ok(false)
     }
 
     fn rerender(&mut self) -> Result<(), CdpError> {
@@ -1206,6 +1355,37 @@ impl EngineWorker {
                     ("currentIndex", JsonValue::from(current_index)),
                     ("entries", JsonValue::Array(entries)),
                 ]))
+            }
+            "Page.navigateToHistoryEntry" => {
+                let raw_id = params
+                    .get("entryId")
+                    .and_then(JsonValue::as_i64)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing integer 'entryId' parameter")
+                    })?;
+                let entry_id = u64::try_from(raw_id)
+                    .map_err(|_| CdpError::invalid_params("No entry with passed id"))?;
+                let nav = {
+                    let tab = self.find_tab_mut(target_id)?;
+                    let Some(target) = tab.history.iter().position(|e| e.id == entry_id) else {
+                        return Err(CdpError::invalid_params("No entry with passed id"));
+                    };
+                    let old_ctx = tab.execution_context_id;
+                    let navigated = tab.navigate_to_history_index(target)?;
+                    if navigated {
+                        tab.execution_context_id = tab.execution_context_id.saturating_add(1);
+                        let transition = tab
+                            .runtime_events_enabled
+                            .then(|| (old_ctx, tab.execution_context_params()));
+                        Some((tab.target_info(), tab.page_events_enabled, transition))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((info, emit, transition)) = nav {
+                    self.emit_after_navigation(&info, emit, transition);
+                }
+                Ok(JsonValue::empty_object())
             }
             "Page.captureScreenshot" => {
                 if let Some(format) = params.get("format").and_then(JsonValue::as_str)
@@ -2001,10 +2181,11 @@ impl EngineWorker {
                     .ok_or_else(|| {
                         CdpError::invalid_params("missing or invalid 'expression' parameter")
                     })?;
-                let (eval_reply, title_changed_info) = {
+                let (eval_reply, nav_event, info_changed) = {
                     let tab = self.find_tab_mut(target_id)?;
                     // A page whose text has no script got no runtime when it
                     // loaded: it gets one now, as a complete document.
+                    let history_len = tab.history.len();
                     let cur_scroll = tab.scroll;
                     let cur_containers = tab.container_scroll_pairs();
                     if let Some(page) = tab.page.as_mut()
@@ -2019,6 +2200,7 @@ impl EngineWorker {
                         );
                         if let Some(script) = page.script.as_mut() {
                             script.set_viewport((tab.options.width, tab.options.height));
+                            script.set_history_length(history_len);
                             script.set_scroll_silent(
                                 None,
                                 (f64::from(cur_scroll.0), f64::from(cur_scroll.1)),
@@ -2036,36 +2218,77 @@ impl EngineWorker {
                         }
                     }
                     // A page with scripts: the engine evaluates it.
-                    if let Some(page) = tab.page.as_mut()
+                    let eval_out = if let Some(page) = tab.page.as_mut()
                         && let Some(script) = page.script.as_mut()
                     {
                         let evaluation = script.evaluate(&mut page.document, expr);
                         script.run_due(&mut page.document, false);
                         let changed = script.changed(&page.document);
-                        let mut title_changed = None;
-                        if changed {
-                            script.mark_drawn(&page.document);
-                            tab.session.refresh_sheets(page);
-                            tab.interaction.sync(page);
+                        let history_req = script.take_history_request();
+                        let sheets_changed = tab.session.refresh_sheets(page);
+                        tab.interaction.sync(page);
+                        let mut info_dirty = false;
+                        if changed || sheets_changed {
                             tab.node_map = build_node_map(&page.document);
                             let new_title = title(&page.document).unwrap_or_default();
                             if new_title != tab.title {
                                 tab.title = new_title;
-                                title_changed = Some(tab.target_info());
+                                info_dirty = true;
                             }
-                            tab.rerender()?;
-                            if tab.sync_script_scrolls() {
+                        }
+                        Some((
+                            evaluation_json(&evaluation),
+                            changed,
+                            sheets_changed,
+                            history_req,
+                            info_dirty,
+                        ))
+                    } else {
+                        None
+                    };
+
+                    if let Some((reply, changed, sheets_changed, history_req, mut info_dirty)) =
+                        eval_out
+                    {
+                        info_dirty |= tab.sync_script_url_and_history();
+                        let old_ctx = tab.execution_context_id;
+                        let navigated = if let Some(delta) = history_req {
+                            tab.navigate_history_delta(delta)?
+                        } else {
+                            false
+                        };
+                        if navigated {
+                            tab.execution_context_id = tab.execution_context_id.saturating_add(1);
+                            let transition = tab
+                                .runtime_events_enabled
+                                .then(|| (old_ctx, tab.execution_context_params()));
+                            (
+                                Some(reply),
+                                Some((tab.target_info(), tab.page_events_enabled, transition)),
+                                None,
+                            )
+                        } else {
+                            if changed || sheets_changed {
+                                tab.rerender()?;
+                                if tab.sync_script_scrolls() {
+                                    tab.repaint()?;
+                                }
+                            } else if tab.sync_script_scrolls() {
                                 tab.repaint()?;
                             }
-                        } else if tab.sync_script_scrolls() {
-                            tab.repaint()?;
+                            (
+                                Some(reply),
+                                None,
+                                info_dirty.then(|| tab.target_info()),
+                            )
                         }
-                        (Some(evaluation_json(&evaluation)), title_changed)
                     } else {
-                        (None, None)
+                        (None, None, None)
                     }
                 };
-                if let Some(info) = title_changed_info {
+                if let Some((info, emit, transition)) = nav_event {
+                    self.emit_after_navigation(&info, emit, transition);
+                } else if let Some(info) = info_changed {
                     self.emit_target_info_changed(&info);
                 }
                 if let Some(reply) = eval_reply {

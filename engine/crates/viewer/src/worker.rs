@@ -21,8 +21,9 @@ use feather_url::Url;
 
 use crate::broker::{
     BrokerFetchRequest, BrokerFetchResponse, BrokerMessage, CompactMemoryResult, JsEvalResult,
-    MAX_BROKER_FETCH_BODY_BYTES, TabCursor, TabFrameMeta, WorkerMessage, WorkerSecurityStatus,
-    export_document_cookies_for_url, ingest_response_cookies,
+    MAX_BROKER_FETCH_BODY_BYTES, NavigationHistory, NavigationHistoryEntry, TabCursor,
+    TabFrameMeta, WorkerMessage, WorkerSecurityStatus, export_document_cookies_for_url,
+    ingest_response_cookies,
 };
 use crate::interact::{
     Action, Interaction, Key, Modifiers, Outcome, Pointer, PointerKind, fragment_scroll_target,
@@ -548,14 +549,22 @@ fn parse_content_type_headers(headers: &[(String, String)]) -> (Option<String>, 
 // Worker Engine Loop
 // =========================================================================
 
+#[derive(Clone, Copy)]
+enum HistoryOp {
+    Push,
+    ReplaceCurrent,
+    GoTo(usize),
+}
+
 struct ContentWorker {
     ipc: SharedIpc,
     slot: SharedFrameSlot,
     broker_fetcher: Option<Fetcher>,
     transport_cookie_fetcher: Arc<Mutex<Option<Fetcher>>>,
     local_storage: feather_runtime::SharedStorage,
-    history: Vec<String>,
+    history: Vec<NavigationHistoryEntry>,
     history_index: Option<usize>,
+    next_history_id: u64,
     page: Option<Page>,
     cache: RenderCache,
     rendered: Option<Rendered>,
@@ -595,6 +604,7 @@ impl ContentWorker {
             local_storage,
             history: Vec::new(),
             history_index: None,
+            next_history_id: 1,
             page: None,
             cache: RenderCache::new(),
             rendered: None,
@@ -644,18 +654,45 @@ impl ContentWorker {
 
     fn current_url(&self) -> Option<&str> {
         let idx = self.history_index?;
-        self.history.get(idx).map(String::as_str)
+        self.history.get(idx).map(|e| e.url.as_str())
     }
 
-    fn push_history(&mut self, url: &str) {
+    fn push_history(&mut self, url: &str, page_title: &str) {
         if let Some(idx) = self.history_index {
             self.history.truncate(idx + 1);
         }
         if self.history.len() >= MAX_HISTORY {
             self.history.remove(0);
         }
-        self.history.push(url.to_owned());
+        let id = self.next_history_id;
+        self.next_history_id = self.next_history_id.saturating_add(1);
+        self.history.push(NavigationHistoryEntry {
+            id,
+            url: url.to_owned(),
+            title: page_title.to_owned(),
+        });
         self.history_index = Some(self.history.len() - 1);
+    }
+
+    fn sync_script_url_and_history(&mut self) {
+        if let Some(page) = self.page.as_mut()
+            && let Some(script) = page.script.as_mut()
+        {
+            let script_url = script.url();
+            if !script_url.is_empty() && script_url != self.url {
+                self.url = script_url.clone();
+                if let Ok(parsed) = Url::parse(&script_url, None) {
+                    page.url = parsed;
+                }
+            }
+            script.set_history_length(self.history.len());
+        }
+        if let Some(idx) = self.history_index
+            && let Some(entry) = self.history.get_mut(idx)
+        {
+            entry.url = self.url.clone();
+            entry.title = self.title.clone();
+        }
     }
 
     /// Applies any viewport or element scroll requests produced by scripts
@@ -737,7 +774,8 @@ impl ContentWorker {
         }
         self.url = href.clone();
         if url_changed {
-            self.push_history(&href);
+            let page_title = self.title.clone();
+            self.push_history(&href, &page_title);
         }
         if let Some(pos) = next_pos {
             let prev = self.scroll;
@@ -749,6 +787,11 @@ impl ContentWorker {
                 }
                 self.repaint_and_publish()?;
             }
+        }
+        if let Some(page) = self.page.as_mut()
+            && let Some(script) = page.script.as_mut()
+        {
+            script.set_history_length(self.history.len());
         }
         Ok(true)
     }
@@ -862,6 +905,7 @@ impl ContentWorker {
         self.title = title(&page.document).unwrap_or_default();
         self.rendered = Some(rendered);
         self.clamp_scrolls();
+        self.sync_script_url_and_history();
         if self.scroll != (0.0, 0.0) || !self.container_scrolls.is_empty() {
             let scrolls = self.container_scroll_pairs();
             if let (Some(page), Some(rendered)) = (self.page.as_ref(), self.rendered.as_mut()) {
@@ -884,7 +928,7 @@ impl ContentWorker {
         raw_url: &str,
         cache_mode: CacheMode,
         post: Option<(&[u8], &str)>,
-        push_history: bool,
+        history_op: HistoryOp,
     ) -> Result<TabFrameMeta, String> {
         let trimmed = raw_url.trim();
         let is_blank = trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank");
@@ -928,12 +972,26 @@ impl ContentWorker {
         };
         let page_title = title(&page.document).unwrap_or_default();
 
-        if push_history {
-            self.push_history(&final_url);
-        } else if let Some(idx) = self.history_index
-            && let Some(slot_url) = self.history.get_mut(idx)
-        {
-            *slot_url = final_url.clone();
+        match history_op {
+            HistoryOp::Push => self.push_history(&final_url, &page_title),
+            HistoryOp::GoTo(idx) => {
+                self.history_index = Some(idx);
+                if let Some(entry) = self.history.get_mut(idx) {
+                    entry.url = final_url.clone();
+                    entry.title = page_title.clone();
+                }
+            }
+            HistoryOp::ReplaceCurrent => {
+                if let Some(idx) = self.history_index
+                    && let Some(entry) = self.history.get_mut(idx)
+                {
+                    entry.url = final_url.clone();
+                    entry.title = page_title.clone();
+                }
+            }
+        }
+        if let Some(script) = page.script.as_mut() {
+            script.set_history_length(self.history.len());
         }
 
         let initial_fragment = if is_blank {
@@ -1008,6 +1066,7 @@ impl ContentWorker {
 
     fn apply_outcome(&mut self, outcome: Outcome) -> Result<TabFrameMeta, String> {
         let mut action = outcome.action;
+        let mut history_req: Option<i32> = None;
         let mut script_changed = false;
         let mut sheets_changed = false;
 
@@ -1025,6 +1084,8 @@ impl ContentWorker {
                         && crate::may_navigate(&page.url, &url)
                     {
                         action = Action::Navigate(url);
+                    } else {
+                        history_req = script.take_history_request();
                     }
                 }
                 script_changed = script.changed(&page.document);
@@ -1033,24 +1094,31 @@ impl ContentWorker {
             self.interaction.sync(page);
             self.title = title(&page.document).unwrap_or_default();
         }
+        self.sync_script_url_and_history();
 
         match action {
             Action::Navigate(url) => {
                 if self.try_same_document_fragment(&url)? {
                     return Ok(self.frame_meta());
                 }
-                return self.load_url(url.href(), CacheMode::Default, None, true);
+                return self.load_url(url.href(), CacheMode::Default, None, HistoryOp::Push);
             }
             Action::Submit(submission) => {
                 let (url, post) = crate::interact::submission_request(&submission);
                 return match post {
-                    Some((body, ct)) => {
-                        self.load_url(url.href(), CacheMode::NoStore, Some((body, ct)), true)
-                    }
-                    None => self.load_url(url.href(), CacheMode::Default, None, true),
+                    Some((body, ct)) => self.load_url(
+                        url.href(),
+                        CacheMode::NoStore,
+                        Some((body, ct)),
+                        HistoryOp::Push,
+                    ),
+                    None => self.load_url(url.href(), CacheMode::Default, None, HistoryOp::Push),
                 };
             }
             Action::None => {}
+        }
+        if let Some(delta) = history_req {
+            return self.handle_history_delta(delta);
         }
 
         let needs_redraw = if sheets_changed || script_changed {
@@ -1135,42 +1203,57 @@ impl ContentWorker {
                 1.0
             },
         };
-        self.load_url(url, CacheMode::Default, None, true)
+        self.load_url(url, CacheMode::Default, None, HistoryOp::Push)
     }
 
     fn handle_reload(&mut self) -> Result<TabFrameMeta, String> {
         let Some(url) = self.current_url().map(str::to_owned) else {
             return Err("no page loaded to reload".into());
         };
-        self.load_url(&url, CacheMode::Reload, None, false)
+        self.load_url(&url, CacheMode::Reload, None, HistoryOp::ReplaceCurrent)
     }
 
     fn handle_go_back(&mut self) -> Result<TabFrameMeta, String> {
-        let Some(current) = self.history_index else {
-            return Err("no page loaded".into());
-        };
-        let Some(target) = current.checked_sub(1) else {
-            return Ok(self.frame_meta());
-        };
-        let Some(url) = self.history.get(target).cloned() else {
-            return Ok(self.frame_meta());
-        };
-        self.history_index = Some(target);
-        self.load_url(&url, CacheMode::Default, None, false)
+        self.handle_history_delta(-1)
     }
 
     fn handle_go_forward(&mut self) -> Result<TabFrameMeta, String> {
+        self.handle_history_delta(1)
+    }
+
+    fn handle_history_delta(&mut self, delta: i32) -> Result<TabFrameMeta, String> {
         let Some(current) = self.history_index else {
             return Err("no page loaded".into());
         };
-        let Some(target) = current.checked_add(1) else {
+        if delta == 0 {
+            return self.handle_reload();
+        }
+        let target_isize = (current as isize).saturating_add(delta as isize);
+        let Ok(target) = usize::try_from(target_isize) else {
             return Ok(self.frame_meta());
         };
-        let Some(url) = self.history.get(target).cloned() else {
+        let Some(url) = self.history.get(target).map(|e| e.url.clone()) else {
             return Ok(self.frame_meta());
         };
-        self.history_index = Some(target);
-        self.load_url(&url, CacheMode::Default, None, false)
+        self.load_url(&url, CacheMode::Default, None, HistoryOp::GoTo(target))
+    }
+
+    fn handle_get_navigation_history(&self) -> NavigationHistory {
+        NavigationHistory {
+            current_index: self.history_index,
+            entries: self.history.clone(),
+        }
+    }
+
+    fn handle_navigate_to_history_entry(&mut self, entry_id: u64) -> Result<TabFrameMeta, String> {
+        let Some(target) = self.history.iter().position(|e| e.id == entry_id) else {
+            return Err("No entry with passed id".into());
+        };
+        if self.history_index == Some(target) {
+            return Ok(self.frame_meta());
+        }
+        let url = self.history[target].url.clone();
+        self.load_url(&url, CacheMode::Default, None, HistoryOp::GoTo(target))
     }
 
     fn handle_resize(&mut self, width: u32, height: u32, scale: f32) -> Result<TabFrameMeta, String> {
@@ -1392,6 +1475,7 @@ impl ContentWorker {
         let ipc = self.ipc.clone();
         let session_fetcher = self.broker_fetcher.clone();
         let local_storage = Arc::clone(&self.local_storage);
+        let history_len = self.history.len();
         let cur_scroll = self.scroll;
         let cur_containers = self.container_scroll_pairs();
         let mut fetcher = self.make_fetcher(CacheMode::Default, None);
@@ -1424,6 +1508,7 @@ impl ContentWorker {
             );
             if let Some(script) = page.script.as_mut() {
                 script.set_viewport((self.options.width, self.options.height));
+                script.set_history_length(history_len);
                 script.set_scroll_silent(None, (f64::from(cur_scroll.0), f64::from(cur_scroll.1)));
                 for &(node, (sx, sy)) in &cur_containers {
                     script.set_scroll_silent(Some(node), (f64::from(sx), f64::from(sy)));
@@ -1448,28 +1533,45 @@ impl ContentWorker {
         let changed = script.changed(&page.document);
         let nav_url = script.take_navigation_request();
         let submission = script.take_submission();
+        let history_req = script.take_history_request();
 
         let sheets_changed = refresh_sheets_with_fetcher(&mut fetcher, page);
         self.interaction.sync(page);
         self.title = title(&page.document).unwrap_or_default();
+        self.sync_script_url_and_history();
 
-        if let Some(sub) = submission
-            && crate::may_navigate(&page.url, &sub.url)
-        {
+        let submission_target = submission.filter(|sub| {
+            self.page
+                .as_ref()
+                .is_some_and(|p| crate::may_navigate(&p.url, &sub.url))
+        });
+        let nav_target = if submission_target.is_none() {
+            nav_url.and_then(|addr| {
+                let page = self.page.as_ref()?;
+                let url = page.base.join(&addr).ok()?;
+                crate::may_navigate(&page.url, &url).then_some(url)
+            })
+        } else {
+            None
+        };
+
+        if let Some(sub) = submission_target {
             let (url, post) = crate::interact::submission_request(&sub);
             let _ = match post {
-                Some((body, ct)) => {
-                    self.load_url(url.href(), CacheMode::NoStore, Some((body, ct)), true)
-                }
-                None => self.load_url(url.href(), CacheMode::Default, None, true),
+                Some((body, ct)) => self.load_url(
+                    url.href(),
+                    CacheMode::NoStore,
+                    Some((body, ct)),
+                    HistoryOp::Push,
+                ),
+                None => self.load_url(url.href(), CacheMode::Default, None, HistoryOp::Push),
             };
-        } else if let Some(addr) = nav_url
-            && let Ok(url) = page.base.join(&addr)
-            && crate::may_navigate(&page.url, &url)
-        {
+        } else if let Some(url) = nav_target {
             if !self.try_same_document_fragment(&url)? {
-                let _ = self.load_url(url.href(), CacheMode::Default, None, true);
+                let _ = self.load_url(url.href(), CacheMode::Default, None, HistoryOp::Push);
             }
+        } else if let Some(delta) = history_req {
+            let _ = self.handle_history_delta(delta);
         } else if changed || sheets_changed {
             self.rerender_and_publish()?;
             if self.sync_script_scrolls() {
@@ -1527,6 +1629,7 @@ impl ContentWorker {
         let mut script_dirty = false;
         let mut nav_target: Option<Url> = None;
         let mut submission_target: Option<feather_forms::FormSubmission> = None;
+        let mut history_target: Option<i32> = None;
         let mut sheets_changed = false;
 
         let mut fetcher = self.make_fetcher(CacheMode::Default, None);
@@ -1548,27 +1651,46 @@ impl ContentWorker {
                     && crate::may_navigate(&page.url, &url)
                 {
                     nav_target = Some(url);
+                } else {
+                    history_target = script.take_history_request();
                 }
             }
             sheets_changed = refresh_sheets_with_fetcher(&mut fetcher, page);
             self.interaction.sync(page);
             self.title = title(&page.document).unwrap_or_default();
         }
+        self.sync_script_url_and_history();
 
         if let Some(sub) = submission_target {
             let (url, post) = crate::interact::submission_request(&sub);
-            return match post {
-                Some((body, ct)) => {
-                    self.load_url(url.href(), CacheMode::NoStore, Some((body, ct)), true)
-                }
-                None => self.load_url(url.href(), CacheMode::Default, None, true),
+            let res = match post {
+                Some((body, ct)) => self.load_url(
+                    url.href(),
+                    CacheMode::NoStore,
+                    Some((body, ct)),
+                    HistoryOp::Push,
+                ),
+                None => self.load_url(url.href(), CacheMode::Default, None, HistoryOp::Push),
+            };
+            return match res {
+                Ok(meta) => Ok(meta),
+                Err(_) => Ok(self.frame_meta()),
             };
         }
         if let Some(url) = nav_target {
             if self.try_same_document_fragment(&url)? {
                 return Ok(self.frame_meta());
             }
-            return self.load_url(url.href(), CacheMode::Default, None, true);
+            return match self.load_url(url.href(), CacheMode::Default, None, HistoryOp::Push) {
+                Ok(meta) => Ok(meta),
+                Err(_) => Ok(self.frame_meta()),
+            };
+        }
+        if let Some(delta) = history_target {
+            return match self.handle_history_delta(delta) {
+                Ok(meta) => Ok(meta),
+                Err(_) => Ok(self.frame_meta()),
+            };
         }
 
         if anim_changed || script_dirty || sheets_changed {
@@ -1651,6 +1773,12 @@ pub fn run_content_worker() -> Result<(), String> {
             BrokerMessage::Reload => wrap_frame(worker.handle_reload()),
             BrokerMessage::GoBack => wrap_frame(worker.handle_go_back()),
             BrokerMessage::GoForward => wrap_frame(worker.handle_go_forward()),
+            BrokerMessage::GetNavigationHistory => {
+                WorkerMessage::NavigationHistory(worker.handle_get_navigation_history())
+            }
+            BrokerMessage::NavigateToHistoryEntry { entry_id } => {
+                wrap_frame(worker.handle_navigate_to_history_entry(entry_id))
+            }
             BrokerMessage::Resize {
                 width,
                 height,

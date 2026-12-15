@@ -192,6 +192,21 @@ impl TabFrameMeta {
     }
 }
 
+/// One entry in a tab's navigation history stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NavigationHistoryEntry {
+    pub id: u64,
+    pub url: String,
+    pub title: String,
+}
+
+/// Snapshot of a tab's navigation history stack (`Page.getNavigationHistory`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NavigationHistory {
+    pub current_index: Option<usize>,
+    pub entries: Vec<NavigationHistoryEntry>,
+}
+
 /// Result of [`SandboxedTab::evaluate_js`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsEvalResult {
@@ -270,6 +285,10 @@ pub(crate) enum BrokerMessage {
     Reload,
     GoBack,
     GoForward,
+    GetNavigationHistory,
+    NavigateToHistoryEntry {
+        entry_id: u64,
+    },
     Resize {
         width: u32,
         height: u32,
@@ -314,6 +333,7 @@ pub(crate) enum WorkerMessage {
     Ready(WorkerSecurityStatus),
     FetchRequest(BrokerFetchRequest),
     FrameResult(TabFrameMeta),
+    NavigationHistory(NavigationHistory),
     EvalResult(JsEvalResult),
     CompactResult(CompactMemoryResult),
     ShutdownAck,
@@ -576,6 +596,13 @@ impl BrokerMessage {
             BrokerMessage::Reload => JsonValue::obj([("type", JsonValue::from("Reload"))]),
             BrokerMessage::GoBack => JsonValue::obj([("type", JsonValue::from("GoBack"))]),
             BrokerMessage::GoForward => JsonValue::obj([("type", JsonValue::from("GoForward"))]),
+            BrokerMessage::GetNavigationHistory => {
+                JsonValue::obj([("type", JsonValue::from("GetNavigationHistory"))])
+            }
+            BrokerMessage::NavigateToHistoryEntry { entry_id } => JsonValue::obj([
+                ("type", JsonValue::from("NavigateToHistoryEntry")),
+                ("entry_id", JsonValue::from(*entry_id)),
+            ]),
             BrokerMessage::Resize {
                 width,
                 height,
@@ -693,6 +720,10 @@ impl BrokerMessage {
             "Reload" => Ok(BrokerMessage::Reload),
             "GoBack" => Ok(BrokerMessage::GoBack),
             "GoForward" => Ok(BrokerMessage::GoForward),
+            "GetNavigationHistory" => Ok(BrokerMessage::GetNavigationHistory),
+            "NavigateToHistoryEntry" => Ok(BrokerMessage::NavigateToHistoryEntry {
+                entry_id: req_u64(&obj, "entry_id")?,
+            }),
             "Resize" => Ok(BrokerMessage::Resize {
                 width: req_u32(&obj, "width")?,
                 height: req_u32(&obj, "height")?,
@@ -827,6 +858,25 @@ impl WorkerMessage {
                 ("cursor", JsonValue::from(meta.cursor.as_str())),
                 ("memory_bytes", JsonValue::from(meta.memory_bytes)),
             ]),
+            WorkerMessage::NavigationHistory(hist) => {
+                let entries = hist
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        JsonValue::obj([
+                            ("id", JsonValue::from(e.id)),
+                            ("url", JsonValue::from(e.url.as_str())),
+                            ("title", JsonValue::from(e.title.as_str())),
+                        ])
+                    })
+                    .collect();
+                let current_index = hist.current_index.map_or(-1_i64, |i| i as i64);
+                JsonValue::obj([
+                    ("type", JsonValue::from("NavigationHistory")),
+                    ("current_index", JsonValue::from(current_index)),
+                    ("entries", JsonValue::Array(entries)),
+                ])
+            }
             WorkerMessage::EvalResult(eval) => {
                 let mut obj = JsonValue::obj([
                     ("type", JsonValue::from("EvalResult")),
@@ -923,6 +973,34 @@ impl WorkerMessage {
                 ),
                 memory_bytes: req_u64(&obj, "memory_bytes")?,
             })),
+            "NavigationHistory" => {
+                let current_index = obj
+                    .get("current_index")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|i| usize::try_from(i).ok());
+                let mut entries = Vec::new();
+                if let Some(arr) = obj.get("entries").and_then(JsonValue::as_array) {
+                    for item in arr {
+                        entries.push(NavigationHistoryEntry {
+                            id: req_u64(item, "id")?,
+                            url: item
+                                .get("url")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            title: item
+                                .get("title")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                        });
+                    }
+                }
+                Ok(WorkerMessage::NavigationHistory(NavigationHistory {
+                    current_index,
+                    entries,
+                }))
+            }
             "EvalResult" => Ok(WorkerMessage::EvalResult(JsEvalResult {
                 ok: req_bool(&obj, "ok")?,
                 value_json: obj
@@ -1098,6 +1176,26 @@ impl SandboxedTab {
     /// Navigates one step forward in the tab's history stack.
     pub fn go_forward(&mut self) -> Result<TabFrameMeta, BrokerError> {
         self.send_expect_frame(&BrokerMessage::GoForward)
+    }
+
+    /// Returns the tab's navigation history entries and active index.
+    pub fn navigation_history(&mut self) -> Result<NavigationHistory, BrokerError> {
+        match self.send_and_pump(&BrokerMessage::GetNavigationHistory)? {
+            WorkerMessage::NavigationHistory(hist) => Ok(hist),
+            WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
+            other => Err(BrokerError::Protocol(format!(
+                "expected NavigationHistory from worker, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Navigates to the history entry with `entry_id` without truncating
+    /// forward history.
+    pub fn navigate_to_history_entry(
+        &mut self,
+        entry_id: u64,
+    ) -> Result<TabFrameMeta, BrokerError> {
+        self.send_expect_frame(&BrokerMessage::NavigateToHistoryEntry { entry_id })
     }
 
     /// Resizes the content worker's viewport to CSS `(width, height)` and DPI `scale`.

@@ -44,8 +44,8 @@ mod worker;
 
 pub use broker::{
     BrokerError, CompactMemoryResult, DEFAULT_MAX_FRAME_HEIGHT, DEFAULT_MAX_FRAME_WIDTH,
-    JsEvalResult, MAX_BROKER_FETCH_BODY_BYTES, SandboxedTab, SandboxedTabConfig, TabCursor,
-    TabFrameMeta, WorkerSecurityStatus,
+    JsEvalResult, MAX_BROKER_FETCH_BODY_BYTES, NavigationHistory, NavigationHistoryEntry,
+    SandboxedTab, SandboxedTabConfig, TabCursor, TabFrameMeta, WorkerSecurityStatus,
 };
 pub use cdp::{
     CdpViewerHandle, CdpViewerOptions, ViewerCdpBackend, start_cdp_server,
@@ -895,6 +895,20 @@ impl BrowserSession {
         match self.load_with_cache_mode(&url, CacheMode::Default) {
             Ok(page) => {
                 self.cursor = Some(target);
+                Some(Ok(page))
+            }
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    /// Navigates to the history entry at `index` (serving from HTTP cache when
+    /// fresh) without truncating forward history. Returns `None` if `index` is
+    /// out of bounds.
+    pub fn go_to(&mut self, index: usize) -> Option<Result<Page, LoadError>> {
+        let url = self.history.get(index)?.clone();
+        match self.load_with_cache_mode(&url, CacheMode::Default) {
+            Ok(page) => {
+                self.cursor = Some(index);
                 Some(Ok(page))
             }
             Err(err) => Some(Err(err)),

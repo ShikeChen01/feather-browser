@@ -25,7 +25,7 @@ use std::thread::{self, JoinHandle};
 use feather_fetch::{DomainBlocklist, Fetcher};
 use feather_viewer::{
     BrokerError, BrowserSession, CompactMemoryResult, DEFAULT_MAX_FRAME_HEIGHT,
-    DEFAULT_MAX_FRAME_WIDTH, JsEvalResult, Modifiers, PointerKind, SandboxedTab,
+    DEFAULT_MAX_FRAME_WIDTH, JsEvalResult, Modifiers, NavigationHistory, PointerKind, SandboxedTab,
     SandboxedTabConfig, TabCursor, TabFrameMeta, WorkerSecurityStatus,
 };
 
@@ -280,6 +280,13 @@ enum TabCmd {
     Forward {
         reply: Option<mpsc::SyncSender<Result<TabFrameMeta, BrokerError>>>,
     },
+    GetNavigationHistory {
+        reply: mpsc::SyncSender<Result<NavigationHistory, BrokerError>>,
+    },
+    NavigateToHistoryEntry {
+        entry_id: u64,
+        reply: mpsc::SyncSender<Result<TabFrameMeta, BrokerError>>,
+    },
     Resize {
         width: u32,
         height: u32,
@@ -515,6 +522,43 @@ impl FeatherTabHandle {
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx
             .send(TabCmd::Reload { reply: Some(reply) })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    #[allow(dead_code)]
+    pub fn go_back_sync(&self) -> Result<TabFrameMeta, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::Back { reply: Some(reply) })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    #[allow(dead_code)]
+    pub fn go_forward_sync(&self) -> Result<TabFrameMeta, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::Forward { reply: Some(reply) })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn navigation_history_sync(&self) -> Result<NavigationHistory, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::GetNavigationHistory { reply })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn navigate_to_history_entry_sync(
+        &self,
+        entry_id: u64,
+    ) -> Result<TabFrameMeta, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::NavigateToHistoryEntry { entry_id, reply })
             .map_err(|_| BrokerError::WorkerCrashed)?;
         rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
     }
@@ -1082,6 +1126,29 @@ fn run_tab_actor(
                     block_before,
                     res,
                     reply,
+                );
+            }
+            TabCmd::GetNavigationHistory { reply } => {
+                let res = sandboxed.navigation_history();
+                if matches!(res, Err(BrokerError::WorkerCrashed)) {
+                    crashed = true;
+                }
+                let _ = reply.send(res);
+            }
+            TabCmd::NavigateToHistoryEntry { entry_id, reply } => {
+                observer.on_loading(tab_id, true);
+                let res = sandboxed.navigate_to_history_entry(entry_id);
+                observer.on_loading(tab_id, false);
+                crashed = handle_frame_result(
+                    tab_id,
+                    &sandboxed,
+                    &shared,
+                    &profile,
+                    &observer,
+                    &mut last_generation,
+                    block_before,
+                    res,
+                    Some(reply),
                 );
             }
             TabCmd::Resize {

@@ -365,6 +365,7 @@ impl View {
         if let Some(script) = page.script.as_mut() {
             script.sync_rendered(&page.document, &drawn);
             script.set_viewport((options.width, options.height));
+            script.set_history_length(session.history().len());
             script.mark_drawn(&page.document);
         }
         let initial_fragment = page.url.hash().to_owned();
@@ -449,6 +450,19 @@ impl View {
         (self.scroll - prev_scroll).abs() > 0.001 || self.container_scrolls != prev_containers
     }
 
+    fn handle_history_delta(
+        &self,
+        delta: i32,
+        session: &mut BrowserSession,
+    ) -> Option<Page> {
+        if delta == 0 {
+            return session.reload().and_then(Result::ok);
+        }
+        let current = session.history_index()?;
+        let target = usize::try_from((current as isize).saturating_add(delta as isize)).ok()?;
+        session.go_to(target).and_then(Result::ok)
+    }
+
     /// A pointer at device coordinates `(x, y)`.
     fn pointer(&self, x: i32, y: i32, button: u8, modifiers: Modifiers) -> Pointer {
         let (css_x, css_y) = self.css_coords(x, y);
@@ -506,8 +520,13 @@ impl View {
         } else if self.sync_script_scrolls() {
             self.repaint(window)?;
         }
+        let history_req = self
+            .page
+            .script
+            .as_mut()
+            .and_then(crate::PageScript::take_history_request);
         Ok(match outcome.action {
-            Action::None => None,
+            Action::None => history_req.and_then(|d| self.handle_history_delta(d, session)),
             Action::Navigate(url) => {
                 if !url.hash().is_empty()
                     && url.href_without_fragment() == self.page.url.href_without_fragment()
@@ -665,15 +684,17 @@ impl View {
         &mut self,
         session: &mut BrowserSession,
         window: &Window,
-    ) -> Result<Option<String>, String> {
-        let (changed, navigation) = {
+    ) -> Result<Option<Page>, String> {
+        let (changed, navigation, submission, history_req) = {
             let page = &mut self.page;
             let Some(script) = page.script.as_mut() else {
                 return Ok(None);
             };
             let changed = script.run_due(&mut page.document, true);
             let navigation = script.take_navigation_request();
-            (changed, navigation)
+            let submission = script.take_submission();
+            let history_req = script.take_history_request();
+            (changed, navigation, submission, history_req)
         };
         if changed {
             self.script_frames += 1;
@@ -701,7 +722,32 @@ impl View {
         } else if self.sync_script_scrolls() {
             self.repaint(window)?;
         }
-        Ok(navigation)
+        if let Some(sub) = submission
+            && crate::may_navigate(&self.page.url, &sub.url)
+        {
+            return Ok(session.submit(&sub).ok());
+        }
+        if let Some(address) = navigation
+            && let Ok(target) = self.page.base.join(&address)
+            && crate::may_navigate(&self.page.url, &target)
+        {
+            if !target.hash().is_empty()
+                && target.href_without_fragment() == self.page.url.href_without_fragment()
+            {
+                if let Some((_, y)) =
+                    fragment_scroll_target(&self.page.document, &self.drawn.layout, target.hash())
+                {
+                    self.page.url = target;
+                    self.scroll_to(y, window)?;
+                }
+                return Ok(None);
+            }
+            return Ok(session.navigate(target.href()).ok());
+        }
+        if let Some(delta) = history_req {
+            return Ok(self.handle_history_delta(delta, session));
+        }
+        Ok(None)
     }
 
     /// Draws the page again if its CSS animations moved on.
@@ -973,11 +1019,7 @@ pub fn show_session(
         let frames = view.script_frames;
         view.run_animations(session, &window)?;
         view.send_animation_events();
-        if let Some(address) = view.run_scripts(session, &window)?
-            && let Ok(target) = view.page.base.join(&address)
-            && crate::may_navigate(&view.page.url, &target)
-            && let Ok(next) = session.navigate(target.href())
-        {
+        if let Some(next) = view.run_scripts(session, &window)? {
             view = show_page(next, session, &window)?;
             active = Instant::now();
             trimmed = false;

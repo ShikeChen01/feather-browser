@@ -357,6 +357,7 @@ fn run_task(cx: &mut Cx<'_>, task: Task) {
         Task::Fire(FireEvent::Scroll(element)) => fire_scroll(cx, element),
         Task::Message(slot) => frames::deliver_message(cx, slot),
         Task::HashChange => hash_change(cx),
+        Task::PopState => pop_state(cx),
         Task::FrameLoad(frame) => frames::load(cx, frame),
         Task::Net(id) => net::deliver(cx, id),
         Task::Socket => net::deliver_socket(cx),
@@ -411,6 +412,30 @@ fn hash_change(cx: &mut Cx<'_>) -> JsResult<()> {
     let n = cx.string(&new);
     let key = cx.key("newURL");
     cx.create_data_property_or_throw(init, key, n)?;
+    if let Some(e) = event.as_object() {
+        cx.set_host_slot(e, 0, Value::object(init));
+    }
+    let result = event::dispatch(cx, slot, TargetKey::Window);
+    cx.reset_roots(mark);
+    result.map(|_| ())
+}
+
+fn pop_state(cx: &mut Cx<'_>) -> JsResult<()> {
+    let Some(h) = binding::host_opt(cx) else {
+        return Ok(());
+    };
+    if h.pending_popstate.is_empty() {
+        return Ok(());
+    }
+    let state = h.pending_popstate.remove(0);
+    let mark = cx.roots_mark();
+    cx.root(state);
+    let (slot, event) = event::new_event(cx, binding::Iface::PopStateEvent, "popstate", false, false)?;
+    cx.root(event);
+    let init = cx.new_object();
+    cx.root(Value::object(init));
+    let key = cx.key("state");
+    cx.create_data_property_or_throw(init, key, state)?;
     if let Some(e) = event.as_object() {
         cx.set_host_slot(e, 0, Value::object(init));
     }
@@ -966,6 +991,18 @@ impl Runtime {
     /// A navigation script asked for (`location.href = ...`), if any.
     pub fn take_navigation_request(&mut self) -> Option<String> {
         self.host.navigation_request.take()
+    }
+
+    /// A cross-document history traversal script asked for (`history.back()`,
+    /// `history.forward()`, `history.go(delta)`), or `Some(0)` for reload.
+    pub fn take_history_request(&mut self) -> Option<i32> {
+        self.host.history_request.take()
+    }
+
+    /// Updates the reported `history.length` from the embedder's tab history.
+    pub fn set_history_length(&mut self, len: usize) {
+        let extra = self.host.history_entries.len().saturating_sub(1);
+        self.host.history_length = len.max(1).saturating_add(extra);
     }
 
     /// Updates the viewport size in CSS pixels (`innerWidth` / `innerHeight`,

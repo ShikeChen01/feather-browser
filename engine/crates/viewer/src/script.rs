@@ -475,6 +475,22 @@ impl PageScript {
         self.runtime.tick_animations()
     }
 
+    /// The document's current address (including `pushState` / hash changes).
+    pub fn url(&self) -> String {
+        self.runtime.url()
+    }
+
+    /// A cross-document history traversal script asked for (`history.back()`,
+    /// `history.forward()`, `history.go(delta)`), or `Some(0)` for reload.
+    pub fn take_history_request(&mut self) -> Option<i32> {
+        self.runtime.take_history_request()
+    }
+
+    /// Updates `history.length` reported to page scripts.
+    pub fn set_history_length(&mut self, len: usize) {
+        self.runtime.set_history_length(len);
+    }
+
     /// Updates the runtime's viewport dimensions in CSS pixels.
     pub fn set_viewport(&mut self, viewport: (u32, u32)) {
         self.runtime.set_viewport(viewport);

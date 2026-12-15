@@ -435,13 +435,6 @@ impl TargetStore for HeadlessTargetStore {
 }
 
 #[derive(Clone)]
-struct HistoryRecord {
-    id: u64,
-    url: String,
-    title: String,
-}
-
-#[derive(Clone)]
 struct TargetProtocolState {
     page_events_enabled: bool,
     lifecycle_events_enabled: bool,
@@ -450,19 +443,11 @@ struct TargetProtocolState {
     loader_seq: u64,
     scripts_on_new_document: Vec<(String, String)>,
     next_script_id: u64,
-    history: Vec<HistoryRecord>,
-    history_index: Option<usize>,
-    next_history_id: u64,
     viewport: (u32, u32, f32),
 }
 
 impl TargetProtocolState {
-    fn new(initial_url: &str, initial_title: &str) -> Self {
-        let url = if initial_url.is_empty() {
-            "about:blank".to_owned()
-        } else {
-            initial_url.to_owned()
-        };
+    fn new() -> Self {
         Self {
             page_events_enabled: false,
             lifecycle_events_enabled: false,
@@ -471,43 +456,13 @@ impl TargetProtocolState {
             loader_seq: 1,
             scripts_on_new_document: Vec::new(),
             next_script_id: 1,
-            history: vec![HistoryRecord {
-                id: 1,
-                url,
-                title: initial_title.to_owned(),
-            }],
-            history_index: Some(0),
-            next_history_id: 2,
             viewport: (DEFAULT_VIEWPORT_WIDTH, DEFAULT_VIEWPORT_HEIGHT, 1.0),
         }
     }
 
-    fn record_navigation(&mut self, url: &str, title: &str, is_reload: bool) {
+    fn record_navigation(&mut self) {
         self.loader_seq = self.loader_seq.saturating_add(1);
         self.execution_context_id = self.execution_context_id.saturating_add(1);
-        if is_reload {
-            if let Some(idx) = self.history_index
-                && let Some(entry) = self.history.get_mut(idx)
-            {
-                entry.url = url.to_owned();
-                entry.title = title.to_owned();
-            }
-            return;
-        }
-        if let Some(idx) = self.history_index {
-            self.history.truncate(idx + 1);
-        }
-        if self.history.len() >= 1024 {
-            self.history.remove(0);
-        }
-        let id = self.next_history_id;
-        self.next_history_id = self.next_history_id.saturating_add(1);
-        self.history.push(HistoryRecord {
-            id,
-            url: url.to_owned(),
-            title: title.to_owned(),
-        });
-        self.history_index = Some(self.history.len() - 1);
     }
 }
 
@@ -543,8 +498,8 @@ impl<S: TargetStore> FeatherCdpBackend<S> {
     fn with_state<R>(
         &self,
         target_id: &str,
-        fallback_url: &str,
-        fallback_title: &str,
+        _fallback_url: &str,
+        _fallback_title: &str,
         f: impl FnOnce(&mut TargetProtocolState) -> R,
     ) -> R {
         let mut map = self
@@ -553,7 +508,7 @@ impl<S: TargetStore> FeatherCdpBackend<S> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map
             .entry(target_id.to_owned())
-            .or_insert_with(|| TargetProtocolState::new(fallback_url, fallback_title));
+            .or_insert_with(TargetProtocolState::new);
         f(entry)
     }
 
@@ -986,7 +941,7 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                 let (loader_id, page_ev, lifecycle_ev, rt_transition) =
                     self.with_state(tid, &meta.url, &meta.title, |st| {
                         let old_ctx = st.execution_context_id;
-                        st.record_navigation(&meta.url, &meta.title, false);
+                        st.record_navigation();
                         let transition = st
                             .runtime_events_enabled
                             .then_some((old_ctx, st.execution_context_id));
@@ -1020,7 +975,7 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                 let (loader_id, page_ev, lifecycle_ev, rt_transition) =
                     self.with_state(tid, &meta.url, &meta.title, |st| {
                         let old_ctx = st.execution_context_id;
-                        st.record_navigation(&meta.url, &meta.title, true);
+                        st.record_navigation();
                         let transition = st
                             .runtime_events_enabled
                             .then_some((old_ctx, st.execution_context_id));
@@ -1037,28 +992,73 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
             "Page.getNavigationHistory" => {
                 let tid = self.require_target(target_id)?;
                 let tab = self.store.resolve_tab(tid)?;
-                let snap = tab.snapshot();
-                let (current_index, entries) = self.with_state(tid, &snap.url, &snap.title, |st| {
-                    let idx = st.history_index.map_or(-1_i64, |i| i as i64);
-                    let entries: Vec<JsonValue> = st
-                        .history
-                        .iter()
-                        .map(|entry| {
-                            JsonValue::obj([
-                                ("id", JsonValue::from(entry.id)),
-                                ("url", JsonValue::from(entry.url.as_str())),
-                                ("userTypedURL", JsonValue::from(entry.url.as_str())),
-                                ("title", JsonValue::from(entry.title.as_str())),
-                                ("transitionType", JsonValue::from("typed")),
-                            ])
-                        })
-                        .collect();
-                    (idx, entries)
-                });
+                let hist = tab.navigation_history_sync().map_err(map_broker_err)?;
+                let current_index = hist.current_index.map_or(-1_i64, |i| i as i64);
+                let entries: Vec<JsonValue> = hist
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        JsonValue::obj([
+                            ("id", JsonValue::from(entry.id)),
+                            ("url", JsonValue::from(entry.url.as_str())),
+                            ("userTypedURL", JsonValue::from(entry.url.as_str())),
+                            ("title", JsonValue::from(entry.title.as_str())),
+                            ("transitionType", JsonValue::from("typed")),
+                        ])
+                    })
+                    .collect();
                 Ok(JsonValue::obj([
                     ("currentIndex", JsonValue::from(current_index)),
                     ("entries", JsonValue::Array(entries)),
                 ]))
+            }
+            "Page.navigateToHistoryEntry" => {
+                let tid = self.require_target(target_id)?;
+                let raw_id = params
+                    .get("entryId")
+                    .and_then(JsonValue::as_i64)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing integer 'entryId' parameter")
+                    })?;
+                let entry_id = u64::try_from(raw_id)
+                    .map_err(|_| CdpError::invalid_params("No entry with passed id"))?;
+                let tab = self.store.resolve_tab(tid)?;
+                let before_url = tab.snapshot().url;
+                let meta = tab
+                    .navigate_to_history_entry_sync(entry_id)
+                    .map_err(|err| match err {
+                        BrokerError::WorkerError(ref msg)
+                            if msg == "No entry with passed id" =>
+                        {
+                            CdpError::invalid_params(msg.clone())
+                        }
+                        other => map_broker_err(other),
+                    })?;
+                if meta.url != before_url {
+                    let info = page_target_info(tid, meta.title.clone(), meta.url.clone());
+                    let (loader_id, page_ev, lifecycle_ev, rt_transition) =
+                        self.with_state(tid, &meta.url, &meta.title, |st| {
+                            let old_ctx = st.execution_context_id;
+                            st.record_navigation();
+                            let transition = st
+                                .runtime_events_enabled
+                                .then_some((old_ctx, st.execution_context_id));
+                            (
+                                format!("loader-{}", st.loader_seq),
+                                st.page_events_enabled,
+                                st.lifecycle_events_enabled,
+                                transition,
+                            )
+                        });
+                    self.emit_after_navigation(
+                        &info,
+                        &loader_id,
+                        page_ev,
+                        lifecycle_ev,
+                        rt_transition,
+                    );
+                }
+                Ok(JsonValue::empty_object())
             }
             "Page.captureScreenshot" => {
                 if let Some(format) = params.get("format").and_then(JsonValue::as_str)
@@ -1271,7 +1271,7 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     let (loader_id, page_ev, lifecycle_ev, rt_transition) =
                         self.with_state(tid, &meta.url, &meta.title, |st| {
                             let old_ctx = st.execution_context_id;
-                            st.record_navigation(&meta.url, &meta.title, false);
+                            st.record_navigation();
                             let transition = st
                                 .runtime_events_enabled
                                 .then_some((old_ctx, st.execution_context_id));

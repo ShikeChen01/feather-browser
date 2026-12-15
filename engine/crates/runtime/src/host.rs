@@ -103,6 +103,8 @@ pub(crate) enum Task {
     Message(u32),
     /// A `hashchange` event (from `pending_hashchange`).
     HashChange,
+    /// A `popstate` event (from `pending_popstate`).
+    PopState,
     /// A frame's navigation (its `src` or `srcdoc`).
     FrameLoad(u32),
     /// A network answer for script (`net::deliver`).
@@ -252,10 +254,20 @@ pub(crate) struct HostState {
     pub viewport: (u32, u32),
     pub window_name: String,
     pub history_state: Value,
+    /// In-document session history entries (`pushState` / `replaceState`).
+    pub history_entries: Vec<(Url, Value)>,
+    /// Active index in `history_entries`.
+    pub history_index: usize,
+    /// Total session history length (embedder stack + in-document entries).
+    pub history_length: usize,
+    /// Pending cross-document history traversal delta (`history.back()` /
+    /// `forward()` / `go(n)`), or `0` for `history.go(0)` reload.
+    pub history_request: Option<i32>,
     pub time_origin: f64,
     pub load_fired: bool,
     pub navigation_request: Option<String>,
     pub pending_hashchange: Vec<(String, String)>,
+    pub pending_popstate: Vec<Value>,
     pub scripts_run: usize,
     /// `window.event`: the event whose listener is running.
     pub window_event: Value,
@@ -348,6 +360,7 @@ pub(crate) struct HostState {
 
 impl HostState {
     pub(crate) fn new(url: Url, user_agent: String) -> HostState {
+        let initial_url = url.clone();
         HostState {
             doc: Document::new(),
             url,
@@ -415,12 +428,17 @@ impl HostState {
             viewport: (1280, 720),
             window_name: String::new(),
             history_state: Value::NULL,
+            history_entries: vec![(initial_url, Value::NULL)],
+            history_index: 0,
+            history_length: 1,
+            history_request: None,
             time_origin: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0.0, |d| d.as_secs_f64() * 1000.0),
             load_fired: false,
             navigation_request: None,
             pending_hashchange: Vec::new(),
+            pending_popstate: Vec::new(),
             scripts_run: 0,
             window_event: Value::UNDEFINED,
             docs: IdMap::default(),
@@ -692,6 +710,12 @@ impl Host for HostState {
             mark(Value::object(object));
         }
         mark(self.history_state);
+        for (_, state) in &self.history_entries {
+            mark(*state);
+        }
+        for state in &self.pending_popstate {
+            mark(*state);
+        }
         mark(self.window_event);
         if let Some(c) = &self.cssom {
             c.trace(mark);

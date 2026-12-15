@@ -894,6 +894,70 @@ fn running_css_animation_keeps_style_cache_warm_during_reads() {
 }
 
 #[test]
+fn history_push_state_popstate_and_cross_document_requests() {
+    let (mut rt, mut doc) = load("<div id=out></div>");
+    rt.set_history_length(2);
+    assert_eq!(eval(&mut rt, &mut doc, "history.length"), "2");
+
+    eval(
+        &mut rt,
+        &mut doc,
+        "window.events = []; \
+         window.addEventListener('popstate', e => events.push('pop:' + JSON.stringify(e.state) + ':' + location.pathname + location.hash)); \
+         window.addEventListener('hashchange', e => events.push('hash:' + location.hash));",
+    );
+
+    // Same-document pushState + replaceState + in-document back/forward.
+    eval(
+        &mut rt,
+        &mut doc,
+        "history.pushState({ step: 1 }, '', '/dir/step1#s1'); \
+         history.replaceState({ step: 2 }, '', '/dir/step2#s2'); \
+         history.pushState({ step: 3 }, '', '/dir/step2#s3');",
+    );
+    assert_eq!(eval(&mut rt, &mut doc, "location.pathname + location.hash"), "/dir/step2#s3");
+    assert_eq!(eval(&mut rt, &mut doc, "history.state.step"), "3");
+    assert_eq!(eval(&mut rt, &mut doc, "history.length"), "4");
+    assert_eq!(rt.take_history_request(), None);
+
+    // Same-pathname fragment transition fires both popstate and hashchange.
+    eval(&mut rt, &mut doc, "history.back()");
+    settle(&mut rt, &mut doc);
+    assert_eq!(rt.take_history_request(), None, "in-document back must not request cross-doc nav");
+    assert_eq!(eval(&mut rt, &mut doc, "location.pathname + location.hash"), "/dir/step2#s2");
+    assert_eq!(eval(&mut rt, &mut doc, "history.state.step"), "2");
+    let log = eval(&mut rt, &mut doc, "events.join('|')");
+    assert!(log.contains("pop:{\"step\":2}:/dir/step2#s2"), "expected popstate, got: {log}");
+    assert!(log.contains("hash:#s2"), "expected hashchange, got: {log}");
+
+    // Pathname transition back to initial entry fires popstate.
+    eval(&mut rt, &mut doc, "history.back()");
+    settle(&mut rt, &mut doc);
+    assert_eq!(rt.take_history_request(), None);
+    assert_eq!(eval(&mut rt, &mut doc, "location.pathname"), "/dir/page.html");
+    assert_eq!(eval(&mut rt, &mut doc, "String(history.state)"), "null");
+
+    // Going back past the initial in-document entry requests cross-document traversal.
+    eval(&mut rt, &mut doc, "history.back()");
+    assert_eq!(rt.take_history_request(), Some(-1));
+
+    // Going forward returns to the pushed in-document entry.
+    eval(&mut rt, &mut doc, "history.forward()");
+    settle(&mut rt, &mut doc);
+    assert_eq!(rt.take_history_request(), None);
+    assert_eq!(eval(&mut rt, &mut doc, "location.pathname + location.hash"), "/dir/step2#s2");
+    assert_eq!(eval(&mut rt, &mut doc, "history.state.step"), "2");
+
+    // Going forward past the end requests cross-document forward.
+    eval(&mut rt, &mut doc, "history.go(2)");
+    assert_eq!(rt.take_history_request(), Some(1));
+
+    // history.go(0) requests reload (delta 0).
+    eval(&mut rt, &mut doc, "history.go(0)");
+    assert_eq!(rt.take_history_request(), Some(0));
+}
+
+#[test]
 fn fragment_links_and_location_hash_request_scroll() {
     struct TargetLayout {
         target_id: Option<feather_dom::NodeId>,
