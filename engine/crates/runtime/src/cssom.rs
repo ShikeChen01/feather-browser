@@ -1203,6 +1203,7 @@ fn scroll_to(h: &mut HostState, element: Option<NodeId>, to: (f64, f64)) {
                 } else {
                     h.element_scroll.insert(e, to);
                 }
+                h.element_scroll_requests.insert(e, to);
                 crate::input::scrolled(h, Some(e), to);
             }
         }
@@ -1458,9 +1459,15 @@ pub(crate) fn scroll_into_view(cx: &mut Cx<'_>, this: Value, args: Args) -> JsRe
             )));
         }
     }
-    let h = host!(cx);
+    scroll_element_into_view(host!(cx), e, &block, &inline);
+    Ok(Value::UNDEFINED)
+}
+
+/// Scrolls ancestor containers and the viewport so `e` is visible according to
+/// `block` and `inline` alignment (`"start"`, `"center"`, `"end"`, `"nearest"`).
+fn scroll_element_into_view(h: &mut HostState, e: NodeId, block: &str, inline: &str) {
     let Some([x, y, w, hh]) = bounds(h, e) else {
-        return Ok(Value::UNDEFINED);
+        return;
     };
     // Where along one axis the scrollport should start, in the same
     // coordinates as `start` and `now` (the scrollport's start now).
@@ -1499,7 +1506,7 @@ pub(crate) fn scroll_into_view(cx: &mut Cx<'_>, this: Value, args: Args) -> JsRe
         let area = h.layout.as_ref().and_then(|l| l.scroll_area(c));
         if let Some((port, _)) = area {
             let a = axes(h, Some(c));
-            let (bx, by) = if a.vertical { (&block, &inline) } else { (&inline, &block) };
+            let (bx, by) = if a.vertical { (block, inline) } else { (inline, block) };
             let now = current_scroll(h, Some(c));
             let (px, py) = (f64::from(port[0]), f64::from(port[1]));
             // The element's offset in the container's content.
@@ -1519,13 +1526,89 @@ pub(crate) fn scroll_into_view(cx: &mut Cx<'_>, this: Value, args: Args) -> JsRe
     let (sx, sy) = h.scroll;
     let root = scrolling_element(h);
     let a = axes(h, root);
-    let (bx, by) = if a.vertical { (&block, &inline) } else { (&inline, &block) };
+    let (bx, by) = if a.vertical { (block, inline) } else { (inline, block) };
     let to = (
         pick(bx, false, ex, ew, vw, sx),
         pick(by, false, ey, eh, vh, sy),
     );
     scroll_to(h, None, to);
-    Ok(Value::UNDEFINED)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Scrolls the viewport to the target of a document fragment (`#id`, `<a name>`,
+/// or `#top` / `#`), per HTML "scroll to the fragment".
+pub(crate) fn scroll_to_fragment(h: &mut HostState, hash: &str) {
+    let raw = hash.strip_prefix('#').unwrap_or(hash);
+    if raw.is_empty() || raw.eq_ignore_ascii_case("top") {
+        scroll_to(h, None, (0.0, 0.0));
+        return;
+    }
+    let decoded = percent_decode(raw);
+    let find_target = |needle: &str| -> Option<NodeId> {
+        if needle.is_empty() {
+            return None;
+        }
+        let root = h.doc.root();
+        let mut by_name = None;
+        let mut at = h.doc.first_child(root);
+        let mut steps = 0usize;
+        while let Some(n) = at {
+            steps += 1;
+            if steps > 1_000_000 {
+                break;
+            }
+            if h.doc.kind(n) == NodeKind::Element {
+                if h.doc.attribute(n, atom::ID) == Some(needle) {
+                    return Some(n);
+                }
+                if by_name.is_none()
+                    && h.doc.is_html_element(n, atom::A)
+                    && h.doc.attribute(n, atom::NAME) == Some(needle)
+                {
+                    by_name = Some(n);
+                }
+            }
+            at = crate::util::next_in_tree(&h.doc, root, n);
+        }
+        by_name
+    };
+    let target = find_target(raw).or_else(|| {
+        if decoded != raw {
+            find_target(&decoded)
+        } else {
+            None
+        }
+    });
+    if let Some(node) = target {
+        scroll_element_into_view(h, node, "start", "nearest");
+    }
 }
 
 /// The rendered content-box size of an `<img>` element in CSS pixels,
@@ -1643,6 +1726,9 @@ pub(crate) fn elements_from_point(cx: &mut Cx<'_>, this: Value, args: Args) -> J
 pub(crate) fn forget_node(h: &mut HostState, node: NodeId) {
     if !h.element_scroll.is_empty() {
         h.element_scroll.remove(&node);
+    }
+    if !h.element_scroll_requests.is_empty() {
+        h.element_scroll_requests.remove(&node);
     }
 }
 

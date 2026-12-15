@@ -25,7 +25,8 @@ use crate::broker::{
     export_document_cookies_for_url, ingest_response_cookies,
 };
 use crate::interact::{
-    Action, Interaction, Key, Modifiers, Outcome, Pointer, PointerKind, hit_at, needs_restyle,
+    Action, Interaction, Key, Modifiers, Outcome, Pointer, PointerKind, fragment_scroll_target,
+    hit_at, needs_restyle, scroll_key_target,
 };
 use crate::render::{render_state, restyle};
 use crate::resource::{FetchedDocument, Resource, ResourceFetcher, fetch_data_url};
@@ -657,6 +658,101 @@ impl ContentWorker {
         self.history_index = Some(self.history.len() - 1);
     }
 
+    /// Applies any viewport or element scroll requests produced by scripts
+    /// (`window.scrollTo`, `scrollIntoView`, `el.scrollTop = ...`, `#fragment`),
+    /// clamping them against the latest layout and writing the clamped values
+    /// back into the runtime so `window.scrollY` / `el.scrollTop` agree with
+    /// the rendered and hit-tested view.
+    fn sync_script_scrolls(&mut self) -> bool {
+        let (vp_req, el_reqs) = match self.page.as_mut().and_then(|p| p.script.as_mut()) {
+            Some(script) => (
+                script.take_scroll_request(),
+                script.take_element_scroll_requests(),
+            ),
+            None => return false,
+        };
+        if vp_req.is_none() && el_reqs.is_empty() {
+            return false;
+        }
+        let prev_scroll = self.scroll;
+        let prev_containers = self.container_scrolls.clone();
+
+        if let Some((sx, sy)) = vp_req {
+            self.scroll = (sx as f32, sy as f32);
+        }
+        for (node, (sx, sy)) in &el_reqs {
+            let off = (*sx as f32, *sy as f32);
+            if off.0 <= 0.0 && off.1 <= 0.0 {
+                self.container_scrolls.remove(node);
+            } else {
+                self.container_scrolls.insert(*node, off);
+            }
+        }
+        self.clamp_scrolls();
+
+        if let Some(page) = self.page.as_mut()
+            && let Some(script) = page.script.as_mut()
+        {
+            if vp_req.is_some() {
+                script.set_scroll_silent(None, (f64::from(self.scroll.0), f64::from(self.scroll.1)));
+            }
+            for (node, _) in &el_reqs {
+                let clamped = self
+                    .container_scrolls
+                    .get(node)
+                    .copied()
+                    .unwrap_or((0.0, 0.0));
+                script.set_scroll_silent(
+                    Some(*node),
+                    (f64::from(clamped.0), f64::from(clamped.1)),
+                );
+            }
+        }
+
+        (self.scroll.0 - prev_scroll.0).abs() > 0.001
+            || (self.scroll.1 - prev_scroll.1).abs() > 0.001
+            || self.container_scrolls != prev_containers
+    }
+
+    fn try_same_document_fragment(&mut self, target: &Url) -> Result<bool, String> {
+        let is_same_doc = self.page.as_ref().is_some_and(|p| {
+            !target.hash().is_empty()
+                && target.href_without_fragment() == p.url.href_without_fragment()
+        });
+        if !is_same_doc {
+            return Ok(false);
+        }
+        self.ensure_rendered()?;
+        let hash = target.hash().to_owned();
+        let next_pos = match (self.page.as_ref(), self.rendered.as_ref()) {
+            (Some(page), Some(rendered)) => {
+                fragment_scroll_target(&page.document, &rendered.layout, &hash)
+            }
+            _ => None,
+        };
+        let href = target.href().to_owned();
+        let url_changed = href != self.url;
+        if let Some(page) = self.page.as_mut() {
+            page.url = target.clone();
+        }
+        self.url = href.clone();
+        if url_changed {
+            self.push_history(&href);
+        }
+        if let Some(pos) = next_pos {
+            let prev = self.scroll;
+            self.scroll = pos;
+            self.clamp_scrolls();
+            if (self.scroll.0 - prev.0).abs() > 0.001 || (self.scroll.1 - prev.1).abs() > 0.001 {
+                if let Some(page) = self.page.as_mut() {
+                    self.interaction.scrolled(page, None, self.scroll);
+                }
+                self.repaint_and_publish()?;
+            }
+        }
+        Ok(true)
+    }
+
     fn frame_meta(&self) -> TabFrameMeta {
         TabFrameMeta {
             generation: self.generation,
@@ -840,6 +936,12 @@ impl ContentWorker {
             *slot_url = final_url.clone();
         }
 
+        let initial_fragment = if is_blank {
+            String::new()
+        } else {
+            page.url.hash().to_owned()
+        };
+
         self.url = final_url;
         self.title = page_title;
         self.cache = cache;
@@ -850,7 +952,35 @@ impl ContentWorker {
         self.container_scrolls.clear();
         self.cursor = TabCursor::Default;
 
-        self.publish_frame()?;
+        // Honor any scroll requested by initial load scripts (`window.scrollTo`
+        // / `scrollIntoView`) or a URL `#fragment`.
+        let mut initial_scrolled = self.sync_script_scrolls();
+        if !initial_scrolled
+            && !initial_fragment.is_empty()
+            && let (Some(page), Some(rendered)) = (self.page.as_ref(), self.rendered.as_ref())
+            && let Some(pos) =
+                fragment_scroll_target(&page.document, &rendered.layout, &initial_fragment)
+        {
+            self.scroll = pos;
+            self.clamp_scrolls();
+            if self.scroll != (0.0, 0.0) {
+                if let Some(page) = self.page.as_mut()
+                    && let Some(script) = page.script.as_mut()
+                {
+                    script.set_scroll_silent(
+                        None,
+                        (f64::from(self.scroll.0), f64::from(self.scroll.1)),
+                    );
+                }
+                initial_scrolled = true;
+            }
+        }
+
+        if initial_scrolled {
+            self.repaint_and_publish()?;
+        } else {
+            self.publish_frame()?;
+        }
         Ok(self.frame_meta())
     }
 
@@ -906,6 +1036,9 @@ impl ContentWorker {
 
         match action {
             Action::Navigate(url) => {
+                if self.try_same_document_fragment(&url)? {
+                    return Ok(self.frame_meta());
+                }
                 return self.load_url(url.href(), CacheMode::Default, None, true);
             }
             Action::Submit(submission) => {
@@ -928,8 +1061,10 @@ impl ContentWorker {
             false
         };
 
+        let mut redrawn = false;
         if needs_redraw {
             let mut styles_override = None;
+            let mut skip_render = false;
             if !sheets_changed
                 && !script_changed
                 && !outcome.changes.forms
@@ -940,34 +1075,45 @@ impl ContentWorker {
                     .map_err(|e| format!("restyle failed: {e}"))?;
                 if fresh.same_as(&rendered.styles) {
                     rendered.styles = fresh;
-                    return Ok(self.frame_meta());
+                    skip_render = true;
+                } else {
+                    styles_override = Some(fresh);
                 }
-                styles_override = Some(fresh);
             }
 
-            let mut fetcher = self.make_fetcher(CacheMode::Default, None);
-            if let Some(page) = self.page.as_mut() {
-                let rendered = render_state(
-                    page,
-                    &mut fetcher,
-                    &self.options,
-                    &mut self.cache,
-                    Some(&self.interaction),
-                    styles_override,
-                )
-                .map_err(|e| format!("render failed: {e}"))?;
-                if let Some(script) = page.script.as_mut() {
-                    script.sync_rendered(&page.document, &rendered);
-                    script.mark_drawn(&page.document);
-                }
-                self.rendered = Some(rendered);
-                self.clamp_scrolls();
-                if self.scroll != (0.0, 0.0) || !self.container_scrolls.is_empty() {
-                    self.repaint_and_publish()?;
-                } else {
-                    self.publish_frame()?;
+            if !skip_render {
+                let mut fetcher = self.make_fetcher(CacheMode::Default, None);
+                if let Some(page) = self.page.as_mut() {
+                    let rendered = render_state(
+                        page,
+                        &mut fetcher,
+                        &self.options,
+                        &mut self.cache,
+                        Some(&self.interaction),
+                        styles_override,
+                    )
+                    .map_err(|e| format!("render failed: {e}"))?;
+                    if let Some(script) = page.script.as_mut() {
+                        script.sync_rendered(&page.document, &rendered);
+                        script.mark_drawn(&page.document);
+                    }
+                    self.rendered = Some(rendered);
+                    self.clamp_scrolls();
+                    let _ = self.sync_script_scrolls();
+                    if self.scroll != (0.0, 0.0) || !self.container_scrolls.is_empty() {
+                        self.repaint_and_publish()?;
+                    } else {
+                        self.publish_frame()?;
+                    }
+                    redrawn = true;
                 }
             }
+        }
+
+        if !redrawn && self.sync_script_scrolls() {
+            self.ensure_rendered()?;
+            self.clamp_scrolls();
+            self.repaint_and_publish()?;
         }
 
         Ok(self.frame_meta())
@@ -1037,6 +1183,11 @@ impl ContentWorker {
                 1.0
             },
         };
+        if let Some(page) = self.page.as_mut()
+            && let Some(script) = page.script.as_mut()
+        {
+            script.set_viewport((self.options.width, self.options.height));
+        }
         if self.page.is_none() {
             return Err("no page loaded".into());
         }
@@ -1101,18 +1252,61 @@ impl ContentWorker {
         if had_action || prevented {
             return Ok(meta);
         }
-        if let Some(rendered) = self.rendered.as_ref() {
-            let (page_w, page_h) = rendered.layout.size();
-            let max_x = (page_w - self.options.width as f32).max(0.0);
-            let max_y = (page_h - self.options.height as f32).max(0.0);
-            let next_x = (self.scroll.0 + delta_x).clamp(0.0, max_x);
-            let next_y = (self.scroll.1 + delta_y).clamp(0.0, max_y);
-            if (next_x - self.scroll.0).abs() > 0.001 || (next_y - self.scroll.1).abs() > 0.001 {
-                self.scroll = (next_x, next_y);
-                if let Some(page) = self.page.as_mut() {
-                    self.interaction.scrolled(page, None, self.scroll);
+        let wheel_info = self.rendered.as_ref().map(|rendered| {
+            let scrolls = self.container_scroll_pairs();
+            let container = rendered
+                .layout
+                .scroll_container_at(x, y, self.scroll, &scrolls)
+                .and_then(|sc_node| {
+                    rendered
+                        .layout
+                        .scroll_containers()
+                        .iter()
+                        .find(|c| c.node == sc_node)
+                        .map(|sc| {
+                            let max_x = (sc.content_size.0 - sc.viewport[2]).max(0.0);
+                            let max_y = (sc.content_size.1 - sc.viewport[3]).max(0.0);
+                            (sc_node, max_x, max_y)
+                        })
+                });
+            (container, rendered.layout.size())
+        });
+        if let Some((container, (page_w, page_h))) = wheel_info {
+            let mut scrolled_container = false;
+            if let Some((sc_node, max_x, max_y)) = container {
+                let (cur_x, cur_y) = self
+                    .container_scrolls
+                    .get(&sc_node)
+                    .copied()
+                    .unwrap_or((0.0, 0.0));
+                let next_x = (cur_x + delta_x).clamp(0.0, max_x);
+                let next_y = (cur_y + delta_y).clamp(0.0, max_y);
+                if (next_x - cur_x).abs() > 0.001 || (next_y - cur_y).abs() > 0.001 {
+                    if next_x > 0.0 || next_y > 0.0 {
+                        self.container_scrolls.insert(sc_node, (next_x, next_y));
+                    } else {
+                        self.container_scrolls.remove(&sc_node);
+                    }
+                    if let Some(page) = self.page.as_mut() {
+                        self.interaction
+                            .scrolled(page, Some(sc_node), (next_x, next_y));
+                    }
+                    self.repaint_and_publish()?;
+                    scrolled_container = true;
                 }
-                self.repaint_and_publish()?;
+            }
+            if !scrolled_container {
+                let max_x = (page_w - self.options.width as f32).max(0.0);
+                let max_y = (page_h - self.options.height as f32).max(0.0);
+                let next_x = (self.scroll.0 + delta_x).clamp(0.0, max_x);
+                let next_y = (self.scroll.1 + delta_y).clamp(0.0, max_y);
+                if (next_x - self.scroll.0).abs() > 0.001 || (next_y - self.scroll.1).abs() > 0.001 {
+                    self.scroll = (next_x, next_y);
+                    if let Some(page) = self.page.as_mut() {
+                        self.interaction.scrolled(page, None, self.scroll);
+                    }
+                    self.repaint_and_publish()?;
+                }
             }
         }
         Ok(self.frame_meta())
@@ -1133,18 +1327,44 @@ impl ContentWorker {
         self.ensure_rendered()?;
         let input = Key {
             vk,
-            key: key_name,
+            key: key_name.clone(),
             code,
             location: 0,
             repeat,
             modifiers,
         };
-        let outcome = match self.page.as_mut() {
-            Some(page) if down => self.interaction.key(page, &input).0,
-            Some(page) => self.interaction.key_up(page, &input),
-            None => Outcome::default(),
+        let (outcome, handled) = match self.page.as_mut() {
+            Some(page) if down => self.interaction.key(page, &input),
+            Some(page) => (self.interaction.key_up(page, &input), true),
+            None => (Outcome::default(), true),
         };
-        self.apply_outcome(outcome)
+        let had_action = !matches!(outcome.action, Action::None);
+        let url_before = self.url.clone();
+        let meta = self.apply_outcome(outcome)?;
+        if down && !had_action && !handled && self.url == url_before {
+            let page_size = self
+                .rendered
+                .as_ref()
+                .map_or((0.0, 0.0), |r| r.layout.size());
+            if let Some((next_x, next_y)) = scroll_key_target(
+                vk,
+                key_name.as_deref(),
+                modifiers,
+                self.scroll,
+                (self.options.width as f32, self.options.height as f32),
+                page_size,
+            ) && ((next_x - self.scroll.0).abs() > 0.001
+                || (next_y - self.scroll.1).abs() > 0.001)
+            {
+                self.scroll = (next_x, next_y);
+                if let Some(page) = self.page.as_mut() {
+                    self.interaction.scrolled(page, None, self.scroll);
+                }
+                self.repaint_and_publish()?;
+                return Ok(self.frame_meta());
+            }
+        }
+        Ok(meta)
     }
 
     fn handle_text_input(&mut self, text: &str) -> Result<TabFrameMeta, String> {
@@ -1172,6 +1392,8 @@ impl ContentWorker {
         let ipc = self.ipc.clone();
         let session_fetcher = self.broker_fetcher.clone();
         let local_storage = Arc::clone(&self.local_storage);
+        let cur_scroll = self.scroll;
+        let cur_containers = self.container_scroll_pairs();
         let mut fetcher = self.make_fetcher(CacheMode::Default, None);
 
         let Some(page) = self.page.as_mut() else {
@@ -1201,6 +1423,11 @@ impl ContentWorker {
                 Some(network),
             );
             if let Some(script) = page.script.as_mut() {
+                script.set_viewport((self.options.width, self.options.height));
+                script.set_scroll_silent(None, (f64::from(cur_scroll.0), f64::from(cur_scroll.1)));
+                for &(node, (sx, sy)) in &cur_containers {
+                    script.set_scroll_silent(Some(node), (f64::from(sx), f64::from(sy)));
+                }
                 if let Some(rendered) = self.rendered.as_ref() {
                     script.sync_rendered(&page.document, rendered);
                 }
@@ -1240,9 +1467,18 @@ impl ContentWorker {
             && let Ok(url) = page.base.join(&addr)
             && crate::may_navigate(&page.url, &url)
         {
-            let _ = self.load_url(url.href(), CacheMode::Default, None, true);
+            if !self.try_same_document_fragment(&url)? {
+                let _ = self.load_url(url.href(), CacheMode::Default, None, true);
+            }
         } else if changed || sheets_changed {
             self.rerender_and_publish()?;
+            if self.sync_script_scrolls() {
+                self.repaint_and_publish()?;
+            }
+        } else if self.sync_script_scrolls() {
+            self.ensure_rendered()?;
+            self.clamp_scrolls();
+            self.repaint_and_publish()?;
         }
 
         Ok(evaluation_to_js_result(&eval))
@@ -1291,7 +1527,6 @@ impl ContentWorker {
         let mut script_dirty = false;
         let mut nav_target: Option<Url> = None;
         let mut submission_target: Option<feather_forms::FormSubmission> = None;
-        let mut scroll_target: Option<(f64, f64)> = None;
         let mut sheets_changed = false;
 
         let mut fetcher = self.make_fetcher(CacheMode::Default, None);
@@ -1314,7 +1549,6 @@ impl ContentWorker {
                 {
                     nav_target = Some(url);
                 }
-                scroll_target = script.take_scroll_request();
             }
             sheets_changed = refresh_sheets_with_fetcher(&mut fetcher, page);
             self.interaction.sync(page);
@@ -1331,21 +1565,18 @@ impl ContentWorker {
             };
         }
         if let Some(url) = nav_target {
-            return self.load_url(url.href(), CacheMode::Default, None, true);
-        }
-
-        let mut scrolled = false;
-        if let Some((sx, sy)) = scroll_target {
-            let next = (sx as f32, sy as f32);
-            if (next.0 - self.scroll.0).abs() > 0.001 || (next.1 - self.scroll.1).abs() > 0.001 {
-                self.scroll = next;
-                scrolled = true;
+            if self.try_same_document_fragment(&url)? {
+                return Ok(self.frame_meta());
             }
+            return self.load_url(url.href(), CacheMode::Default, None, true);
         }
 
         if anim_changed || script_dirty || sheets_changed {
             self.rerender_and_publish()?;
-        } else if scrolled {
+            if self.sync_script_scrolls() {
+                self.repaint_and_publish()?;
+            }
+        } else if self.sync_script_scrolls() {
             self.ensure_rendered()?;
             self.clamp_scrolls();
             self.repaint_and_publish()?;

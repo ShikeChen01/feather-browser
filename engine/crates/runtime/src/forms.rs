@@ -851,12 +851,14 @@ fn follow_hyperlink(cx: &mut Cx<'_>, e: NodeId) -> JsResult<()> {
     let same_document = current.href() == target.href();
     if same_document && (!url.hash().is_empty() || href.trim().starts_with('#')) {
         let old = h.url.href().to_string();
+        let hash = url.hash().to_string();
         if url.href() != old {
             h.url = url;
             let new = h.url.href().to_string();
             h.pending_hashchange.push((old, new));
             h.event_loop.post_task(TaskSource::DomManipulation, Task::HashChange);
         }
+        crate::cssom::scroll_to_fragment(h, &hash);
         return Ok(());
     }
     h.navigation_request = Some(url.href().to_string());

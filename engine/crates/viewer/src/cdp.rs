@@ -23,7 +23,10 @@ use feather_dom::{Document, Namespace, NodeId, NodeKind, QuirksMode};
 use feather_fetch::DomainBlocklist;
 use feather_url::Url;
 
-use crate::interact::{Action, Interaction, Key, Modifiers, Outcome, Pointer, PointerKind, hit_at, key};
+use crate::interact::{
+    Action, Interaction, Key, Modifiers, Outcome, Pointer, PointerKind, fragment_scroll_target,
+    hit_at, key, scroll_key_target,
+};
 use crate::{
     BrowserSession, MAX_HISTORY, Page, RenderCache, RenderOptions, Rendered, descendants, title,
 };
@@ -394,6 +397,7 @@ struct TabState {
     scripts_on_new_document: Vec<(String, String)>,
     next_new_doc_script_id: u64,
     scroll: (f32, f32),
+    container_scrolls: HashMap<NodeId, (f32, f32)>,
     history: Vec<HistoryEntry>,
     history_index: Option<usize>,
     next_history_id: u64,
@@ -421,6 +425,7 @@ impl TabState {
             scripts_on_new_document: Vec::new(),
             next_new_doc_script_id: 1,
             scroll: (0.0, 0.0),
+            container_scrolls: HashMap::new(),
             history: Vec::new(),
             history_index: None,
             next_history_id: 1,
@@ -594,6 +599,16 @@ impl TabState {
             entry.title = page_title.clone();
         }
 
+        if let Some(script) = page.script.as_mut() {
+            script.set_viewport((self.options.width, self.options.height));
+        }
+
+        let initial_fragment = if is_blank {
+            String::new()
+        } else {
+            page.url.hash().to_owned()
+        };
+
         // Preserve `page` cleanly now that everything succeeded.
         if is_blank && let Ok(about_url) = Url::parse("about:blank", None) {
             page.url = about_url;
@@ -605,19 +620,186 @@ impl TabState {
         self.rendered = Some(rendered);
         self.page = Some(page);
         self.scroll = (0.0, 0.0);
+        self.container_scrolls.clear();
         self.interaction = interaction;
         self.loader_seq = self.loader_seq.saturating_add(1);
+
+        let mut scrolled = self.sync_script_scrolls();
+        if !scrolled
+            && !initial_fragment.is_empty()
+            && let (Some(page), Some(rendered)) = (self.page.as_ref(), self.rendered.as_ref())
+            && let Some(pos) =
+                fragment_scroll_target(&page.document, &rendered.layout, &initial_fragment)
+        {
+            self.scroll = pos;
+            self.clamp_scrolls();
+            if self.scroll != (0.0, 0.0) {
+                if let Some(page) = self.page.as_mut()
+                    && let Some(script) = page.script.as_mut()
+                {
+                    script.set_scroll_silent(
+                        None,
+                        (f64::from(self.scroll.0), f64::from(self.scroll.1)),
+                    );
+                }
+                scrolled = true;
+            }
+        }
+        if scrolled {
+            self.repaint()?;
+        }
         Ok(())
+    }
+
+    fn container_scroll_pairs(&self) -> Vec<(NodeId, (f32, f32))> {
+        self.container_scrolls
+            .iter()
+            .map(|(&node, &offset)| (node, offset))
+            .collect()
+    }
+
+    fn clamp_scrolls(&mut self) {
+        let Some(rendered) = self.rendered.as_ref() else {
+            return;
+        };
+        let (page_w, page_h) = rendered.layout.size();
+        let max_x = (page_w - self.options.width as f32).max(0.0);
+        let max_y = (page_h - self.options.height as f32).max(0.0);
+        self.scroll.0 = self.scroll.0.clamp(0.0, max_x);
+        self.scroll.1 = self.scroll.1.clamp(0.0, max_y);
+
+        let containers = rendered.layout.scroll_containers();
+        self.container_scrolls.retain(|node, offset| {
+            let Some(c) = containers.iter().find(|c| c.node == *node) else {
+                return false;
+            };
+            let cx = (c.content_size.0 - c.viewport[2]).max(0.0);
+            let cy = (c.content_size.1 - c.viewport[3]).max(0.0);
+            offset.0 = offset.0.clamp(0.0, cx);
+            offset.1 = offset.1.clamp(0.0, cy);
+            offset.0 > 0.0 || offset.1 > 0.0
+        });
+    }
+
+    fn sync_script_scrolls(&mut self) -> bool {
+        let (vp_req, el_reqs) = match self.page.as_mut().and_then(|p| p.script.as_mut()) {
+            Some(script) => (
+                script.take_scroll_request(),
+                script.take_element_scroll_requests(),
+            ),
+            None => return false,
+        };
+        if vp_req.is_none() && el_reqs.is_empty() {
+            return false;
+        }
+        let prev_scroll = self.scroll;
+        let prev_containers = self.container_scrolls.clone();
+
+        if let Some((sx, sy)) = vp_req {
+            self.scroll = (sx as f32, sy as f32);
+        }
+        for (node, (sx, sy)) in &el_reqs {
+            let off = (*sx as f32, *sy as f32);
+            if off.0 <= 0.0 && off.1 <= 0.0 {
+                self.container_scrolls.remove(node);
+            } else {
+                self.container_scrolls.insert(*node, off);
+            }
+        }
+        self.clamp_scrolls();
+
+        if let Some(page) = self.page.as_mut()
+            && let Some(script) = page.script.as_mut()
+        {
+            if vp_req.is_some() {
+                script.set_scroll_silent(
+                    None,
+                    (f64::from(self.scroll.0), f64::from(self.scroll.1)),
+                );
+            }
+            for (node, _) in &el_reqs {
+                let clamped = self
+                    .container_scrolls
+                    .get(node)
+                    .copied()
+                    .unwrap_or((0.0, 0.0));
+                script.set_scroll_silent(
+                    Some(*node),
+                    (f64::from(clamped.0), f64::from(clamped.1)),
+                );
+            }
+        }
+
+        (self.scroll.0 - prev_scroll.0).abs() > 0.001
+            || (self.scroll.1 - prev_scroll.1).abs() > 0.001
+            || self.container_scrolls != prev_containers
+    }
+
+    fn try_same_document_fragment(&mut self, target: &Url) -> Result<bool, CdpError> {
+        let is_same_doc = self.page.as_ref().is_some_and(|p| {
+            !target.hash().is_empty()
+                && target.href_without_fragment() == p.url.href_without_fragment()
+        });
+        if !is_same_doc {
+            return Ok(false);
+        }
+        let hash = target.hash().to_owned();
+        let next_pos = match (self.page.as_ref(), self.rendered.as_ref()) {
+            (Some(page), Some(rendered)) => {
+                fragment_scroll_target(&page.document, &rendered.layout, &hash)
+            }
+            _ => None,
+        };
+        let href = target.href().to_owned();
+        let url_changed = href != self.url;
+        if let Some(page) = self.page.as_mut() {
+            page.url = target.clone();
+        }
+        self.url = href.clone();
+        if url_changed {
+            if let Some(idx) = self.history_index {
+                self.history.truncate(idx + 1);
+            }
+            if self.history.len() >= MAX_HISTORY {
+                self.history.remove(0);
+            }
+            let entry_id = self.next_history_id;
+            self.next_history_id = self.next_history_id.saturating_add(1);
+            self.history.push(HistoryEntry {
+                id: entry_id,
+                url: href,
+                title: self.title.clone(),
+            });
+            self.history_index = Some(self.history.len() - 1);
+        }
+        if let Some(pos) = next_pos {
+            let prev = self.scroll;
+            self.scroll = pos;
+            self.clamp_scrolls();
+            if (self.scroll.0 - prev.0).abs() > 0.001 || (self.scroll.1 - prev.1).abs() > 0.001 {
+                if let Some(page) = self.page.as_mut() {
+                    self.interaction.scrolled(page, None, self.scroll);
+                }
+                self.repaint()?;
+            }
+        }
+        Ok(true)
     }
 
     /// Paints the tab's picture at its scroll position.
     fn repaint(&mut self) -> Result<(), CdpError> {
+        let scrolls = self.container_scroll_pairs();
         if let Some(rendered) = self.rendered.as_mut()
             && let Some(page) = self.page.as_ref()
         {
             rendered
                 .layout
-                .paint_document_with_scrolls(&page.document, &mut rendered.surface, self.scroll, &[])
+                .paint_document_with_scrolls(
+                    &page.document,
+                    &mut rendered.surface,
+                    self.scroll,
+                    &scrolls,
+                )
                 .map_err(|e| CdpError::internal_error(format!("repaint failed: {e}")))?;
         }
         Ok(())
@@ -625,9 +807,10 @@ impl TabState {
 
     /// What is at viewport point `(x, y)`.
     fn hit(&self, x: f32, y: f32) -> crate::Hit {
+        let scrolls = self.container_scroll_pairs();
         match (self.page.as_ref(), self.rendered.as_ref()) {
             (Some(page), Some(rendered)) => {
-                hit_at(&page.document, &rendered.layout, x, y, self.scroll, &[])
+                hit_at(&page.document, &rendered.layout, x, y, self.scroll, &scrolls)
             }
             _ => crate::Hit::default(),
         }
@@ -637,8 +820,9 @@ impl TabState {
     /// follows the link or sends the form it asked for. Returns whether a
     /// new page was loaded.
     fn apply(&mut self, outcome: Outcome) -> Result<bool, CdpError> {
+        let mut redrawn = false;
         if let (Some(page), Some(rendered)) = (self.page.as_mut(), self.rendered.as_mut()) {
-            let redrawn = self
+            let did = self
                 .session
                 .refresh(
                     page,
@@ -649,21 +833,28 @@ impl TabState {
                     outcome.changes,
                 )
                 .map_err(|e| CdpError::internal_error(format!("render failed: {e}")))?;
-            if redrawn {
+            if did {
                 if let Some(script) = page.script.as_mut() {
                     script.sync_rendered(&page.document, rendered);
                     script.mark_drawn(&page.document);
                 }
-                let max_y = (rendered.layout.size().1 - self.options.height as f32).max(0.0);
-                self.scroll.1 = self.scroll.1.clamp(0.0, max_y);
-                if self.scroll != (0.0, 0.0) {
+                self.clamp_scrolls();
+                let _ = self.sync_script_scrolls();
+                if self.scroll != (0.0, 0.0) || !self.container_scrolls.is_empty() {
                     self.repaint()?;
                 }
+                redrawn = true;
             }
+        }
+        if !redrawn && self.sync_script_scrolls() {
+            self.repaint()?;
         }
         match outcome.action {
             Action::None => Ok(false),
             Action::Navigate(url) => {
+                if self.try_same_document_fragment(&url)? {
+                    return Ok(false);
+                }
                 self.load_and_render(url.href(), false)?;
                 Ok(true)
             }
@@ -675,26 +866,25 @@ impl TabState {
     }
 
     fn rerender(&mut self) -> Result<(), CdpError> {
-        let Some(page) = self.page.as_mut() else {
-            return Ok(());
-        };
-        let mut rendered = self
-            .session
-            .render_interactive(page, &self.options, &mut self.cache, &self.interaction, None)
-            .map_err(|e| CdpError::internal_error(format!("render failed: {e}")))?;
-        if let Some(script) = page.script.as_mut() {
-            script.sync_rendered(&page.document, &rendered);
-            script.mark_drawn(&page.document);
-        }
-        let max_y = (rendered.layout.size().1 - self.options.height as f32).max(0.0);
-        self.scroll.1 = self.scroll.1.clamp(0.0, max_y);
-        if self.scroll != (0.0, 0.0) {
+        let rendered = {
+            let Some(page) = self.page.as_mut() else {
+                return Ok(());
+            };
+            let rendered = self
+                .session
+                .render_interactive(page, &self.options, &mut self.cache, &self.interaction, None)
+                .map_err(|e| CdpError::internal_error(format!("render failed: {e}")))?;
+            if let Some(script) = page.script.as_mut() {
+                script.sync_rendered(&page.document, &rendered);
+                script.mark_drawn(&page.document);
+            }
             rendered
-                .layout
-                .paint_document_with_scrolls(&page.document, &mut rendered.surface, self.scroll, &[])
-                .map_err(|e| CdpError::internal_error(format!("repaint failed: {e}")))?;
-        }
+        };
         self.rendered = Some(rendered);
+        self.clamp_scrolls();
+        if self.scroll != (0.0, 0.0) || !self.container_scrolls.is_empty() {
+            self.repaint()?;
+        }
         Ok(())
     }
 
@@ -1081,12 +1271,28 @@ impl EngineWorker {
                     height,
                     scale,
                 };
+                if let Some(scripting) = tab.session.scripting.as_mut() {
+                    scripting.viewport = (width, height);
+                }
+                if let Some(page) = tab.page.as_mut()
+                    && let Some(script) = page.script.as_mut()
+                {
+                    script.set_viewport((width, height));
+                }
                 tab.rerender()?;
                 Ok(JsonValue::empty_object())
             }
             "Emulation.clearDeviceMetricsOverride" => {
                 let tab = self.find_tab_mut(target_id)?;
                 tab.options = RenderOptions::default();
+                if let Some(scripting) = tab.session.scripting.as_mut() {
+                    scripting.viewport = (tab.options.width, tab.options.height);
+                }
+                if let Some(page) = tab.page.as_mut()
+                    && let Some(script) = page.script.as_mut()
+                {
+                    script.set_viewport((tab.options.width, tab.options.height));
+                }
                 tab.rerender()?;
                 Ok(JsonValue::empty_object())
             }
@@ -1213,10 +1419,10 @@ impl EngineWorker {
                     .max(tab.options.width as f32)
                     .max(1.0);
 
-                let bx0 = rect.x;
-                let by0 = rect.y;
-                let bx1 = rect.x + rect.width;
-                let by1 = rect.y + rect.height;
+                let bx0 = rect.x - tab.scroll.0;
+                let by0 = rect.y - tab.scroll.1;
+                let bx1 = bx0 + rect.width;
+                let by1 = by0 + rect.height;
 
                 let px0 = (bx0 + style.border.left.width.max(0.0)).min(bx1);
                 let py0 = (by0 + style.border.top.width.max(0.0)).min(by1);
@@ -1334,16 +1540,66 @@ impl EngineWorker {
                             let navigated = tab.apply(outcome)?;
                             if !navigated
                                 && !prevented
-                                && let Some(rendered) = tab.rendered.as_mut()
+                                && let Some(rendered) = tab.rendered.as_ref()
                             {
-                                let max_y =
-                                    (rendered.layout.size().1 - tab.options.height as f32).max(0.0);
-                                let next_y = (tab.scroll.1 + delta_y).clamp(0.0, max_y);
-                                if (next_y - tab.scroll.1).abs() > 0.001 {
-                                    tab.scroll.1 = next_y;
-                                    tab.repaint()?;
-                                    if let Some(page) = tab.page.as_mut() {
-                                        tab.interaction.scrolled(page, None, tab.scroll);
+                                let scrolls = tab.container_scroll_pairs();
+                                let mut scrolled_container = false;
+                                if let Some(sc_node) = rendered.layout.scroll_container_at(
+                                    x as f32,
+                                    y as f32,
+                                    tab.scroll,
+                                    &scrolls,
+                                ) && let Some(sc) = rendered
+                                    .layout
+                                    .scroll_containers()
+                                    .iter()
+                                    .find(|c| c.node == sc_node)
+                                {
+                                    let max_x = (sc.content_size.0 - sc.viewport[2]).max(0.0);
+                                    let max_y = (sc.content_size.1 - sc.viewport[3]).max(0.0);
+                                    let (cur_x, cur_y) = tab
+                                        .container_scrolls
+                                        .get(&sc_node)
+                                        .copied()
+                                        .unwrap_or((0.0, 0.0));
+                                    let next_x = (cur_x + delta_x).clamp(0.0, max_x);
+                                    let next_y = (cur_y + delta_y).clamp(0.0, max_y);
+                                    if (next_x - cur_x).abs() > 0.001
+                                        || (next_y - cur_y).abs() > 0.001
+                                    {
+                                        if next_x > 0.0 || next_y > 0.0 {
+                                            tab.container_scrolls
+                                                .insert(sc_node, (next_x, next_y));
+                                        } else {
+                                            tab.container_scrolls.remove(&sc_node);
+                                        }
+                                        tab.repaint()?;
+                                        if let Some(page) = tab.page.as_mut() {
+                                            tab.interaction.scrolled(
+                                                page,
+                                                Some(sc_node),
+                                                (next_x, next_y),
+                                            );
+                                        }
+                                        scrolled_container = true;
+                                    }
+                                }
+                                if !scrolled_container
+                                    && let Some(rendered) = tab.rendered.as_ref()
+                                {
+                                    let (page_w, page_h) = rendered.layout.size();
+                                    let max_x = (page_w - tab.options.width as f32).max(0.0);
+                                    let max_y = (page_h - tab.options.height as f32).max(0.0);
+                                    let next_x = (tab.scroll.0 + delta_x).clamp(0.0, max_x);
+                                    let next_y = (tab.scroll.1 + delta_y).clamp(0.0, max_y);
+                                    if (next_x - tab.scroll.0).abs() > 0.001
+                                        || (next_y - tab.scroll.1).abs() > 0.001
+                                    {
+                                        tab.scroll = (next_x, next_y);
+                                        tab.repaint()?;
+                                        if let Some(page) = tab.page.as_mut() {
+                                            tab.interaction.scrolled(page, None, tab.scroll);
+                                        }
                                     }
                                 }
                             }
@@ -1415,12 +1671,39 @@ impl EngineWorker {
                     let tab = self.find_tab_mut(target_id)?;
                     let old_ctx = tab.execution_context_id;
                     let mut navigated = false;
+                    let mut key_handled = false;
                     if matches!(event_type, "keyDown" | "rawKeyDown")
                         && (vk.is_some() || input.key.is_some())
                         && let Some(page) = tab.page.as_mut()
                     {
-                        let (outcome, _) = tab.interaction.key(page, &input);
+                        let (outcome, handled) = tab.interaction.key(page, &input);
+                        key_handled = handled;
                         navigated = tab.apply(outcome)?;
+                    }
+                    if !navigated
+                        && !key_handled
+                        && matches!(event_type, "keyDown" | "rawKeyDown")
+                    {
+                        let page_size = tab
+                            .rendered
+                            .as_ref()
+                            .map_or((0.0, 0.0), |r| r.layout.size());
+                        if let Some((next_x, next_y)) = scroll_key_target(
+                            input.vk,
+                            input.key.as_deref(),
+                            mods,
+                            tab.scroll,
+                            (tab.options.width as f32, tab.options.height as f32),
+                            page_size,
+                        ) && ((next_x - tab.scroll.0).abs() > 0.001
+                            || (next_y - tab.scroll.1).abs() > 0.001)
+                        {
+                            tab.scroll = (next_x, next_y);
+                            if let Some(page) = tab.page.as_mut() {
+                                tab.interaction.scrolled(page, None, tab.scroll);
+                            }
+                            tab.repaint()?;
+                        }
                     }
                     // `keyDown` with text types it (as Chrome does); so does
                     // a `char` event. Ctrl or Alt held means a shortcut.
@@ -1722,6 +2005,8 @@ impl EngineWorker {
                     let tab = self.find_tab_mut(target_id)?;
                     // A page whose text has no script got no runtime when it
                     // loaded: it gets one now, as a complete document.
+                    let cur_scroll = tab.scroll;
+                    let cur_containers = tab.container_scroll_pairs();
                     if let Some(page) = tab.page.as_mut()
                         && page.script.is_none()
                         && page.syntax == crate::Syntax::Html
@@ -1733,6 +2018,17 @@ impl EngineWorker {
                             tab.interaction.forms.clone(),
                         );
                         if let Some(script) = page.script.as_mut() {
+                            script.set_viewport((tab.options.width, tab.options.height));
+                            script.set_scroll_silent(
+                                None,
+                                (f64::from(cur_scroll.0), f64::from(cur_scroll.1)),
+                            );
+                            for &(node, (sx, sy)) in &cur_containers {
+                                script.set_scroll_silent(
+                                    Some(node),
+                                    (f64::from(sx), f64::from(sy)),
+                                );
+                            }
                             if let Some(rendered) = tab.rendered.as_ref() {
                                 script.sync_rendered(&page.document, rendered);
                             }
@@ -1758,6 +2054,11 @@ impl EngineWorker {
                                 title_changed = Some(tab.target_info());
                             }
                             tab.rerender()?;
+                            if tab.sync_script_scrolls() {
+                                tab.repaint()?;
+                            }
+                        } else if tab.sync_script_scrolls() {
+                            tab.repaint()?;
                         }
                         (Some(evaluation_json(&evaluation)), title_changed)
                     } else {
@@ -1870,6 +2171,8 @@ fn virtual_key(name: &str) -> Option<u32> {
         "Enter" => key::ENTER,
         "Escape" => key::ESCAPE,
         " " => key::SPACE,
+        "PageUp" => key::PAGE_UP,
+        "PageDown" => key::PAGE_DOWN,
         "End" => key::END,
         "Home" => key::HOME,
         "ArrowLeft" => key::LEFT,

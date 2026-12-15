@@ -475,6 +475,22 @@ impl PageScript {
         self.runtime.tick_animations()
     }
 
+    /// Updates the runtime's viewport dimensions in CSS pixels.
+    pub fn set_viewport(&mut self, viewport: (u32, u32)) {
+        self.runtime.set_viewport(viewport);
+    }
+
+    /// Synchronizes a scroll position into the runtime without firing a
+    /// `scroll` event.
+    pub fn set_scroll_silent(&mut self, element: Option<NodeId>, position: (f64, f64)) {
+        self.runtime.set_scroll_silent(element, position);
+    }
+
+    /// Element scroll positions changed by script since the last call.
+    pub fn take_element_scroll_requests(&mut self) -> Vec<(NodeId, (f64, f64))> {
+        self.runtime.take_element_scroll_requests()
+    }
+
     /// Where script scrolled the page to since the last call.
     pub fn take_scroll_request(&mut self) -> Option<(f64, f64)> {
         self.runtime.take_scroll_request()

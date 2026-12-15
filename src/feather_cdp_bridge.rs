@@ -1702,6 +1702,8 @@ fn virtual_key_from_dom_name(name: &str) -> Option<u32> {
         "Enter" => key::ENTER,
         "Escape" => key::ESCAPE,
         " " => key::SPACE,
+        "PageUp" => key::PAGE_UP,
+        "PageDown" => key::PAGE_DOWN,
         "End" => key::END,
         "Home" => key::HOME,
         "ArrowLeft" => key::LEFT,

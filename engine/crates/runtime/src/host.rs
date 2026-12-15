@@ -285,6 +285,8 @@ pub(crate) struct HostState {
     pub style_generation: u64,
     /// Scroll positions script gave elements.
     pub element_scroll: HashMap<NodeId, (f64, f64)>,
+    /// Element scroll changes requested by script since the last poll.
+    pub element_scroll_requests: HashMap<NodeId, (f64, f64)>,
     /// Where script scrolled the page, for the embedder.
     pub scroll_request: Option<(f64, f64)>,
     /// Documents opened by `document.open()` (or a `write` after
@@ -432,6 +434,7 @@ impl HostState {
             sheet_texts: HashMap::new(),
             style_generation: 0,
             element_scroll: HashMap::new(),
+            element_scroll_requests: HashMap::new(),
             scroll_request: None,
             open_writes: HashMap::new(),
             flushing_writes: false,

@@ -892,3 +892,65 @@ fn running_css_animation_keeps_style_cache_warm_during_reads() {
         "explicit animation tick should advance animated computed style"
     );
 }
+
+#[test]
+fn fragment_links_and_location_hash_request_scroll() {
+    struct TargetLayout {
+        target_id: Option<feather_dom::NodeId>,
+    }
+    impl feather_runtime::PageLayout for TargetLayout {
+        fn update(
+            &mut self,
+            document: &Document,
+            _styles: &feather_style::Styles,
+            _viewport: (u32, u32),
+            _generation: u64,
+        ) {
+            self.target_id = None;
+            let mut stack = vec![document.root()];
+            while let Some(n) = stack.pop() {
+                if document.attribute(n, feather_dom::atom::ID) == Some("target") {
+                    self.target_id = Some(n);
+                    break;
+                }
+                let mut child = document.first_child(n);
+                while let Some(c) = child {
+                    stack.push(c);
+                    child = document.next_sibling(c);
+                }
+            }
+        }
+        fn boxes(&self, node: feather_dom::NodeId) -> Vec<[f32; 4]> {
+            if Some(node) == self.target_id {
+                vec![[0.0, 950.0, 200.0, 40.0]]
+            } else {
+                vec![[0.0, 0.0, 200.0, 20.0]]
+            }
+        }
+        fn element_at(
+            &self,
+            _x: f32,
+            _y: f32,
+            _scroll: (f32, f32),
+            _scrolls: &[(feather_dom::NodeId, (f32, f32))],
+        ) -> Option<feather_dom::NodeId> {
+            None
+        }
+        fn page_size(&self) -> (f32, f32) {
+            (1024.0, 2000.0)
+        }
+        fn scroll_area(&self, _node: feather_dom::NodeId) -> Option<([f32; 4], (f32, f32))> {
+            None
+        }
+    }
+
+    let (mut rt, mut doc) = load("<a id=jump href='#target'>Jump</a><div id=target>Here</div>");
+    rt.set_layout(Box::new(TargetLayout { target_id: None }));
+
+    eval(&mut rt, &mut doc, "document.getElementById('jump').click()");
+    assert_eq!(rt.take_scroll_request(), Some((0.0, 950.0)));
+    assert_eq!(eval(&mut rt, &mut doc, "location.hash"), "#target");
+
+    eval(&mut rt, &mut doc, "location.hash = '#top'");
+    assert_eq!(rt.take_scroll_request(), Some((0.0, 0.0)));
+}

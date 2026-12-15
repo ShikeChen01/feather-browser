@@ -33,6 +33,8 @@ pub mod key {
     pub const ENTER: u32 = 0x0D;
     pub const ESCAPE: u32 = 0x1B;
     pub const SPACE: u32 = 0x20;
+    pub const PAGE_UP: u32 = 0x21;
+    pub const PAGE_DOWN: u32 = 0x22;
     pub const END: u32 = 0x23;
     pub const HOME: u32 = 0x24;
     pub const LEFT: u32 = 0x25;
@@ -41,6 +43,122 @@ pub mod key {
     pub const DOWN: u32 = 0x28;
     pub const DELETE: u32 = 0x2E;
     pub const A: u32 = 0x41;
+}
+
+/// CSS pixels moved by an arrow key scroll.
+pub(crate) const ARROW_SCROLL_STEP: f32 = 40.0;
+
+/// Computes the new clamped viewport scroll position for an unhandled
+/// scrolling key (`ArrowUp`/`Down`/`Left`/`Right`, `PageUp`/`PageDown`,
+/// `Space`/`Shift+Space`, `Home`, `End`), or `None` if the key does not scroll.
+pub(crate) fn scroll_key_target(
+    vk: u32,
+    key_name: Option<&str>,
+    modifiers: Modifiers,
+    scroll: (f32, f32),
+    viewport: (f32, f32),
+    page_size: (f32, f32),
+) -> Option<(f32, f32)> {
+    if modifiers.ctrl || modifiers.alt || modifiers.meta {
+        return None;
+    }
+    let effective_vk = if vk != 0 {
+        vk
+    } else {
+        match key_name? {
+            "ArrowUp" => key::UP,
+            "ArrowDown" => key::DOWN,
+            "ArrowLeft" => key::LEFT,
+            "ArrowRight" => key::RIGHT,
+            "PageUp" => key::PAGE_UP,
+            "PageDown" => key::PAGE_DOWN,
+            "Home" => key::HOME,
+            "End" => key::END,
+            " " => key::SPACE,
+            _ => return None,
+        }
+    };
+    if modifiers.shift && effective_vk != key::SPACE {
+        return None;
+    }
+    let max_x = (page_size.0 - viewport.0).max(0.0);
+    let max_y = (page_size.1 - viewport.1).max(0.0);
+    let page_step = (viewport.1 * 0.875).max(ARROW_SCROLL_STEP);
+    let (next_x, next_y) = match effective_vk {
+        key::UP => (scroll.0, scroll.1 - ARROW_SCROLL_STEP),
+        key::DOWN => (scroll.0, scroll.1 + ARROW_SCROLL_STEP),
+        key::LEFT => (scroll.0 - ARROW_SCROLL_STEP, scroll.1),
+        key::RIGHT => (scroll.0 + ARROW_SCROLL_STEP, scroll.1),
+        key::PAGE_UP => (scroll.0, scroll.1 - page_step),
+        key::PAGE_DOWN => (scroll.0, scroll.1 + page_step),
+        key::SPACE if modifiers.shift => (scroll.0, scroll.1 - page_step),
+        key::SPACE => (scroll.0, scroll.1 + page_step),
+        key::HOME => (scroll.0, 0.0),
+        key::END => (scroll.0, max_y),
+        _ => return None,
+    };
+    Some((next_x.clamp(0.0, max_x), next_y.clamp(0.0, max_y)))
+}
+
+fn percent_decode_fragment(input: &str) -> String {
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Computes the viewport scroll position `(x, y)` for a URL fragment (`#id`,
+/// `<a name="...">`, or `#top`/`#`) against `layout`, or `None` if no target
+/// element exists.
+pub(crate) fn fragment_scroll_target(
+    document: &Document,
+    layout: &feather_layout::Page,
+    hash: &str,
+) -> Option<(f32, f32)> {
+    let raw = hash.strip_prefix('#').unwrap_or(hash);
+    if raw.is_empty() || raw.eq_ignore_ascii_case("top") {
+        return Some((0.0, 0.0));
+    }
+    let find = |needle: &str| -> Option<NodeId> {
+        if needle.is_empty() {
+            return None;
+        }
+        let mut by_name = None;
+        for node in crate::elements(document) {
+            if document.attribute(node, atom::ID) == Some(needle) {
+                return Some(node);
+            }
+            if by_name.is_none()
+                && document.is_html_element(node, atom::A)
+                && document.attribute(node, atom::NAME) == Some(needle)
+            {
+                by_name = Some(node);
+            }
+        }
+        by_name
+    };
+    let decoded = percent_decode_fragment(raw);
+    let target = find(raw).or_else(|| if decoded != raw { find(&decoded) } else { None })?;
+    let rect = layout.border_box(target)?;
+    Some((rect.x.max(0.0), rect.y.max(0.0)))
 }
 
 /// Modifier keys held with a key.

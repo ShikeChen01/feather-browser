@@ -968,6 +968,36 @@ impl Runtime {
         self.host.navigation_request.take()
     }
 
+    /// Updates the viewport size in CSS pixels (`innerWidth` / `innerHeight`,
+    /// media queries, CSSOM View layout).
+    pub fn set_viewport(&mut self, viewport: (u32, u32)) {
+        if self.host.viewport != viewport {
+            self.host.viewport = viewport;
+            self.host.style_generation = self.host.style_generation.wrapping_add(1);
+        }
+    }
+
+    /// Synchronizes the stored scroll position without queuing a `scroll`
+    /// event (for clamping or initializing a lazily attached runtime).
+    pub fn set_scroll_silent(&mut self, element: Option<NodeId>, position: (f64, f64)) {
+        match element {
+            None => self.host.scroll = position,
+            Some(e) => {
+                if position == (0.0, 0.0) {
+                    self.host.element_scroll.remove(&e);
+                } else {
+                    self.host.element_scroll.insert(e, position);
+                }
+            }
+        }
+    }
+
+    /// Element scroll changes script made since the last call, for the
+    /// embedder to paint and hit-test with.
+    pub fn take_element_scroll_requests(&mut self) -> Vec<(NodeId, (f64, f64))> {
+        self.host.element_scroll_requests.drain().collect()
+    }
+
     /// Changes to form control state that layout does not see in the
     /// tree (`input.value = ...`); bumps with each.
     pub fn state_epoch(&self) -> u64 {

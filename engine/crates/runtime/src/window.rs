@@ -541,12 +541,31 @@ fn loc_set_part(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
         let old = h.url.href().to_string();
         let mut url = h.url.clone();
         url.set_hash(&value);
+        let hash = url.hash().to_string();
         if url.href() != old {
             h.url = url;
             let new = h.url.href().to_string();
             h.pending_hashchange.push((old, new));
             h.event_loop.post_task(TaskSource::DomManipulation, Task::HashChange);
         }
+        crate::cssom::scroll_to_fragment(h, &hash);
+        return Ok(Value::UNDEFINED);
+    }
+    if which == 0
+        && h.realm.frame.is_none()
+        && let Ok(url) = h.url.join(value.trim())
+        && url.href_without_fragment() == h.url.href_without_fragment()
+        && (!url.hash().is_empty() || value.trim().starts_with('#'))
+    {
+        let old = h.url.href().to_string();
+        let hash = url.hash().to_string();
+        if url.href() != old {
+            h.url = url;
+            let new = h.url.href().to_string();
+            h.pending_hashchange.push((old, new));
+            h.event_loop.post_task(TaskSource::DomManipulation, Task::HashChange);
+        }
+        crate::cssom::scroll_to_fragment(h, &hash);
         return Ok(Value::UNDEFINED);
     }
     let base = match h.realm.frame.and(h.realm.doc) {
