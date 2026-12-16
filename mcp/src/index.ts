@@ -13,13 +13,18 @@ import { loadConfig, SERVER_NAME, SERVER_VERSION } from "./config.js";
 import { Engine } from "./engine.js";
 import { registerTools } from "./tools.js";
 
-const INSTRUCTIONS = `Browse the web with Feather, a lightweight browser with its own rendering and JavaScript engine. Pages are read as text outlines, not screenshots.
+const INSTRUCTIONS = `Browse and inspect the web with Feather, a lightweight browser built for AI agent workloads with its own sandboxed rendering and JavaScript engine. Pages are read as structured text outlines, not screenshots.
 
-Typical flow: feather_navigate opens a page and returns its outline, in which every link, button and field is marked [label](eN). Act on one with feather_click, feather_type or feather_select_option using that ref (or its visible label), then read the result. feather_snapshot re-reads the page, continues a long one, or searches it with contains.
+Typical flow: feather_navigate opens a page and returns its outline, in which every link, button and field (including inside same-origin iframes) is marked [label](eN). Act on controls with feather_click, feather_hover, feather_drag, feather_type, feather_select_option, feather_fill_form or feather_upload_file using that ref (or visible label). Use feather_snapshot to re-read, page through, or search a page with contains.
 
-Things to know about Feather's engine:
-- It is young. Plain and server-rendered pages work well; script-heavy web apps may render partly or not at all. If a page comes back empty or broken, say so rather than retrying.
-- If content is still loading asynchronously, call feather_wait_for with the text you expect.
+Debugging & session tools:
+- feather_console_messages reads console.log/warn/error output and uncaught JS errors captured natively by Feather's engine.
+- feather_network_requests and feather_get_network_request inspect HTTP/HTTPS requests, headers, timings and response body previews captured by the broker.
+- feather_handle_dialog configures accept/dismiss/prompt answers for alert()/confirm()/prompt() and reads dialog history.
+- feather_set_headers attaches custom HTTP headers per tab; feather_resize changes viewport size for responsive testing and screenshots.
+
+Things to know:
+- If content is still loading asynchronously, call feather_wait_for with the text or selector you expect.
 - Each run starts with a fresh, private profile (no cookies or logins), separate from any Feather window the user has open.`;
 
 const config = loadConfig();

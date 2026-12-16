@@ -7,7 +7,20 @@ import * as z from "zod/v4";
 
 import { ACTION_OUTLINE_CHARS, CHARACTER_LIMIT, MAX_FULL_PAGE_HEIGHT, MAX_INLINE_IMAGE_BYTES } from "./config.js";
 import type { Engine, EngineStatus } from "./engine.js";
-import { type Control, type EncodedValue, type Outline, type PageInfo, type PageMark, type Tab, type Target, ToolError } from "./tab.js";
+import {
+  type ConsoleEntry,
+  type Control,
+  type DialogEntry,
+  type EncodedValue,
+  type FillField,
+  type NetworkEntry,
+  type Outline,
+  type PageInfo,
+  type PageMark,
+  type Tab,
+  type Target,
+  ToolError
+} from "./tab.js";
 
 type Content = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 interface ToolResult {
@@ -209,6 +222,30 @@ function formatValue(value: EncodedValue): string {
     case "other":
       return value.s;
   }
+}
+
+function formatConsoleLine(entry: ConsoleEntry): string {
+  return `#${entry.id} [${entry.level}] ${clip(entry.text, 600)}`;
+}
+
+function formatDialogLine(entry: DialogEntry): string {
+  const outcome = entry.kind === "prompt"
+    ? entry.accepted
+      ? `accepted -> "${clip(entry.response ?? "", 200)}"`
+      : "dismissed (null)"
+    : entry.accepted
+      ? "accepted"
+      : "dismissed";
+  const def = entry.defaultValue !== undefined ? ` (default "${clip(entry.defaultValue, 100)}")` : "";
+  return `#${entry.id} ${entry.kind}("${clip(entry.message, 300)}")${def} -> ${outcome}`;
+}
+
+function formatNetworkLine(entry: NetworkEntry): string {
+  const status = entry.blocked ? "BLOCKED" : entry.status > 0 ? String(entry.status) : "ERR";
+  const ct = entry.contentType ? ` ${entry.contentType.split(";")[0]}` : "";
+  const err = entry.error ? ` — ${clip(entry.error, 140)}` : "";
+  const size = entry.responseBytes >= 1024 ? `${(entry.responseBytes / 1024).toFixed(1)} KB` : `${entry.responseBytes} B`;
+  return `#${entry.id} ${entry.method} ${status} ${clip(entry.url, 220)} (${size}, ${entry.durationMs} ms${ct})${err}`;
 }
 
 function statusText(status: EngineStatus): string {
@@ -740,6 +777,465 @@ Examples:
           shown = shown.slice(0, CHARACTER_LIMIT);
         }
         return text(...engine.takeNotices(), note, shown === "" ? '(empty string "")' : shown);
+      })
+  );
+
+  server.registerTool(
+    "feather_hover",
+    {
+      title: "Hover over an element",
+      description: `Move the pointer over an element without clicking it, revealing hover menus, tooltips or :hover styles.
+
+Point at the element with exactly one of ref (from the page outline), label or selector. The element is scrolled into view, the engine pointer moves onto it, and mouseover/mouseenter/pointerover/pointerenter events are delivered. Pass include_snapshot=true to inspect menus or tooltips that appeared.`,
+      inputSchema: z.strictObject({
+        ...targetFields,
+        tab_id: tabId,
+        include_snapshot: includeSnapshot
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }
+    },
+    ({ ref, selector, label, tab_id, include_snapshot }) =>
+      engine.exclusive(async () => {
+        const target = oneTarget({ ref, selector, label }, "hover over");
+        const tab = await engine.tab(tab_id);
+        const before = tab.mark();
+        const done = await tab.hover(target);
+        const headline = [`Hovered over ${done.desc} (${done.ref}).`];
+        if (done.matches !== undefined && done.matches > 1) headline.push(`${done.matches} elements match that label; the first was used. Use a ref to pick another.`);
+        if (done.fallback) headline.push(`Hover events were sent from script because ${done.fallback}.`);
+        return report(tab, headline, { before, snapshot: include_snapshot });
+      })
+  );
+
+  server.registerTool(
+    "feather_drag",
+    {
+      title: "Drag an element onto another",
+      description: `Drag a source element and drop it onto a target element (supporting both pointer dragging and HTML5 drag-and-drop DataTransfer events).
+
+Specify the source with exactly one of source_ref, source_selector or source_label, and the destination with exactly one of target_ref, target_selector or target_label. When both elements fit in the viewport, real pointer press/move/release events are dispatched alongside dragstart/dragenter/dragover/drop/dragend; otherwise synthetic drag and pointer events are delivered directly to both elements.`,
+      inputSchema: z.strictObject({
+        source_ref: targetFields.ref.describe('Element ref of the item to drag, e.g. "e4".'),
+        source_selector: targetFields.selector.describe('CSS selector for the item to drag, e.g. "#card-1".'),
+        source_label: targetFields.label.describe('Visible label of the item to drag.'),
+        target_ref: targetFields.ref.describe('Element ref of the drop target, e.g. "e9".'),
+        target_selector: targetFields.selector.describe('CSS selector for the drop target, e.g. "#dropzone".'),
+        target_label: targetFields.label.describe('Visible label of the drop target.'),
+        tab_id: tabId,
+        include_snapshot: includeSnapshot
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
+    },
+    ({ source_ref, source_selector, source_label, target_ref, target_selector, target_label, tab_id, include_snapshot }) =>
+      engine.exclusive(async () => {
+        const source = oneTarget({ ref: source_ref, selector: source_selector, label: source_label }, "drag from");
+        const destination = oneTarget({ ref: target_ref, selector: target_selector, label: target_label }, "drop onto");
+        const tab = await engine.tab(tab_id);
+        const before = tab.mark();
+        const done = await tab.drag(source, destination);
+        const headline = [`Dragged ${done.sourceDesc} (${done.sourceRef}) onto ${done.targetDesc} (${done.targetRef}).`];
+        if (done.fallback) headline.push(`Used synthetic drag events because ${done.fallback}.`);
+        return report(tab, headline, { before, snapshot: include_snapshot });
+      })
+  );
+
+  server.registerTool(
+    "feather_fill_form",
+    {
+      title: "Fill multiple form fields",
+      description: `Fill several form fields in one call: text inputs, textareas, <select> lists, checkboxes/radios and <input type="file"> inputs.
+
+Each entry in fields identifies one control with exactly one of ref, selector or label, plus value:
+- string for textboxes, textareas and <select> options
+- boolean (true/false) for checkboxes, radios and switches
+- absolute file path (or array of paths) for <input type="file">
+
+Pass submit=true to press Enter after filling the fields. Much faster than calling feather_type / feather_click / feather_select_option one field at a time.`,
+      inputSchema: z.strictObject({
+        fields: z
+          .array(
+            z.strictObject({
+              ...targetFields,
+              value: z
+                .union([z.string().max(20_000), z.boolean(), z.array(z.string().min(1).max(1000)).min(1).max(20)])
+                .describe('Value to set: string for text or <select>, boolean for checkbox/radio/switch, or absolute file path(s) for <input type="file">.')
+            })
+          )
+          .min(1)
+          .max(50)
+          .describe("Ordered list of form fields to fill."),
+        submit: z.boolean().default(false).describe("Press Enter after filling all fields to submit the form."),
+        tab_id: tabId,
+        include_snapshot: includeSnapshot
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
+    },
+    ({ fields, submit, tab_id, include_snapshot }) =>
+      engine.exclusive(async () => {
+        const parsed: FillField[] = fields.map((field, idx) => {
+          const target = oneTarget(field, `fill in field #${idx + 1}`);
+          return { ...target, value: field.value };
+        });
+        const tab = await engine.tab(tab_id);
+        const before = tab.mark();
+        const outcomes = await tab.fillForm(parsed, submit);
+        const headline = [
+          `Filled ${plural(outcomes.length, "field")}${submit ? " and pressed Enter" : ""}:`,
+          ...outcomes.map(item => `- ${item.action} ${item.desc} (${item.ref})${item.detail ? ` [${item.detail}]` : ""}`)
+        ];
+        return report(tab, headline, { before, snapshot: include_snapshot });
+      })
+  );
+
+  server.registerTool(
+    "feather_upload_file",
+    {
+      title: "Attach files to a file input",
+      description: `Attach one or more local files to an <input type="file"> element on the page.
+
+Reads the local file(s), constructs real File objects and a FileList on the input (preserving filename, MIME type and content so FileReader, file.text(), and upload scripts can read them), updates the input value to C:\\fakepath\\<name>, and fires input and change events. Paths must be absolute (up to 8 MB per file, 16 MB total).`,
+      inputSchema: z.strictObject({
+        ...targetFields,
+        paths: z
+          .array(z.string().min(1).max(1000))
+          .min(1)
+          .max(20)
+          .describe('Absolute local file path(s) to attach, e.g. ["C:\\\\Users\\\\me\\\\report.txt"].'),
+        tab_id: tabId,
+        include_snapshot: includeSnapshot
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
+    },
+    ({ ref, selector, label, paths, tab_id, include_snapshot }) =>
+      engine.exclusive(async () => {
+        const target = oneTarget({ ref, selector, label }, "attach files to");
+        const tab = await engine.tab(tab_id);
+        const before = tab.mark();
+        const done = await tab.uploadFile(target, paths);
+        const sizeLabel = done.totalBytes >= 1024 ? `${(done.totalBytes / 1024).toFixed(1)} KB` : `${done.totalBytes} B`;
+        const headline = [`Attached ${plural(done.count, "file")} (${done.names.join(", ")}, ${sizeLabel}) to ${done.desc} (${done.ref}).`];
+        return report(tab, headline, { before, snapshot: include_snapshot });
+      })
+  );
+
+  server.registerTool(
+    "feather_resize",
+    {
+      title: "Resize the viewport",
+      description: `Change the tab's viewport size in CSS pixels (and optionally its device scale factor) to test responsive/mobile layouts or adjust screenshot dimensions, or pass reset=true to restore the default 1024x768 viewport.
+
+The custom viewport persists across feather_screenshot (including full_page=true) until you call feather_resize again or close the tab.`,
+      inputSchema: z.strictObject({
+        width: z.number().int().min(1).max(8192).optional().describe("Viewport width in CSS pixels (1-8192). Required unless reset=true."),
+        height: z.number().int().min(1).max(8192).optional().describe("Viewport height in CSS pixels (1-8192). Required unless reset=true."),
+        device_scale_factor: z.number().min(0.25).max(4).optional().describe("Device pixel ratio (0.25-4, default 1)."),
+        reset: z.boolean().default(false).describe("Restore the default 1024x768 viewport."),
+        tab_id: tabId
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ width, height, device_scale_factor, reset, tab_id }) =>
+      engine.exclusive(async () => {
+        if (reset && (width !== undefined || height !== undefined || device_scale_factor !== undefined)) {
+          throw new ToolError("Give either reset=true or width/height, not both.");
+        }
+        if (!reset && (width === undefined || height === undefined)) {
+          throw new ToolError("Give both width and height, or set reset=true.");
+        }
+        const tab = await engine.tab(tab_id);
+        const res = await tab.resize({ width, height, deviceScaleFactor: device_scale_factor, reset });
+        const info = await tab.refresh();
+        const headline = res.reset
+          ? `Reset viewport to ${res.width}x${res.height} px (scale ${res.deviceScaleFactor}).`
+          : `Resized viewport to ${res.width}x${res.height} px (scale ${res.deviceScaleFactor}).`;
+        return text(...engine.takeNotices(), headline, pageHeader(tab, info));
+      })
+  );
+
+  server.registerTool(
+    "feather_handle_dialog",
+    {
+      title: "Handle JavaScript dialogs",
+      description: `Configure how alert(), confirm() and prompt() dialogs are answered in this tab, and inspect the history of dialogs that have already fired.
+
+Feather handles JavaScript dialogs without blocking the tab: by default confirm() returns false and prompt() returns null. Call this tool BEFORE triggering a dialog with accept=true (and optional prompt_text) so confirm() returns true and prompt() returns prompt_text, or call it without accept to inspect dialogs the page raised.`,
+      inputSchema: z.strictObject({
+        accept: z.boolean().optional().describe("How upcoming confirm()/prompt() dialogs in this tab should be answered: true to accept, false to dismiss. Omit to only read recorded dialogs."),
+        prompt_text: z.string().max(4000).optional().describe("Text to return from window.prompt() when accept=true."),
+        clear: z.boolean().default(false).describe("Clear the recorded dialog history after reading it."),
+        tab_id: tabId,
+        response_format: ResponseFormat
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+    },
+    ({ accept, prompt_text, clear, tab_id, response_format }) =>
+      engine.exclusive(async () => {
+        if (prompt_text !== undefined && accept !== true) {
+          throw new ToolError("prompt_text can only be used with accept=true.");
+        }
+        const tab = await engine.tab(tab_id);
+        const dialogs = await tab.handleDialog({ accept, promptText: prompt_text, clear });
+        if (response_format === "json") {
+          return json({
+            tab: tab.id,
+            ...(accept !== undefined ? { policy: { accept, ...(prompt_text !== undefined ? { prompt_text } : {}) } } : {}),
+            cleared: clear,
+            total: dialogs.length,
+            dialogs
+          });
+        }
+        const lines = [...engine.takeNotices()];
+        if (accept !== undefined) {
+          lines.push(
+            accept
+              ? `Upcoming dialogs in tab ${tab.id} will be accepted${prompt_text !== undefined ? ` (prompt text: "${clip(prompt_text, 200)}")` : ""}.`
+              : `Upcoming dialogs in tab ${tab.id} will be dismissed.`
+          );
+        }
+        if (dialogs.length === 0) {
+          lines.push(`No JavaScript dialogs have been recorded in tab ${tab.id}.`);
+        } else {
+          lines.push(`${plural(dialogs.length, "recorded dialog")} in tab ${tab.id}${clear ? " (cleared)" : ""}:`, ...dialogs.map(formatDialogLine));
+        }
+        return text(...lines);
+      })
+  );
+
+  // ---- Debugging & inspection -----------------------------------------------
+
+  server.registerTool(
+    "feather_console_messages",
+    {
+      title: "Read console messages",
+      description: `Read console.log, console.info, console.warn, console.error, console.debug messages and uncaught JavaScript errors captured natively by Feather's engine for this tab.
+
+Captures messages from page startup (inline and external scripts) as well as later interactions and feather_evaluate calls. Filter by level or substring, or pass clear=true to empty the buffer after reading.`,
+      inputSchema: z.strictObject({
+        level: z.enum(["all", "log", "info", "warn", "warning", "error", "debug"]).default("all").describe('Filter by console level, or "all" (default). "warn" and "warning" are treated identically.'),
+        contains: z.string().min(1).max(200).optional().describe("Only include messages containing this text (case-insensitive)."),
+        clear: z.boolean().default(false).describe("Clear the tab's console log buffer after reading."),
+        limit: z.number().int().min(1).max(500).default(100).describe("Maximum number of messages to return."),
+        offset: z.number().int().min(0).default(0).describe("Number of matching messages to skip, for paging."),
+        tab_id: tabId,
+        response_format: ResponseFormat
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+    },
+    ({ level, contains, clear, limit, offset, tab_id, response_format }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab(tab_id);
+        const all = await tab.consoleMessages(clear);
+        const needle = contains?.toLowerCase();
+        const wantLevel = level === "warn" ? "warning" : level;
+        const filtered = all.filter(entry => {
+          const entryLevel = entry.level.toLowerCase() === "warn" ? "warning" : entry.level.toLowerCase();
+          if (wantLevel !== "all" && entryLevel !== wantLevel) return false;
+          if (needle !== undefined && !entry.text.toLowerCase().includes(needle)) return false;
+          return true;
+        });
+        const shown = filtered.slice(offset, offset + limit);
+        const next = offset + shown.length;
+        const hasMore = filtered.length > next;
+        if (response_format === "json") {
+          return json({
+            tab: tab.id,
+            total: filtered.length,
+            count: shown.length,
+            offset,
+            has_more: hasMore,
+            ...(hasMore ? { next_offset: next } : {}),
+            cleared: clear,
+            messages: shown
+          });
+        }
+        if (filtered.length === 0) {
+          return text(
+            ...engine.takeNotices(),
+            all.length === 0
+              ? `No console messages recorded in tab ${tab.id}.`
+              : `No console messages in tab ${tab.id} match the filter (${plural(all.length, "total message")}).`
+          );
+        }
+        if (shown.length === 0) {
+          return text(...engine.takeNotices(), `offset=${offset} is past the end: there are ${plural(filtered.length, "matching message")}.`);
+        }
+        return text(
+          ...engine.takeNotices(),
+          `${plural(filtered.length, "console message")} in tab ${tab.id}; showing ${offset + 1}-${next}${clear ? " (buffer cleared)" : ""}.`,
+          ...shown.map(formatConsoleLine),
+          hasMore ? `More: call again with offset=${next}.` : undefined
+        );
+      })
+  );
+
+  server.registerTool(
+    "feather_network_requests",
+    {
+      title: "List network requests",
+      description: `List HTTP/HTTPS document, API, script, stylesheet and subresource requests captured natively by Feather's network broker for this tab.
+
+Each entry includes a numeric request id (#1, #2, ...) that you can pass to feather_get_network_request to inspect full request/response headers and the response body preview. Filter by url_contains, status_min/status_max or failed_only=true.`,
+      inputSchema: z.strictObject({
+        url_contains: z.string().min(1).max(300).optional().describe("Only include requests whose URL or final URL contains this text (case-insensitive)."),
+        status_min: z.number().int().min(0).max(599).optional().describe("Minimum HTTP status code to include (e.g. 400)."),
+        status_max: z.number().int().min(0).max(599).optional().describe("Maximum HTTP status code to include (e.g. 499)."),
+        failed_only: z.boolean().default(false).describe("Only include failed, blocked or HTTP 4xx/5xx requests."),
+        clear: z.boolean().default(false).describe("Clear the tab's recorded network log after reading."),
+        limit: z.number().int().min(1).max(500).default(100).describe("Maximum number of requests to return."),
+        offset: z.number().int().min(0).default(0).describe("Number of matching requests to skip, for paging."),
+        tab_id: tabId,
+        response_format: ResponseFormat
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+    },
+    ({ url_contains, status_min, status_max, failed_only, clear, limit, offset, tab_id, response_format }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab(tab_id);
+        const all = await tab.networkRequests(clear);
+        const needle = url_contains?.toLowerCase();
+        const filtered = all.filter(entry => {
+          if (needle !== undefined && !entry.url.toLowerCase().includes(needle) && !entry.finalUrl.toLowerCase().includes(needle)) return false;
+          if (status_min !== undefined && entry.status < status_min) return false;
+          if (status_max !== undefined && entry.status > status_max) return false;
+          if (failed_only && entry.ok && !entry.blocked && !entry.error && entry.status > 0 && entry.status < 400) return false;
+          return true;
+        });
+        const shown = filtered.slice(offset, offset + limit);
+        const next = offset + shown.length;
+        const hasMore = filtered.length > next;
+        if (response_format === "json") {
+          return json({
+            tab: tab.id,
+            total: filtered.length,
+            count: shown.length,
+            offset,
+            has_more: hasMore,
+            ...(hasMore ? { next_offset: next } : {}),
+            cleared: clear,
+            requests: shown
+          });
+        }
+        if (filtered.length === 0) {
+          return text(
+            ...engine.takeNotices(),
+            all.length === 0
+              ? `No network requests recorded in tab ${tab.id}.`
+              : `No network requests in tab ${tab.id} match the filter (${plural(all.length, "total request")}).`
+          );
+        }
+        if (shown.length === 0) {
+          return text(...engine.takeNotices(), `offset=${offset} is past the end: there are ${plural(filtered.length, "matching request")}.`);
+        }
+        return text(
+          ...engine.takeNotices(),
+          `${plural(filtered.length, "network request")} in tab ${tab.id}; showing ${offset + 1}-${next}${clear ? " (log cleared)" : ""}. Call feather_get_network_request with a request_id for headers and body.`,
+          ...shown.map(formatNetworkLine),
+          hasMore ? `More: call again with offset=${next}.` : undefined
+        );
+      })
+  );
+
+  server.registerTool(
+    "feather_get_network_request",
+    {
+      title: "Inspect a network request",
+      description: `Inspect the full details of a single network request captured in this tab: method, URL, final URL after redirects, HTTP status, timing, byte counts, request headers, response headers and text/JSON response body preview (up to 64 KB captured by Feather's broker).
+
+Get request_id values from feather_network_requests.`,
+      inputSchema: z.strictObject({
+        request_id: z.number().int().min(1).describe("Numeric request id from feather_network_requests (e.g. 1)."),
+        include_body: z.boolean().default(true).describe("Include the response body preview when available (text/JSON/HTML/CSS/JS/XML responses)."),
+        max_body_chars: z.number().int().min(100).max(CHARACTER_LIMIT).default(8_000).describe("Maximum characters of the response body preview to return."),
+        tab_id: tabId,
+        response_format: ResponseFormat
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ request_id, include_body, max_body_chars, tab_id, response_format }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab(tab_id);
+        const detail = await tab.networkRequest(request_id);
+        if (!detail) {
+          throw new ToolError(`No network request with id ${request_id} exists in tab ${tab.id}. Call feather_network_requests to see available ids.`);
+        }
+        const rawBody = include_body ? detail.bodyPreview : undefined;
+        const bodyTruncated = rawBody !== undefined && rawBody.length > max_body_chars;
+        const body = rawBody !== undefined ? rawBody.slice(0, max_body_chars) : undefined;
+        if (response_format === "json") {
+          return json({
+            tab: tab.id,
+            id: detail.id,
+            method: detail.method,
+            url: detail.url,
+            final_url: detail.finalUrl,
+            status: detail.status,
+            status_text: detail.statusText,
+            ok: detail.ok,
+            blocked: detail.blocked,
+            is_subresource: detail.isSubresource,
+            ...(detail.contentType ? { content_type: detail.contentType } : {}),
+            ...(detail.error ? { error: detail.error } : {}),
+            request_bytes: detail.requestBytes,
+            response_bytes: detail.responseBytes,
+            duration_ms: detail.durationMs,
+            timestamp_ms: detail.timestampMs,
+            request_headers: detail.requestHeaders,
+            response_headers: detail.responseHeaders,
+            ...(body !== undefined ? { body_preview: body, body_truncated: bodyTruncated } : {})
+          });
+        }
+        const lines = [
+          ...engine.takeNotices(),
+          `Request #${detail.id}: ${detail.method} ${detail.url}`,
+          detail.finalUrl !== detail.url ? `Final URL: ${detail.finalUrl}` : undefined,
+          `Status: ${detail.blocked ? "BLOCKED" : `${detail.status} ${detail.statusText}`.trim()} · ${detail.durationMs} ms · req ${detail.requestBytes} B / res ${detail.responseBytes} B${detail.contentType ? ` · ${detail.contentType}` : ""}`,
+          detail.error ? `Error: ${detail.error}` : undefined,
+          "",
+          `Request headers (${detail.requestHeaders.length}):`,
+          ...(detail.requestHeaders.length ? detail.requestHeaders.map(h => `  ${h.name}: ${clip(h.value, 300)}`) : ["  (none)"]),
+          "",
+          `Response headers (${detail.responseHeaders.length}):`,
+          ...(detail.responseHeaders.length ? detail.responseHeaders.map(h => `  ${h.name}: ${clip(h.value, 300)}`) : ["  (none)"])
+        ];
+        if (include_body) {
+          lines.push("");
+          if (body === undefined) {
+            lines.push("Response body preview: (unavailable — binary or empty response)");
+          } else {
+            lines.push(`Response body preview${bodyTruncated ? ` (first ${max_body_chars} of ${rawBody?.length} chars)` : ""}:`, body);
+          }
+        }
+        return text(...lines);
+      })
+  );
+
+  server.registerTool(
+    "feather_set_headers",
+    {
+      title: "Set extra HTTP headers",
+      description: `Set custom HTTP headers that Feather's network broker attaches to subsequent outgoing HTTP/HTTPS requests for this tab (for example Authorization, X-API-Key or Accept-Language).
+
+Replaces any previously set extra headers for this tab; pass headers={} to clear them. For security and protocol correctness, Cookie, Host and Content-Length headers are managed by Feather and ignored here.`,
+      inputSchema: z.strictObject({
+        headers: z
+          .record(z.string().min(1).max(200), z.string().max(8000))
+          .describe('Header name/value pairs to attach to outgoing requests in this tab, e.g. {"Authorization": "Bearer ..."}. Pass {} to clear.'),
+        tab_id: tabId
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ headers, tab_id }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab(tab_id);
+        await tab.setExtraHeaders(headers);
+        const names = Object.keys(headers);
+        if (names.length === 0) {
+          return text(...engine.takeNotices(), `Cleared all extra HTTP headers for tab ${tab.id}.`);
+        }
+        return text(
+          ...engine.takeNotices(),
+          `Set ${plural(names.length, "extra HTTP header")} for tab ${tab.id}: ${names.join(", ")}.`
+        );
       })
   );
 

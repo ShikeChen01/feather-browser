@@ -1,6 +1,6 @@
 {
   "name": "feather-mcp-server",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "MCP server that lets AI agents browse the web with the Feather browser engine (headless, sandboxed, low memory)",
   "type": "module",
   "bin": { "feather-mcp-server": "dist/index.js" },

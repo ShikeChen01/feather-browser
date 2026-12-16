@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 export const SERVER_NAME = "feather-mcp-server";
-export const SERVER_VERSION = "1.0.0";
+export const SERVER_VERSION = "1.2.0";
 
 /** Most text one tool result may carry. */
 export const CHARACTER_LIMIT = 25_000;

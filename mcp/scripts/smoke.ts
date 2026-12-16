@@ -7,7 +7,7 @@
  */
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -21,23 +21,33 @@ const EXPECTED_TOOLS = [
   "feather_clear_cookies",
   "feather_click",
   "feather_close_tab",
+  "feather_console_messages",
+  "feather_drag",
   "feather_evaluate",
+  "feather_fill_form",
   "feather_get_cookies",
+  "feather_get_network_request",
   "feather_go_back",
   "feather_go_forward",
+  "feather_handle_dialog",
+  "feather_hover",
   "feather_list_tabs",
   "feather_navigate",
+  "feather_network_requests",
   "feather_new_tab",
   "feather_press_key",
   "feather_reload",
+  "feather_resize",
   "feather_screenshot",
   "feather_scroll",
   "feather_select_option",
   "feather_select_tab",
+  "feather_set_headers",
   "feather_snapshot",
   "feather_status",
   "feather_stop",
   "feather_type",
+  "feather_upload_file",
   "feather_wait_for"
 ];
 
@@ -138,6 +148,79 @@ const longPage = (): string => {
   return `<!doctype html><title>Long page</title><h1>Long</h1>${paragraphs.join("")}`;
 };
 
+const INTERACT = `<!doctype html><html><head><title>Interact page</title></head><body style="margin:16px">
+<h1>Interactions</h1>
+<button id="hover-btn" onmouseenter="document.getElementById('hover-out').textContent = 'hovered!'">Hover me</button>
+<div id="hover-out">not hovered</div>
+
+<div id="drag-src" draggable="true" style="width:120px;height:40px;background:#ddd">Drag Item</div>
+<div id="drop-zone" style="width:180px;height:60px;background:#eef;margin-top:8px">Drop Zone</div>
+<div id="drop-out">not dropped</div>
+
+<p><label for="upload">Upload file</label> <input type="file" id="upload"></p>
+<div id="upload-out">no file</div>
+
+<form id="batch" action="/result" method="get">
+  <label for="bq">Batch query</label> <input id="bq" name="q">
+  <label><input type="checkbox" id="bagree" name="agree"> Batch agree</label>
+  <select id="bsize" name="size"><option value="s">Small</option><option value="l">Large</option></select>
+  <button type="submit">Send batch</button>
+</form>
+
+<script>
+  var dragSrc = document.getElementById('drag-src');
+  var dropZone = document.getElementById('drop-zone');
+  dragSrc.addEventListener('dragstart', function (e) {
+    if (e.dataTransfer) e.dataTransfer.setData('text/plain', 'feather-payload');
+  });
+  dropZone.addEventListener('dragover', function (e) { e.preventDefault(); });
+  dropZone.addEventListener('drop', function (e) {
+    e.preventDefault();
+    var payload = e.dataTransfer ? e.dataTransfer.getData('text/plain') : 'none';
+    document.getElementById('drop-out').textContent = 'dropped: ' + payload;
+  });
+  document.getElementById('upload').addEventListener('change', function (e) {
+    var f = e.target.files && e.target.files[0];
+    if (!f) { document.getElementById('upload-out').textContent = 'empty'; return; }
+    var summary = f.name + '|' + f.size + '|' + f.type;
+    if (typeof f.text === 'function') {
+      f.text().then(function (txt) {
+        document.getElementById('upload-out').textContent = summary + '|' + txt;
+      });
+    } else {
+      document.getElementById('upload-out').textContent = summary;
+    }
+  });
+</script>
+</body></html>`;
+
+const DIALOGS_AND_LOGS = `<!doctype html><html><head><title>Diagnostics page</title></head><body>
+<h1>Diagnostics</h1>
+<button id="btn-alert" onclick="window.alert('hello alert')">Trigger alert</button>
+<button id="btn-confirm" onclick="document.getElementById('confirm-out').textContent = 'confirm=' + String(window.confirm('proceed?'))">Trigger confirm</button>
+<button id="btn-prompt" onclick="document.getElementById('prompt-out').textContent = 'prompt=' + String(window.prompt('your name?', 'guest'))">Trigger prompt</button>
+<div id="confirm-out">confirm=none</div>
+<div id="prompt-out">prompt=none</div>
+<script>
+  console.log('startup-log', 42);
+  console.warn('startup-warn');
+  console.error('startup-err');
+  fetch('/api').then(function (r) { return r.text(); });
+  fetch('/missing-sub');
+</script>
+</body></html>`;
+
+const IFRAME_HOST = `<!doctype html><html><head><title>Iframe host</title></head><body>
+<h1>Host Page</h1>
+<iframe id="child" src="/iframe-child" width="400" height="200"></iframe>
+</body></html>`;
+
+const IFRAME_CHILD = `<!doctype html><html><head><title>Iframe child</title></head><body>
+<p>Inside frame</p>
+<button id="frame-btn" onclick="document.getElementById('frame-out').textContent = 'frame button clicked'">Frame Button</button>
+<p id="frame-out">frame idle</p>
+</body></html>`;
+
 const web = http.createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
   const html = (body: string, headers: Record<string, string> = {}): void => {
@@ -151,6 +234,19 @@ const web = http.createServer((req, res) => {
   else if (url.pathname === "/long") html(longPage());
   else if (url.pathname === "/animated") html(animatedPage());
   else if (url.pathname === "/shifted") html(SHIFTED);
+  else if (url.pathname === "/interact") html(INTERACT);
+  else if (url.pathname === "/dialogs") html(DIALOGS_AND_LOGS);
+  else if (url.pathname === "/iframe-host") html(IFRAME_HOST);
+  else if (url.pathname === "/iframe-child") html(IFRAME_CHILD);
+  else if (url.pathname === "/echo-headers") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        xFeatherTest: req.headers["x-feather-test"] ?? null,
+        authorization: req.headers["authorization"] ?? null
+      })
+    );
+  }
   else if (url.pathname === "/tall.png") {
     res.writeHead(200, { "Content-Type": "image/png" });
     res.end(png(40, 420));
@@ -238,7 +334,7 @@ try {
     assert.ok((tool.description ?? "").length > 60, `${tool.name} has a thin description`);
     assert.ok(tool.annotations, `${tool.name} has no annotations`);
   }
-  passed("lists 21 tools, each with title, description and annotations");
+  passed(`lists ${EXPECTED_TOOLS.length} tools, each with title, description and annotations`);
 
   const idle = await ok("feather_status");
   assert.match(idle.text, /not running/);
@@ -513,6 +609,142 @@ try {
   await ok("feather_clear_cookies");
   assert.match((await ok("feather_get_cookies")).text, /holds no cookies/);
   passed("cookies: list without values, with values on request, clear");
+
+  // ---- Hover, drag-and-drop, file upload, batch fill_form ----
+  await ok("feather_navigate", { url: `${base}/interact` });
+  const hovered = await ok("feather_hover", { label: "Hover me" });
+  assert.match(hovered.text, /Hovered over button "Hover me"/);
+  assert.match((await ok("feather_snapshot", { contains: "hovered!" })).text, /hovered!/);
+  passed("hover triggers pointer/mouse enter handlers");
+
+  const dragged = await ok("feather_drag", { source_selector: "#drag-src", target_selector: "#drop-zone" });
+  assert.match(dragged.text, /Dragged /);
+  assert.match((await ok("feather_snapshot", { contains: "dropped:" })).text, /dropped: feather-payload/);
+  passed("drag dispatches pointer and HTML5 DataTransfer drop events");
+
+  const uploadFilePath = path.join(dataRoot, "hello-feather.txt");
+  writeFileSync(uploadFilePath, "hello from feather upload", "utf8");
+  const uploaded = await ok("feather_upload_file", { selector: "#upload", paths: [uploadFilePath] });
+  assert.match(uploaded.text, /Attached 1 file \(hello-feather\.txt/);
+  assert.match((await ok("feather_wait_for", { text: "hello from feather upload", timeout_ms: 3000 })).text, /Found after/);
+  assert.match((await ok("feather_snapshot", { contains: "hello-feather.txt" })).text, /hello-feather\.txt\|25\|text\/plain\|hello from feather upload/);
+  await fails("feather_upload_file", { selector: "#upload", paths: ["relative.txt"] }, /must be absolute/);
+  await fails("feather_upload_file", { selector: "#hover-btn", paths: [uploadFilePath] }, /not an <input type="file">/);
+  await fails("feather_upload_file", { selector: "#upload", paths: [uploadFilePath, uploadFilePath] }, /accepts only one file/);
+  passed("upload_file attaches real File objects with content and validates errors");
+
+  const filled = await ok("feather_fill_form", {
+    fields: [
+      { label: "Batch query", value: "agent-batch" },
+      { label: "Batch agree", value: true },
+      { selector: "#bsize", value: "Large" }
+    ],
+    submit: true
+  });
+  assert.match(filled.text, /Filled 3 fields and pressed Enter/);
+  assert.match(filled.text, /Page: Results/);
+  assert.match(filled.text, /q=agent-batch;agree=on;size=l/);
+  passed("fill_form fills textbox, checkbox, and select in one call and submits");
+
+  // ---- Viewport resize (including persistence across full_page screenshot) ----
+  await ok("feather_navigate", { url: base, include_snapshot: false });
+  const resized = await ok("feather_resize", { width: 480, height: 640 });
+  assert.match(resized.text, /Resized viewport to 480x640 px/);
+  assert.equal((await ok("feather_evaluate", { code: "window.innerWidth + 'x' + window.innerHeight" })).text, "480x640");
+  assert.match((await ok("feather_screenshot")).text, /480x640 px PNG/);
+  assert.match((await ok("feather_screenshot", { full_page: true })).text, /480x(\d{4}) px PNG/);
+  // Custom viewport must still be 480x640 after a full-page screenshot.
+  assert.match((await ok("feather_screenshot")).text, /480x640 px PNG/);
+  const resetView = await ok("feather_resize", { reset: true });
+  assert.match(resetView.text, /Reset viewport to 1024x768 px/);
+  assert.match((await ok("feather_screenshot")).text, /1024x768 px PNG/);
+  await fails("feather_resize", { reset: true, width: 500, height: 500 }, /either reset=true or width\/height/);
+  passed("resize updates viewport & screenshots, survives full_page capture, and resets cleanly");
+
+  // ---- Console logs, network inspection, JavaScript dialogs, custom headers ----
+  const diagTab = await ok("feather_new_tab", { url: `${base}/dialogs`, include_snapshot: false });
+  assert.match(diagTab.text, /in new tab t\d+/);
+  // Let the async startup fetches complete.
+  await ok("feather_wait_for", { timeout_ms: 400 });
+
+  const consoleAll = await ok("feather_console_messages", { response_format: "json" });
+  const cMsgs = (consoleAll.structured?.messages ?? []) as Array<{ level: string; text: string }>;
+  assert.ok(cMsgs.some(m => m.level === "log" && m.text.includes("startup-log 42")), `expected startup-log in ${JSON.stringify(cMsgs)}`);
+  assert.ok(cMsgs.some(m => m.level === "warning" && m.text.includes("startup-warn")), `expected startup-warn in ${JSON.stringify(cMsgs)}`);
+  assert.ok(cMsgs.some(m => m.level === "error" && m.text.includes("startup-err")), `expected startup-err in ${JSON.stringify(cMsgs)}`);
+  const consoleWarnAlias = await ok("feather_console_messages", { level: "warn" });
+  assert.match(consoleWarnAlias.text, /\[warning\] startup-warn/);
+  const consoleErrOnly = await ok("feather_console_messages", { level: "error" });
+  assert.match(consoleErrOnly.text, /\[error\] startup-err/);
+  assert.ok(!consoleErrOnly.text.includes("startup-warn"), "level=error excludes warnings");
+  await ok("feather_console_messages", { clear: true });
+  assert.match((await ok("feather_console_messages")).text, /No console messages recorded/);
+  passed("console_messages captures startup logs, filters by level, and clears");
+
+  const netAll = await ok("feather_network_requests", { response_format: "json" });
+  const reqs = (netAll.structured?.requests ?? []) as Array<{ id: number; url: string; status: number }>;
+  const apiReq = reqs.find(r => r.url.endsWith("/api"));
+  const missingReq = reqs.find(r => r.url.endsWith("/missing-sub"));
+  assert.ok(apiReq && apiReq.status === 200, `expected 200 /api in ${JSON.stringify(reqs)}`);
+  assert.ok(missingReq && missingReq.status === 404, `expected 404 /missing-sub in ${JSON.stringify(reqs)}`);
+  const failedNet = await ok("feather_network_requests", { failed_only: true });
+  assert.match(failedNet.text, /404.*\/missing-sub/);
+  assert.ok(!failedNet.text.includes("/api "), "failed_only excludes 200 /api");
+  const apiDetail = await ok("feather_get_network_request", { request_id: apiReq.id });
+  assert.match(apiDetail.text, /Request #\d+: GET .*\/api/);
+  assert.match(apiDetail.text, /fetched from api/);
+  await fails("feather_get_network_request", { request_id: 999999 }, /No network request with id 999999/);
+  passed("network_requests and get_network_request capture status, filters, headers and body preview");
+
+  // Dialogs: default policy dismisses confirm (false) and prompt (null).
+  await ok("feather_click", { label: "Trigger confirm" });
+  await ok("feather_click", { label: "Trigger prompt" });
+  assert.match((await ok("feather_snapshot", { contains: "confirm=" })).text, /confirm=false/);
+  assert.match((await ok("feather_snapshot", { contains: "prompt=" })).text, /prompt=null/);
+  // Switch policy to accept with custom prompt text.
+  const armed = await ok("feather_handle_dialog", { accept: true, prompt_text: "Agent" });
+  assert.match(armed.text, /will be accepted \(prompt text: "Agent"\)/);
+  assert.match(armed.text, /confirm\("proceed\?"\) -> dismissed/);
+  await ok("feather_click", { label: "Trigger alert" });
+  await ok("feather_click", { label: "Trigger confirm" });
+  await ok("feather_click", { label: "Trigger prompt" });
+  assert.match((await ok("feather_snapshot", { contains: "confirm=" })).text, /confirm=true/);
+  assert.match((await ok("feather_snapshot", { contains: "prompt=" })).text, /prompt=Agent/);
+  const dialogLog = await ok("feather_handle_dialog", { clear: true, response_format: "json" });
+  const dialogs = (dialogLog.structured?.dialogs ?? []) as Array<{ kind: string; accepted: boolean; response?: string }>;
+  assert.ok(dialogs.some(d => d.kind === "alert"), "alert recorded");
+  assert.ok(dialogs.some(d => d.kind === "prompt" && d.accepted && d.response === "Agent"), "prompt response recorded");
+  assert.match((await ok("feather_handle_dialog")).text, /No JavaScript dialogs/);
+  await fails("feather_handle_dialog", { accept: false, prompt_text: "nope" }, /only be used with accept=true/);
+  passed("handle_dialog configures accept/dismiss/prompt_text and reads/clears dialog history");
+
+  // Extra HTTP headers per tab.
+  const setHdrs = await ok("feather_set_headers", { headers: { "X-Feather-Test": "v1.2-ok", Authorization: "Bearer tok-123" } });
+  assert.match(setHdrs.text, /Set 2 extra HTTP headers/);
+  const echoed = JSON.parse((await ok("feather_evaluate", { code: "fetch('/echo-headers').then(function (r) { return r.text(); })" })).text) as {
+    xFeatherTest: string | null;
+    authorization: string | null;
+  };
+  assert.equal(echoed.xFeatherTest, "v1.2-ok");
+  assert.equal(echoed.authorization, "Bearer tok-123");
+  await ok("feather_set_headers", { headers: {} });
+  const echoedAfterClear = JSON.parse((await ok("feather_evaluate", { code: "fetch('/echo-headers').then(function (r) { return r.text(); })" })).text) as {
+    xFeatherTest: string | null;
+    authorization: string | null;
+  };
+  assert.equal(echoedAfterClear.xFeatherTest, null);
+  assert.equal(echoedAfterClear.authorization, null);
+  await ok("feather_close_tab");
+  passed("set_headers attaches custom headers to broker fetches and clears with {}");
+
+  // ---- Same-origin iframe traversal & interaction ----
+  const iframePage = await ok("feather_navigate", { url: `${base}/iframe-host` });
+  assert.match(iframePage.text, /--- iframe/);
+  assert.match(iframePage.text, /Inside frame/);
+  assert.match(iframePage.text, /\[button: Frame Button\]\(e\d+\)/);
+  await ok("feather_click", { label: "Frame Button" });
+  assert.match((await ok("feather_snapshot", { contains: "frame button clicked" })).text, /frame button clicked/);
+  passed("same-origin iframes appear in snapshots and their controls can be clicked");
 
   // ---- Bad addresses ----
   await fails("feather_navigate", { url: "file:///C:/Windows/win.ini" }, /can open http and https addresses/);

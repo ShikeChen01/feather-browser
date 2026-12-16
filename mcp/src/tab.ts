@@ -12,7 +12,8 @@
  *    own JavaScript reports and nothing else. So all scrolling here is wheel
  *    input, and `syncScroll` re-aligns the two before anything is measured.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
+import path from "node:path";
 
 import { CdpClosedError, CdpConnection, CdpError, CdpTimeoutError } from "./cdp.js";
 import { type Config, MAX_FULL_PAGE_HEIGHT } from "./config.js";
@@ -151,6 +152,143 @@ export interface Screenshot {
   cutFrom?: number;
 }
 
+export interface HoverResult {
+  desc: string;
+  ref: string;
+  reachable: boolean;
+  fallback?: string;
+  matches?: number;
+}
+
+export interface DragResult {
+  sourceDesc: string;
+  targetDesc: string;
+  sourceRef: string;
+  targetRef: string;
+  fallback?: string;
+}
+
+export interface ResizeResult {
+  width: number;
+  height: number;
+  deviceScaleFactor: number;
+  reset: boolean;
+}
+
+export interface UploadFileResult {
+  desc: string;
+  ref: string;
+  names: string[];
+  count: number;
+  totalBytes: number;
+}
+
+export interface FillField {
+  ref?: string | undefined;
+  selector?: string | undefined;
+  label?: string | undefined;
+  value: string | boolean | string[];
+}
+
+export interface FillFieldOutcome {
+  desc: string;
+  ref: string;
+  action: "typed" | "selected" | "checked" | "unchecked" | "uploaded";
+  detail?: string;
+}
+
+export interface ConsoleEntry {
+  id: number;
+  level: string;
+  text: string;
+  url: string;
+  timestampMs: number;
+}
+
+export interface DialogEntry {
+  id: number;
+  kind: string;
+  message: string;
+  defaultValue?: string;
+  accepted: boolean;
+  response?: string;
+  url: string;
+  timestampMs: number;
+}
+
+export interface NetworkHeader {
+  name: string;
+  value: string;
+}
+
+export interface NetworkEntry {
+  id: number;
+  method: string;
+  url: string;
+  finalUrl: string;
+  status: number;
+  statusText: string;
+  ok: boolean;
+  blocked: boolean;
+  isSubresource: boolean;
+  contentType?: string;
+  error?: string;
+  requestBytes: number;
+  responseBytes: number;
+  durationMs: number;
+  timestampMs: number;
+}
+
+export interface NetworkEntryDetail extends NetworkEntry {
+  requestHeaders: NetworkHeader[];
+  responseHeaders: NetworkHeader[];
+  bodyPreview?: string;
+}
+
+const MAX_UPLOAD_FILE_BYTES = 8 * 1024 * 1024;
+const MAX_UPLOAD_TOTAL_BYTES = 16 * 1024 * 1024;
+
+const MIME_BY_EXT: Record<string, string> = {
+  ".txt": "text/plain",
+  ".html": "text/html",
+  ".htm": "text/html",
+  ".css": "text/css",
+  ".js": "application/javascript",
+  ".mjs": "application/javascript",
+  ".json": "application/json",
+  ".xml": "application/xml",
+  ".csv": "text/csv",
+  ".md": "text/markdown",
+  ".pdf": "application/pdf",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".zip": "application/zip",
+  ".gz": "application/gzip",
+  ".mp3": "audio/mpeg",
+  ".mp4": "video/mp4",
+  ".wav": "audio/wav",
+  ".wasm": "application/wasm"
+};
+
+function mimeFromPath(filePath: string): string {
+  return MIME_BY_EXT[path.extname(filePath).toLowerCase()] ?? "application/octet-stream";
+}
+
+function parseBoolValue(value: string | boolean | string[], desc: string): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const low = value.trim().toLowerCase();
+    if (low === "true" || low === "1" || low === "yes" || low === "on") return true;
+    if (low === "false" || low === "0" || low === "no" || low === "off") return false;
+  }
+  throw new ToolError(`${desc} expects a boolean value (true or false).`);
+}
+
 const HINTS: Record<string, string> = {
   unknown_ref: "Refs come from the page outline: call feather_snapshot and use a ref from it.",
   stale_ref: "The page changed since that outline: call feather_snapshot for current refs.",
@@ -159,7 +297,11 @@ const HINTS: Record<string, string> = {
   invalid_selector: "",
   not_editable: "Use feather_click for buttons and links, feather_select_option for drop-down lists.",
   not_select: "Use feather_click for checkboxes, radio buttons and custom drop-downs.",
-  no_option: ""
+  no_option: "",
+  not_toggle: "Use feather_click or feather_type for non-toggle controls.",
+  not_file_input: 'Point at an <input type="file"> element (use feather_snapshot with mode="controls" to find its ref).',
+  single_file_only: "Pass a single file path for this input, or point at an input with the multiple attribute.",
+  file_attach_failed: ""
 };
 
 function sleep(ms: number): Promise<void> {
@@ -266,6 +408,7 @@ export class Tab {
   private history: string[] = [];
   private historyIndex = -1;
   private cached: { selector: string; outline: Outline } | undefined;
+  private customViewport: { width: number; height: number; deviceScaleFactor: number } | undefined;
   /** Last known address and title, for listings that must not touch the page. */
   url = "about:blank";
   title = "";
@@ -298,6 +441,20 @@ export class Tab {
       return await this.conn.send<T>(method, params, { sessionId, timeoutMs: timeoutMs ?? this.cfg.commandTimeoutMs });
     } catch (error) {
       throw this.explain(error);
+    }
+  }
+
+  /** Sends a Feather v1.2+ CDP extension command, turning "method not found" into a clear upgrade hint. */
+  private async sendFeather<T = Record<string, unknown>>(method: string, params: object = {}, timeoutMs?: number): Promise<T> {
+    try {
+      return await this.send<T>(method, params, timeoutMs);
+    } catch (error) {
+      if (error instanceof CdpError && (error.code === -32601 || /not found|unknown method/i.test(error.message))) {
+        throw new ToolError(
+          `This feature requires Feather v1.2.0 or newer (CDP method "${method}" is not supported by the running binary). Update Feather or point FEATHER_BIN at a v1.2.0+ build.`
+        );
+      }
+      throw error;
     }
   }
 
@@ -657,6 +814,204 @@ export class Tab {
     return outcome.value ?? { t: "undefined" };
   }
 
+  async hover(target: Target): Promise<HoverResult> {
+    this.cached = undefined;
+    const spot = await this.reveal(target);
+    // reveal() already moved the real CDP pointer over the target when it is sized & in view,
+    // which updates CSS :hover. Also fire JS mouse/pointer hover events so JS menus & tooltips
+    // respond reliably even when script geometry disagrees with paint.
+    await this.call("jsHover", { ref: spot.ref });
+    await this.settle(400, 120);
+    return {
+      desc: spot.desc,
+      ref: spot.ref,
+      reachable: spot.reachable,
+      ...(spot.reachable ? {} : { fallback: spot.obstacle ?? "the pointer could not reach it" }),
+      ...(spot.matches !== undefined ? { matches: spot.matches } : {})
+    };
+  }
+
+  async drag(source: Target, destination: Target): Promise<DragResult> {
+    this.cached = undefined;
+    const src = await this.reveal(source);
+    const dst = await this.call<Located>("locate", destination);
+    if (!dst.sized) throw new ToolError(`${dst.desc} has no box in the page's layout, so nothing can be dropped on it.`);
+    const canRealDrag = src.reachable && dst.inView;
+    let fallback: string | undefined;
+    if (canRealDrag) {
+      await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: src.x, y: src.y });
+      await this.send("Input.dispatchMouseEvent", { type: "mousePressed", x: src.x, y: src.y, button: "left", clickCount: 1 });
+      const steps = 4;
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        await this.send("Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          x: src.x + (dst.x - src.x) * t,
+          y: src.y + (dst.y - src.y) * t,
+          button: "left",
+          buttons: 1
+        });
+      }
+      await this.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: dst.x, y: dst.y, button: "left", clickCount: 1 });
+      // Also dispatch HTML5 drag-and-drop DataTransfer events so draggable drop zones respond.
+      await this.call("jsDrag", { sourceRef: src.ref, targetRef: dst.ref, syntheticPointer: false });
+    } else {
+      fallback = !src.reachable
+        ? (src.obstacle ?? "the pointer could not reach the source element")
+        : "source and destination were not both in the viewport at the same time";
+      await this.call("jsDrag", { sourceRef: src.ref, targetRef: dst.ref, syntheticPointer: true });
+    }
+    await this.settle(600, 150);
+    return { sourceDesc: src.desc, targetDesc: dst.desc, sourceRef: src.ref, targetRef: dst.ref, ...(fallback ? { fallback } : {}) };
+  }
+
+  async resize(options: { width?: number | undefined; height?: number | undefined; deviceScaleFactor?: number | undefined; reset?: boolean | undefined }): Promise<ResizeResult> {
+    this.cached = undefined;
+    if (options.reset) {
+      await this.send("Emulation.clearDeviceMetricsOverride");
+      this.customViewport = undefined;
+      await this.settle(300, 80);
+      const info = await this.refresh();
+      return { width: info.viewportWidth || 1024, height: info.viewportHeight || 768, deviceScaleFactor: 1, reset: true };
+    }
+    const width = options.width;
+    const height = options.height;
+    if (width === undefined || height === undefined) {
+      throw new ToolError("Give both width and height (or set reset=true to restore the default 1024x768 viewport).");
+    }
+    const deviceScaleFactor = options.deviceScaleFactor ?? 1;
+    await this.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor, mobile: false });
+    this.customViewport = { width, height, deviceScaleFactor };
+    await this.settle(300, 80);
+    const info = await this.refresh();
+    return { width: info.viewportWidth || width, height: info.viewportHeight || height, deviceScaleFactor, reset: false };
+  }
+
+  async uploadFile(target: Target, paths: string[]): Promise<UploadFileResult> {
+    this.cached = undefined;
+    if (paths.length === 0) throw new ToolError("Give at least one file path to attach.");
+    const files: Array<{ name: string; mimeType: string; lastModified: number; base64: string }> = [];
+    let totalBytes = 0;
+    for (const filePath of paths) {
+      if (!path.isAbsolute(filePath)) {
+        throw new ToolError(`File paths must be absolute; "${filePath}" is relative.`);
+      }
+      let stat;
+      try {
+        stat = statSync(filePath);
+      } catch {
+        throw new ToolError(`File does not exist or cannot be read: ${filePath}`);
+      }
+      if (!stat.isFile()) {
+        throw new ToolError(`Not a regular file: ${filePath}`);
+      }
+      if (stat.size > MAX_UPLOAD_FILE_BYTES) {
+        throw new ToolError(`${path.basename(filePath)} is ${(stat.size / 1048576).toFixed(1)} MB, exceeding the 8 MB per-file upload limit.`);
+      }
+      totalBytes += stat.size;
+      if (totalBytes > MAX_UPLOAD_TOTAL_BYTES) {
+        throw new ToolError(`Total upload size exceeds the 16 MB per-call limit.`);
+      }
+      const bytes = readFileSync(filePath);
+      files.push({
+        name: path.basename(filePath),
+        mimeType: mimeFromPath(filePath),
+        lastModified: Math.round(stat.mtimeMs),
+        base64: bytes.toString("base64")
+      });
+    }
+    const done = await this.call<{ count: number; names: string[]; desc: string; ref: string }>("setFiles", { target, files });
+    await this.settle(500, 120);
+    return { desc: done.desc, ref: done.ref, names: done.names, count: done.count, totalBytes };
+  }
+
+  async fillForm(fields: FillField[], submit: boolean): Promise<FillFieldOutcome[]> {
+    this.cached = undefined;
+    const outcomes: FillFieldOutcome[] = [];
+    let lastTextRef: string | undefined;
+    for (const field of fields) {
+      const target: Target = field.ref !== undefined ? { ref: field.ref } : field.selector !== undefined ? { selector: field.selector } : { label: field.label as string };
+      const info = await this.call<{
+        ref: string;
+        kind: string;
+        tag: string;
+        type: string;
+        desc: string;
+        checked: boolean;
+        disabled: boolean;
+        multiple: boolean;
+      }>("describeControl", target);
+      if (info.disabled) throw new ToolError(`${info.desc} is disabled.`);
+
+      if (info.tag === "input" && info.type === "file") {
+        const list = typeof field.value === "string" ? [field.value] : Array.isArray(field.value) ? field.value : undefined;
+        if (!list) throw new ToolError(`${info.desc} is a file input: pass a file path string or array of file paths.`);
+        const uploaded = await this.uploadFile({ ref: info.ref }, list);
+        outcomes.push({ desc: uploaded.desc, ref: uploaded.ref, action: "uploaded", detail: uploaded.names.join(", ") });
+      } else if (info.kind === "checkbox" || info.kind === "radio" || info.kind === "switch") {
+        const want = parseBoolValue(field.value, info.desc);
+        const res = await this.call<{ checked: boolean; desc: string }>("setChecked", { ref: info.ref, checked: want });
+        outcomes.push({ desc: res.desc, ref: info.ref, action: res.checked ? "checked" : "unchecked" });
+      } else if (info.tag === "select") {
+        if (typeof field.value !== "string") throw new ToolError(`${info.desc} is a <select> list: pass the option text or value as a string.`);
+        const desc = await this.selectOption({ ref: info.ref }, field.value, undefined);
+        outcomes.push({ desc, ref: info.ref, action: "selected" });
+      } else {
+        if (typeof field.value !== "string") throw new ToolError(`${info.desc} expects text as a string.`);
+        const typed = await this.type({ ref: info.ref }, field.value, true, false);
+        lastTextRef = typed.ref;
+        outcomes.push({ desc: typed.desc, ref: typed.ref, action: "typed", ...(typed.forced ? { detail: "set directly" } : {}) });
+      }
+    }
+    if (submit) {
+      if (lastTextRef !== undefined) {
+        await this.call("prepareInput", { ref: lastTextRef, clear: false });
+      }
+      await this.key("Enter");
+    }
+    await this.settle();
+    return outcomes;
+  }
+
+  // ---- Console, network, dialogs, extra headers ---------------------------
+
+  async consoleMessages(clear = false): Promise<ConsoleEntry[]> {
+    const reply = await this.sendFeather<{ messages: ConsoleEntry[] }>("Feather.getConsoleMessages", { clear });
+    return reply.messages ?? [];
+  }
+
+  async networkRequests(clear = false): Promise<NetworkEntry[]> {
+    const reply = await this.sendFeather<{ requests: NetworkEntry[] }>("Feather.getNetworkRequests", { clear });
+    return reply.requests ?? [];
+  }
+
+  async networkRequest(id: number): Promise<NetworkEntryDetail | undefined> {
+    const reply = await this.sendFeather<({ found: true } & NetworkEntryDetail) | { found: false }>("Feather.getNetworkRequest", { id });
+    if (!reply.found) return undefined;
+    return reply;
+  }
+
+  async handleDialog(options: { accept?: boolean | undefined; promptText?: string | undefined; clear?: boolean | undefined }): Promise<DialogEntry[]> {
+    if (options.accept !== undefined) {
+      await this.sendFeather("Feather.setDialogPolicy", {
+        accept: options.accept,
+        ...(options.promptText !== undefined ? { promptText: options.promptText } : {})
+      });
+    }
+    const reply = await this.sendFeather<{ dialogs: DialogEntry[] }>("Feather.getDialogs", { clear: options.clear ?? false });
+    return reply.dialogs ?? [];
+  }
+
+  async setExtraHeaders(headers: Record<string, string>): Promise<void> {
+    for (const [k, v] of Object.entries(headers)) {
+      if (!k.trim()) throw new ToolError("Header names must not be empty.");
+      if (/[\r\n\0]/.test(k) || /[\r\n\0]/.test(v)) {
+        throw new ToolError(`Header "${k}" contains forbidden CR, LF, or NUL characters.`);
+      }
+    }
+    await this.send("Network.setExtraHTTPHeaders", { headers });
+  }
+
   // ---- Screenshots --------------------------------------------------------
 
   private async capture(): Promise<Buffer> {
@@ -673,12 +1028,22 @@ export class Tab {
     if (fullPage && info.scrollHeight > info.viewportHeight) {
       const height = Math.min(info.scrollHeight, MAX_FULL_PAGE_HEIGHT);
       if (height < info.scrollHeight) cutFrom = info.scrollHeight;
+      const dsf = this.customViewport?.deviceScaleFactor ?? 1;
       await this.wheel(0, -10_000_000);
-      await this.send("Emulation.setDeviceMetricsOverride", { width: info.viewportWidth, height, deviceScaleFactor: 1, mobile: false });
+      await this.send("Emulation.setDeviceMetricsOverride", { width: info.viewportWidth, height, deviceScaleFactor: dsf, mobile: false });
       try {
         png = await this.capture();
       } finally {
-        await this.send("Emulation.clearDeviceMetricsOverride").catch(() => undefined);
+        if (this.customViewport) {
+          await this.send("Emulation.setDeviceMetricsOverride", {
+            width: this.customViewport.width,
+            height: this.customViewport.height,
+            deviceScaleFactor: this.customViewport.deviceScaleFactor,
+            mobile: false
+          }).catch(() => undefined);
+        } else {
+          await this.send("Emulation.clearDeviceMetricsOverride").catch(() => undefined);
+        }
         await this.wheel(0, info.scrollY).catch(() => undefined);
       }
     } else {
