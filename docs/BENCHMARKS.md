@@ -102,10 +102,6 @@ RAM reductions of 2x–20x come from deliberate engineering tradeoffs. To make t
 
 ### Measured Stress Benchmarks (Where Stock Chrome Is Faster)
 
-[![Feather Memory-vs-Performance Tradeoffs — 14-Second Benchmark Video (click for 1080p MP4)](benchmarks/feather-tradeoffs-preview.gif)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-tradeoffs-demo.mp4)
-
-*14-second honest tradeoff video ([1080p MP4](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-tradeoffs-demo.mp4) · [`feather-tradeoffs-demo.mp4`](benchmarks/feather-tradeoffs-demo.mp4) · [Scoreboard PNG](benchmarks/tradeoffs-summary.png))*
-
 Reproducible locally with `node tools/bench-tradeoffs.mjs --auto --out docs/results/2026-12-16-tradeoffs.json` (zero npm deps, ephemeral local `127.0.0.1` server, Windows 11 x64 / NVIDIA RTX 3070 Ti; raw JSON: [`2026-12-16-tradeoffs.json`](results/2026-12-16-tradeoffs.json)):
 
 | Stress Workload (Lower ms = Faster) | Chrome (Headless, GPU on) | Chrome (`--disable-gpu` + `--optimize-for-size`)* | Feather Compatibility Host (WebView2, GPU on) | Feather Pure-Rust Engine (`--engine feather --headless`) |

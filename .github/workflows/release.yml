@@ -301,4 +301,3 @@ jobs:
             release-assets/SHA256SUMS.txt
             docs/benchmarks/feather-vs-chrome-15s-demo.mp4
             docs/benchmarks/feather-vs-chrome-demo.mp4
-            docs/benchmarks/feather-tradeoffs-demo.mp4

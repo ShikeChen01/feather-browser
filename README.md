@@ -142,11 +142,20 @@ Cutting 70%–95% of Chrome's RAM isn't free — every optimization trades away 
 | **Auto-freeze (30 s) & auto-unload (600 s / budget)** | **92%–95%** idle RAM reduction | Brief wake-up pause on frozen tabs, full reload (preserving scroll) on unloaded tabs, paused background timers | `--memory-budget-mb <MB>`, `--discard-after-secs <SECS>`, `suspend_after_secs` (`0` = disable) |
 | **Pure-Rust Engine (`--engine feather`)** | **~14.9 MB / 1 tab** (~10x smaller than Chrome) | Bytecode JS interpreter (slower than V8 JIT on heavy compute), CPU 2D painting (no WebGL/WebGPU/60fps GPU shaders), no Wasm/WebRTC/IndexedDB | Switch per workload: `--engine feather` (max density) vs default Compatibility Host (full Chrome parity) |
 
-> **Measured speed tradeoffs ([`tools/bench-tradeoffs.mjs`](tools/bench-tradeoffs.mjs)):** On our local stress suite (RTX 3070 Ti, Win11 x64), disabling GPU in headless Chromium makes WebGL shader rendering **7.6× slower** (`16.2 ms → 122.4 ms`), `--optimize-for-size` adds **1.3×–2.6×** on CPU-bound JS micro-benchmarks (`1.9 ms → 2.4–3.2 ms`), and `--engine feather`'s JIT-free bytecode VM is **9× slower** on pure JS compute (`17.1 ms`) and **3.4× slower** on Canvas 2D (`182.6 ms` vs `54.4 ms`, with no WebGL) — in exchange for **~14.9 MB / tab** RAM and strict ACG sandboxing. See the full table and raw JSON in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md#5-honest-tradeoffs--where-feather-is-slower).
+#### Measured Stress Benchmarks (Where Stock Chrome Is Faster)
 
-[![Feather Memory-vs-Performance Tradeoffs — 14-Second Benchmark Video (click for 1080p MP4)](docs/benchmarks/feather-tradeoffs-preview.gif)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-tradeoffs-demo.mp4)
+Reproducible locally via `node tools/bench-tradeoffs.mjs --auto` (Windows 11 x64, NVIDIA RTX 3070 Ti; raw JSON: [`2026-12-16-tradeoffs.json`](docs/results/2026-12-16-tradeoffs.json)):
 
-*14-second honest tradeoff breakdown ([1080p MP4](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-tradeoffs-demo.mp4) · [Local MP4](docs/benchmarks/feather-tradeoffs-demo.mp4) · [Scoreboard PNG](docs/benchmarks/tradeoffs-summary.png) · [Raw JSON](docs/results/2026-12-16-tradeoffs.json))*
+| Stress Workload (Lower ms = Faster) | Chrome (GPU on) | Chrome (`--disable-gpu` + `--optimize-for-size`)* | Feather WebView2 (GPU on) | Feather Pure-Rust (`--engine feather`) |
+| --- | ---: | ---: | ---: | ---: |
+| **WebGL 30-Frame Shader Draw** | **16.2 ms** (1,852 FPS) | **122.4 ms** (**7.6× slower**, SW fallback) | **18.0 ms** (1,667 FPS) | **Unsupported** (CPU 2D only) |
+| **JS Prime Sieve (`n = 150,000`)** | **1.9 ms** (V8 JIT) | **2.4 ms** (1.3×) | **3.2 ms** (1.7×) | **17.1 ms** (**9.0× slower**, JIT-free VM) |
+| **JSON Round-Trip (2,500 objects)** | **0.7 ms** | **1.3 ms** (1.9×) | **1.8 ms** (2.6×) | **9.0 ms** (**12.9× slower**) |
+| **DOM 3,000-Node Reflow** | **12.9 ms** | **11.9 ms** | **16.0 ms** (1.2×) | **24.2 ms** (**1.9× slower**) |
+| **Canvas 2D (1,200 rects × 15f)** | **54.4 ms** (276 FPS) | *deferred SW queue* | **36.5 ms** (411 FPS) | **182.6 ms** (**3.4× slower**, CPU 2D) |
+| **Back Navigation (`history.back`)** | **8.2 ms** (BFCache) | **13.9 ms** (1.7×, BFCache off) | **10.6 ms** (1.3×, BFCache off) | **12.1 ms** (1.5×) |
+
+*\*Exact flags used by Feather's Linux/macOS `--headless` Compatibility Host. See full methodology & notes in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md#5-honest-tradeoffs--where-feather-is-slower).*
 
 ---
 
