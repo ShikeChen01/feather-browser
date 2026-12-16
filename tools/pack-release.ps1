@@ -143,14 +143,14 @@ $launcher = "@echo off`r`nstart `"`" `"%~dp0feather.exe`" %*`r`n"
 $portableReadme = @"
 Feather Browser (Windows x64 Portable Bundle)
 =============================================
-Ultra-Light Windows Browser | 100% Web Compatibility | Native Win32 Toolbar
+Low-RAM Browser & Pure-Rust Headless Engine Built for AI Agents
 
 Quick Start
 -----------
 - Double-click "feather.exe" (or "Feather Browser.cmd") to launch Feather
-  Browser with its native Win32 toolbar, tuned WebView2 engine, 4,800-host
-  ad/tracker blocker, automatic background tab hibernation, and 1-click
-  Unload Tabs button.
+  Browser in Compatibility Host mode (tuned WebView2 + native Win32 toolbar,
+  4,805-domain ad/tracker blocker, automatic idle-tab hibernation, and
+  1-click Unload Tabs).
 - Click the gear icon in the toolbar at any time to choose your Search Engine
   (Google, DuckDuckGo, Bing, Brave, Startpage), toggle Ad & Tracker Blocking,
   or tune Auto-Freeze and Auto-Unload timings.
@@ -166,8 +166,12 @@ Command-Line Options
   feather.exe --webview-ui [URL ...]
       Launch with the classic HTML toolbar instead of the native Win32 toolbar.
 
+  feather.exe --engine feather --headless --remote-debugging-port <port>
+      Launch Feather's sandboxed pure-Rust headless engine (~15 MB / tab,
+      zero WebView2) for AI agent automation and MCP.
+
   feather.exe --engine feather [URL ...]
-      Launch using Feather's experimental sandboxed pure-Rust engine.
+      Launch a windowed session using Feather's sandboxed pure-Rust engine.
 
   feather.exe --remote-debugging-port <port>
       Expose the Chrome DevTools Protocol (CDP) endpoint on 127.0.0.1
