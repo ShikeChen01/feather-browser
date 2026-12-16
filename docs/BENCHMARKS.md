@@ -17,7 +17,7 @@ Measured on local web pages with zero Chromium or WebView2 processes:
 | **JavaScript Conformance (`test262`)** | **52,860 / 53,801 (98.25%)**, 0 crashes | — |
 | **CSS2 Visual Conformance (WPT reftests)** | **5,635 / 5,828 (96.7%)**, 0 crashes | — |
 | **Local CDP Parity Checks** | **17 / 17 pass** | — |
-| **Official MCP Server (`mcp/` smoke suite)** | **29 / 29 pass** (all 21 tools) | — |
+| **Official MCP Server (`mcp/` smoke suite)** | **39 / 39 pass** (all 31 tools) | — |
 
 Raw engine memory breakdown notes live in [`engine/docs/results/`](../engine/docs/results/).
 

@@ -82,7 +82,7 @@ await page.goto('https://example.com');
 
 ## 3. Official MCP Server (`mcp/`)
 
-Feather ships an official stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server in [`mcp/`](../mcp/) that drives Feather's pure-Rust headless engine (`--engine feather`) with 21 structured browsing tools (`feather_navigate`, `feather_snapshot`, `feather_click`, `feather_type`, `feather_screenshot`, multi-tab and cookie tools).
+Feather ships an official stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server in [`mcp/`](../mcp/) that drives Feather's pure-Rust headless engine (`--engine feather`) with **31 structured browsing & debugging tools** — full Chrome/Playwright MCP parity (`feather_navigate`, `feather_snapshot`, `feather_click`, `feather_hover`, `feather_drag`, `feather_type`, `feather_fill_form`, `feather_upload_file`, `feather_resize`, `feather_handle_dialog`, `feather_console_messages`, `feather_network_requests`, `feather_get_network_request`, `feather_set_headers`, `feather_screenshot`, plus multi-tab and cookie tools).
 
 > **Platform note:** `mcp/` requires Node.js 22+ and currently runs on **Windows** alongside `--engine feather`. Linux support is our #1 roadmap priority — see [`docs/LINUX_PORT.md`](LINUX_PORT.md).
 

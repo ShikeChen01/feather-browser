@@ -10,7 +10,7 @@ flowchart LR
     AGENT -->|"Mode 2: Compatibility Host<br/>(default on Linux / macOS / Windows)"| COMPAT_HOST
 
     subgraph ENGINE_HOST["Mode 1: Pure-Rust Agent Engine (~15 MB / tab)"]
-        MCP["Official MCP Server (mcp/)<br/>21 tools · text outlines · PNGs"]
+        MCP["Official MCP Server (mcp/)<br/>31 tools · text outlines · PNGs"]
         BRK["Trusted Broker + CDP Server<br/>(feather-viewer · feather-cdp · feather-fetch)"]
         WKR["OS-Sandboxed Content Worker<br/>(HTML5 · DOM · CSS · Layout · JS 98.25% test262)<br/>Win: AppContainer + ACG · Linux: seccomp + Landlock (planned)"]
         MCP --> BRK
@@ -30,7 +30,7 @@ flowchart LR
 
 ## Mode 1: Pure-Rust Headless Engine (`--engine feather`) & MCP Server (`mcp/`)
 
-Our long-term core is a **28-crate (~309k LOC) clean-room Rust browser engine** in [`engine/`](../engine/) paired with an official 21-tool stdio MCP server in [`mcp/`](../mcp/).
+Our long-term core is a **28-crate (~309k LOC) clean-room Rust browser engine** in [`engine/`](../engine/) paired with an official 31-tool stdio MCP server in [`mcp/`](../mcp/).
 
 - **Purpose-built for AI agent workloads:**
   - **Bytecode JS interpreter (JIT-free):** `feather-js` runs a NaN-boxed register-bytecode interpreter with lazy function compilation, inline caches, and incremental mark-sweep GC (**52,860 / 53,801 = 98.25% `test262`**, 0 crashes). Staying JIT-free keeps per-tab memory small and lets the sandbox enforce strict kernel **Arbitrary Code Guard (ACG)** / W^X.

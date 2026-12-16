@@ -70,7 +70,7 @@ Run Feather's own 28-crate Rust engine headless with zero Chromium or WebView2 (
 feather.exe --engine feather --headless --remote-debugging-port 9222
 ```
 
-Or attach the official 21-tool [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server in [`mcp/`](mcp/) directly to Claude Code, Antigravity, Cursor, Windsurf, or Claude Desktop — giving agents structured text-outline snapshots (`[Sign in](e4)`), viewport/full-page PNG screenshots, isolated temporary profiles, and multi-tab control:
+Or attach the official 31-tool [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server in [`mcp/`](mcp/) directly to Claude Code, Antigravity, Cursor, Windsurf, or Claude Desktop — giving agents structured text-outline snapshots (`[Sign in](e4)` with same-origin iframe support), batch form fill, file upload, hover/drag, viewport resize, native console & network inspection, JS dialog handling, custom headers, viewport/full-page PNG screenshots, isolated temporary profiles, and multi-tab control:
 
 ```bash
 cd mcp
@@ -84,7 +84,7 @@ claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/i
 agy mcp add feather node <path-to-feather-browser>/mcp/dist/index.js
 ```
 
-See [`mcp/README.md`](mcp/README.md) for the complete 21-tool reference, JSON client config, and end-to-end smoke tests (`npm run smoke`).
+See [`mcp/README.md`](mcp/README.md) for the complete 31-tool reference, JSON client config, and end-to-end smoke tests (`npm run smoke`).
 
 ---
 
@@ -98,7 +98,7 @@ Feather's pure-Rust engine (`engine/`, ~309k LOC across 28 crates, 20 of which a
 | **Rendering** | Skia + Viz + ANGLE GPU process, WebGL / WebGPU | CPU / 2D painting (HTML5, CSS/Flex/Grid, Canvas 2D, SVG, Shadow DOM); **5,635 / 5,828** WPT CSS2 reftests | Delivers crisp layout, DOM, and screenshots while skipping Chromium's ~100–200 MB GPU process |
 | **Networking** | Custom `//net` + BoringSSL + HTTP/3 | Delegates TLS/HTTP/2/certs to the OS (`WinHTTP` today; Linux backend planned); RFC 6265 cookies, RFC 9111 cache & CORS in Rust | Keeps the binary tiny and lets the host OS handle TLS and root certificates |
 | **Isolation** | Multi-process + OOPIF Site Isolation | Broker + OS-sandboxed content worker (Windows AppContainer + Low-IL + ACG + Job Object; Linux seccomp/Landlock/namespaces planned) | Strong per-tab isolation at ~15 MB/tab with a minimal process tree |
-| **Web APIs** | Full desktop web platform | Core agent web: HTML5/XML, DOM, Events, Shadow DOM, Custom Elements, Fetch, WebSockets, WebStorage, History, Timers, CSP, Chrome-compatible CDP + 21 MCP tools | Built for everyday agent browsing; desktop-heavy APIs (WebAssembly, IndexedDB, Service Workers, WebRTC, WebGL/WebGPU, DRM, Extensions) are served by Compatibility Host mode |
+| **Web APIs** | Full desktop web platform | Core agent web: HTML5/XML, DOM, Events, Shadow DOM, Custom Elements, Fetch, WebSockets, WebStorage, History, Timers, CSP, Chrome-compatible CDP + 31 MCP tools | Built for everyday agent browsing; desktop-heavy APIs (WebAssembly, IndexedDB, Service Workers, WebRTC, WebGL/WebGPU, DRM, Extensions) are served by Compatibility Host mode |
 
 Need a heavy WebGL/WebRTC/IndexedDB app today? Run Feather's **Compatibility Host** (default mode on Linux/macOS/Windows) for full Chromium parity while still cutting RAM 2x–20x.
 
@@ -110,7 +110,7 @@ Need a heavy WebGL/WebRTC/IndexedDB app today? Run Feather's **Compatibility Hos
 
 - **1 headless tab:** **14.9 MB** private RAM (vs ~144 MB headless Chrome on the same local pages)
 - **10 headless tabs:** **58.9 MB** private RAM (vs ~263 MB headless Chrome)
-- **Spec & protocol checks:** **98.25% `test262`** (52,860 / 53,801, 0 crashes), **5,635 / 5,828** WPT CSS2 reftests, **17 / 17** local CDP checks, **29 / 29** `mcp/` end-to-end tool checks.
+- **Spec & protocol checks:** **98.25% `test262`** (52,860 / 53,801, 0 crashes), **5,635 / 5,828** WPT CSS2 reftests, **17 / 17** local CDP checks, **39 / 39** `mcp/` end-to-end tool checks.
 
 ### Compatibility Host vs. Stock Google Chrome 158 (10 Live Websites, Zero Extensions)
 
@@ -186,7 +186,7 @@ Follow our milestone-by-milestone engineering plan in **[`docs/LINUX_PORT.md`](d
 ## Documentation & Community
 
 - **[Linux Engine Port Roadmap](docs/LINUX_PORT.md)** — Exact crate-by-crate plan to bring `--engine feather --headless` & `mcp/` to Linux & Docker
-- **[Official MCP Server](mcp/README.md)** — 21 stdio MCP tools for Claude Code, Antigravity, Cursor, and AI agents
+- **[Official MCP Server](mcp/README.md)** — 31 stdio MCP tools (full Chrome/Playwright MCP parity) for Claude Code, Antigravity, Cursor, and AI agents
 - **[Agent & CLI User Guide](docs/USER_GUIDE.md)** — Linux/Docker/macOS/Windows setup, Playwright/Puppeteer, CLI flags, and HTTP fleet control API
 - **[Architecture](docs/ARCHITECTURE.md)** & **[Engine Internals](engine/docs/ARCHITECTURE.md)** — How both the Compatibility Host and the 28-crate pure-Rust engine work
 - **[Benchmarks & Video](docs/BENCHMARKS.md)** — Side-by-side charts, still frames, and raw CSV/JSON telemetry

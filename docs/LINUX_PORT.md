@@ -1,6 +1,6 @@
 # Linux Native Engine Port Roadmap (`--engine feather`)
 
-**Goal:** Run Feather's pure-Rust headless browser engine (`--engine feather --headless`) and official 21-tool MCP server (`mcp/`) natively on **Linux (x64 / arm64) and Docker containers** at ~15 MB/tab with zero Chromium dependency.
+**Goal:** Run Feather's pure-Rust headless browser engine (`--engine feather --headless`) and official 31-tool MCP server (`mcp/`) natively on **Linux (x64 / arm64) and Docker containers** at ~15 MB/tab with zero Chromium dependency.
 
 > **Current status:** Feather's **Compatibility Host** (`src/unix_host.rs`) already runs natively on Linux and macOS (wrapping system Chromium with Feather's memory flags, 4,805-domain PAC blocker, and RAM watchdog). The **28-crate pure-Rust engine** (`engine/`) currently builds and runs on Windows only because 8 thin leaf crates bind to Win32 APIs.
 
@@ -102,7 +102,7 @@ Every Windows dependency in `engine/` lives inside these 8 leaf crates. Because 
      - Gate `--window` GUI behind `#[cfg(windows)]` initially; build `feather-viewer` in headless + `--content-worker` + `--remote-debugging-port` mode on Linux.
      - Implement `memory.rs` via `/proc/self/smaps_rollup` / `/proc/self/statm`.
      - Wire `--engine feather` into `src/unix_host.rs` (or a shared cross-platform CDP bridge) and update `mcp/src/engine.ts` executable discovery for Linux (`feather` binary + `feather-viewer` sibling, XDG temp/cache paths instead of `%LOCALAPPDATA%`).
-   - **Unlocks:** `feather --engine feather --headless --remote-debugging-port 9222` and `mcp/` (`npm run smoke` — all 29 checks) passing natively on Linux and inside a slim Docker image!
+   - **Unlocks:** `feather --engine feather --headless --remote-debugging-port 9222` and `mcp/` (`npm run smoke` — all 39 checks) passing natively on Linux and inside a slim Docker image!
 
 ---
 

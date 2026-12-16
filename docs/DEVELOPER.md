@@ -68,7 +68,7 @@ cargo build --release
 cargo clippy --manifest-path installer\Cargo.toml --target-dir target\installer --all-targets -- -D warnings
 cargo test --manifest-path installer\Cargo.toml --target-dir target\installer
 
-# 5. Official MCP Server end-to-end smoke tests (29 checks against headless Feather)
+# 5. Official MCP Server end-to-end smoke tests (39 checks across all 31 tools against headless Feather)
 Push-Location mcp
 npm ci
 npm run build
