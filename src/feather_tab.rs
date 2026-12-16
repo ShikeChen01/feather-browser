@@ -25,9 +25,10 @@ use std::time::{Duration, Instant};
 
 use feather_fetch::{DomainBlocklist, Fetcher};
 use feather_viewer::{
-    BrokerError, BrowserSession, CompactMemoryResult, DEFAULT_MAX_FRAME_HEIGHT,
-    DEFAULT_MAX_FRAME_WIDTH, JsEvalResult, Modifiers, NavigationHistory, PointerKind, SandboxedTab,
-    SandboxedTabConfig, TabCursor, TabFrameMeta, WorkerSecurityStatus,
+    BrokerError, BrowserSession, CompactMemoryResult, ConsoleLogEntry, DEFAULT_MAX_FRAME_HEIGHT,
+    DEFAULT_MAX_FRAME_WIDTH, DialogRecord, JsEvalResult, Modifiers, NavigationHistory,
+    NetworkLogEntry, PointerKind, SandboxedTab, SandboxedTabConfig, TabCursor, TabFrameMeta,
+    WorkerSecurityStatus,
 };
 
 /// Default User-Agent advertised by Feather's Rust engine profile.
@@ -331,6 +332,31 @@ enum TabCmd {
     CompactMemory {
         reply: Option<mpsc::SyncSender<Result<CompactMemoryResult, BrokerError>>>,
     },
+    GetConsoleMessages {
+        clear: bool,
+        reply: mpsc::SyncSender<Result<Vec<ConsoleLogEntry>, BrokerError>>,
+    },
+    GetDialogs {
+        clear: bool,
+        reply: mpsc::SyncSender<Result<Vec<DialogRecord>, BrokerError>>,
+    },
+    SetDialogPolicy {
+        accept: bool,
+        prompt_text: Option<String>,
+        reply: mpsc::SyncSender<Result<(), BrokerError>>,
+    },
+    GetNetworkRequests {
+        clear: bool,
+        reply: mpsc::SyncSender<Vec<NetworkLogEntry>>,
+    },
+    GetNetworkRequest {
+        id: u64,
+        reply: mpsc::SyncSender<Option<NetworkLogEntry>>,
+    },
+    SetExtraHeaders {
+        headers: Vec<(String, String)>,
+        reply: mpsc::SyncSender<()>,
+    },
     Tick,
     ScriptTick,
     CapturePng {
@@ -564,6 +590,62 @@ impl FeatherTabHandle {
             .send(TabCmd::NavigateToHistoryEntry { entry_id, reply })
             .map_err(|_| BrokerError::WorkerCrashed)?;
         rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn console_messages_sync(&self, clear: bool) -> Result<Vec<ConsoleLogEntry>, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::GetConsoleMessages { clear, reply })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn dialogs_sync(&self, clear: bool) -> Result<Vec<DialogRecord>, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::GetDialogs { clear, reply })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn set_dialog_policy_sync(
+        &self,
+        accept: bool,
+        prompt_text: Option<String>,
+    ) -> Result<(), BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::SetDialogPolicy {
+                accept,
+                prompt_text,
+                reply,
+            })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn network_requests_sync(&self, clear: bool) -> Result<Vec<NetworkLogEntry>, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::GetNetworkRequests { clear, reply })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().map_err(|_| BrokerError::WorkerCrashed)
+    }
+
+    pub fn network_request_sync(&self, id: u64) -> Result<Option<NetworkLogEntry>, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::GetNetworkRequest { id, reply })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().map_err(|_| BrokerError::WorkerCrashed)
+    }
+
+    pub fn set_extra_headers_sync(&self, headers: Vec<(String, String)>) -> Result<(), BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::SetExtraHeaders { headers, reply })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().map_err(|_| BrokerError::WorkerCrashed)
     }
 
     pub fn resize_sync(
@@ -1388,6 +1470,41 @@ fn run_tab_actor(
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
+            }
+            TabCmd::GetConsoleMessages { clear, reply } => {
+                let res = sandboxed.console_messages(clear);
+                if matches!(res, Err(BrokerError::WorkerCrashed)) {
+                    crashed = true;
+                }
+                let _ = reply.send(res);
+            }
+            TabCmd::GetDialogs { clear, reply } => {
+                let res = sandboxed.dialogs(clear);
+                if matches!(res, Err(BrokerError::WorkerCrashed)) {
+                    crashed = true;
+                }
+                let _ = reply.send(res);
+            }
+            TabCmd::SetDialogPolicy {
+                accept,
+                prompt_text,
+                reply,
+            } => {
+                let res = sandboxed.set_dialog_policy(accept, prompt_text);
+                if matches!(res, Err(BrokerError::WorkerCrashed)) {
+                    crashed = true;
+                }
+                let _ = reply.send(res);
+            }
+            TabCmd::GetNetworkRequests { clear, reply } => {
+                let _ = reply.send(sandboxed.network_requests(clear));
+            }
+            TabCmd::GetNetworkRequest { id, reply } => {
+                let _ = reply.send(sandboxed.network_request_by_id(id));
+            }
+            TabCmd::SetExtraHeaders { headers, reply } => {
+                sandboxed.set_extra_headers(headers);
+                let _ = reply.send(());
             }
             TabCmd::Tick => {
                 let res = sandboxed.tick();

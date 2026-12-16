@@ -98,6 +98,28 @@ pub struct ConsoleMessage {
     pub text: String,
 }
 
+/// How `window.alert()`, `window.confirm()`, and `window.prompt()` respond
+/// without blocking a headless page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DialogPolicy {
+    /// When true, `confirm()` returns `true` and `prompt()` returns
+    /// `prompt_text` (or the prompt's default value, or `""`). When false
+    /// (default), `confirm()` returns `false` and `prompt()` returns `null`.
+    pub accept: bool,
+    /// Optional text returned by `prompt()` when `accept` is true.
+    pub prompt_text: Option<String>,
+}
+
+/// A JavaScript modal dialog (`alert`, `confirm`, `prompt`) triggered by page script.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialogEvent {
+    pub kind: String,
+    pub message: String,
+    pub default_value: Option<String>,
+    pub accepted: bool,
+    pub response: Option<String>,
+}
+
 /// `localStorage` / `sessionStorage` shared by the runtimes of a session
 /// (keyed by origin inside).
 pub type SharedStorage = Arc<std::sync::Mutex<feather_webcore::StorageManager>>;
@@ -218,6 +240,8 @@ pub struct RuntimeOptions {
     /// Gives the page `__featherAutomation`, trusted input for a test
     /// driver (WPT's testdriver.js). Never for pages on the web.
     pub automation: bool,
+    /// Policy controlling `window.confirm()` and `window.prompt()` responses.
+    pub dialog_policy: DialogPolicy,
 }
 
 impl Default for RuntimeOptions {
@@ -229,6 +253,7 @@ impl Default for RuntimeOptions {
             task_time: Duration::from_secs(2),
             heap_bytes: 512 << 20,
             automation: false,
+            dialog_policy: DialogPolicy::default(),
         }
     }
 }
@@ -496,6 +521,7 @@ impl Runtime {
         let mut host = Box::new(HostState::new(url, options.user_agent.clone()));
         host.loader = loader;
         host.viewport = options.viewport;
+        host.dialog_policy = options.dialog_policy;
         let mut runtime = Runtime {
             agent,
             host,
@@ -982,6 +1008,16 @@ impl Runtime {
     /// The console messages written since the last call.
     pub fn take_console(&mut self) -> Vec<ConsoleMessage> {
         std::mem::take(&mut self.host.console)
+    }
+
+    /// Updates how subsequent `window.alert`/`confirm`/`prompt` calls respond.
+    pub fn set_dialog_policy(&mut self, policy: DialogPolicy) {
+        self.host.dialog_policy = policy;
+    }
+
+    /// Modal dialogs (`alert`, `confirm`, `prompt`) triggered since the last call.
+    pub fn take_dialogs(&mut self) -> Vec<DialogEvent> {
+        std::mem::take(&mut self.host.dialogs)
     }
 
     /// Uncaught errors no `onerror` handler took, in order.

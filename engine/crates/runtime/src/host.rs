@@ -17,7 +17,7 @@ use crate::binding::RealmData;
 use crate::collections::{AttrState, Collection};
 use crate::event::{EventState, Listeners, TargetKey};
 use crate::misc::{ParamsState, Traversers, UrlState};
-use crate::{ConsoleLevel, ConsoleMessage, ScriptLoader};
+use crate::{ConsoleLevel, ConsoleMessage, DialogEvent, DialogPolicy, ScriptLoader};
 
 // ----- data words of host objects -----
 
@@ -179,6 +179,8 @@ pub(crate) struct HostState {
     pub collection_cache: HashMap<(u8, u32, u32), u32>,
     pub console: Vec<ConsoleMessage>,
     pub console_limit: usize,
+    pub dialog_policy: DialogPolicy,
+    pub dialogs: Vec<DialogEvent>,
     /// Script elements that have started (HTML "already started").
     pub started: HashSet<NodeId>,
     /// Parser-inserted `defer` scripts, in document order.
@@ -385,6 +387,8 @@ impl HostState {
             collection_cache: HashMap::new(),
             console: Vec::new(),
             console_limit: 10_000,
+            dialog_policy: DialogPolicy::default(),
+            dialogs: Vec::new(),
             started: HashSet::new(),
             deferred: Vec::new(),
             write_buffer: None,

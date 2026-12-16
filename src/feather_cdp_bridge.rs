@@ -793,7 +793,6 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
             }
             "Network.enable"
             | "Network.disable"
-            | "Network.setExtraHTTPHeaders"
             | "Network.setCacheDisabled"
             | "Network.setUserAgentOverride"
             | "Network.setBypassServiceWorker"
@@ -1444,6 +1443,187 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     .resize_sync(width, height, scale)
                     .map_err(map_broker_err)?;
                 Ok(JsonValue::empty_object())
+            }
+            "Network.setExtraHTTPHeaders" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let headers_obj = params
+                    .get("headers")
+                    .and_then(JsonValue::as_object)
+                    .ok_or_else(|| CdpError::invalid_params("missing object 'headers' parameter"))?;
+                let mut headers = Vec::with_capacity(headers_obj.len());
+                for (k, v) in headers_obj {
+                    let Some(val) = v.as_str() else {
+                        return Err(CdpError::invalid_params(
+                            "all header values in 'headers' must be strings",
+                        ));
+                    };
+                    if k.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                        || val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                    {
+                        return Err(CdpError::invalid_params(
+                            "header names and values must not contain CR, LF, or NUL",
+                        ));
+                    }
+                    headers.push((k.clone(), val.to_owned()));
+                }
+                tab.set_extra_headers_sync(headers).map_err(map_broker_err)?;
+                Ok(JsonValue::empty_object())
+            }
+            "Page.handleJavaScriptDialog" | "Feather.setDialogPolicy" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let accept = params
+                    .get("accept")
+                    .and_then(JsonValue::as_bool)
+                    .ok_or_else(|| CdpError::invalid_params("missing boolean 'accept' parameter"))?;
+                let prompt_text = params
+                    .get("promptText")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                tab.set_dialog_policy_sync(accept, prompt_text)
+                    .map_err(map_broker_err)?;
+                Ok(JsonValue::empty_object())
+            }
+            "Feather.getConsoleMessages" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let clear = params
+                    .get("clear")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let entries = tab.console_messages_sync(clear).map_err(map_broker_err)?;
+                let messages = entries
+                    .into_iter()
+                    .map(|e| {
+                        JsonValue::obj([
+                            ("id", JsonValue::from(e.id)),
+                            ("level", JsonValue::from(e.level.as_str())),
+                            ("text", JsonValue::from(e.text.as_str())),
+                            ("url", JsonValue::from(e.url.as_str())),
+                            ("timestampMs", JsonValue::from(e.timestamp_ms)),
+                        ])
+                    })
+                    .collect();
+                Ok(JsonValue::obj([("messages", JsonValue::Array(messages))]))
+            }
+            "Feather.getDialogs" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let clear = params
+                    .get("clear")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let entries = tab.dialogs_sync(clear).map_err(map_broker_err)?;
+                let dialogs = entries
+                    .into_iter()
+                    .map(|e| {
+                        let mut obj = JsonValue::obj([
+                            ("id", JsonValue::from(e.id)),
+                            ("kind", JsonValue::from(e.kind.as_str())),
+                            ("message", JsonValue::from(e.message.as_str())),
+                            ("accepted", JsonValue::Bool(e.accepted)),
+                            ("url", JsonValue::from(e.url.as_str())),
+                            ("timestampMs", JsonValue::from(e.timestamp_ms)),
+                        ]);
+                        if let Some(dv) = e.default_value {
+                            obj.set("defaultValue", JsonValue::from(dv.as_str()));
+                        }
+                        if let Some(resp) = e.response {
+                            obj.set("response", JsonValue::from(resp.as_str()));
+                        }
+                        obj
+                    })
+                    .collect();
+                Ok(JsonValue::obj([("dialogs", JsonValue::Array(dialogs))]))
+            }
+            "Feather.getNetworkRequests" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let clear = params
+                    .get("clear")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let entries = tab.network_requests_sync(clear).map_err(map_broker_err)?;
+                let requests = entries
+                    .into_iter()
+                    .map(|e| {
+                        let mut obj = JsonValue::obj([
+                            ("id", JsonValue::from(e.id)),
+                            ("method", JsonValue::from(e.method.as_str())),
+                            ("url", JsonValue::from(e.url.as_str())),
+                            ("finalUrl", JsonValue::from(e.final_url.as_str())),
+                            ("status", JsonValue::from(u64::from(e.status))),
+                            ("statusText", JsonValue::from(e.status_text.as_str())),
+                            ("ok", JsonValue::Bool(e.ok)),
+                            ("blocked", JsonValue::Bool(e.blocked)),
+                            ("isSubresource", JsonValue::Bool(e.is_subresource)),
+                            ("requestBytes", JsonValue::from(e.request_bytes as u64)),
+                            ("responseBytes", JsonValue::from(e.response_bytes as u64)),
+                            ("durationMs", JsonValue::from(e.duration_ms)),
+                            ("timestampMs", JsonValue::from(e.timestamp_ms)),
+                        ]);
+                        if let Some(ct) = e.content_type {
+                            obj.set("contentType", JsonValue::from(ct.as_str()));
+                        }
+                        if let Some(err) = e.error {
+                            obj.set("error", JsonValue::from(err.as_str()));
+                        }
+                        obj
+                    })
+                    .collect();
+                Ok(JsonValue::obj([("requests", JsonValue::Array(requests))]))
+            }
+            "Feather.getNetworkRequest" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let id = params
+                    .get("id")
+                    .and_then(JsonValue::as_u64)
+                    .ok_or_else(|| CdpError::invalid_params("missing integer 'id' parameter"))?;
+                let Some(e) = tab.network_request_sync(id).map_err(map_broker_err)? else {
+                    return Ok(JsonValue::obj([("found", JsonValue::Bool(false))]));
+                };
+                let to_hdr_obj = |hdrs: Vec<(String, String)>| {
+                    JsonValue::Array(
+                        hdrs.into_iter()
+                            .map(|(k, v)| {
+                                JsonValue::obj([
+                                    ("name", JsonValue::from(k.as_str())),
+                                    ("value", JsonValue::from(v.as_str())),
+                                ])
+                            })
+                            .collect(),
+                    )
+                };
+                let mut obj = JsonValue::obj([
+                    ("found", JsonValue::Bool(true)),
+                    ("id", JsonValue::from(e.id)),
+                    ("method", JsonValue::from(e.method.as_str())),
+                    ("url", JsonValue::from(e.url.as_str())),
+                    ("finalUrl", JsonValue::from(e.final_url.as_str())),
+                    ("status", JsonValue::from(u64::from(e.status))),
+                    ("statusText", JsonValue::from(e.status_text.as_str())),
+                    ("ok", JsonValue::Bool(e.ok)),
+                    ("blocked", JsonValue::Bool(e.blocked)),
+                    ("isSubresource", JsonValue::Bool(e.is_subresource)),
+                    ("requestHeaders", to_hdr_obj(e.request_headers)),
+                    ("responseHeaders", to_hdr_obj(e.response_headers)),
+                    ("requestBytes", JsonValue::from(e.request_bytes as u64)),
+                    ("responseBytes", JsonValue::from(e.response_bytes as u64)),
+                    ("durationMs", JsonValue::from(e.duration_ms)),
+                    ("timestampMs", JsonValue::from(e.timestamp_ms)),
+                ]);
+                if let Some(ct) = e.content_type {
+                    obj.set("contentType", JsonValue::from(ct.as_str()));
+                }
+                if let Some(err) = e.error {
+                    obj.set("error", JsonValue::from(err.as_str()));
+                }
+                if let Some(body) = e.body_preview {
+                    obj.set("bodyPreview", JsonValue::from(body.as_str()));
+                }
+                Ok(obj)
             }
             "Page.createIsolatedWorld" => {
                 let tid = self.require_target(target_id)?;

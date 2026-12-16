@@ -9,9 +9,10 @@
 //! transport, and proxies every HTTP/HTTPS fetch through the broker's
 //! [`BrowserSession`] (`CookieJar`, `HttpCache`, `DomainBlocklist`).
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use feather_cdp::JsonValue;
 use feather_fetch::{
@@ -35,6 +36,67 @@ pub const DEFAULT_MAX_FRAME_HEIGHT: u32 = 1080;
 /// Maximum raw HTTP body bytes proxied in a single IPC fetch frame (8 MiB raw ->
 /// ~10.7 MiB base64 JSON, staying strictly under `MAX_IPC_MESSAGE_BYTES` = 16 MiB).
 pub const MAX_BROKER_FETCH_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum console log entries buffered per worker tab.
+pub const MAX_CONSOLE_LOG_ENTRIES: usize = 500;
+
+/// Maximum JS modal dialog records buffered per worker tab.
+pub const MAX_DIALOG_LOG_ENTRIES: usize = 200;
+
+/// Maximum broker network request entries buffered per tab.
+pub const MAX_NETWORK_LOG_ENTRIES: usize = 500;
+
+/// Maximum UTF-8 bytes kept as a text body preview for one network request.
+pub const MAX_NETWORK_BODY_PREVIEW_BYTES: usize = 64 * 1024;
+
+/// Maximum extra HTTP headers stored per tab via `Network.setExtraHTTPHeaders`.
+pub const MAX_EXTRA_HEADERS: usize = 64;
+
+/// A single `console.*` message or runtime error captured from a content worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsoleLogEntry {
+    pub id: u64,
+    pub level: String,
+    pub text: String,
+    pub url: String,
+    pub timestamp_ms: u64,
+}
+
+/// A single JavaScript modal dialog (`alert`, `confirm`, `prompt`) recorded by a worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialogRecord {
+    pub id: u64,
+    pub kind: String,
+    pub message: String,
+    pub default_value: Option<String>,
+    pub accepted: bool,
+    pub response: Option<String>,
+    pub url: String,
+    pub timestamp_ms: u64,
+}
+
+/// A single HTTP/HTTPS/file/blocked request observed by the trusted broker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkLogEntry {
+    pub id: u64,
+    pub method: String,
+    pub url: String,
+    pub final_url: String,
+    pub status: u16,
+    pub status_text: String,
+    pub ok: bool,
+    pub blocked: bool,
+    pub is_subresource: bool,
+    pub content_type: Option<String>,
+    pub request_headers: Vec<(String, String)>,
+    pub response_headers: Vec<(String, String)>,
+    pub request_bytes: usize,
+    pub response_bytes: usize,
+    pub duration_ms: u64,
+    pub timestamp_ms: u64,
+    pub error: Option<String>,
+    pub body_preview: Option<String>,
+}
 
 /// Maximum time [`SandboxedTab::shutdown`] waits for a worker to exit cleanly
 /// after `Shutdown` before forcefully terminating its Job Object.
@@ -330,6 +392,16 @@ pub(crate) enum BrokerMessage {
         expression: String,
     },
     CompactMemory,
+    GetConsoleMessages {
+        clear: bool,
+    },
+    GetDialogs {
+        clear: bool,
+    },
+    SetDialogPolicy {
+        accept: bool,
+        prompt_text: Option<String>,
+    },
     Tick {
         animations: bool,
     },
@@ -348,6 +420,9 @@ pub(crate) enum WorkerMessage {
         meta: Option<TabFrameMeta>,
     },
     CompactResult(CompactMemoryResult),
+    ConsoleMessages(Vec<ConsoleLogEntry>),
+    Dialogs(Vec<DialogRecord>),
+    Ack,
     ShutdownAck,
     Error { message: String },
 }
@@ -694,6 +769,27 @@ impl BrokerMessage {
             BrokerMessage::CompactMemory => {
                 JsonValue::obj([("type", JsonValue::from("CompactMemory"))])
             }
+            BrokerMessage::GetConsoleMessages { clear } => JsonValue::obj([
+                ("type", JsonValue::from("GetConsoleMessages")),
+                ("clear", JsonValue::Bool(*clear)),
+            ]),
+            BrokerMessage::GetDialogs { clear } => JsonValue::obj([
+                ("type", JsonValue::from("GetDialogs")),
+                ("clear", JsonValue::Bool(*clear)),
+            ]),
+            BrokerMessage::SetDialogPolicy {
+                accept,
+                prompt_text,
+            } => {
+                let mut obj = JsonValue::obj([
+                    ("type", JsonValue::from("SetDialogPolicy")),
+                    ("accept", JsonValue::Bool(*accept)),
+                ]);
+                if let Some(txt) = prompt_text {
+                    obj.set("prompt_text", JsonValue::from(txt.as_str()));
+                }
+                obj
+            }
             BrokerMessage::Tick { animations } => JsonValue::obj([
                 ("type", JsonValue::from("Tick")),
                 ("animations", JsonValue::Bool(*animations)),
@@ -781,6 +877,28 @@ impl BrokerMessage {
                 expression: req_str(&obj, "expression")?.to_owned(),
             }),
             "CompactMemory" => Ok(BrokerMessage::CompactMemory),
+            "GetConsoleMessages" => Ok(BrokerMessage::GetConsoleMessages {
+                clear: obj
+                    .get("clear")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false),
+            }),
+            "GetDialogs" => Ok(BrokerMessage::GetDialogs {
+                clear: obj
+                    .get("clear")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false),
+            }),
+            "SetDialogPolicy" => Ok(BrokerMessage::SetDialogPolicy {
+                accept: obj
+                    .get("accept")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false),
+                prompt_text: obj
+                    .get("prompt_text")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned),
+            }),
             "Tick" => Ok(BrokerMessage::Tick {
                 animations: obj
                     .get("animations")
@@ -958,6 +1076,51 @@ impl WorkerMessage {
                 ("before_bytes", JsonValue::from(res.before_bytes)),
                 ("after_bytes", JsonValue::from(res.after_bytes)),
             ]),
+            WorkerMessage::ConsoleMessages(entries) => {
+                let arr = entries
+                    .iter()
+                    .map(|e| {
+                        JsonValue::obj([
+                            ("id", JsonValue::from(e.id)),
+                            ("level", JsonValue::from(e.level.as_str())),
+                            ("text", JsonValue::from(e.text.as_str())),
+                            ("url", JsonValue::from(e.url.as_str())),
+                            ("timestamp_ms", JsonValue::from(e.timestamp_ms)),
+                        ])
+                    })
+                    .collect();
+                JsonValue::obj([
+                    ("type", JsonValue::from("ConsoleMessages")),
+                    ("entries", JsonValue::Array(arr)),
+                ])
+            }
+            WorkerMessage::Dialogs(entries) => {
+                let arr = entries
+                    .iter()
+                    .map(|e| {
+                        let mut obj = JsonValue::obj([
+                            ("id", JsonValue::from(e.id)),
+                            ("kind", JsonValue::from(e.kind.as_str())),
+                            ("message", JsonValue::from(e.message.as_str())),
+                            ("accepted", JsonValue::Bool(e.accepted)),
+                            ("url", JsonValue::from(e.url.as_str())),
+                            ("timestamp_ms", JsonValue::from(e.timestamp_ms)),
+                        ]);
+                        if let Some(dv) = &e.default_value {
+                            obj.set("default_value", JsonValue::from(dv.as_str()));
+                        }
+                        if let Some(resp) = &e.response {
+                            obj.set("response", JsonValue::from(resp.as_str()));
+                        }
+                        obj
+                    })
+                    .collect();
+                JsonValue::obj([
+                    ("type", JsonValue::from("Dialogs")),
+                    ("entries", JsonValue::Array(arr)),
+                ])
+            }
+            WorkerMessage::Ack => JsonValue::obj([("type", JsonValue::from("Ack"))]),
             WorkerMessage::ShutdownAck => {
                 JsonValue::obj([("type", JsonValue::from("ShutdownAck"))])
             }
@@ -1068,6 +1231,79 @@ impl WorkerMessage {
                 before_bytes: req_u64(&obj, "before_bytes")?,
                 after_bytes: req_u64(&obj, "after_bytes")?,
             })),
+            "ConsoleMessages" => {
+                let mut entries = Vec::new();
+                if let Some(arr) = obj.get("entries").and_then(JsonValue::as_array) {
+                    for item in arr {
+                        entries.push(ConsoleLogEntry {
+                            id: req_u64(item, "id")?,
+                            level: item
+                                .get("level")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("log")
+                                .to_owned(),
+                            text: item
+                                .get("text")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            url: item
+                                .get("url")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            timestamp_ms: item
+                                .get("timestamp_ms")
+                                .and_then(JsonValue::as_u64)
+                                .unwrap_or(0),
+                        });
+                    }
+                }
+                Ok(WorkerMessage::ConsoleMessages(entries))
+            }
+            "Dialogs" => {
+                let mut entries = Vec::new();
+                if let Some(arr) = obj.get("entries").and_then(JsonValue::as_array) {
+                    for item in arr {
+                        entries.push(DialogRecord {
+                            id: req_u64(item, "id")?,
+                            kind: item
+                                .get("kind")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("alert")
+                                .to_owned(),
+                            message: item
+                                .get("message")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            default_value: item
+                                .get("default_value")
+                                .and_then(JsonValue::as_str)
+                                .map(str::to_owned),
+                            accepted: item
+                                .get("accepted")
+                                .and_then(JsonValue::as_bool)
+                                .unwrap_or(false),
+                            response: item
+                                .get("response")
+                                .and_then(JsonValue::as_str)
+                                .map(str::to_owned),
+                            url: item
+                                .get("url")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            timestamp_ms: item
+                                .get("timestamp_ms")
+                                .and_then(JsonValue::as_u64)
+                                .unwrap_or(0),
+                        });
+                    }
+                }
+                Ok(WorkerMessage::Dialogs(entries))
+            }
+            "Ack" => Ok(WorkerMessage::Ack),
             "ShutdownAck" => Ok(WorkerMessage::ShutdownAck),
             "Error" => Ok(WorkerMessage::Error {
                 message: obj
@@ -1097,6 +1333,9 @@ pub struct SandboxedTab {
     frame_slot: SharedFrameSlot,
     session: BrowserSession,
     security: WorkerSecurityStatus,
+    network_log: VecDeque<NetworkLogEntry>,
+    next_network_id: u64,
+    extra_headers: Vec<(String, String)>,
     crashed: bool,
     shut_down: bool,
 }
@@ -1156,6 +1395,9 @@ impl SandboxedTab {
             frame_slot,
             session,
             security,
+            network_log: VecDeque::new(),
+            next_network_id: 1,
+            extra_headers: Vec::new(),
             crashed: false,
             shut_down: false,
         })
@@ -1367,6 +1609,76 @@ impl SandboxedTab {
         }
     }
 
+    /// Returns console messages and runtime errors captured by the worker.
+    pub fn console_messages(&mut self, clear: bool) -> Result<Vec<ConsoleLogEntry>, BrokerError> {
+        match self.send_and_pump(&BrokerMessage::GetConsoleMessages { clear })? {
+            WorkerMessage::ConsoleMessages(entries) => Ok(entries),
+            WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
+            other => Err(BrokerError::Protocol(format!(
+                "expected ConsoleMessages from worker, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Returns JavaScript modal dialogs (`alert`, `confirm`, `prompt`) recorded by the worker.
+    pub fn dialogs(&mut self, clear: bool) -> Result<Vec<DialogRecord>, BrokerError> {
+        match self.send_and_pump(&BrokerMessage::GetDialogs { clear })? {
+            WorkerMessage::Dialogs(entries) => Ok(entries),
+            WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
+            other => Err(BrokerError::Protocol(format!(
+                "expected Dialogs from worker, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Configures how subsequent `window.alert`/`confirm`/`prompt` calls respond in the worker.
+    pub fn set_dialog_policy(
+        &mut self,
+        accept: bool,
+        prompt_text: Option<String>,
+    ) -> Result<(), BrokerError> {
+        match self.send_and_pump(&BrokerMessage::SetDialogPolicy {
+            accept,
+            prompt_text,
+        })? {
+            WorkerMessage::Ack => Ok(()),
+            WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
+            other => Err(BrokerError::Protocol(format!(
+                "expected Ack from worker, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Returns broker-observed HTTP/HTTPS/file/blocked requests for this tab.
+    pub fn network_requests(&mut self, clear: bool) -> Vec<NetworkLogEntry> {
+        if clear {
+            self.network_log.drain(..).collect()
+        } else {
+            self.network_log.iter().cloned().collect()
+        }
+    }
+
+    /// Returns a single recorded network request (including response body preview) by `id`.
+    pub fn network_request_by_id(&self, id: u64) -> Option<NetworkLogEntry> {
+        self.network_log.iter().find(|e| e.id == id).cloned()
+    }
+
+    /// Sets extra HTTP headers sent on subsequent outgoing HTTP/HTTPS fetches for this tab.
+    pub fn set_extra_headers(&mut self, headers: Vec<(String, String)>) {
+        self.extra_headers = headers
+            .into_iter()
+            .filter(|(k, v)| {
+                !k.is_empty()
+                    && !k.eq_ignore_ascii_case("cookie")
+                    && !k.eq_ignore_ascii_case("host")
+                    && !k.eq_ignore_ascii_case("content-length")
+                    && !k.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                    && !v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+            })
+            .take(MAX_EXTRA_HEADERS)
+            .collect();
+    }
+
     /// Runs due timers, CSS animations, and `requestAnimationFrame` callbacks
     /// in the content worker, repainting into [`SharedFrameSlot`] if dirty.
     pub fn tick(&mut self) -> Result<TabFrameMeta, BrokerError> {
@@ -1472,20 +1784,90 @@ impl SandboxedTab {
     }
 
     fn execute_broker_fetch(&mut self, req: &BrokerFetchRequest) -> BrokerFetchResponse {
-        let fail = |id: u64, msg: String| BrokerFetchResponse {
+        let started = Instant::now();
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+
+        let mut effective_headers: Vec<(String, String)> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie"))
+            .cloned()
+            .collect();
+        for (ek, ev) in &self.extra_headers {
+            if !effective_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case(ek))
+            {
+                effective_headers.push((ek.clone(), ev.clone()));
+            }
+        }
+        let req_bytes = (req.body_b64.len() / 4) * 3;
+
+        let (resp, blocked, raw_body_len, body_preview) =
+            self.execute_broker_fetch_inner(req, &effective_headers);
+
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let content_type = resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone());
+        let id = self.next_network_id;
+        self.next_network_id = self.next_network_id.saturating_add(1);
+        if self.network_log.len() >= MAX_NETWORK_LOG_ENTRIES {
+            self.network_log.pop_front();
+        }
+        self.network_log.push_back(NetworkLogEntry {
             id,
-            ok: false,
-            status: 0,
-            status_text: String::new(),
-            final_url: req.url.clone(),
-            headers: Vec::new(),
-            body_b64: String::new(),
-            error: Some(msg),
-            document_cookies: Vec::new(),
+            method: req.method.clone(),
+            url: req.url.clone(),
+            final_url: resp.final_url.clone(),
+            status: resp.status,
+            status_text: resp.status_text.clone(),
+            ok: resp.ok,
+            blocked,
+            is_subresource: req.is_subresource,
+            content_type,
+            request_headers: effective_headers,
+            response_headers: resp.headers.clone(),
+            request_bytes: req_bytes,
+            response_bytes: raw_body_len,
+            duration_ms,
+            timestamp_ms,
+            error: resp.error.clone(),
+            body_preview,
+        });
+        resp
+    }
+
+    fn execute_broker_fetch_inner(
+        &mut self,
+        req: &BrokerFetchRequest,
+        effective_headers: &[(String, String)],
+    ) -> (BrokerFetchResponse, bool, usize, Option<String>) {
+        let fail = |id: u64, msg: String, blocked: bool| {
+            (
+                BrokerFetchResponse {
+                    id,
+                    ok: false,
+                    status: 0,
+                    status_text: String::new(),
+                    final_url: req.url.clone(),
+                    headers: Vec::new(),
+                    body_b64: String::new(),
+                    error: Some(msg),
+                    document_cookies: Vec::new(),
+                },
+                blocked,
+                0,
+                None,
+            )
         };
 
         let Ok(url) = Url::parse(&req.url, None) else {
-            return fail(req.id, "invalid URL".into());
+            return fail(req.id, "invalid URL".into(), false);
         };
 
         match url.scheme() {
@@ -1503,35 +1885,47 @@ impl SandboxedTab {
                         return fail(
                             req.id,
                             "only a page that is a file may read files of this machine".into(),
+                            true,
                         );
                     }
                 }
                 return match crate::resource::fetch_local(&url) {
                     Ok(res) => {
                         if res.body.len() > MAX_BROKER_FETCH_BODY_BYTES {
-                            return fail(req.id, "file exceeds broker IPC transfer limit".into());
+                            return fail(
+                                req.id,
+                                "file exceeds broker IPC transfer limit".into(),
+                                false,
+                            );
                         }
                         let mut headers = Vec::new();
                         if let Some(mt) = res.media_type {
                             headers.push(("Content-Type".to_owned(), mt));
                         }
-                        BrokerFetchResponse {
-                            id: req.id,
-                            ok: true,
-                            status: 200,
-                            status_text: "OK".to_owned(),
-                            final_url: res.url,
-                            headers,
-                            body_b64: base64_encode(&res.body),
-                            error: None,
-                            document_cookies: Vec::new(),
-                        }
+                        let body_len = res.body.len();
+                        let preview = extract_text_body_preview(&headers, &res.body);
+                        (
+                            BrokerFetchResponse {
+                                id: req.id,
+                                ok: true,
+                                status: 200,
+                                status_text: "OK".to_owned(),
+                                final_url: res.url,
+                                headers,
+                                body_b64: base64_encode(&res.body),
+                                error: None,
+                                document_cookies: Vec::new(),
+                            },
+                            false,
+                            body_len,
+                            preview,
+                        )
                     }
-                    Err(e) => fail(req.id, e),
+                    Err(e) => fail(req.id, e, false),
                 };
             }
             other => {
-                return fail(req.id, format!("unsupported URL scheme '{other}'"));
+                return fail(req.id, format!("unsupported URL scheme '{other}'"), false);
             }
         }
 
@@ -1546,6 +1940,7 @@ impl SandboxedTab {
             return fail(
                 req.id,
                 FetchError::BlockedByTracker(url.href_without_fragment().to_owned()).to_string(),
+                true,
             );
         }
 
@@ -1585,7 +1980,7 @@ impl SandboxedTab {
             }
         }
 
-        for (k, v) in &req.headers {
+        for (k, v) in effective_headers {
             if !k.eq_ignore_ascii_case("cookie") {
                 fetch_req = fetch_req.header(k.as_str(), v.as_str());
             }
@@ -1593,10 +1988,14 @@ impl SandboxedTab {
 
         if !req.body_b64.is_empty() {
             let Some(body) = base64_decode(&req.body_b64) else {
-                return fail(req.id, "invalid base64 request body".into());
+                return fail(req.id, "invalid base64 request body".into(), false);
             };
             if body.len() > MAX_BROKER_FETCH_BODY_BYTES {
-                return fail(req.id, "request body exceeds broker IPC transfer limit".into());
+                return fail(
+                    req.id,
+                    "request body exceeds broker IPC transfer limit".into(),
+                    false,
+                );
             }
             fetch_req = fetch_req.body(body);
         }
@@ -1604,7 +2003,11 @@ impl SandboxedTab {
         match self.session.fetcher().fetch(&fetch_req) {
             Ok(resp) => {
                 if resp.body.len() > MAX_BROKER_FETCH_BODY_BYTES {
-                    return fail(req.id, "response body exceeds broker IPC transfer limit".into());
+                    return fail(
+                        req.id,
+                        "response body exceeds broker IPC transfer limit".into(),
+                        false,
+                    );
                 }
                 let document_cookies = Url::parse(&resp.url, None)
                     .map(|final_u| {
@@ -1613,21 +2016,58 @@ impl SandboxedTab {
                         export_document_cookies_for_url(&jar, &final_u, now)
                     })
                     .unwrap_or_default();
-                BrokerFetchResponse {
-                    id: req.id,
-                    ok: true,
-                    status: resp.status,
-                    status_text: resp.status_text,
-                    final_url: resp.url,
-                    headers: resp.headers,
-                    body_b64: base64_encode(&resp.body),
-                    error: None,
-                    document_cookies,
-                }
+                let body_len = resp.body.len();
+                let preview = extract_text_body_preview(&resp.headers, &resp.body);
+                (
+                    BrokerFetchResponse {
+                        id: req.id,
+                        ok: true,
+                        status: resp.status,
+                        status_text: resp.status_text,
+                        final_url: resp.url,
+                        headers: resp.headers,
+                        body_b64: base64_encode(&resp.body),
+                        error: None,
+                        document_cookies,
+                    },
+                    false,
+                    body_len,
+                    preview,
+                )
             }
-            Err(err) => fail(req.id, err.to_string()),
+            Err(err) => {
+                let blocked = matches!(err, FetchError::BlockedByTracker(_));
+                fail(req.id, err.to_string(), blocked)
+            }
         }
     }
+}
+
+fn extract_text_body_preview(headers: &[(String, String)], body: &[u8]) -> Option<String> {
+    if body.is_empty() {
+        return None;
+    }
+    let ct = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_text = ct.is_empty()
+        || ct.starts_with("text/")
+        || ct.contains("json")
+        || ct.contains("javascript")
+        || ct.contains("ecmascript")
+        || ct.contains("xml")
+        || ct.contains("x-www-form-urlencoded");
+    if !is_text {
+        return None;
+    }
+    let slice = &body[..body.len().min(MAX_NETWORK_BODY_PREVIEW_BYTES)];
+    let mut text = String::from_utf8_lossy(slice).into_owned();
+    if body.len() > MAX_NETWORK_BODY_PREVIEW_BYTES {
+        text.push_str("\n…[truncated]");
+    }
+    Some(text)
 }
 
 impl Drop for SandboxedTab {

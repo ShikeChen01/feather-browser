@@ -179,23 +179,69 @@ fn cancel_animation_frame(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<
 
 // ----- other Window operations -----
 
+fn record_dialog(
+    cx: &mut Cx<'_>,
+    kind: &str,
+    message: &str,
+    default_value: Option<String>,
+    accepted: bool,
+    response: Option<String>,
+) {
+    if let Some(h) = host_opt(cx) {
+        h.log(ConsoleLevel::Info, format!("{kind}: {message}"));
+        if h.dialogs.len() < 500 {
+            h.dialogs.push(crate::DialogEvent {
+                kind: kind.to_owned(),
+                message: message.to_owned(),
+                default_value,
+                accepted,
+                response,
+            });
+        }
+    }
+}
+
 fn w_alert(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     this_window(cx, this)?;
     let text = if args.is_empty() { String::new() } else { arg_string(cx, &args, 0)? };
-    if let Some(h) = host_opt(cx) {
-        h.log(ConsoleLevel::Info, format!("alert: {text}"));
-    }
+    record_dialog(cx, "alert", &text, None, true, None);
     Ok(Value::UNDEFINED)
 }
 
 fn w_confirm(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    w_alert(cx, this, args)?;
-    Ok(Value::FALSE)
+    this_window(cx, this)?;
+    let text = if args.is_empty() { String::new() } else { arg_string(cx, &args, 0)? };
+    let accepted = host_opt(cx).is_some_and(|h| h.dialog_policy.accept);
+    record_dialog(cx, "confirm", &text, None, accepted, None);
+    Ok(Value::from(accepted))
 }
 
 fn w_prompt(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
-    w_alert(cx, this, args)?;
-    Ok(Value::NULL)
+    this_window(cx, this)?;
+    let text = if args.is_empty() { String::new() } else { arg_string(cx, &args, 0)? };
+    let default_val = if args.len() > 1 && !args.get(cx, 1).is_undefined() {
+        Some(arg_string(cx, &args, 1)?)
+    } else {
+        None
+    };
+    let (accepted, response) = host_opt(cx).map_or((false, None), |h| {
+        if h.dialog_policy.accept {
+            let reply = h
+                .dialog_policy
+                .prompt_text
+                .clone()
+                .or_else(|| default_val.clone())
+                .unwrap_or_default();
+            (true, Some(reply))
+        } else {
+            (false, None)
+        }
+    });
+    record_dialog(cx, "prompt", &text, default_val, accepted, response.clone());
+    match response {
+        Some(s) => Ok(cx.string(&s)),
+        None => Ok(Value::NULL),
+    }
 }
 
 fn w_noop(cx: &mut Cx<'_>, this: Value, _: Args) -> JsResult<Value> {

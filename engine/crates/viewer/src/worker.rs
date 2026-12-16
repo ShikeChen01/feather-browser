@@ -7,9 +7,9 @@
 //! frame's straight-alpha RGBA8888 pixels are written directly into the
 //! brokered [`SharedFrameSlot`] with zero pixel bytes crossing the IPC pipe.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use feather_cdp::JsonValue;
 use feather_dom::{Document, NodeId, NodeKind, atom};
@@ -20,10 +20,10 @@ use feather_security::{base64_decode, base64_encode};
 use feather_url::Url;
 
 use crate::broker::{
-    BrokerFetchRequest, BrokerFetchResponse, BrokerMessage, CompactMemoryResult, JsEvalResult,
-    MAX_BROKER_FETCH_BODY_BYTES, NavigationHistory, NavigationHistoryEntry, TabCursor,
-    TabFrameMeta, WorkerMessage, WorkerSecurityStatus, export_document_cookies_for_url,
-    ingest_response_cookies,
+    BrokerFetchRequest, BrokerFetchResponse, BrokerMessage, CompactMemoryResult, ConsoleLogEntry,
+    DialogRecord, JsEvalResult, MAX_BROKER_FETCH_BODY_BYTES, MAX_CONSOLE_LOG_ENTRIES,
+    MAX_DIALOG_LOG_ENTRIES, NavigationHistory, NavigationHistoryEntry, TabCursor, TabFrameMeta,
+    WorkerMessage, WorkerSecurityStatus, export_document_cookies_for_url, ingest_response_cookies,
 };
 use crate::interact::{
     Action, Interaction, Key, Modifiers, Outcome, Pointer, PointerKind, fragment_scroll_target,
@@ -669,6 +669,11 @@ struct ContentWorker {
     cursor: TabCursor,
     url: String,
     title: String,
+    console_log: VecDeque<ConsoleLogEntry>,
+    next_console_id: u64,
+    dialog_log: VecDeque<DialogRecord>,
+    next_dialog_id: u64,
+    dialog_policy: feather_runtime::DialogPolicy,
 }
 
 impl ContentWorker {
@@ -710,6 +715,11 @@ impl ContentWorker {
             cursor: TabCursor::Default,
             url: "about:blank".to_owned(),
             title: String::new(),
+            console_log: VecDeque::new(),
+            next_console_id: 1,
+            dialog_log: VecDeque::new(),
+            next_dialog_id: 1,
+            dialog_policy: feather_runtime::DialogPolicy::default(),
         }
     }
 
@@ -732,6 +742,76 @@ impl ContentWorker {
             user_agent: WORKER_USER_AGENT.to_owned(),
             viewport: (self.options.width, self.options.height),
             settle: crate::SETTLE_TIME,
+            dialog_policy: self.dialog_policy.clone(),
+        }
+    }
+
+    fn drain_script_logs(&mut self) {
+        let Some(script) = self.page.as_mut().and_then(|p| p.script.as_mut()) else {
+            return;
+        };
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let url = self.url.clone();
+        for msg in script.take_console() {
+            if self.console_log.len() >= MAX_CONSOLE_LOG_ENTRIES {
+                self.console_log.pop_front();
+            }
+            let id = self.next_console_id;
+            self.next_console_id = self.next_console_id.saturating_add(1);
+            self.console_log.push_back(ConsoleLogEntry {
+                id,
+                level: msg.level.as_str().to_owned(),
+                text: msg.text,
+                url: url.clone(),
+                timestamp_ms: ts,
+            });
+        }
+        for dlg in script.take_dialogs() {
+            if self.dialog_log.len() >= MAX_DIALOG_LOG_ENTRIES {
+                self.dialog_log.pop_front();
+            }
+            let id = self.next_dialog_id;
+            self.next_dialog_id = self.next_dialog_id.saturating_add(1);
+            self.dialog_log.push_back(DialogRecord {
+                id,
+                kind: dlg.kind,
+                message: dlg.message,
+                default_value: dlg.default_value,
+                accepted: dlg.accepted,
+                response: dlg.response,
+                url: url.clone(),
+                timestamp_ms: ts,
+            });
+        }
+    }
+
+    fn handle_get_console_messages(&mut self, clear: bool) -> Vec<ConsoleLogEntry> {
+        self.drain_script_logs();
+        if clear {
+            self.console_log.drain(..).collect()
+        } else {
+            self.console_log.iter().cloned().collect()
+        }
+    }
+
+    fn handle_get_dialogs(&mut self, clear: bool) -> Vec<DialogRecord> {
+        self.drain_script_logs();
+        if clear {
+            self.dialog_log.drain(..).collect()
+        } else {
+            self.dialog_log.iter().cloned().collect()
+        }
+    }
+
+    fn handle_set_dialog_policy(&mut self, accept: bool, prompt_text: Option<String>) {
+        self.dialog_policy = feather_runtime::DialogPolicy {
+            accept,
+            prompt_text,
+        };
+        if let Some(script) = self.page.as_mut().and_then(|p| p.script.as_mut()) {
+            script.set_dialog_policy(self.dialog_policy.clone());
         }
     }
 
@@ -1112,6 +1192,7 @@ impl ContentWorker {
         self.interaction = interaction;
         self.rendered = Some(rendered);
         self.page = Some(page);
+        self.drain_script_logs();
         self.scroll = (0.0, 0.0);
         self.container_scrolls.clear();
         self.cursor = TabCursor::Default;
@@ -1290,6 +1371,7 @@ impl ContentWorker {
             self.repaint_and_publish()?;
         }
 
+        self.drain_script_logs();
         Ok(self.frame_meta())
     }
 
@@ -1667,6 +1749,7 @@ impl ContentWorker {
         self.interaction.sync(page);
         self.title = title(&page.document).unwrap_or_default();
         self.sync_script_url_and_history();
+        self.drain_script_logs();
 
         let js_result = evaluation_to_js_result(&eval);
 
@@ -1821,6 +1904,7 @@ impl ContentWorker {
             self.title = title(&page.document).unwrap_or_default();
         }
         self.sync_script_url_and_history();
+        self.drain_script_logs();
 
         if let Some(sub) = submission_target {
             let (url, post) = crate::interact::submission_request(&sub);
@@ -1975,6 +2059,19 @@ pub fn run_content_worker() -> Result<(), String> {
             },
             BrokerMessage::CompactMemory => {
                 WorkerMessage::CompactResult(worker.handle_compact_memory())
+            }
+            BrokerMessage::GetConsoleMessages { clear } => {
+                WorkerMessage::ConsoleMessages(worker.handle_get_console_messages(clear))
+            }
+            BrokerMessage::GetDialogs { clear } => {
+                WorkerMessage::Dialogs(worker.handle_get_dialogs(clear))
+            }
+            BrokerMessage::SetDialogPolicy {
+                accept,
+                prompt_text,
+            } => {
+                worker.handle_set_dialog_policy(accept, prompt_text);
+                WorkerMessage::Ack
             }
             BrokerMessage::Tick { animations } => wrap_frame(worker.handle_tick(animations)),
             BrokerMessage::Shutdown => {

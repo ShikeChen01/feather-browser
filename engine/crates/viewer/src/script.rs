@@ -11,8 +11,8 @@ use feather_dom::{Document, NodeId, atom};
 use feather_net::Client;
 use feather_forms::{FormState, FormSubmission};
 use feather_runtime::{
-    ConsoleMessage, Evaluation, InputOutcome, KeyInput, KeyModifiers, PointerInput, Runtime,
-    RuntimeOptions, ScriptLoader,
+    ConsoleMessage, DialogEvent, DialogPolicy, Evaluation, InputOutcome, KeyInput, KeyModifiers,
+    PointerInput, Runtime, RuntimeOptions, ScriptLoader,
 };
 use feather_url::Url;
 
@@ -130,6 +130,7 @@ impl PageScript {
         user_agent: &str,
         viewport: (u32, u32),
         settle: Duration,
+        dialog_policy: DialogPolicy,
         network: feather_runtime::Network,
     ) -> Option<(Document, PageScript)> {
         let loader = PageScriptLoader {
@@ -143,6 +144,7 @@ impl PageScript {
             user_agent,
             viewport,
             settle,
+            dialog_policy,
             network,
             Box::new(loader),
         )
@@ -150,12 +152,14 @@ impl PageScript {
 
     /// Like [`parse`](Self::parse), using a caller-supplied [`ScriptLoader`]
     /// (for example the sandboxed worker's broker IPC script loader).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn parse_with_loader(
         html: &str,
         url: &Url,
         user_agent: &str,
         viewport: (u32, u32),
         settle: Duration,
+        dialog_policy: DialogPolicy,
         network: feather_runtime::Network,
         loader: Box<dyn ScriptLoader>,
     ) -> Option<(Document, PageScript)> {
@@ -164,6 +168,7 @@ impl PageScript {
             user_agent: user_agent.to_string(),
             viewport,
             task_time: SCRIPT_TIME,
+            dialog_policy,
             ..RuntimeOptions::default()
         };
         let layout_assets = Rc::new(RefCell::new(ScriptLayoutAssets::default()));
@@ -215,6 +220,7 @@ impl PageScript {
             user_agent: scripting.user_agent.clone(),
             viewport: scripting.viewport,
             task_time: SCRIPT_TIME,
+            dialog_policy: scripting.dialog_policy.clone(),
             ..RuntimeOptions::default()
         };
         let layout_assets = Rc::new(RefCell::new(ScriptLayoutAssets::default()));
@@ -408,6 +414,16 @@ impl PageScript {
     /// What the page wrote to the console since the last call.
     pub fn take_console(&mut self) -> Vec<ConsoleMessage> {
         self.runtime.take_console()
+    }
+
+    /// Updates how subsequent `window.alert`/`confirm`/`prompt` calls respond.
+    pub fn set_dialog_policy(&mut self, policy: DialogPolicy) {
+        self.runtime.set_dialog_policy(policy);
+    }
+
+    /// Modal dialogs triggered by page scripts since the last call.
+    pub fn take_dialogs(&mut self) -> Vec<DialogEvent> {
+        self.runtime.take_dialogs()
     }
 
     /// Uncaught script errors, in order.

@@ -43,9 +43,10 @@ mod window;
 mod worker;
 
 pub use broker::{
-    BrokerError, CompactMemoryResult, DEFAULT_MAX_FRAME_HEIGHT, DEFAULT_MAX_FRAME_WIDTH,
-    JsEvalResult, MAX_BROKER_FETCH_BODY_BYTES, NavigationHistory, NavigationHistoryEntry,
-    SandboxedTab, SandboxedTabConfig, TabCursor, TabFrameMeta, WorkerSecurityStatus,
+    BrokerError, CompactMemoryResult, ConsoleLogEntry, DEFAULT_MAX_FRAME_HEIGHT,
+    DEFAULT_MAX_FRAME_WIDTH, DialogRecord, JsEvalResult, MAX_BROKER_FETCH_BODY_BYTES,
+    NavigationHistory, NavigationHistoryEntry, NetworkLogEntry, SandboxedTab, SandboxedTabConfig,
+    TabCursor, TabFrameMeta, WorkerSecurityStatus,
 };
 pub use cdp::{
     CdpViewerHandle, CdpViewerOptions, ViewerCdpBackend, start_cdp_server,
@@ -339,6 +340,8 @@ pub struct Scripting {
     pub viewport: (u32, u32),
     /// How long timers may run after `load` before the page is drawn.
     pub settle: Duration,
+    /// Policy controlling `window.alert`/`confirm`/`prompt` responses.
+    pub dialog_policy: feather_runtime::DialogPolicy,
 }
 
 impl Default for Scripting {
@@ -347,6 +350,7 @@ impl Default for Scripting {
             user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Feather/0.1".into(),
             viewport: (1024, 768),
             settle: SETTLE_TIME,
+            dialog_policy: feather_runtime::DialogPolicy::default(),
         }
     }
 }
@@ -426,6 +430,7 @@ pub(crate) fn load_with_fetcher(
                             &scripting.user_agent,
                             scripting.viewport,
                             scripting.settle,
+                            scripting.dialog_policy.clone(),
                             network,
                             loader,
                         ),
@@ -435,6 +440,7 @@ pub(crate) fn load_with_fetcher(
                             &scripting.user_agent,
                             scripting.viewport,
                             scripting.settle,
+                            scripting.dialog_policy.clone(),
                             network,
                         ),
                     };
