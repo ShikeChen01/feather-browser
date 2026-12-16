@@ -39,7 +39,7 @@ Our long-term core is a **28-crate (~309k LOC) clean-room Rust browser engine** 
   - **Rule-of-2 content isolation:** Web parsing, DOM, layout, and JS run inside an unprivileged content worker process (`feather-viewer --content-worker`) with zero direct network or filesystem access; all HTTP fetches, cookies, and framebuffers cross an explicit trusted broker.
 - **Platform status:**
   - **Windows:** Ships today (`feather.exe --engine feather --headless`, ~14.9 MB / 1 tab → ~58.9 MB / 10 tabs) and powers `mcp/`.
-  - **Linux (Priority #1):** 11 engine crates already compile with zero OS dependencies and 9 more are pure safe Rust; porting the 8 thin OS-leaf crates to Linux (and Docker) is actively scoped in **[`docs/LINUX_PORT.md`](LINUX_PORT.md)**.
+  - **Linux (in active development):** 11 engine crates already compile with zero OS dependencies and 9 more are pure safe Rust; we are actively building Linux backends for the 8 thin OS-leaf crates — see **[`docs/LINUX_PORT.md`](LINUX_PORT.md)**.
 
 For full crate-by-crate internals, pipeline diagrams, and conformance numbers, see [`engine/docs/ARCHITECTURE.md`](../engine/docs/ARCHITECTURE.md).
 

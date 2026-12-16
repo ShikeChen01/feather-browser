@@ -8,7 +8,7 @@ Agents read pages as structured text outlines where every link, button, and form
 
 - **Node.js 22** or later.
 - **Windows (supported today):** Feather 1.0+ installed (`feather.exe` with `feather-viewer.exe` beside it), or a local build from this repository (`cargo build --release`).
-- **Linux & Docker (Priority #1 in progress):** The MCP server's TypeScript layer is already cross-platform, and bringing Feather's pure-Rust headless engine (`--engine feather`) natively to Linux is our top roadmap goal. See [`docs/LINUX_PORT.md`](../docs/LINUX_PORT.md) to follow progress or help port the remaining OS-leaf crates!
+- **Linux & Docker (in active development):** The MCP server's TypeScript layer is already cross-platform, and we are actively building the native Linux port of Feather's pure-Rust headless engine (`--engine feather`). Follow our milestone roadmap in [`docs/LINUX_PORT.md`](../docs/LINUX_PORT.md).
 
 Executable lookup order:
 1. `FEATHER_BIN` environment variable (if set).

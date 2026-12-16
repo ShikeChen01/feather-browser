@@ -12,14 +12,14 @@ All contributors and maintainers are expected to uphold our [Code of Conduct](CO
 
 Jump right in from **Linux, macOS, or Windows** — many of the highest-impact contributions need only Rust or Node.js:
 
-1. **Help port `--engine feather` to Linux (Priority #1):**
-   Only 8 thin OS-leaf crates currently block Feather's pure-Rust headless engine and MCP server from running natively on Linux & Docker. Pick a self-contained crate in **[`docs/LINUX_PORT.md`](docs/LINUX_PORT.md)** (the easiest starters are `engine/crates/wincrypto` at ~287 LOC and `engine/crates/encoding/src/os.rs` at ~58 LOC!).
-2. **Hack on pure-Rust core engine crates on Linux, macOS, or Windows:**
-   11 engine crates (`dom`, `html`, `xml`, `css`, `url`, `style`, `forms`, `webcore`, `regexp`, `bigint`, `date`) are `#![forbid(unsafe_code)]` with **zero OS dependencies** — run `cargo test` inside `engine/` immediately.
-3. **Improve the Compatibility Host on Linux/macOS (`src/unix_host.rs`):**
-   Pure `#![forbid(unsafe_code)]` Rust with zero native SDK dependencies (`cargo test` finishes in seconds).
-4. **Build TypeScript agent tools in `mcp/`:**
-   Node.js 22+ TypeScript MCP server (`npm ci && npm run build`) — no Rust or C++ required.
+1. **Core pure-Rust engine crates (`engine/`):**
+   11 engine crates (`dom`, `html`, `xml`, `css`, `url`, `style`, `forms`, `webcore`, `regexp`, `bigint`, `date`) are `#![forbid(unsafe_code)]` with **zero OS dependencies** — run `cargo test` inside `engine/` immediately to work on web-standard edge cases, conformance tests, or memory optimizations.
+2. **Official MCP server (`mcp/`):**
+   Node.js 22+ TypeScript MCP server (`npm ci && npm run build`) — add agent tools, improve text-outline snapshots, or sharpen error recovery with zero Rust or C++ required.
+3. **Linux & macOS Compatibility Host (`src/unix_host.rs`):**
+   Pure `#![forbid(unsafe_code)]` Rust with zero native SDK dependencies (`cargo test` finishes in seconds) — improve CLI flags, Docker ergonomics, or fleet control endpoints.
+4. **Linux native engine testing & feedback:**
+   The native Linux port of the 8 OS-leaf crates in **[`docs/LINUX_PORT.md`](docs/LINUX_PORT.md)** is under active maintainer development; testing on Linux distros, bug reports, and design feedback are always welcome.
 
 ---
 

@@ -106,9 +106,11 @@ Every Windows dependency in `engine/` lives inside these 8 leaf crates. Because 
 
 ---
 
-## How to Pick Up a Crate
+## Implementation Notes & Contributing
 
-1. Check open issues labeled `linux-port` / `help wanted` on GitHub (or open one proposing your approach for any crate above).
-2. Read the crate's own `engine/crates/<crate>/README.md` to see its exact public API, invariants, and test suite.
+The core Linux port milestones above are under active maintainer development. If you want to follow along, test builds on your Linux distro, or discuss a specific crate backend:
+
+1. Read the crate's own `engine/crates/<crate>/README.md` to see its exact public API, invariants, and test suite.
+2. Open a GitHub issue first before writing a large platform-backend patch so work isn't duplicated.
 3. Keep all platform-specific `unsafe` code strictly isolated inside the leaf crate's FFI module with `// SAFETY:` comments, preserving `#![forbid(unsafe_code)]` across the 20 core crates.
 4. See [`CONTRIBUTING.md`](../CONTRIBUTING.md) for commit, testing, and security Rule-of-2 guidelines.
