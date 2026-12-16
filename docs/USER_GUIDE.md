@@ -1,44 +1,65 @@
-# Feather Browser — AI Agent & CLI Guide
+# Feather Browser — AI Agent & CLI User Guide
 
-Feather is built for **AI Agent browser automations** — giving Playwright, Puppeteer, Browser-Use, OpenClaw, and MCP browser tools a drop-in Chrome DevTools Protocol (CDP) runtime that uses a fraction of Chrome's RAM on **Windows, Linux, and macOS**.
+Feather is a **low-RAM browser runtime built for AI agents** — giving Playwright, Puppeteer, Browser-Use, Claude Code, Antigravity, and custom MCP agents a fast, memory-capped browser over Chrome DevTools Protocol (CDP) and stdio MCP.
+
+Feather runs in two modes:
+- **Compatibility Host** *(Linux, macOS, Windows — default)*: wraps system Chromium or WebView2 with memory tuning, a 4,805-domain blocker, idle tab reaping, and an HTTP fleet control API for full Chromium site compatibility at 2x–20x less RAM.
+- **Pure-Rust Headless Engine** *(`--engine feather` + `mcp/` — Windows today; [Linux port in progress](LINUX_PORT.md))*: Feather's own 28-crate sandboxed Rust engine at ~15 MB/tab with zero Chromium or WebView2.
 
 ---
 
 ## 1. Install
 
-### Windows 10/11 (x64)
-- **[Download `FeatherSetup.exe` (5.8 MB)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/FeatherSetup.exe)** (per-user install, no admin needed) or **[`Feather-win64.zip`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/Feather-win64.zip)**.
-- Silent/CI install: `FeatherSetup.exe --silent` · uninstall: `FeatherSetup.exe --uninstall --silent`.
+### Linux (x64) — Servers, CI & Docker
+Download the native binary archive (requires Chromium, Chrome, or Playwright's bundled Chromium for Compatibility Host mode until the [native Linux engine port](LINUX_PORT.md) ships):
 
-### Linux (x64) & macOS (Apple Silicon / Intel)
-Download the native binary archive and make sure Chromium or Chrome (or Playwright's bundled Chromium) is installed on the host:
 ```bash
-# Linux x64
 curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-linux-x64.tar.gz | tar -xz
 ./feather-linux-x64/feather --version
+```
 
-# macOS Apple Silicon (use feather-macos-x64.tar.gz on Intel Macs)
+**Docker / Container tip:** Inside unprivileged Linux containers where Chromium's user-namespace sandbox is unavailable, pass `--no-sandbox`:
+
+```bash
+./feather-linux-x64/feather \
+  --headless \
+  --no-sandbox \
+  --remote-debugging-port 9222 \
+  --control-port 9333 \
+  --memory-budget-mb 800
+```
+
+### macOS (Apple Silicon / Intel)
+```bash
+# Apple Silicon (use feather-macos-x64.tar.gz on Intel Macs)
 curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-macos-arm64.tar.gz | tar -xz
 ./feather-macos-arm64/feather --version
 ```
+
+### Windows 10/11 (x64)
+- **[Download `FeatherSetup.exe` (5.8 MB)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/FeatherSetup.exe)** (per-user install, no admin needed) or **[`Feather-win64.zip`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/Feather-win64.zip)**.
+- Ships **both** the tuned WebView2 Compatibility Host and the pure-Rust `--engine feather` worker (`feather-viewer.exe`).
+- Silent/CI install: `FeatherSetup.exe --silent` · uninstall: `FeatherSetup.exe --uninstall --silent`.
 
 ---
 
 ## 2. Connecting AI Agents (Playwright / Puppeteer / Browser-Use)
 
 Launch Feather with `--remote-debugging-port`:
+
 ```bash
-# Linux & macOS (headless server/swarm mode)
+# Linux & macOS (headless server/swarm mode — Compatibility Host)
 feather --headless --remote-debugging-port 9222 --memory-budget-mb 800
 
-# Windows (full Chromium compatibility via tuned WebView2)
+# Windows (Compatibility Host via tuned WebView2)
 feather.exe --remote-debugging-port 9222
 
-# Windows (experimental pure-Rust zero-WebView2 headless engine, ~15 MB/tab)
+# Windows (Pure-Rust sandboxed headless engine, zero Chromium/WebView2, ~15 MB/tab)
 feather.exe --engine feather --headless --remote-debugging-port 9222
 ```
 
-Connect from your agent code:
+Connect from your agent framework over CDP:
+
 ```python
 # Python Playwright / Browser-Use
 from playwright.sync_api import sync_playwright
@@ -53,13 +74,17 @@ with sync_playwright() as p:
 // Node.js Playwright / Puppeteer
 import { chromium } from 'playwright';
 const browser = await chromium.connectOverCDP('http://127.0.0.1:9222');
+const page = await browser.newPage();
+await page.goto('https://example.com');
 ```
 
 ---
 
 ## 3. Official MCP Server (`mcp/`)
 
-Feather includes an official stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server under [`mcp/`](../mcp/) that drives Feather's pure-Rust headless engine (`--engine feather`, Windows + Node.js 22+) with 21 browsing tools:
+Feather ships an official stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server in [`mcp/`](../mcp/) that drives Feather's pure-Rust headless engine (`--engine feather`) with 21 structured browsing tools (`feather_navigate`, `feather_snapshot`, `feather_click`, `feather_type`, `feather_screenshot`, multi-tab and cookie tools).
+
+> **Platform note:** `mcp/` requires Node.js 22+ and currently runs on **Windows** alongside `--engine feather`. Linux support is our #1 roadmap priority — see [`docs/LINUX_PORT.md`](LINUX_PORT.md).
 
 ```bash
 cd mcp
@@ -73,26 +98,29 @@ claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/i
 agy mcp add feather node <path-to-feather-browser>/mcp/dist/index.js
 ```
 
-Each MCP server starts a private headless Feather process lazily on the first tool call with an isolated temporary profile (or a persistent profile via `FEATHER_MCP_PROFILE_DIR`) and shuts it down cleanly on disconnect. See [`mcp/README.md`](../mcp/README.md) for the full tool catalog, configuration variables, and troubleshooting.
+Each MCP server lazily spawns a private headless Feather process with an isolated temporary profile (or a persistent profile via `FEATHER_MCP_PROFILE_DIR`) and shuts it down cleanly on disconnect. See [`mcp/README.md`](../mcp/README.md) for the full tool catalog, environment variables, and troubleshooting.
 
 ---
 
-## 4. CLI Flags & Loopback Control API
+## 4. CLI Flags & Loopback Fleet Control API
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
+| `--engine <feather\|webview2>` | `webview2` (Win) | Select pure-Rust headless engine (`feather`) or Compatibility Host (`webview2`). *(Linux native `--engine feather` in progress.)* |
 | `--remote-debugging-port <PORT>` | `9222` (Unix) / `0` (Win) | Expose CDP on `127.0.0.1:<PORT>` (`0` picks an ephemeral port). |
-| `--headless` | off | Run headless for Docker, Linux servers, CI, and background agent swarms. |
+| `--headless` | off | Run headless for Linux servers, Docker containers, CI, and background agent swarms. |
+| `--no-sandbox` | off | Pass `--no-sandbox` to Chromium on Linux containers where user namespaces are restricted. |
 | `--control-port <PORT>` | off | Enable loopback HTTP JSON fleet control API (`127.0.0.1:<PORT>`). |
 | `--memory-budget-mb <MB>` | `1200` | Automatically unload/reap oldest idle background tabs above budget. |
 | `--discard-after-secs <SECS>` | `600` | Automatically unload/reap idle background tabs after `<SECS>`. |
-| `--renderer-limit <N>` | `6` | Cap Chromium renderer process sprawl (Linux/macOS). |
+| `--renderer-limit <N>` | `6` | Cap Chromium renderer process sprawl (Linux/macOS Compatibility Host). |
 | `--browser-bin <PATH>` | auto | Override Chromium/Chrome binary path (or set `FEATHER_BROWSER_BIN`). |
 | `--data-dir <PATH>` | isolated | Profile directory (or set `FEATHER_DATA_DIR`). |
 | `--no-blocker` | blocker on | Disable Feather's built-in 4,805-domain ad/tracker blocker. |
 | `--close-after-ms <MS>` | off | Exit cleanly after `<MS>` ms (handy for bounded jobs & CI smoke checks). |
 
 ### Loopback HTTP Control Endpoints (`--control-port`)
+All control endpoints bind strictly to `127.0.0.1`:
 - `GET /state` — active tab list, target IDs, process count, and live tree RAM (MB)
 - `GET /memory` — live private RAM across the entire process tree
 - `GET /open?url=<encoded>` — open a new tab

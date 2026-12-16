@@ -15,8 +15,9 @@ body:
       description: Which part of Feather Browser is affected?
       options:
         - Pure-Rust Engine (`--engine feather`)
+        - Linux Engine Port (`engine/` platform backends)
         - Official MCP Server (`mcp/`)
-        - Browser Shell / CLI / Control API (`src/`)
+        - Compatibility Host / CLI / Control API (`src/`)
         - CDP Bridge / Playwright / Puppeteer compatibility
         - Windows Installer (`FeatherSetup.exe`)
         - Ad & Tracker Blocker / Memory Budget
@@ -29,9 +30,10 @@ body:
     attributes:
       label: Platform
       options:
+        - Linux (x64 / Docker)
+        - Linux (arm64)
         - Windows 11 (x64)
         - Windows 10 (x64)
-        - Linux (x64)
         - macOS (Apple Silicon / arm64)
         - macOS (Intel / x64)
     validations:

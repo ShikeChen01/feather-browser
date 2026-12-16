@@ -4,10 +4,11 @@ The official [Model Context Protocol (MCP)](https://modelcontextprotocol.io) ser
 
 Agents read pages as structured text outlines where every link, button, and form field carries a stable ref (`[Sign in](e4)`), and interact using those refs, visible labels, or CSS selectors. Viewport and full-page PNG screenshots are available when visual layout matters.
 
-## Requirements
+## Requirements & Platform Status
 
-- **Windows** with Feather 1.0+ installed (`feather.exe` with `feather-viewer.exe` beside it), or a local build from this repository (`cargo build --release`). Feather's pure-Rust engine ships only in the Windows build.
 - **Node.js 22** or later.
+- **Windows (supported today):** Feather 1.0+ installed (`feather.exe` with `feather-viewer.exe` beside it), or a local build from this repository (`cargo build --release`).
+- **Linux & Docker (Priority #1 in progress):** The MCP server's TypeScript layer is already cross-platform, and bringing Feather's pure-Rust headless engine (`--engine feather`) natively to Linux is our top roadmap goal. See [`docs/LINUX_PORT.md`](../docs/LINUX_PORT.md) to follow progress or help port the remaining OS-leaf crates!
 
 Executable lookup order:
 1. `FEATHER_BIN` environment variable (if set).
@@ -115,9 +116,10 @@ The server includes defensive handling so it works cleanly with both current Fea
 - `innerText` excludes `<style>`, `<script>`, and hidden subtrees.
 
 Known limits of the MCP surface:
+- Currently requires Windows while the Linux port of `--engine feather` is in progress (see [`docs/LINUX_PORT.md`](../docs/LINUX_PORT.md)).
 - Screenshots are PNG only (full-page capped at 6000 px).
 - File uploads, download management, and native JS dialogs (`alert`/`confirm`/`prompt`) are not yet exposed.
-- Highly script-heavy single-page apps may render partially where Feather's web platform APIs are still growing.
+- Built for everyday agent browsing; for apps relying on desktop-heavy APIs (WebAssembly, IndexedDB, Service Workers, WebGL, WebRTC), pair your agent with Feather's Compatibility Host over CDP for full Chrome parity.
 
 ## Development & Testing
 

@@ -8,12 +8,13 @@ Security fixes are applied to the `main` branch and shipped in the latest releas
 
 | Version | Supported |
 | --- | --- |
-| Latest release (`1.1.x` / `main`) | Yes |
-| Older releases (`< 1.1.0`) | No (please upgrade to the latest release) |
+| Latest release (`1.2.x` / `main`) | Yes |
+| Older releases (`< 1.2.0`) | No (please upgrade to the latest release) |
 
 ## Security Architecture Overview
 
-- **Sandboxed Content Workers (`--engine feather`)**: Web content parsing, CSS/layout, rendering, and JavaScript execution run inside an isolated OS-sandboxed `feather-viewer --content-worker` process (Windows AppContainer, Low Integrity Level, Arbitrary Code Guard, strict handle checks, Win32k lockdown where applicable, and Job Object process limits).
+- **Sandboxed Content Workers (`--engine feather`)**: Web content parsing, CSS/layout, rendering, and JavaScript execution run inside an isolated OS-sandboxed `feather-viewer --content-worker` process (**Windows:** AppContainer, Low Integrity Level, Arbitrary Code Guard, strict handle allow-list, Win32k lockdown where applicable, and Job Object process/memory limits; **Linux target:** `seccomp-bpf`, user/net/mount namespaces, Landlock LSM, `PR_SET_NO_NEW_PRIVS`, and `PR_SET_PDEATHSIG` — see [`docs/LINUX_PORT.md`](docs/LINUX_PORT.md)).
+- **JIT-Free Execution Model**: Feather's pure-Rust JavaScript engine (`feather-js`) runs a bytecode interpreter with no JIT compiler, avoiding RWX executable pages and reducing kernel/memory exploit surface.
 - **Trusted Broker IPC**: The content worker holds no direct network or filesystem capabilities. All HTTP fetches, cookie access, and frame-buffer transfers cross an explicit broker IPC channel that enforces scheme, size, and isolation policies.
 - **Loopback-Only Automation Surfaces**: Chrome DevTools Protocol (`--remote-debugging-port`) and the HTTP fleet control API (`--control-port`) bind only to `127.0.0.1`.
 - **Isolated MCP Profiles**: The official MCP server (`mcp/`) launches a private headless Feather process with a dedicated temporary profile directory per session and never attaches to a user's interactive browser window.

@@ -1,8 +1,25 @@
 # Contributing to Feather Browser
 
-Thank you for your interest in contributing to **Feather Browser**! Feather follows engineering, commit, code-review, and security practices modeled directly on the **Chromium** project, adapted for our Rust, C++20, and TypeScript codebase.
+Thank you for your interest in contributing to **Feather Browser** — a lightweight, low-RAM browser runtime and clean-room Rust engine built specifically for AI agents!
+
+Our engineering, review, and sandbox security practices are inspired by the **Chromium** project (small CLs, atomic commits, Rule of 2), adapted for a compact Rust, C++20, and TypeScript codebase.
 
 All contributors and maintainers are expected to uphold our [Code of Conduct](CODE_OF_CONDUCT.md). By submitting a pull request, you agree that your contributions are licensed under the project's [MIT License](LICENSE).
+
+---
+
+## Start Here: Make Your First PR in 15 Minutes
+
+Jump right in from **Linux, macOS, or Windows** — many of the highest-impact contributions need only Rust or Node.js:
+
+1. **Help port `--engine feather` to Linux (Priority #1):**
+   Only 8 thin OS-leaf crates currently block Feather's pure-Rust headless engine and MCP server from running natively on Linux & Docker. Pick a self-contained crate in **[`docs/LINUX_PORT.md`](docs/LINUX_PORT.md)** (the easiest starters are `engine/crates/wincrypto` at ~287 LOC and `engine/crates/encoding/src/os.rs` at ~58 LOC!).
+2. **Hack on pure-Rust core engine crates on Linux, macOS, or Windows:**
+   11 engine crates (`dom`, `html`, `xml`, `css`, `url`, `style`, `forms`, `webcore`, `regexp`, `bigint`, `date`) are `#![forbid(unsafe_code)]` with **zero OS dependencies** — run `cargo test` inside `engine/` immediately.
+3. **Improve the Compatibility Host on Linux/macOS (`src/unix_host.rs`):**
+   Pure `#![forbid(unsafe_code)]` Rust with zero native SDK dependencies (`cargo test` finishes in seconds).
+4. **Build TypeScript agent tools in `mcp/`:**
+   Node.js 22+ TypeScript MCP server (`npm ci && npm run build`) — no Rust or C++ required.
 
 ---
 
@@ -23,33 +40,43 @@ All contributors and maintainers are expected to uphold our [Code of Conduct](CO
 
 | Directory | Role |
 | --- | --- |
-| `src/` | Browser shell, CLI, loopback control API, CDP bridge, tab actor, and OS hosts (Windows/Linux/macOS) |
+| `src/` | Browser shell, CLI, loopback control API, CDP bridge, tab actor, and OS hosts (`unix_host.rs` for Linux/macOS, `win_main.rs` for Windows) |
 | `native/` | Windows C++20 native helpers (process-tree memory accounting, Win32 helpers) |
-| `engine/crates/*` | Pure-Rust browser engine workspace (`dom`, `html`, `css`, `style`, `layout`, `js`, `runtime`, `gfx`, `canvas`, `svg`, `fetch`, `net`, `cdp`, `sandbox`, `security`, `viewer`, etc.) |
+| `engine/crates/*` | 28-crate pure-Rust browser engine (`dom`, `html`, `css`, `style`, `layout`, `js`, `runtime`, `canvas`, `svg`, `fetch`, `cdp`, `security`, plus 8 thin OS-leaf crates — see [`docs/LINUX_PORT.md`](docs/LINUX_PORT.md)) |
 | `mcp/` | Official Model Context Protocol server (`feather-mcp-server`) for AI agents |
 | `installer/` | Windows native installer (`FeatherSetup.exe`) and uninstaller |
 | `ui/` | Isolated browser chrome UI assets |
 | `tools/` | Release packaging (`pack-release.ps1`) and benchmark scripts |
-| `docs/` | User guide, developer guide, architecture overview, and benchmark data |
+| `docs/` | Architecture, Linux engine port roadmap, user/developer guides, and benchmark data |
 
 ---
 
 ## Prerequisites & Local Verification
 
 - **Rust**: 1.88+ (Edition 2024) with `rustfmt` and `clippy` components (`rustup component add rustfmt clippy`).
-- **Windows x64** (for the full browser shell, installer, and pure-Rust `--engine feather` worker): Visual Studio 2022 C++20 Build Tools.
+- **Linux / macOS**: No native SDKs needed for the Compatibility Host (`src/unix_host.rs`) or the 11 portable core crates in `engine/`.
+- **Windows x64** (for the full dual-engine build, installer, and current `--engine feather` worker): Visual Studio 2022 C++20 Build Tools.
 - **Node.js 22+** (for the official MCP server in `mcp/`).
 
-### Browser Shell (Linux / macOS)
+### Linux & macOS
 
 ```bash
+# 1. Compatibility Host (src/unix_host.rs)
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
+
+# 2. Portable pure-Rust engine crates (11 crates with zero OS dependencies)
+cd engine
+cargo fmt --check
+cargo test \
+  -p feather-bigint -p feather-css -p feather-date -p feather-dom \
+  -p feather-forms -p feather-html -p feather-regexp -p feather-style \
+  -p feather-url -p feather-webcore -p feather-xml
 ```
 
-### Browser Shell, Pure-Rust Engine & Installer (Windows PowerShell)
+### Windows PowerShell (Full Engine, Shell & Installer)
 
 ```powershell
 # 1. Pure-Rust engine workspace
@@ -77,12 +104,12 @@ cargo test --manifest-path installer\Cargo.toml --target-dir target\installer
 
 ### Official MCP Server (`mcp/`)
 
-```powershell
-Push-Location mcp
+```bash
+cd mcp
 npm ci
 npm run build
-npm run smoke   # runs all 29 end-to-end tool checks against headless Feather
-Pop-Location
+# Full end-to-end suite (29 tool checks against headless --engine feather; Windows today, Linux in progress):
+npm run smoke
 ```
 
 ---
@@ -100,7 +127,7 @@ Following Chromium's [Small CLs](https://google.github.io/eng-practices/review/d
 
 ### Commit Message Format
 
-Use Conventional Commits with a Chromium-style structured body:
+Use Conventional Commits with a structured body:
 
 ```text
 <type>(<scope>): <imperative summary, <= 72 chars, no trailing period>
@@ -116,7 +143,7 @@ Fixes #123
 ```
 
 - **Allowed types**: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `ci`, `chore`, `revert`
-- **Common scopes**: `runtime`, `layout`, `style`, `dom`, `js`, `gfx`, `fetch`, `viewer`, `cdp`, `sandbox`, `shell`, `mcp`, `installer`, `docs`, `ci` (use `engine` when a fix spans multiple crates in `engine/` and `src/`).
+- **Common scopes**: `runtime`, `layout`, `style`, `dom`, `js`, `gfx`, `fetch`, `net`, `viewer`, `cdp`, `sandbox`, `linux`, `shell`, `mcp`, `installer`, `docs`, `ci` (use `engine` when a fix spans multiple crates in `engine/` and `src/`).
 
 Example:
 
@@ -143,14 +170,14 @@ Test: cargo test -p feather-runtime --test runtime inner_text
 
 - Format all code with `cargo fmt` (`rustfmt` defaults, LF line endings, UTF-8 without BOM).
 - Zero warnings under `cargo clippy --all-targets -- -D warnings`.
-- **Minimize `unsafe`.** Prefer safe Rust abstractions. Every `unsafe` block or `unsafe fn` **must** carry an adjacent `// SAFETY:` comment explaining the exact invariants that make it sound.
-- **No silent panics on untrusted web/IPC input.** Never `.unwrap()` or `.expect()` on network bytes, HTML/CSS/JS inputs, CDP JSON parameters, or worker IPC messages in production paths — return typed errors instead.
+- **Keep core crates `#![forbid(unsafe_code)]`.** Platform-specific FFI (`unsafe`) belongs strictly inside the 8 OS-leaf crates in `engine/crates/` or Windows helpers in `src/`. Every `unsafe` block or `unsafe fn` **must** carry an adjacent `// SAFETY:` comment explaining the exact invariants that make it sound.
+- **No panics on untrusted web/IPC input.** Never `.unwrap()` or `.expect()` on network bytes, HTML/CSS/JS inputs, CDP JSON parameters, or worker IPC messages in production paths — return typed errors instead.
 - Prefer explicit, small functions and cohesive data types over sprawling monoliths.
 
-### C++20 (`native/`)
+### C++20 (`native/` & OS-leaf bindings)
 
-- Use RAII wrappers for Win32 handles, COM interfaces, and memory allocations.
-- Compile cleanly without warnings under MSVC `/W4`.
+- Use RAII wrappers for OS handles, COM interfaces, and memory allocations.
+- Compile cleanly without warnings (`/W4` under MSVC; `-Wall -Wextra` under GCC/Clang).
 - Validate all buffer lengths and integer conversions across FFI boundaries.
 
 ### TypeScript (`mcp/`)
@@ -166,10 +193,10 @@ Test: cargo test -p feather-runtime --test runtime inner_text
 
 Feather adopts Chromium's **[Rule of 2](https://chromium.googlesource.com/chromium/src/+/main/docs/security/rule-of-2.md)**: no component may simultaneously handle **(1) untrustworthy inputs**, **(2) unsafe code or privileged OS APIs**, and **(3) no sandbox**.
 
-When modifying the engine, broker, or CDP layer, preserve these invariants:
+When modifying the engine, broker, Linux port backends, or CDP layer, preserve these invariants:
 
 1. **Content worker isolation (`feather-viewer --content-worker`)**:
-   - Runs inside an OS sandbox (Windows AppContainer + Low Integrity Level + Arbitrary Code Guard + Job Object with child-process restriction).
+   - Runs inside an OS sandbox (**Windows:** AppContainer + Low Integrity Level + Arbitrary Code Guard + Job Object with child-process restriction; **Linux target:** `seccomp-bpf` + user/net/mount namespaces + Landlock LSM + `PR_SET_NO_NEW_PRIVS` + `PR_SET_PDEATHSIG`).
    - Must **never** open direct network sockets or access arbitrary host filesystem paths.
 2. **Broker validation (`engine/crates/viewer/src/broker.rs`)**:
    - Treat every IPC message coming from a content worker as potentially compromised.
@@ -189,7 +216,7 @@ When modifying the engine, broker, or CDP layer, preserve these invariants:
   - End-to-end sandbox/CDP tests in `engine/crates/viewer/tests/` or `src/feather_cdp_bridge.rs`.
   - MCP tool tests in `mcp/scripts/smoke.ts`.
 - **Keep tests deterministic and self-contained.** Serve test fixtures from ephemeral local `127.0.0.1:0` servers rather than relying on live external websites.
-- **Guard memory and latency.** Feather's defining value is low RAM footprint and fast startup. Avoid adding heavy dependencies, per-tab background threads that spin when idle, or unnecessary heap copies of RGBA framebuffers. If your change affects memory or CPU usage, include before/after measurements in the PR description.
+- **Guard memory and latency.** Feather's defining value is low RAM footprint and fast startup for AI agent fleets. Avoid adding heavy third-party dependencies, per-tab background threads that spin when idle, or unnecessary heap copies of RGBA framebuffers. If your change affects memory or CPU usage, include before/after measurements in the PR description.
 
 ---
 
@@ -208,13 +235,13 @@ Feather follows [Google/Chromium Code Review Guidelines](https://google.github.i
 - Focus on correctness, security boundaries, memory efficiency, maintainability, and test coverage — not personal style preferences when multiple valid approaches exist.
 - Prefix optional polish suggestions with `Nit:` so authors know they are non-blocking.
 - Be respectful, specific, and explain the *why* behind requested changes.
-- Follow Chromium's guiding principle: approve a CL once it clearly improves the overall health of the codebase, even if it isn't "perfect".
+- Approve a PR once it clearly improves the overall health of the codebase, even if it isn't "perfect".
 
 ---
 
 ## Design Docs for Larger Changes
 
-Before implementing a major architectural change (for example, a new engine crate, IPC/sandbox boundary change, new MCP tool group, or new platform backend), open a GitHub issue proposing the design first. A short, 1-page note covering:
+Before implementing a major architectural change (for example, a new Linux OS-leaf backend in `engine/`, IPC/sandbox boundary change, or new MCP tool group), open a GitHub issue proposing the design first. A short, 1-page note covering:
 
 - **Problem & Goals** (and explicit **Non-goals**)
 - **Proposed Architecture / API**

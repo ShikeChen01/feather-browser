@@ -13,12 +13,13 @@ body:
     attributes:
       label: Area
       options:
+        - Linux Native Engine Port (`engine/` platform backends)
         - Pure-Rust Engine (`engine/`)
         - Official MCP Server (`mcp/`)
-        - Browser Shell / CLI / Control API (`src/`)
+        - Compatibility Host / CLI / Control API (`src/`)
         - CDP Protocol Coverage
         - Performance / Memory Optimization
-        - Packaging / Installer / CI
+        - Packaging / Docker / CI
     validations:
       required: true
 

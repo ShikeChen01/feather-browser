@@ -1,56 +1,104 @@
-# Feather engine
+# Feather Engine
 
-Feather's own browser engine, written from the specifications in Rust, with C++ for the Windows platform layer. It is separate from the Feather shell in the parent folder, which still renders with WebView2 until this engine can take over.
+A small, clean-room Rust browser engine built from web specifications and **optimized for low-RAM AI agent workloads**.
 
-For a guided tour of the pipeline, page-load walkthrough, JavaScript engine internals, and crate dependency diagrams, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+Feather's engine is designed specifically for the core web platform that AI agents rely on — HTML5, DOM, Shadow DOM, CSS/Flex/Grid, Canvas 2D, SVG, Forms, Fetch/Cookies/CORS, ECMAScript (**98.25% `test262`**), Chrome-compatible CDP, and OS-level process sandboxing — inside a compact **~309k LOC / 28-crate** Cargo workspace (`engine/crates/*`) using **~14.9 MB for 1 headless tab** and **~58.9 MB for 10 tabs**. Focusing on agent-essential primitives (bytecode JS interpreter, lightweight 2D painting, OS networking) keeps memory usage minimal and sandboxing tight.
 
-## Why it can be much smaller than Chromium
+For the full pipeline walkthrough, JavaScript engine internals, and exact 28-crate dependency map, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
-Measured from the public mirrors on 2026-11-24 (`tools/chromium-size.mjs`, raw numbers in `docs/results`): Chromium, V8 and Skia together hold about 32 million lines of code and 23 million lines of tests. Of the code, roughly 5 million lines are the web engine itself (Blink 2.9M, V8 2.2M). The rest is browser features (`chrome/browser` and `components`, 7.7M), other platforms (iOS, Android, ChromeOS, 3M), bundled libraries, a UI toolkit, and Chromium's own versions of things an operating system already provides.
+---
 
-This engine targets Windows only and uses what Windows provides: DirectWrite for text, Direct2D for drawing, WinHTTP for the network, the Windows imaging and media components for images and video. What it must build itself is the web platform: HTML, CSS, the DOM, layout, and a JavaScript engine.
+## Platform Focus: Windows Today → Linux Native Next
 
-## Rules
+Today, all 28 crates build and run end-to-end on **Windows** (powering `--engine feather --headless` and the official 21-tool MCP server in [`../mcp/`](../mcp/)).
 
-- **Own code.** No parser, layout or JavaScript-engine crates. Small data-only crates (Unicode tables) and `serde_json` for reading test files are fine. Cryptography and TLS are never written here; they come from Windows.
-- **Measured by public suites.** Every crate has a conformance harness that prints a pass rate. A feature is done when the suite says so, not before.
-- **Never panic on input.** Any byte sequence from the network must produce a result or an error value.
-- **Memory first.** Trees are arenas indexed by `u32` ids, names are interned, tokens and nodes are compact. No reference-counted cell per node.
-- **Suites are read-only.** `conformance/` holds other projects' test data, fetched by `node conformance/fetch.mjs` at pinned commits.
+Because most AI agent workloads run on **Linux servers and Docker containers**, **bringing `--engine feather --headless` natively to Linux is our #1 priority**:
+- **20 of the 28 crates are `#![forbid(unsafe_code)]`** — and the entire 309k-LOC engine uses only **one** external runtime crate (`unicode-id-start`).
+- **11 core crates already compile and pass tests on Linux and macOS today** with zero OS dependencies.
+- **Only 8 thin OS-leaf crates** (`wincrypto`, `encoding`, `icu`, `net`, `gfx`, `media`, `sandbox`, `viewer`) currently bind to Windows APIs and need Linux backends.
 
-## Crates
+See **[`../docs/LINUX_PORT.md`](../docs/LINUX_PORT.md)** for the concrete crate-by-crate Linux porting plan.
 
-| Crate | Does | Measured by |
+---
+
+## Why It Can Stay Much Smaller Than Chromium
+
+Measured from public mirrors (`tools/chromium-size.mjs`, raw numbers in `../docs/results/2026-11-24-chromium-size.json`): Chromium, V8, and Skia hold roughly 32 million lines of code (plus 23 million lines of tests). Most of that weight is desktop browser chrome, mobile/ChromeOS targets, a 4-tier optimizing JIT, a GPU compositor process, media/WebRTC stacks, and reimplementations of networking/crypto/text services the OS already provides.
+
+Feather keeps its footprint tiny by:
+1. **Delegating OS primitives to thin leaf crates** (TLS/HTTP, crypto/CSPRNG, system ICU/text shaping, OS sandboxing) instead of bundling multi-million-line C++ dependencies.
+2. **Staying JIT-free and GPU-process-free**, which eliminates RWX code caches and ~100–200 MB GPU overhead while enabling strict W^X / Arbitrary Code Guard (ACG) sandboxing.
+3. **Arena-first memory layout** — `u32`-indexed flat arenas, interned names, 32-byte DOM nodes, 8-byte NaN-boxed JS values, lazy function compilation, and incremental GC.
+
+---
+
+## Engineering Rules
+
+- **Clean-room core, minimal dependencies.** Core web-platform crates (`dom`, `html`, `xml`, `css`, `style`, `layout`, `js`, `runtime`, `cdp`, etc.) are written in safe Rust (`#![forbid(unsafe_code)]`) with no third-party parser, layout, or JS engine crates. Cryptography and TLS are delegated to OS libraries, never rolled from scratch.
+- **Measured by public conformance suites.** Conformance suites live read-only under `conformance/` (pinned commits in `conformance/suites.json`, fetched via `node conformance/fetch.mjs`).
+- **Never panic on untrusted web input.** Any byte sequence from the network or IPC must produce a typed result or error — never an unhandled panic or stack overflow.
+- **Memory first.** Compact arena storage, bounded caches, and explicit resource caps on every stage of the pipeline.
+
+---
+
+## Workspace Crates (28)
+
+### Core Safe-Rust Crates (`#![forbid(unsafe_code)]` — 20 Crates)
+
+| Crate | Portability Today | Role | Measured By |
+| --- | --- | --- | --- |
+| `crates/dom` | **Portable now** | Arena-backed DOM tree (32-byte nodes, `u32` IDs, interned `Atom` names) | Unit & size assertions; `html` / `xml` / `runtime` suites |
+| `crates/html` | **Portable now** | WHATWG HTML5 tokenizer and tree builder | `html5lib-tests` tokenizer (99.90%) & tree builder (99.78%) |
+| `crates/xml` | **Portable now** | Non-validating XML 1.0 + Namespaces parser for XHTML/SVG | W3C `xmlts20130923` (100%); 10,501 WPT `.xht` pages |
+| `crates/css` | **Portable now** | CSS Syntax Level 3, `An+B`, Selectors Level 4, CSS Color 3–5 | `css-parsing-tests` (8,366 / 8,366); Selectors 4 tests |
+| `crates/url` | **Portable now** | WHATWG URL parser, IP/host parser, UTS #46 IDNA + Punycode + NFC | WPT `wpt-url` (`urltestdata`, `IdnaTestV2`, `toascii`, setters) |
+| `crates/style` | **Portable now** | Selector matching, CSS cascade (layers, `@media`, `@supports`, nesting, quirks) | WPT/Selectors 4 (632/632); 95/95 CSS 2.1 properties; WPT CSS2 census (99.73%) |
+| `crates/forms` | **Portable now** | HTML5 form controls, text editing, constraint validation, submission | Unit & runtime form tests |
+| `crates/webcore` | **Portable now** | DOM events, event loop, `MutationObserver`, `Range`, traversal, `URLSearchParams`, `WebStorage`, `AbortSignal` | WPT `dom` & storage suites |
+| `crates/regexp` | **Portable now** | ECMA-262 regex compiler & bounded explicit-stack VM (`u`, `v`, Annex B, Unicode 17) | Differential vs Node/V8 (17,798 / 17,799; 100% harvested test262) |
+| `crates/bigint` | **Portable now** | Arbitrary-precision signed integers for JS `BigInt` | Differential vs Node/V8 (61,338 / 61,338 = 100%) |
+| `crates/date` | **Portable now** | Pure-function ECMA-262 `Date` calendar math & parsing over `TimeZone` trait | Differential vs Node/V8 (45,942 / 46,028; 100% harvested test262) |
+| `crates/cdp` | Needs `wincrypto` port | Chrome DevTools Protocol HTTP & RFC 6455 WebSocket server | CDP integration & probe suites |
+| `crates/security` | Needs `wincrypto` port | CSP Level 3, SRI, Referrer Policy, Mixed Content | WPT CSP / SRI subtests |
+| `crates/js` | Needs `icu` port | ECMA-262 lexer, parser, register-bytecode VM, lazy built-ins, `Promise`/`async`/modules/`Temporal`/`Intl`, incremental GC | **`test262`: 52,860 / 53,801 (98.25%)**, 0 crashes; `intl402` 99.26% |
+| `crates/fetch` | Needs `net` + `security` | RFC 6265 cookies, RFC 9111 memory-bounded HTTP cache, CORS, Fetch orchestrator | WPT `fetch` / `xhr` / `websockets` subtests |
+| `crates/canvas` | Needs `gfx` port | Clean-room HTML5 Canvas 2D rendering context | WPT `html/canvas` (element & offscreen) |
+| `crates/layout` | Needs `gfx` port | CSS box tree, block/inline/float/table/flex/grid/writing-modes layout, bidi, Appendix E display lists | WPT CSS2 reftests (**5,635 / 5,828**); flex/grid/writing-modes reftests |
+| `crates/svg` | Needs `gfx` + `canvas` | SVG DOM, styling, and 2D rendering | WPT SVG reftests |
+| `crates/runtime` | Needs leaf ports | Web IDL DOM bindings (135+ interfaces), Shadow DOM, Custom Elements, script loading, event loop, timers, animations | WPT testharness (`dom`, `cssom`, `fetch`, `xhr`, `canvas`, `forms`), E2E tests |
+| `crates/reftest` | Needs `viewer` + `gfx` + `net` | WPT reference test runner and Chrome `getBoundingClientRect` box oracle | Drives CSS2 / flex / grid / SVG conformance suites |
+
+### Thin Platform-Leaf Crates (8 Crates — Linux Port Targets)
+
+| Crate | Current Windows Binding | Planned Linux Headless Backend |
 | --- | --- | --- |
-| `crates/dom` | Arena-backed document tree (32-byte nodes, 32-bit ids, interned names) | unit and size assertions; used by `html`, `xml`, `style`, `layout` |
-| `crates/html` | WHATWG HTML tokenizer and tree builder producing a `feather-dom` tree | html5lib tokenizer and tree-construction suites (and WPT copy) |
-| `crates/xml` | Non-validating XML 1.0 + Namespaces parser for XHTML pages, building the same document tree | W3C XML Conformance Test Suite (`xmlts20130923`); 10,501 CSS2 `.xht` pages |
-| `crates/css` | CSS Syntax Level 3 tokenizer and parser, `An+B`, Selectors Level 4, CSS Color 3–5 | `css-parsing-tests` (all 23 files); Selectors 4 parser tests |
-| `crates/url` | WHATWG URL parser, host/IP parser, own UTS #46 IDNA + Punycode + NFC, setters | web-platform-tests `wpt-url` (`urltestdata.json`, `IdnaTestV2.json`, `toascii.json`, setters) |
-| `crates/encoding` | WHATWG encoding labels, HTML/XML sniffing, and decoding (Windows code pages for CJK) | html5lib `encoding/*.dat`; web-platform-tests labels and single-byte tables |
-| `crates/net` | Blocking HTTP and HTTPS fetching (C++ over WinHTTP) | its own tests against a local HTTP server |
-| `crates/gfx` | Text measurement, font loading, image decoding, and 2D drawing (C++ over DirectWrite, Direct2D, WIC) | pixel-probing tests (`tests/pixels.rs`); exact Ahem and loaded-font tests (`tests/fonts.rs`) |
-| `crates/style` | Selector matching, CSS cascade (layers, `@media`, `@supports`, nesting, quirks), computed styles | 632 transcribed WPT/Selectors 4 cases; all 95 non-aural CSS 2.1 properties; WPT CSS2 declaration census |
-| `crates/layout` | CSS 2.1 box tree, block/inline/float/table/positioned layout, bidi, and Appendix E display lists | WPT CSS2 reference tests (5,634 / 5,828 counted passes on 2026-11-25); Chrome 159 box oracle (7,518 / 7,768 pages within 1 px) |
-| `crates/viewer` | Address in, picture or window out: fetch, decode, HTML/XML parse, page scripts (through `crates/runtime`), stylesheets with `@import`, web fonts, styles, pictures, layout, paint, and Win32 scrolling window (`--window`), CDP with a real `Runtime.evaluate` | local HTTP and `file:` tests; all 7,768 CSS2 reference test pages load |
-| `crates/runtime` | JavaScript in pages: table-driven Web IDL bindings (135 interfaces: DOM, events, HTML elements, collections, `CSSStyleDeclaration`, ranges, traversal, `MutationObserver`, `URL`, storage, `Window`), one lazily made wrapper per node (42.5 bytes), parser-driven `<script>` with `defer` / `async` / `document.write`, the event loop with timers and animation frames, per-task time limits | 24 end-to-end tests; WPT testharness runner `examples/wpt.rs`: `dom/` 4,611 / 8,364 subtests (55.1%), `html/semantics/forms` 1,237 / 4,828 (25.6%), 0 crashes (2026-11-29) |
-| `crates/reftest` | Runs WPT CSS2 reference tests (`run`) and compares element trees and bounding boxes against Chrome (`chrome`, `boxes`) | 5,634 / 5,828 counted CSS2 passes (0 crashes); 7,768 / 7,768 element trees and 7,518 / 7,768 pages' boxes match Chrome 159 (2026-11-25) |
-| `crates/js` | JavaScript engine: lexer, parser, register-bytecode compiler, interpreter, mark-and-sweep heap, lazy built-ins, host hooks for embedders (`DESIGN.md`; runs pages through `crates/runtime`) | `test262-parser-tests`; `test262` (parse 53,534 / 53,801; stage 1a runtime 20,056 / 53,801 = 37.28%, 0 crashes, 2026-11-25; stage 1b in progress) |
-| `crates/regexp` | ECMA-262 regular-expression compiler and bounded explicit-stack backtracking VM (Annex B, `u`, `v`, Unicode 17.0.0) | differential harness against Node v24.15.0 (V8 13.6) on 17,799 harvested test262, targeted, and fuzzed cases |
-| `crates/bigint` | Arbitrary-precision signed integers implementing JavaScript `BigInt` arithmetic, bitwise ops, and conversions | differential harness against Node v24.15.0 (V8 13.6) on 61,338 cases |
-| `crates/date` | Pure-function JavaScript `Date` calendar math, setters, ISO + legacy parsing, and formatting over a `TimeZone` trait | differential harness against Node v24.15.0 (V8 13.6) on 46,028 cases across 4 time zones |
+| `crates/wincrypto` | Windows CNG (`bcrypt.dll`) for SHA digests & CSPRNG | `getrandom` + OpenSSL / audited SHA-2 |
+| `crates/encoding` | WHATWG sniffing/tables in Rust; `kernel32` `MultiByteToWideChar` only in `os.rs` for CJK | POSIX/glibc `iconv` in `os.rs` |
+| `crates/icu` | Windows System32 `icu.dll` for IANA timezones & ECMA-402 `Intl` | System `libicu` (`dlopen`) / `icu4x` |
+| `crates/net` | Blocking HTTP/HTTPS & WebSockets over WinHTTP | `libcurl` or `rustls` + system roots |
+| `crates/gfx` | DirectWrite, Direct2D, WIC (text metrics, font load, image decode, 2D paint) | Headless software 2D + FreeType/HarfBuzz/Fontconfig |
+| `crates/media` | HTML5 audio/video over Windows Media Foundation | Headless no-op stub first; GStreamer/FFmpeg later |
+| `crates/sandbox` | AppContainer + Low-IL + ACG + Win32k lockdown + Job Object + framed IPC + shared framebuffer | `seccomp-bpf` + user/net/mount namespaces + Landlock + `memfd_create` + Unix socketpair |
+| `crates/viewer` | Full page orchestrator, trusted broker, `--content-worker`, CDP host, `--png`, Win32 `--window` | Headless broker/worker + `/proc` memory + Unix IPC (`--window` gated to Windows initially) |
 
-In progress: stage 1b of the JavaScript standard library in `crates/js` (finishing the core built-ins and wiring `crates/regexp`, `crates/bigint`, and `crates/date`). Next: JavaScript stage 2 (classes, generators, `Proxy`, `Map`, `Set`), on-demand scaled image decoding and memory comparisons in `crates/viewer`, JavaScript stage 3 (`Promise`, async, modules), and flex layout.
+---
 
-## Adding a crate
+## Quick Test Commands
 
-Every folder under `crates/` is a workspace member, so a folder without a valid `Cargo.toml`, or a `Cargo.toml` without `src/lib.rs`, stops cargo for everybody. Create `src/lib.rs` and the manifest together, before anything else.
+```bash
+# On Linux, macOS, or Windows — test all 11 currently zero-OS-dep crates:
+cd engine
+cargo test \
+  -p feather-bigint -p feather-css -p feather-date -p feather-dom \
+  -p feather-forms -p feather-html -p feather-regexp -p feather-style \
+  -p feather-url -p feather-webcore -p feather-xml
 
-## Running
-
-```
+# On Windows — test the full runtime, viewer, and fetch conformance suites:
 node conformance/fetch.mjs
-cargo test -p <crate> --target-dir target/<crate>
+cargo test -p feather-runtime
+cargo test -p feather-viewer
 ```
 
-Each crate's README says how to run its conformance harness and what it scores.
+## Adding a Crate
+
+Every directory under `crates/` is a workspace member, so create `src/lib.rs` and `Cargo.toml` together before running `cargo`.

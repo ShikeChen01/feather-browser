@@ -25,9 +25,12 @@
     "mcp",
     "model-context-protocol",
     "browser",
+    "headless-browser",
     "feather",
+    "cdp",
     "automation",
-    "ai-agent"
+    "ai-agent",
+    "rust"
   ],
   "dependencies": {
     "@modelcontextprotocol/server": "^2.5.0",
