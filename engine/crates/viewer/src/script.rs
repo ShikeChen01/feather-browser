@@ -11,8 +11,8 @@ use feather_dom::{Document, NodeId, atom};
 use feather_net::Client;
 use feather_forms::{FormState, FormSubmission};
 use feather_runtime::{
-    ConsoleMessage, DialogEvent, DialogPolicy, Evaluation, InputOutcome, KeyInput, KeyModifiers,
-    PointerInput, Runtime, RuntimeOptions, ScriptLoader,
+    ConsoleMessage, DialogEvent, DialogPolicy, Evaluation, ExceptionEvent, InputOutcome, KeyInput,
+    KeyModifiers, PointerInput, Runtime, RuntimeOptions, ScriptLoader,
 };
 use feather_url::Url;
 
@@ -424,6 +424,11 @@ impl PageScript {
     /// Modal dialogs triggered by page scripts since the last call.
     pub fn take_dialogs(&mut self) -> Vec<DialogEvent> {
         self.runtime.take_dialogs()
+    }
+
+    /// Structured uncaught JavaScript exceptions recorded since the last call.
+    pub fn take_exceptions(&mut self) -> Vec<ExceptionEvent> {
+        self.runtime.take_exceptions()
     }
 
     /// Uncaught script errors, in order.

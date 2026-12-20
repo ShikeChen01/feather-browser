@@ -17,7 +17,7 @@ use crate::binding::RealmData;
 use crate::collections::{AttrState, Collection};
 use crate::event::{EventState, Listeners, TargetKey};
 use crate::misc::{ParamsState, Traversers, UrlState};
-use crate::{ConsoleLevel, ConsoleMessage, DialogEvent, DialogPolicy, ScriptLoader};
+use crate::{ConsoleLevel, ConsoleMessage, DialogEvent, DialogPolicy, ExceptionEvent, ScriptLoader};
 
 // ----- data words of host objects -----
 
@@ -195,6 +195,8 @@ pub(crate) struct HostState {
     pub parsing: bool,
     /// Errors that `window.onerror` did not handle, with a message.
     pub errors: Vec<String>,
+    /// Structured uncaught exceptions drained via `Runtime::take_exceptions`.
+    pub exceptions: Vec<ExceptionEvent>,
     /// A scratch table for the collector: wrappers of detached trees by
     /// the root of their tree, built on the first weak step of a
     /// collection.
@@ -398,6 +400,7 @@ impl HostState {
             start: Instant::now(),
             parsing: false,
             errors: Vec::new(),
+            exceptions: Vec::new(),
             gc_groups: None,
             attr_wrappers: HashMap::new(),
             user_agent,
@@ -531,6 +534,12 @@ impl HostState {
     pub(crate) fn log(&mut self, level: ConsoleLevel, text: String) {
         if self.console.len() < self.console_limit {
             self.console.push(ConsoleMessage { level, text });
+        }
+    }
+
+    pub(crate) fn push_exception(&mut self, event: ExceptionEvent) {
+        if self.exceptions.len() < 500 {
+            self.exceptions.push(event);
         }
     }
 

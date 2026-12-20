@@ -768,14 +768,78 @@ pub(crate) fn report_exception(cx: &mut Cx<'_>, value: Value) {
         format!("{name}: {message}")
     };
     let full = format!("Uncaught {text}");
+    let (stack_url, line, column) = extract_exception_location(cx, value);
     let handled = fire_error_event(cx, &full, value).unwrap_or(false);
     if let Some(h) = host_opt(cx) {
         if !handled {
             h.errors.push(text.clone());
+            let url = stack_url.unwrap_or_else(|| {
+                h.current_script
+                    .and_then(|node| h.script_urls.get(&node).cloned())
+                    .unwrap_or_else(|| h.url.href().to_owned())
+            });
+            h.push_exception(crate::ExceptionEvent {
+                text: full.clone(),
+                name,
+                message,
+                line,
+                column,
+                url,
+            });
         }
         h.log(ConsoleLevel::Error, full);
     }
     cx.reset_roots(mark);
+}
+
+fn extract_exception_location(cx: &mut Cx<'_>, value: Value) -> (Option<String>, u32, u32) {
+    let Some(obj) = value.as_object() else {
+        return (None, 0, 0);
+    };
+    let stack_val = match cx.get_named(obj, "stack") {
+        Ok(v) => v,
+        Err(Thrown::Exception) => {
+            cx.take_exception();
+            return (None, 0, 0);
+        }
+        Err(Thrown::Terminate) => return (None, 0, 0),
+    };
+    let Some(stack_str) = stack_val
+        .as_string()
+        .and_then(|_| cx.to_rust_string(stack_val).ok())
+    else {
+        return (None, 0, 0);
+    };
+    parse_stack_top_location(&stack_str)
+}
+
+fn parse_stack_top_location(stack: &str) -> (Option<String>, u32, u32) {
+    for raw_line in stack.lines() {
+        let trimmed = raw_line.trim();
+        let Some(rest) = trimmed.strip_prefix("at ") else {
+            continue;
+        };
+        let place = if let Some(open) = rest.rfind('(')
+            && rest.ends_with(')')
+        {
+            &rest[open + 1..rest.len() - 1]
+        } else {
+            rest
+        };
+        if let Some((before_col, col_str)) = place.rsplit_once(':')
+            && let Ok(col1) = col_str.parse::<u32>()
+            && let Some((file, line_str)) = before_col.rsplit_once(':')
+            && let Ok(line1) = line_str.parse::<u32>()
+        {
+            let url = (!file.is_empty() && file != "<anonymous>").then(|| file.to_owned());
+            return (url, line1.saturating_sub(1), col1.saturating_sub(1));
+        }
+        if !place.is_empty() && place != "<anonymous>" {
+            return (Some(place.to_owned()), 0, 0);
+        }
+        break;
+    }
+    (None, 0, 0)
 }
 
 /// Fires an `ErrorEvent` at the window; true if a handler canceled it.

@@ -1018,3 +1018,50 @@ fn fragment_links_and_location_hash_request_scroll() {
     eval(&mut rt, &mut doc, "location.hash = '#top'");
     assert_eq!(rt.take_scroll_request(), Some((0.0, 0.0)));
 }
+
+#[test]
+fn uncaught_exceptions_emit_structured_records_separately_from_console() {
+    let html = "<script>console.log('before');\nfunction fail() { throw new TypeError('bad arg'); }\nfail();</script>\
+        <script>throw 'raw-boom';</script>";
+    let (mut rt, mut doc) = load(html);
+
+    // errors() remains populated for backwards compatibility.
+    assert_eq!(rt.errors().len(), 2);
+    assert_eq!(rt.errors()[0], "TypeError: bad arg");
+    assert_eq!(rt.errors()[1], "raw-boom");
+
+    let exceptions = rt.take_exceptions();
+    assert_eq!(exceptions.len(), 2, "{exceptions:?}");
+    assert_eq!(exceptions[0].name, "TypeError");
+    assert_eq!(exceptions[0].message, "bad arg");
+    assert_eq!(exceptions[0].text, "Uncaught TypeError: bad arg");
+    assert_eq!(exceptions[0].line, 1);
+    assert!(!exceptions[0].url.is_empty());
+
+    assert_eq!(exceptions[1].name, "");
+    assert_eq!(exceptions[1].message, "raw-boom");
+    assert_eq!(exceptions[1].text, "Uncaught raw-boom");
+
+    // Drained on take.
+    assert!(rt.take_exceptions().is_empty());
+
+    // Async uncaught exceptions are captured too, while console.log stays distinct.
+    eval(
+        &mut rt,
+        &mut doc,
+        "setTimeout(() => { console.warn('in-timer'); throw new RangeError('out of bounds'); }, 0)",
+    );
+    settle(&mut rt, &mut doc);
+    let async_exc = rt.take_exceptions();
+    assert_eq!(async_exc.len(), 1, "{async_exc:?}");
+    assert_eq!(async_exc[0].name, "RangeError");
+    assert_eq!(async_exc[0].message, "out of bounds");
+    assert_eq!(async_exc[0].text, "Uncaught RangeError: out of bounds");
+
+    // A canceled window.onerror suppresses the uncaught exception record.
+    let (mut rt_handled, _doc_handled) = load(
+        "<script>window.onerror = () => true;</script><script>throw new Error('suppressed');</script>",
+    );
+    assert!(rt_handled.errors().is_empty());
+    assert!(rt_handled.take_exceptions().is_empty());
+}

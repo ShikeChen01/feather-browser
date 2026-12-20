@@ -120,6 +120,17 @@ pub struct DialogEvent {
     pub response: Option<String>,
 }
 
+/// A structured uncaught JavaScript exception recorded by the runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExceptionEvent {
+    pub text: String,
+    pub name: String,
+    pub message: String,
+    pub line: u32,
+    pub column: u32,
+    pub url: String,
+}
+
 /// `localStorage` / `sessionStorage` shared by the runtimes of a session
 /// (keyed by origin inside).
 pub type SharedStorage = Arc<std::sync::Mutex<feather_webcore::StorageManager>>;
@@ -358,6 +369,18 @@ fn report_termination(cx: &mut Cx<'_>, why: &Termination) {
             Termination::Unsupported(what) => format!("a script used an unsupported feature: {what}"),
             Termination::Internal(what) => format!("a script hit an internal engine error: {what}"),
         };
+        let url = h
+            .current_script
+            .and_then(|node| h.script_urls.get(&node).cloned())
+            .unwrap_or_else(|| h.url.href().to_owned());
+        h.push_exception(ExceptionEvent {
+            text: text.clone(),
+            name: "Termination".to_owned(),
+            message: text.clone(),
+            line: 0,
+            column: 0,
+            url,
+        });
         h.log(ConsoleLevel::Error, text.clone());
         h.errors.push(text);
     }
@@ -1018,6 +1041,11 @@ impl Runtime {
     /// Modal dialogs (`alert`, `confirm`, `prompt`) triggered since the last call.
     pub fn take_dialogs(&mut self) -> Vec<DialogEvent> {
         std::mem::take(&mut self.host.dialogs)
+    }
+
+    /// Structured uncaught JavaScript exceptions recorded since the last call.
+    pub fn take_exceptions(&mut self) -> Vec<ExceptionEvent> {
+        std::mem::take(&mut self.host.exceptions)
     }
 
     /// Uncaught errors no `onerror` handler took, in order.
