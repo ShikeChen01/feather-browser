@@ -9,16 +9,17 @@
 //!   runs sandboxed `feather-viewer.exe --content-worker` tabs with no GUI
 //!   window, exiting cleanly on `Browser.close` or `--close-after-ms`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use feather_cdp::{
     BrowserVersion, CdpBackend, CdpError, CdpServer, CdpServerConfig, EventSink, JsonValue,
     ServerHandle, TargetInfo, base64_encode, random_target_id,
 };
+use feather_fetch::{CdpCookieParams, Cookie, SameSite, Url};
 use feather_viewer::{
     BrokerError, ConsoleLogEntry, DialogRecord, ExceptionRecord, JsEvalResult, Modifiers,
     NetworkLogEntry, PointerKind, key,
@@ -125,6 +126,7 @@ trait TargetStore: Send + Sync + 'static {
     fn activate_target(&self, target_id: &str) -> Result<(), CdpError>;
     fn resolve_tab(&self, target_id: &str) -> Result<FeatherTabHandle, CdpError>;
     fn target_info(&self, target_id: &str) -> Option<TargetInfo>;
+    fn all_handles(&self) -> Vec<FeatherTabHandle>;
     fn worker_pids(&self) -> Vec<u32>;
     fn on_browser_close(&self) {}
     fn shutdown_all(&self) {}
@@ -233,6 +235,16 @@ impl TargetStore for WindowedTargetStore {
 
     fn target_info(&self, target_id: &str) -> Option<TargetInfo> {
         self.registry.find(target_id).map(|e| e.info)
+    }
+
+    fn all_handles(&self) -> Vec<FeatherTabHandle> {
+        self.registry
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|e| e.handle.clone())
+            .collect()
     }
 
     fn worker_pids(&self) -> Vec<u32> {
@@ -446,6 +458,14 @@ impl TargetStore for HeadlessTargetStore {
             .iter()
             .find(|t| t.id == target_id)
             .map(Self::info_for)
+    }
+
+    fn all_handles(&self) -> Vec<FeatherTabHandle> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.tabs.iter().map(|t| t.tab.handle()).collect()
     }
 
     fn worker_pids(&self) -> Vec<u32> {
@@ -1004,6 +1024,18 @@ impl<S: TargetStore> FeatherCdpBackend<S> {
         target_id.ok_or_else(|| CdpError::invalid_request("command requires a page target session"))
     }
 
+    fn sync_cookies_to_tabs(&self, primary_tab: Option<&FeatherTabHandle>) {
+        if let Some(tab) = primary_tab {
+            let _ = tab.sync_cookies_sync();
+        }
+        for handle in self.store.all_handles() {
+            if primary_tab.is_some_and(|p| p.pid() != 0 && p.pid() == handle.pid()) {
+                continue;
+            }
+            let _ = handle.sync_cookies_sync();
+        }
+    }
+
     fn run_dom_js(&self, tab: &FeatherTabHandle, script: &str) -> Result<JsonValue, CdpError> {
         let eval = tab.evaluate_js_sync(script).map_err(map_broker_err)?;
         if !eval.ok {
@@ -1093,36 +1125,128 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                 Ok(JsonValue::obj([("processInfo", JsonValue::Array(procs))]))
             }
             "Network.clearBrowserCookies" => {
-                if let Some(tid) = target_id {
-                    let _ = self.store.resolve_tab(tid)?;
-                }
+                let primary = match target_id {
+                    Some(tid) => Some(self.store.resolve_tab(tid)?),
+                    None => None,
+                };
                 self.profile.clear_cookies();
+                self.sync_cookies_to_tabs(primary.as_ref());
                 Ok(JsonValue::empty_object())
             }
             "Network.getCookies" => {
                 if let Some(tid) = target_id {
                     let _ = self.store.resolve_tab(tid)?;
                 }
-                let cookies_json: Vec<JsonValue> = {
+                let now = current_unix_seconds();
+                let cookies_json = {
                     let jar = self.profile.fetcher().cookies();
-                    jar.cookies()
-                        .iter()
-                        .map(|c| {
-                            JsonValue::obj([
-                                ("name", JsonValue::from(c.name.as_str())),
-                                ("value", JsonValue::from(c.value.as_str())),
-                                ("domain", JsonValue::from(c.domain.as_str())),
-                                ("path", JsonValue::from(c.path.as_str())),
-                                ("secure", JsonValue::Bool(c.secure)),
-                                ("httpOnly", JsonValue::Bool(c.http_only)),
-                            ])
-                        })
-                        .collect()
+                    collect_cdp_cookies(&jar, params, now)?
                 };
                 Ok(JsonValue::obj([(
                     "cookies",
                     JsonValue::Array(cookies_json),
                 )]))
+            }
+            "Network.setCookie" => {
+                let primary = match target_id {
+                    Some(tid) => Some(self.store.resolve_tab(tid)?),
+                    None => None,
+                };
+                let parsed = parse_cdp_cookie_param(params)?;
+                let now = current_unix_seconds();
+                let success = self
+                    .profile
+                    .fetcher()
+                    .cookies()
+                    .set_cdp_cookie(&parsed.as_params(), now);
+                if success {
+                    self.sync_cookies_to_tabs(primary.as_ref());
+                }
+                Ok(JsonValue::obj([("success", JsonValue::Bool(success))]))
+            }
+            "Network.setCookies" => {
+                let primary = match target_id {
+                    Some(tid) => Some(self.store.resolve_tab(tid)?),
+                    None => None,
+                };
+                let arr = params
+                    .get("cookies")
+                    .and_then(JsonValue::as_array)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing array 'cookies' parameter")
+                    })?;
+                let mut parsed_list = Vec::with_capacity(arr.len());
+                for item in arr {
+                    parsed_list.push(parse_cdp_cookie_param(item)?);
+                }
+                let now = current_unix_seconds();
+                let mut all_ok = true;
+                {
+                    let mut jar = self.profile.fetcher().cookies();
+                    for item in &parsed_list {
+                        if !jar.set_cdp_cookie(&item.as_params(), now) {
+                            all_ok = false;
+                        }
+                    }
+                }
+                self.sync_cookies_to_tabs(primary.as_ref());
+                if !all_ok {
+                    return Err(CdpError::invalid_params("Invalid cookie fields"));
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Network.deleteCookies" => {
+                let primary = match target_id {
+                    Some(tid) => Some(self.store.resolve_tab(tid)?),
+                    None => None,
+                };
+                let name = params
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing or invalid 'name' parameter")
+                    })?;
+                let parsed_url = match params.get("url").and_then(JsonValue::as_str) {
+                    Some(raw) if !raw.is_empty() => Some(
+                        Url::parse(raw, None)
+                            .map_err(|_| CdpError::invalid_params("invalid 'url' parameter"))?,
+                    ),
+                    _ => None,
+                };
+                let domain = params.get("domain").and_then(JsonValue::as_str);
+                let path = params.get("path").and_then(JsonValue::as_str);
+                self.profile
+                    .fetcher()
+                    .cookies()
+                    .delete_cookies(name, parsed_url.as_ref(), domain, path);
+                self.sync_cookies_to_tabs(primary.as_ref());
+                Ok(JsonValue::empty_object())
+            }
+            "Network.setCacheDisabled" => {
+                let disabled = params
+                    .get("cacheDisabled")
+                    .and_then(JsonValue::as_bool)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing boolean 'cacheDisabled' parameter")
+                    })?;
+                if let Some(tid) = target_id {
+                    let tab = self.store.resolve_tab(tid)?;
+                    tab.set_cache_disabled_sync(disabled)
+                        .map_err(map_broker_err)?;
+                } else {
+                    for handle in self.store.all_handles() {
+                        let _ = handle.set_cache_disabled_sync(disabled);
+                    }
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Network.clearBrowserCache" => {
+                if let Some(tid) = target_id {
+                    let _ = self.store.resolve_tab(tid)?;
+                }
+                self.profile.clear_cache();
+                Ok(JsonValue::empty_object())
             }
             "Network.enable" => {
                 if let Some(tid) = target_id {
@@ -1170,11 +1294,9 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     ("base64Encoded", JsonValue::Bool(base64_encoded)),
                 ]))
             }
-            "Network.setCacheDisabled"
-            | "Network.setUserAgentOverride"
+            "Network.setUserAgentOverride"
             | "Network.setBypassServiceWorker"
             | "Network.emulateNetworkConditions"
-            | "Network.clearBrowserCache"
             | "Accessibility.enable"
             | "Accessibility.disable"
             | "DOMSnapshot.enable"
@@ -2269,6 +2391,207 @@ fn map_broker_err(err: BrokerError) -> CdpError {
         BrokerError::InvalidArgument(msg) => CdpError::invalid_params(msg),
         other => CdpError::server_error(other.to_string()),
     }
+}
+
+fn current_unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+struct ParsedCdpCookie {
+    name: String,
+    value: String,
+    url: Option<Url>,
+    domain: Option<String>,
+    path: Option<String>,
+    secure: Option<bool>,
+    http_only: bool,
+    same_site: Option<SameSite>,
+    expires: Option<i64>,
+}
+
+impl ParsedCdpCookie {
+    fn as_params(&self) -> CdpCookieParams<'_> {
+        CdpCookieParams {
+            name: &self.name,
+            value: &self.value,
+            url: self.url.as_ref(),
+            domain: self.domain.as_deref(),
+            path: self.path.as_deref(),
+            secure: self.secure,
+            http_only: self.http_only,
+            same_site: self.same_site,
+            expires: self.expires,
+        }
+    }
+}
+
+fn parse_cdp_cookie_param(obj: &JsonValue) -> Result<ParsedCdpCookie, CdpError> {
+    let name = obj
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CdpError::invalid_params("missing or invalid 'name' parameter"))?
+        .to_owned();
+    let value = obj
+        .get("value")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| CdpError::invalid_params("missing or invalid 'value' parameter"))?
+        .to_owned();
+    let url = match obj.get("url") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| CdpError::invalid_params("'url' must be a string"))?;
+            if raw.is_empty() {
+                None
+            } else {
+                Some(
+                    Url::parse(raw, None)
+                        .map_err(|_| CdpError::invalid_params("invalid 'url' parameter"))?,
+                )
+            }
+        }
+    };
+    let domain = match obj.get("domain") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| CdpError::invalid_params("'domain' must be a string"))?
+                .to_owned(),
+        ),
+    };
+    let path = match obj.get("path") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| CdpError::invalid_params("'path' must be a string"))?
+                .to_owned(),
+        ),
+    };
+    let secure = match obj.get("secure") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => Some(
+            v.as_bool()
+                .ok_or_else(|| CdpError::invalid_params("'secure' must be a boolean"))?,
+        ),
+    };
+    let http_only = match obj.get("httpOnly") {
+        None | Some(JsonValue::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| CdpError::invalid_params("'httpOnly' must be a boolean"))?,
+    };
+    let same_site = match obj.get("sameSite") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| CdpError::invalid_params("'sameSite' must be a string"))?;
+            if s.eq_ignore_ascii_case("strict") {
+                Some(SameSite::Strict)
+            } else if s.eq_ignore_ascii_case("lax") {
+                Some(SameSite::Lax)
+            } else if s.eq_ignore_ascii_case("none") {
+                Some(SameSite::None)
+            } else {
+                return Err(CdpError::invalid_params("invalid 'sameSite' value"));
+            }
+        }
+    };
+    let expires = match obj.get("expires") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => {
+            let n = v
+                .as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| CdpError::invalid_params("'expires' must be a finite number"))?;
+            if n < 0.0 {
+                None
+            } else {
+                Some(n.floor() as i64)
+            }
+        }
+    };
+    Ok(ParsedCdpCookie {
+        name,
+        value,
+        url,
+        domain,
+        path,
+        secure,
+        http_only,
+        same_site,
+        expires,
+    })
+}
+
+fn cookie_to_cdp_json(c: &Cookie) -> JsonValue {
+    let domain = if c.host_only {
+        c.domain.clone()
+    } else {
+        format!(".{}", c.domain)
+    };
+    let same_site = match c.same_site {
+        SameSite::Strict => "Strict",
+        SameSite::Lax => "Lax",
+        SameSite::None => "None",
+    };
+    let expires = c.expires.map_or(-1.0, |e| e as f64);
+    let size = (c.name.len() + c.value.len()) as u64;
+    JsonValue::obj([
+        ("name", JsonValue::from(c.name.as_str())),
+        ("value", JsonValue::from(c.value.as_str())),
+        ("domain", JsonValue::from(domain)),
+        ("path", JsonValue::from(c.path.as_str())),
+        ("expires", JsonValue::from(expires)),
+        ("size", JsonValue::from(size)),
+        ("httpOnly", JsonValue::Bool(c.http_only)),
+        ("secure", JsonValue::Bool(c.secure)),
+        ("session", JsonValue::Bool(c.expires.is_none())),
+        ("sameSite", JsonValue::from(same_site)),
+    ])
+}
+
+fn collect_cdp_cookies(
+    jar: &feather_fetch::CookieJar,
+    params: &JsonValue,
+    now: u64,
+) -> Result<Vec<JsonValue>, CdpError> {
+    if let Some(urls_val) = params.get("urls")
+        && !matches!(urls_val, JsonValue::Null)
+    {
+        let Some(arr) = urls_val.as_array() else {
+            return Err(CdpError::invalid_params(
+                "'urls' must be an array of strings",
+            ));
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for item in arr {
+            let Some(raw) = item.as_str() else {
+                return Err(CdpError::invalid_params("'urls' elements must be strings"));
+            };
+            let Ok(u) = Url::parse(raw, None) else {
+                continue;
+            };
+            for c in jar.matching_cookies(&u, now) {
+                let key = (c.name.clone(), c.domain.clone(), c.path.clone());
+                if seen.insert(key) {
+                    out.push(cookie_to_cdp_json(c));
+                }
+            }
+        }
+        return Ok(out);
+    }
+    Ok(jar
+        .cookies()
+        .iter()
+        .filter(|c| !c.is_expired(now))
+        .map(cookie_to_cdp_json)
+        .collect())
 }
 
 fn cdp_headers_object(headers: &[(String, String)]) -> JsonValue {
@@ -3688,6 +4011,346 @@ mod tests {
         cdp_server.shutdown();
         stop.store(true, Ordering::Release);
         let _ = TcpStream::connect(http_addr);
+        let _ = server_thread.join();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cdp_network_cookies_and_cache_controls_work_end_to_end() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::AtomicUsize;
+        use std::thread;
+
+        let worker_exe = crate::feather_tab::discover_worker_exe(None)
+            .expect("locate built feather-viewer.exe");
+
+        let cached_hits = Arc::new(AtomicUsize::new(0));
+        let cached_hits_srv = Arc::clone(&cached_hits);
+        let last_cookie_hdr = Arc::new(Mutex::new(String::new()));
+        let last_cookie_srv = Arc::clone(&last_cookie_hdr);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test HTTP server");
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let server_thread = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let cookie_line = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                    .map(|l| l.split_once(':').map_or("", |(_, v)| v).trim().to_owned())
+                    .unwrap_or_default();
+                let (ct, cache_ctrl, body): (&str, &str, Vec<u8>) = match path {
+                    "/app" => (
+                        "text/html; charset=utf-8",
+                        "no-store",
+                        b"<!doctype html><html><head><title>Cookies</title></head><body>ok</body></html>"
+                            .to_vec(),
+                    ),
+                    "/echo-cookie" => {
+                        *last_cookie_srv.lock().unwrap() = cookie_line.clone();
+                        (
+                            "text/html; charset=utf-8",
+                            "no-store",
+                            format!(
+                                "<!doctype html><html><body><p id=\"c\">{cookie_line}</p></body></html>"
+                            )
+                            .into_bytes(),
+                        )
+                    }
+                    "/cached" => {
+                        let count = cached_hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        (
+                            "text/html; charset=utf-8",
+                            "public, max-age=600",
+                            format!("<!doctype html><html><body>hit-{count}</body></html>")
+                                .into_bytes(),
+                        )
+                    }
+                    _ => ("text/plain", "no-store", b"missing".to_vec()),
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nCache-Control: {cache_ctrl}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "feather-cdp-cookies-cache-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let profile = FeatherProfile::open(
+            tmp_dir.clone(),
+            worker_exe,
+            true,
+            crate::BUILTIN_BLOCKLIST,
+            None,
+        )
+        .expect("open profile");
+
+        let event_sink_cell = Arc::new(OnceLock::new());
+        let protocol_states = Arc::new(Mutex::new(HashMap::new()));
+        let started_at = Instant::now();
+        let backend = FeatherCdpBackend::new(
+            HeadlessTargetStore::new(
+                Arc::clone(&profile),
+                Arc::clone(&protocol_states),
+                Arc::clone(&event_sink_cell),
+                started_at,
+            ),
+            Arc::clone(&profile),
+            protocol_states,
+            event_sink_cell,
+            started_at,
+        );
+
+        let app_url = format!("http://{addr}/app");
+        let echo_url = format!("http://{addr}/echo-cookie");
+        let cached_url = format!("http://{addr}/cached");
+        let target = backend.create_target(&app_url).expect("create target");
+        let tid = target.target_id.as_str();
+
+        let eval_str = |expr: &str| -> String {
+            backend
+                .dispatch_command(
+                    Some(tid),
+                    "Runtime.evaluate",
+                    &JsonValue::obj([("expression", JsonValue::from(expr))]),
+                )
+                .unwrap()
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+
+        // 1. Network.setCookie (non-HttpOnly) immediately reflects in worker document.cookie.
+        let future_exp = (current_unix_seconds() + 3600) as f64;
+        let set_res = backend
+            .dispatch_command(
+                Some(tid),
+                "Network.setCookie",
+                &JsonValue::obj([
+                    ("name", JsonValue::from("visible")),
+                    ("value", JsonValue::from("yes123")),
+                    ("url", JsonValue::from(app_url.as_str())),
+                    ("path", JsonValue::from("/")),
+                    ("sameSite", JsonValue::from("Strict")),
+                    ("expires", JsonValue::from(future_exp)),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(set_res.get("success").and_then(JsonValue::as_bool), Some(true));
+        assert!(
+            eval_str("document.cookie").contains("visible=yes123"),
+            "worker document.cookie must reflect Network.setCookie immediately"
+        );
+
+        // 2. Network.setCookies sets an HttpOnly cookie + another host cookie.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Network.setCookies",
+                &JsonValue::obj([(
+                    "cookies",
+                    JsonValue::Array(vec![
+                        JsonValue::obj([
+                            ("name", JsonValue::from("secret")),
+                            ("value", JsonValue::from("hidden")),
+                            ("url", JsonValue::from(app_url.as_str())),
+                            ("path", JsonValue::from("/")),
+                            ("httpOnly", JsonValue::Bool(true)),
+                        ]),
+                        JsonValue::obj([
+                            ("name", JsonValue::from("other")),
+                            ("value", JsonValue::from("val")),
+                            ("domain", JsonValue::from(".other.example")),
+                            ("path", JsonValue::from("/")),
+                        ]),
+                    ]),
+                )]),
+            )
+            .unwrap();
+
+        // HttpOnly must stay invisible to JS document.cookie but be sent on HTTP requests.
+        let js_cookies = eval_str("document.cookie");
+        assert!(js_cookies.contains("visible=yes123"));
+        assert!(!js_cookies.contains("secret=hidden"));
+
+        // 3. Network.getCookies with `urls` filter returns only matching cookies + standard fields.
+        let filtered = backend
+            .dispatch_command(
+                Some(tid),
+                "Network.getCookies",
+                &JsonValue::obj([(
+                    "urls",
+                    JsonValue::Array(vec![JsonValue::from(echo_url.as_str())]),
+                )]),
+            )
+            .unwrap();
+        let arr = filtered.get("cookies").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(arr.len(), 2, "expected 2 cookies for {echo_url}, got {arr:?}");
+        let vis_cookie = arr
+            .iter()
+            .find(|c| c.get("name").and_then(JsonValue::as_str) == Some("visible"))
+            .unwrap();
+        assert_eq!(vis_cookie.get("session").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(
+            vis_cookie.get("sameSite").and_then(JsonValue::as_str),
+            Some("Strict")
+        );
+        assert_eq!(vis_cookie.get("size").and_then(JsonValue::as_u64), Some(13));
+        assert!(
+            vis_cookie
+                .get("expires")
+                .and_then(JsonValue::as_f64)
+                .is_some_and(|e| e > 0.0)
+        );
+        let sec_cookie = arr
+            .iter()
+            .find(|c| c.get("name").and_then(JsonValue::as_str) == Some("secret"))
+            .unwrap();
+        assert_eq!(sec_cookie.get("session").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(sec_cookie.get("expires").and_then(JsonValue::as_f64), Some(-1.0));
+
+        // Navigate to /echo-cookie and confirm both visible + HttpOnly secret arrived over HTTP.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Page.navigate",
+                &JsonValue::obj([("url", JsonValue::from(echo_url.as_str()))]),
+            )
+            .unwrap();
+        let sent_hdr = last_cookie_hdr.lock().unwrap().clone();
+        assert!(
+            sent_hdr.contains("visible=yes123") && sent_hdr.contains("secret=hidden"),
+            "expected both cookies in HTTP Cookie header, got {sent_hdr:?}"
+        );
+
+        // 4. Network.deleteCookies removes `visible` and immediately updates document.cookie.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Network.deleteCookies",
+                &JsonValue::obj([
+                    ("name", JsonValue::from("visible")),
+                    ("url", JsonValue::from(echo_url.as_str())),
+                ]),
+            )
+            .unwrap();
+        assert!(
+            !eval_str("document.cookie").contains("visible=yes123"),
+            "document.cookie must reflect Network.deleteCookies immediately"
+        );
+
+        // 5. Cache behavior: cached resource hits server once, then served from cache.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Page.navigate",
+                &JsonValue::obj([("url", JsonValue::from(cached_url.as_str()))]),
+            )
+            .unwrap();
+        assert_eq!(cached_hits.load(Ordering::SeqCst), 1);
+
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Page.navigate",
+                &JsonValue::obj([("url", JsonValue::from(cached_url.as_str()))]),
+            )
+            .unwrap();
+        assert_eq!(
+            cached_hits.load(Ordering::SeqCst),
+            1,
+            "second navigation must hit HttpCache"
+        );
+
+        // 6. Network.setCacheDisabled(true) bypasses HttpCache and hits origin again.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Network.setCacheDisabled",
+                &JsonValue::obj([("cacheDisabled", JsonValue::Bool(true))]),
+            )
+            .unwrap();
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Page.navigate",
+                &JsonValue::obj([("url", JsonValue::from(cached_url.as_str()))]),
+            )
+            .unwrap();
+        assert_eq!(
+            cached_hits.load(Ordering::SeqCst),
+            2,
+            "setCacheDisabled(true) must bypass HttpCache"
+        );
+
+        // Re-enable cache: cached entry from hit 1 is still present unless cleared.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Network.setCacheDisabled",
+                &JsonValue::obj([("cacheDisabled", JsonValue::Bool(false))]),
+            )
+            .unwrap();
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Page.navigate",
+                &JsonValue::obj([("url", JsonValue::from(cached_url.as_str()))]),
+            )
+            .unwrap();
+        assert_eq!(cached_hits.load(Ordering::SeqCst), 2);
+
+        // 7. Network.clearBrowserCache evicts the cached entry so next navigation hits origin.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Network.clearBrowserCache",
+                &JsonValue::empty_object(),
+            )
+            .unwrap();
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Page.navigate",
+                &JsonValue::obj([("url", JsonValue::from(cached_url.as_str()))]),
+            )
+            .unwrap();
+        assert_eq!(
+            cached_hits.load(Ordering::SeqCst),
+            3,
+            "clearBrowserCache must evict cached entry"
+        );
+
+        backend.shutdown_store();
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
         let _ = server_thread.join();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

@@ -643,6 +643,7 @@ pub struct BrowserSession {
     cursor: Option<usize>,
     /// Pages run their scripts (on unless turned off).
     scripting: Option<Scripting>,
+    cache_disabled: bool,
 }
 
 impl BrowserSession {
@@ -671,7 +672,13 @@ impl BrowserSession {
             history: Vec::new(),
             cursor: None,
             scripting: Some(Scripting::default()),
+            cache_disabled: false,
         }
+    }
+
+    /// Disables or re-enables HTTP caching for fetches made by this session.
+    pub fn set_cache_disabled(&mut self, disabled: bool) {
+        self.cache_disabled = disabled;
     }
 
     /// Turns the scripts of the pages this session loads on (with these
@@ -828,9 +835,14 @@ impl BrowserSession {
         address: &str,
         cache_mode: CacheMode,
     ) -> Result<Page, LoadError> {
+        let effective_mode = if self.cache_disabled {
+            CacheMode::NoStore
+        } else {
+            cache_mode
+        };
         let mut transport = FetcherTransport {
             fetcher: &mut self.fetcher,
-            cache_mode,
+            cache_mode: effective_mode,
             post: None,
             local_storage: Some(&self.local_storage),
         };
@@ -947,9 +959,14 @@ impl BrowserSession {
         options: &RenderOptions,
         cache: &mut RenderCache,
     ) -> feather_gfx::Result<Rendered> {
+        let effective_mode = if self.cache_disabled {
+            CacheMode::NoStore
+        } else {
+            CacheMode::Default
+        };
         let mut transport = FetcherTransport {
             fetcher: &mut self.fetcher,
-            cache_mode: CacheMode::Default,
+            cache_mode: effective_mode,
             post: None,
             local_storage: Some(&self.local_storage),
         };
@@ -969,9 +986,14 @@ impl BrowserSession {
         state: &Interaction,
         styles: Option<feather_style::Styles>,
     ) -> feather_gfx::Result<Rendered> {
+        let effective_mode = if self.cache_disabled {
+            CacheMode::NoStore
+        } else {
+            CacheMode::Default
+        };
         let mut transport = FetcherTransport {
             fetcher: &mut self.fetcher,
-            cache_mode: CacheMode::Default,
+            cache_mode: effective_mode,
             post: None,
             local_storage: Some(&self.local_storage),
         };
@@ -982,9 +1004,14 @@ impl BrowserSession {
     /// removed or changed a `<style>` or `<link rel=stylesheet>` element.
     /// Returns whether they changed.
     pub fn refresh_sheets(&mut self, page: &mut Page) -> bool {
+        let effective_mode = if self.cache_disabled {
+            CacheMode::NoStore
+        } else {
+            CacheMode::Default
+        };
         let mut transport = FetcherTransport {
             fetcher: &mut self.fetcher,
-            cache_mode: CacheMode::Default,
+            cache_mode: effective_mode,
             post: None,
             local_storage: Some(&self.local_storage),
         };

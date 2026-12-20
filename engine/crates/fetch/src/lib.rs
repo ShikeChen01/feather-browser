@@ -45,7 +45,6 @@ use feather_net::Redirects;
 use feather_security::{
     MixedContentDecision, check_mixed_content, compute_referrer, upgrade_if_needed,
 };
-use feather_url::Url;
 
 pub use blocker::{DomainBlocklist, MAX_BLOCKLIST_DOMAINS, MAX_BLOCKLIST_FILE_BYTES};
 pub use cache::{
@@ -63,6 +62,7 @@ pub use cors::{
 };
 pub use feather_net::CancelToken;
 pub use feather_security::{MixedContentKind, ReferrerPolicy};
+pub use feather_url::Url;
 pub use persist::PersistError;
 pub use psl::{PSL_COMMIT, PSL_VERSION};
 pub use range::{

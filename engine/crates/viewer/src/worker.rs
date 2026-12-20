@@ -868,6 +868,19 @@ impl ContentWorker {
         }
     }
 
+    fn handle_sync_cookies(&mut self, url: &str, document_cookies: &[String]) {
+        let Some(fetcher) = self.broker_fetcher.as_ref() else {
+            return;
+        };
+        fetcher.cookies().clear();
+        let target_url = if url.is_empty() {
+            self.url.as_str()
+        } else {
+            url
+        };
+        ingest_response_cookies(fetcher, target_url, &[], document_cookies);
+    }
+
     fn can_go_back(&self) -> bool {
         self.history_index.is_some_and(|i| i > 0)
     }
@@ -2124,6 +2137,13 @@ pub fn run_content_worker() -> Result<(), String> {
                 prompt_text,
             } => {
                 worker.handle_set_dialog_policy(accept, prompt_text);
+                WorkerMessage::Ack
+            }
+            BrokerMessage::SyncCookies {
+                url,
+                document_cookies,
+            } => {
+                worker.handle_sync_cookies(&url, &document_cookies);
                 WorkerMessage::Ack
             }
             BrokerMessage::Tick { animations } => wrap_frame(worker.handle_tick(animations)),

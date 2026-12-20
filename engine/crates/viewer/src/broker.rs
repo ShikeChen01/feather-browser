@@ -515,6 +515,10 @@ pub(crate) enum BrokerMessage {
         accept: bool,
         prompt_text: Option<String>,
     },
+    SyncCookies {
+        url: String,
+        document_cookies: Vec<String>,
+    },
     Tick {
         animations: bool,
     },
@@ -908,6 +912,14 @@ impl BrokerMessage {
                 }
                 obj
             }
+            BrokerMessage::SyncCookies {
+                url,
+                document_cookies,
+            } => JsonValue::obj([
+                ("type", JsonValue::from("SyncCookies")),
+                ("url", JsonValue::from(url.as_str())),
+                ("document_cookies", string_list_to_json(document_cookies)),
+            ]),
             BrokerMessage::Tick { animations } => JsonValue::obj([
                 ("type", JsonValue::from("Tick")),
                 ("animations", JsonValue::Bool(*animations)),
@@ -1016,6 +1028,14 @@ impl BrokerMessage {
                     .get("prompt_text")
                     .and_then(JsonValue::as_str)
                     .map(str::to_owned),
+            }),
+            "SyncCookies" => Ok(BrokerMessage::SyncCookies {
+                url: obj
+                    .get("url")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                document_cookies: string_list_from_json(obj.get("document_cookies")),
             }),
             "Tick" => Ok(BrokerMessage::Tick {
                 animations: obj
@@ -1544,6 +1564,7 @@ pub struct SandboxedTab {
     response_bodies: ResponseBodyStore,
     next_network_id: u64,
     extra_headers: Vec<(String, String)>,
+    cache_disabled: bool,
     observer: Option<Arc<dyn BrokerEventObserver>>,
     crashed: bool,
     shut_down: bool,
@@ -1611,6 +1632,7 @@ impl SandboxedTab {
             ),
             next_network_id: 1,
             extra_headers: Vec::new(),
+            cache_disabled: false,
             observer: None,
             crashed: false,
             shut_down: false,
@@ -1902,6 +1924,35 @@ impl SandboxedTab {
             })
             .take(MAX_EXTRA_HEADERS)
             .collect();
+    }
+
+    /// Disables or re-enables HTTP caching for broker-proxied fetches on this tab
+    /// (forcing `CacheMode::NoStore` when `disabled` is true).
+    pub fn set_cache_disabled(&mut self, disabled: bool) {
+        self.cache_disabled = disabled;
+    }
+
+    /// Synchronizes non-`HttpOnly` cookies from the broker's authoritative
+    /// `CookieJar` for `current_url` down to the sandboxed content worker so
+    /// JavaScript `document.cookie` immediately reflects CDP cookie mutations.
+    pub fn sync_cookies(&mut self, current_url: &str) -> Result<(), BrokerError> {
+        let document_cookies = Url::parse(current_url, None)
+            .map(|u| {
+                let now = crate::current_unix_seconds();
+                let jar = self.session.fetcher().cookies();
+                export_document_cookies_for_url(&jar, &u, now)
+            })
+            .unwrap_or_default();
+        match self.send_and_pump(&BrokerMessage::SyncCookies {
+            url: current_url.to_owned(),
+            document_cookies,
+        })? {
+            WorkerMessage::Ack => Ok(()),
+            WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
+            other => Err(BrokerError::Protocol(format!(
+                "expected Ack from worker, got {other:?}"
+            ))),
+        }
     }
 
     /// Runs due timers, CSS animations, and `requestAnimationFrame` callbacks
@@ -2226,12 +2277,16 @@ impl SandboxedTab {
             );
         }
 
-        let cache_mode = match req.cache_mode.as_deref() {
-            Some("no-store") => CacheMode::NoStore,
-            Some("reload") => CacheMode::Reload,
-            Some("no-cache") => CacheMode::NoCache,
-            Some("force-cache") => CacheMode::ForceCache,
-            _ => CacheMode::Default,
+        let cache_mode = if self.cache_disabled {
+            CacheMode::NoStore
+        } else {
+            match req.cache_mode.as_deref() {
+                Some("no-store") => CacheMode::NoStore,
+                Some("reload") => CacheMode::Reload,
+                Some("no-cache") => CacheMode::NoCache,
+                Some("force-cache") => CacheMode::ForceCache,
+                _ => CacheMode::Default,
+            }
         };
 
         let mut fetch_req = FetchRequest::new(&req.method, url.href_without_fragment())

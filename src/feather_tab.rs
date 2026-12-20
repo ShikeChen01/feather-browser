@@ -215,6 +215,10 @@ impl FeatherProfile {
     pub fn clear_cookies(&self) {
         self.fetcher.cookies().clear();
     }
+
+    pub fn clear_cache(&self) {
+        self.fetcher.cache().clear();
+    }
 }
 
 /// Latest RGBA8888 pixels copied out of a tab's shared memory frame slot.
@@ -503,6 +507,13 @@ enum TabCmd {
     SetExtraHeaders {
         headers: Vec<(String, String)>,
         reply: mpsc::SyncSender<()>,
+    },
+    SetCacheDisabled {
+        disabled: bool,
+        reply: mpsc::SyncSender<()>,
+    },
+    SyncCookies {
+        reply: mpsc::SyncSender<Result<(), BrokerError>>,
     },
     Tick,
     ScriptTick,
@@ -814,6 +825,22 @@ impl FeatherTabHandle {
             .send(TabCmd::SetExtraHeaders { headers, reply })
             .map_err(|_| BrokerError::WorkerCrashed)?;
         rx.recv().map_err(|_| BrokerError::WorkerCrashed)
+    }
+
+    pub fn set_cache_disabled_sync(&self, disabled: bool) -> Result<(), BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::SetCacheDisabled { disabled, reply })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().map_err(|_| BrokerError::WorkerCrashed)
+    }
+
+    pub fn sync_cookies_sync(&self) -> Result<(), BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::SyncCookies { reply })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
     }
 
     pub fn resize_sync(
@@ -1682,6 +1709,23 @@ fn run_tab_actor(
             TabCmd::SetExtraHeaders { headers, reply } => {
                 sandboxed.set_extra_headers(headers);
                 let _ = reply.send(());
+            }
+            TabCmd::SetCacheDisabled { disabled, reply } => {
+                sandboxed.set_cache_disabled(disabled);
+                let _ = reply.send(());
+            }
+            TabCmd::SyncCookies { reply } => {
+                let current_url = shared
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .url
+                    .clone();
+                let res = sandboxed.sync_cookies(&current_url);
+                if matches!(res, Err(BrokerError::WorkerCrashed)) {
+                    crashed = true;
+                }
+                let _ = reply.send(res);
             }
             TabCmd::Tick => {
                 let res = sandboxed.tick();

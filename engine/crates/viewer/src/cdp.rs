@@ -20,7 +20,7 @@ use feather_cdp::{
     ServerHandle, TargetInfo,
 };
 use feather_dom::{Document, Namespace, NodeId, NodeKind, QuirksMode};
-use feather_fetch::DomainBlocklist;
+use feather_fetch::{CdpCookieParams, Cookie, DomainBlocklist, SameSite};
 use feather_url::Url;
 
 use crate::interact::{
@@ -2343,37 +2343,14 @@ impl EngineWorker {
                 )]))
             }
             "Network.getCookies" => {
+                let now = crate::current_unix_seconds();
                 let cookies_json: Vec<JsonValue> = if let Some(tid) = target_id {
                     let tab = self.find_tab_mut(Some(tid))?;
                     let jar = tab.session.fetcher().cookies();
-                    jar.cookies()
-                        .iter()
-                        .map(|c| {
-                            JsonValue::obj([
-                                ("name", JsonValue::from(c.name.as_str())),
-                                ("value", JsonValue::from(c.value.as_str())),
-                                ("domain", JsonValue::from(c.domain.as_str())),
-                                ("path", JsonValue::from(c.path.as_str())),
-                                ("secure", JsonValue::Bool(c.secure)),
-                                ("httpOnly", JsonValue::Bool(c.http_only)),
-                            ])
-                        })
-                        .collect()
+                    collect_cdp_cookies(&jar, params, now)?
                 } else if let Some(shared) = self.shared_session.as_ref() {
                     let jar = shared.fetcher().cookies();
-                    jar.cookies()
-                        .iter()
-                        .map(|c| {
-                            JsonValue::obj([
-                                ("name", JsonValue::from(c.name.as_str())),
-                                ("value", JsonValue::from(c.value.as_str())),
-                                ("domain", JsonValue::from(c.domain.as_str())),
-                                ("path", JsonValue::from(c.path.as_str())),
-                                ("secure", JsonValue::Bool(c.secure)),
-                                ("httpOnly", JsonValue::Bool(c.http_only)),
-                            ])
-                        })
-                        .collect()
+                    collect_cdp_cookies(&jar, params, now)?
                 } else {
                     Vec::new()
                 };
@@ -2381,6 +2358,114 @@ impl EngineWorker {
                     "cookies",
                     JsonValue::Array(cookies_json),
                 )]))
+            }
+            "Network.setCookie" => {
+                let parsed = parse_cdp_cookie_param(params)?;
+                let now = crate::current_unix_seconds();
+                let cdp_params = parsed.as_params();
+                let success = if let Some(tid) = target_id {
+                    let tab = self.find_tab_mut(Some(tid))?;
+                    tab.session.fetcher().cookies().set_cdp_cookie(&cdp_params, now)
+                } else if let Some(shared) = self.shared_session.as_ref() {
+                    shared.fetcher().cookies().set_cdp_cookie(&cdp_params, now)
+                } else {
+                    false
+                };
+                Ok(JsonValue::obj([("success", JsonValue::Bool(success))]))
+            }
+            "Network.setCookies" => {
+                let arr = params
+                    .get("cookies")
+                    .and_then(JsonValue::as_array)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing array 'cookies' parameter")
+                    })?;
+                let mut parsed_list = Vec::with_capacity(arr.len());
+                for item in arr {
+                    parsed_list.push(parse_cdp_cookie_param(item)?);
+                }
+                let now = crate::current_unix_seconds();
+                let mut all_ok = true;
+                if let Some(tid) = target_id {
+                    let tab = self.find_tab_mut(Some(tid))?;
+                    let mut jar = tab.session.fetcher().cookies();
+                    for item in &parsed_list {
+                        if !jar.set_cdp_cookie(&item.as_params(), now) {
+                            all_ok = false;
+                        }
+                    }
+                } else if let Some(shared) = self.shared_session.as_ref() {
+                    let mut jar = shared.fetcher().cookies();
+                    for item in &parsed_list {
+                        if !jar.set_cdp_cookie(&item.as_params(), now) {
+                            all_ok = false;
+                        }
+                    }
+                }
+                if !all_ok {
+                    return Err(CdpError::invalid_params("Invalid cookie fields"));
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Network.deleteCookies" => {
+                let name = params
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing or invalid 'name' parameter")
+                    })?;
+                let parsed_url = match params.get("url").and_then(JsonValue::as_str) {
+                    Some(raw) if !raw.is_empty() => Some(
+                        Url::parse(raw, None)
+                            .map_err(|_| CdpError::invalid_params("invalid 'url' parameter"))?,
+                    ),
+                    _ => None,
+                };
+                let domain = params.get("domain").and_then(JsonValue::as_str);
+                let path = params.get("path").and_then(JsonValue::as_str);
+                if let Some(tid) = target_id {
+                    let tab = self.find_tab_mut(Some(tid))?;
+                    tab.session
+                        .fetcher()
+                        .cookies()
+                        .delete_cookies(name, parsed_url.as_ref(), domain, path);
+                } else if let Some(shared) = self.shared_session.as_ref() {
+                    shared
+                        .fetcher()
+                        .cookies()
+                        .delete_cookies(name, parsed_url.as_ref(), domain, path);
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Network.setCacheDisabled" => {
+                let disabled = params
+                    .get("cacheDisabled")
+                    .and_then(JsonValue::as_bool)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing boolean 'cacheDisabled' parameter")
+                    })?;
+                if let Some(tid) = target_id {
+                    let tab = self.find_tab_mut(Some(tid))?;
+                    tab.session.set_cache_disabled(disabled);
+                } else {
+                    for tab in &mut self.tabs {
+                        tab.session.set_cache_disabled(disabled);
+                    }
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Network.clearBrowserCache" => {
+                if target_id.is_some() {
+                    let _ = self.find_tab_mut(target_id)?;
+                }
+                if let Some(shared) = self.shared_session.as_ref() {
+                    shared.fetcher().cache().clear();
+                }
+                for tab in &self.tabs {
+                    tab.session.fetcher().cache().clear();
+                }
+                Ok(JsonValue::empty_object())
             }
             "Network.enable" => {
                 if target_id.is_some() {
@@ -2446,11 +2531,9 @@ impl EngineWorker {
                 Ok(JsonValue::empty_object())
             }
             "Network.setExtraHTTPHeaders"
-            | "Network.setCacheDisabled"
             | "Network.setUserAgentOverride"
             | "Network.setBypassServiceWorker"
             | "Network.emulateNetworkConditions"
-            | "Network.clearBrowserCache"
             | "DOM.disable"
             | "Accessibility.enable"
             | "Accessibility.disable"
@@ -2826,6 +2909,201 @@ impl EngineWorker {
             self.emit_target_info_changed(&info);
         }
     }
+}
+
+struct ParsedCdpCookie {
+    name: String,
+    value: String,
+    url: Option<Url>,
+    domain: Option<String>,
+    path: Option<String>,
+    secure: Option<bool>,
+    http_only: bool,
+    same_site: Option<SameSite>,
+    expires: Option<i64>,
+}
+
+impl ParsedCdpCookie {
+    fn as_params(&self) -> CdpCookieParams<'_> {
+        CdpCookieParams {
+            name: &self.name,
+            value: &self.value,
+            url: self.url.as_ref(),
+            domain: self.domain.as_deref(),
+            path: self.path.as_deref(),
+            secure: self.secure,
+            http_only: self.http_only,
+            same_site: self.same_site,
+            expires: self.expires,
+        }
+    }
+}
+
+fn parse_cdp_cookie_param(obj: &JsonValue) -> Result<ParsedCdpCookie, CdpError> {
+    let name = obj
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CdpError::invalid_params("missing or invalid 'name' parameter"))?
+        .to_owned();
+    let value = obj
+        .get("value")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| CdpError::invalid_params("missing or invalid 'value' parameter"))?
+        .to_owned();
+    let url = match obj.get("url") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| CdpError::invalid_params("'url' must be a string"))?;
+            if raw.is_empty() {
+                None
+            } else {
+                Some(
+                    Url::parse(raw, None)
+                        .map_err(|_| CdpError::invalid_params("invalid 'url' parameter"))?,
+                )
+            }
+        }
+    };
+    let domain = match obj.get("domain") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| CdpError::invalid_params("'domain' must be a string"))?
+                .to_owned(),
+        ),
+    };
+    let path = match obj.get("path") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| CdpError::invalid_params("'path' must be a string"))?
+                .to_owned(),
+        ),
+    };
+    let secure = match obj.get("secure") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => Some(
+            v.as_bool()
+                .ok_or_else(|| CdpError::invalid_params("'secure' must be a boolean"))?,
+        ),
+    };
+    let http_only = match obj.get("httpOnly") {
+        None | Some(JsonValue::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| CdpError::invalid_params("'httpOnly' must be a boolean"))?,
+    };
+    let same_site = match obj.get("sameSite") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| CdpError::invalid_params("'sameSite' must be a string"))?;
+            if s.eq_ignore_ascii_case("strict") {
+                Some(SameSite::Strict)
+            } else if s.eq_ignore_ascii_case("lax") {
+                Some(SameSite::Lax)
+            } else if s.eq_ignore_ascii_case("none") {
+                Some(SameSite::None)
+            } else {
+                return Err(CdpError::invalid_params("invalid 'sameSite' value"));
+            }
+        }
+    };
+    let expires = match obj.get("expires") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => {
+            let n = v
+                .as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| CdpError::invalid_params("'expires' must be a finite number"))?;
+            if n < 0.0 {
+                None
+            } else {
+                Some(n.floor() as i64)
+            }
+        }
+    };
+    Ok(ParsedCdpCookie {
+        name,
+        value,
+        url,
+        domain,
+        path,
+        secure,
+        http_only,
+        same_site,
+        expires,
+    })
+}
+
+fn cookie_to_cdp_json(c: &Cookie) -> JsonValue {
+    let domain = if c.host_only {
+        c.domain.clone()
+    } else {
+        format!(".{}", c.domain)
+    };
+    let same_site = match c.same_site {
+        SameSite::Strict => "Strict",
+        SameSite::Lax => "Lax",
+        SameSite::None => "None",
+    };
+    let expires = c.expires.map_or(-1.0, |e| e as f64);
+    let size = (c.name.len() + c.value.len()) as u64;
+    JsonValue::obj([
+        ("name", JsonValue::from(c.name.as_str())),
+        ("value", JsonValue::from(c.value.as_str())),
+        ("domain", JsonValue::from(domain)),
+        ("path", JsonValue::from(c.path.as_str())),
+        ("expires", JsonValue::from(expires)),
+        ("size", JsonValue::from(size)),
+        ("httpOnly", JsonValue::Bool(c.http_only)),
+        ("secure", JsonValue::Bool(c.secure)),
+        ("session", JsonValue::Bool(c.expires.is_none())),
+        ("sameSite", JsonValue::from(same_site)),
+    ])
+}
+
+fn collect_cdp_cookies(
+    jar: &feather_fetch::CookieJar,
+    params: &JsonValue,
+    now: u64,
+) -> Result<Vec<JsonValue>, CdpError> {
+    if let Some(urls_val) = params.get("urls")
+        && !matches!(urls_val, JsonValue::Null)
+    {
+        let Some(arr) = urls_val.as_array() else {
+            return Err(CdpError::invalid_params(
+                "'urls' must be an array of strings",
+            ));
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for item in arr {
+            let Some(raw) = item.as_str() else {
+                return Err(CdpError::invalid_params("'urls' elements must be strings"));
+            };
+            let Ok(u) = Url::parse(raw, None) else {
+                continue;
+            };
+            for c in jar.matching_cookies(&u, now) {
+                let key = (c.name.clone(), c.domain.clone(), c.path.clone());
+                if seen.insert(key) {
+                    out.push(cookie_to_cdp_json(c));
+                }
+            }
+        }
+        return Ok(out);
+    }
+    Ok(jar
+        .cookies()
+        .iter()
+        .filter(|c| !c.is_expired(now))
+        .map(cookie_to_cdp_json)
+        .collect())
 }
 
 fn run_engine_worker(
