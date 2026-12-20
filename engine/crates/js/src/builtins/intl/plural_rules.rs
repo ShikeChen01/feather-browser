@@ -84,7 +84,7 @@ fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
         None
     };
     let digits = set_digit_options(cx, options, 0, 3, &notation)?;
-    let resolved = resolve_locale(&requested, &[], &[], &|_, _| Vec::new());
+    let resolved = resolve_locale(cx, &requested, &[], &[], &|_, _| Vec::new());
     let mut stems = Vec::new();
     match notation.as_str() {
         "scientific" => stems.push("scientific".to_string()),

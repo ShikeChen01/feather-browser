@@ -283,12 +283,29 @@ impl Resolved {
     }
 }
 
+/// DefaultLocale for `cx`: honors `Host::default_locale()` when set, falling
+/// back to the process's [`default_locale`].
+pub(super) fn default_locale_for(cx: &Cx<'_>) -> String {
+    if let Some(raw) = cx.host.default_locale()
+        && let Some(mut parsed) = LocaleId::parse(raw)
+    {
+        parsed.canonicalize();
+        let no_ext = parsed.without_unicode();
+        if let Some(avail) = best_available(&no_ext) {
+            return avail;
+        }
+        return no_ext;
+    }
+    default_locale().to_string()
+}
+
 /// ResolveLocale (9.2.7) with the lookup matcher (also used for "best
 /// fit"). `options` holds the option value for some keys (already
 /// validated); `data(key, locale)` lists the values a key may take for a
 /// locale, the default first (empty: anything well formed is taken, the
 /// default being the first item of `fallback` values).
 pub(super) fn resolve_locale(
+    cx: &Cx<'_>,
     requested: &[String],
     keys: &[&'static str],
     options: &[(&'static str, Option<String>)],
@@ -306,7 +323,7 @@ pub(super) fn resolve_locale(
             break;
         }
     }
-    let (data_locale, extension) = found.unwrap_or_else(|| (default_locale().to_string(), None));
+    let (data_locale, extension) = found.unwrap_or_else(|| (default_locale_for(cx), None));
     let mut result_locale = LocaleId::parse(&data_locale).unwrap_or_default();
     let mut supported: Vec<(String, String)> = Vec::new();
     let mut values = Vec::new();
@@ -805,7 +822,7 @@ pub(crate) fn case_language(cx: &mut Cx<'_>, locales: Value) -> JsResult<Option<
     let requested = canonicalize_locale_list(cx, locales)?;
     let first = match requested.first() {
         Some(tag) => tag.clone(),
-        None => default_locale().to_string(),
+        None => default_locale_for(cx),
     };
     let language = first.split('-').next().unwrap_or("");
     Ok(match language {

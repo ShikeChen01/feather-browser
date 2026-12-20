@@ -67,8 +67,17 @@ use crate::event::TargetKey;
 use crate::host::{FireEvent, HostState, Task};
 
 pub use feather_forms::{FormState, FormSubmission};
+pub use feather_js::validate_timezone_id;
 pub use feather_style::EmulatedMedia;
 pub use crate::input::{InputOutcome, KeyInput, KeyModifiers, PointerInput};
+
+/// Emulated geographic coordinates delivered by `navigator.geolocation`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GeolocationOverride {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub accuracy: f64,
+}
 
 /// The level of a console message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,6 +269,12 @@ pub struct RuntimeOptions {
     pub platform: Option<String>,
     /// Emulated CSS media type and user-preference features (`matchMedia` / `getComputedStyle`).
     pub emulated_media: EmulatedMedia,
+    /// Optional emulated IANA time zone identifier (`Date`, `Intl.DateTimeFormat`).
+    pub timezone_override: Option<String>,
+    /// Optional emulated BCP 47 locale (`Intl.*`, `navigator.language`).
+    pub locale_override: Option<String>,
+    /// Optional emulated geolocation (`navigator.geolocation`).
+    pub geolocation_override: Option<GeolocationOverride>,
 }
 
 impl Default for RuntimeOptions {
@@ -275,6 +290,9 @@ impl Default for RuntimeOptions {
             accept_language: None,
             platform: None,
             emulated_media: EmulatedMedia::DEFAULT,
+            timezone_override: None,
+            locale_override: None,
+            geolocation_override: None,
         }
     }
 }
@@ -423,9 +441,29 @@ fn run_task(cx: &mut Cx<'_>, task: Task) {
         Task::Storage => storage::fire_next(cx),
         Task::ImageLoad(node) => images::run_load(cx, node),
         Task::Media(node, load_id, job) => media::run(cx, node, load_id, job),
+        Task::Geolocation(slot) => run_geolocation(cx, slot),
+        Task::GeolocationWatch(id) => run_geolocation_watch(cx, id),
     };
     finish(cx, result);
     drain_jobs(cx);
+}
+
+fn run_geolocation(cx: &mut Cx<'_>, slot: u32) -> JsResult<()> {
+    let entry = binding::host_opt(cx)
+        .and_then(|h| h.geo_requests.get_mut(slot as usize))
+        .and_then(Option::take);
+    let Some((success, error)) = entry else {
+        return Ok(());
+    };
+    window::deliver_geolocation(cx, success, error)
+}
+
+fn run_geolocation_watch(cx: &mut Cx<'_>, id: u32) -> JsResult<()> {
+    let entry = binding::host_opt(cx).and_then(|h| h.geo_watches.get(&id).copied());
+    let Some((success, error)) = entry else {
+        return Ok(());
+    };
+    window::deliver_geolocation(cx, success, error)
 }
 
 fn run_timer(cx: &mut Cx<'_>, slot: u32) -> JsResult<()> {
@@ -558,6 +596,9 @@ impl Runtime {
         host.accept_language = options.accept_language.filter(|s| !s.is_empty());
         host.platform_override = options.platform.filter(|s| !s.is_empty());
         host.emulated_media = options.emulated_media;
+        host.timezone_override = options.timezone_override.filter(|s| !s.is_empty());
+        host.locale_override = options.locale_override.filter(|s| !s.is_empty());
+        host.geolocation_override = options.geolocation_override;
         let mut runtime = Runtime {
             agent,
             host,
@@ -631,6 +672,28 @@ impl Runtime {
             self.host.script_disabled = disabled;
             self.host.styles = None;
             self.host.style_generation = self.host.style_generation.wrapping_add(1);
+        }
+    }
+
+    /// Overrides the runtime's default IANA time zone (`None` or empty clears).
+    pub fn set_timezone_override(&mut self, timezone_id: Option<String>) {
+        self.host.timezone_override = timezone_id.filter(|s| !s.is_empty());
+    }
+
+    /// Overrides the runtime's default BCP 47 locale (`None` or empty clears).
+    pub fn set_locale_override(&mut self, locale: Option<String>) {
+        self.host.locale_override = locale.filter(|s| !s.is_empty());
+    }
+
+    /// Overrides or clears `navigator.geolocation` coordinates and notifies
+    /// active `watchPosition` listeners on the event loop.
+    pub fn set_geolocation_override(&mut self, geo: Option<GeolocationOverride>) {
+        self.host.geolocation_override = geo;
+        let ids: Vec<u32> = self.host.geo_watches.keys().copied().collect();
+        for id in ids {
+            self.host
+                .event_loop
+                .post_task(feather_webcore::TaskSource::DomManipulation, Task::GeolocationWatch(id));
         }
     }
 

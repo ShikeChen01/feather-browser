@@ -692,6 +692,9 @@ struct ContentWorker {
     accept_language: Option<String>,
     platform_override: Option<String>,
     script_execution_disabled: bool,
+    timezone_override: Option<String>,
+    locale_override: Option<String>,
+    geolocation_override: Option<crate::GeolocationOverride>,
 }
 
 impl ContentWorker {
@@ -743,6 +746,9 @@ impl ContentWorker {
             accept_language: None,
             platform_override: None,
             script_execution_disabled: false,
+            timezone_override: None,
+            locale_override: None,
+            geolocation_override: None,
         }
     }
 
@@ -769,6 +775,9 @@ impl ContentWorker {
             accept_language: self.accept_language.clone(),
             platform: self.platform_override.clone(),
             emulated_media: self.options.media,
+            timezone_override: self.timezone_override.clone(),
+            locale_override: self.locale_override.clone(),
+            geolocation_override: self.geolocation_override,
         }
     }
 
@@ -943,6 +952,27 @@ impl ContentWorker {
             self.rerender_and_publish()?;
         }
         Ok(self.frame_meta())
+    }
+
+    fn handle_set_timezone_override(&mut self, timezone_id: Option<String>) {
+        self.timezone_override = timezone_id.filter(|s| !s.is_empty());
+        if let Some(script) = self.page.as_mut().and_then(|p| p.script.as_mut()) {
+            script.set_timezone_override(self.timezone_override.clone());
+        }
+    }
+
+    fn handle_set_locale_override(&mut self, locale: Option<String>) {
+        self.locale_override = locale.filter(|s| !s.is_empty());
+        if let Some(script) = self.page.as_mut().and_then(|p| p.script.as_mut()) {
+            script.set_locale_override(self.locale_override.clone());
+        }
+    }
+
+    fn handle_set_geolocation_override(&mut self, geo: Option<crate::GeolocationOverride>) {
+        self.geolocation_override = geo;
+        if let Some(script) = self.page.as_mut().and_then(|p| p.script.as_mut()) {
+            script.set_geolocation_override(geo);
+        }
     }
 
     fn can_go_back(&self) -> bool {
@@ -2226,6 +2256,18 @@ pub fn run_content_worker() -> Result<(), String> {
             ),
             BrokerMessage::SetScriptExecutionDisabled { disabled } => {
                 wrap_frame(worker.handle_set_script_execution_disabled(disabled))
+            }
+            BrokerMessage::SetTimezoneOverride { timezone_id } => {
+                worker.handle_set_timezone_override(timezone_id);
+                WorkerMessage::Ack
+            }
+            BrokerMessage::SetLocaleOverride { locale } => {
+                worker.handle_set_locale_override(locale);
+                WorkerMessage::Ack
+            }
+            BrokerMessage::SetGeolocationOverride { geo } => {
+                worker.handle_set_geolocation_override(geo);
+                WorkerMessage::Ack
             }
             BrokerMessage::Tick { animations } => wrap_frame(worker.handle_tick(animations)),
             BrokerMessage::Shutdown => {

@@ -531,6 +531,15 @@ pub(crate) enum BrokerMessage {
     SetScriptExecutionDisabled {
         disabled: bool,
     },
+    SetTimezoneOverride {
+        timezone_id: Option<String>,
+    },
+    SetLocaleOverride {
+        locale: Option<String>,
+    },
+    SetGeolocationOverride {
+        geo: Option<crate::GeolocationOverride>,
+    },
     Tick {
         animations: bool,
     },
@@ -963,6 +972,29 @@ impl BrokerMessage {
                 ("type", JsonValue::from("SetScriptExecutionDisabled")),
                 ("disabled", JsonValue::Bool(*disabled)),
             ]),
+            BrokerMessage::SetTimezoneOverride { timezone_id } => {
+                let mut obj = JsonValue::obj([("type", JsonValue::from("SetTimezoneOverride"))]);
+                if let Some(tz) = timezone_id {
+                    obj.set("timezone_id", JsonValue::from(tz.as_str()));
+                }
+                obj
+            }
+            BrokerMessage::SetLocaleOverride { locale } => {
+                let mut obj = JsonValue::obj([("type", JsonValue::from("SetLocaleOverride"))]);
+                if let Some(loc) = locale {
+                    obj.set("locale", JsonValue::from(loc.as_str()));
+                }
+                obj
+            }
+            BrokerMessage::SetGeolocationOverride { geo } => {
+                let mut obj = JsonValue::obj([("type", JsonValue::from("SetGeolocationOverride"))]);
+                if let Some(g) = geo {
+                    obj.set("latitude", JsonValue::from(g.latitude));
+                    obj.set("longitude", JsonValue::from(g.longitude));
+                    obj.set("accuracy", JsonValue::from(g.accuracy));
+                }
+                obj
+            }
             BrokerMessage::Tick { animations } => JsonValue::obj([
                 ("type", JsonValue::from("Tick")),
                 ("animations", JsonValue::Bool(*animations)),
@@ -1110,6 +1142,39 @@ impl BrokerMessage {
                     .and_then(JsonValue::as_bool)
                     .unwrap_or(false),
             }),
+            "SetTimezoneOverride" => Ok(BrokerMessage::SetTimezoneOverride {
+                timezone_id: obj
+                    .get("timezone_id")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned),
+            }),
+            "SetLocaleOverride" => Ok(BrokerMessage::SetLocaleOverride {
+                locale: obj
+                    .get("locale")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned),
+            }),
+            "SetGeolocationOverride" => {
+                let geo = match (
+                    obj.get("latitude").and_then(JsonValue::as_f64),
+                    obj.get("longitude").and_then(JsonValue::as_f64),
+                ) {
+                    (Some(lat), Some(lon)) if lat.is_finite() && lon.is_finite() => {
+                        let acc = obj
+                            .get("accuracy")
+                            .and_then(JsonValue::as_f64)
+                            .filter(|a| a.is_finite() && *a >= 0.0)
+                            .unwrap_or(1.0);
+                        Some(crate::GeolocationOverride {
+                            latitude: lat,
+                            longitude: lon,
+                            accuracy: acc,
+                        })
+                    }
+                    _ => None,
+                };
+                Ok(BrokerMessage::SetGeolocationOverride { geo })
+            }
             "Tick" => Ok(BrokerMessage::Tick {
                 animations: obj
                     .get("animations")
@@ -2049,6 +2114,42 @@ impl SandboxedTab {
         disabled: bool,
     ) -> Result<TabFrameMeta, BrokerError> {
         self.send_expect_frame(&BrokerMessage::SetScriptExecutionDisabled { disabled })
+    }
+
+    /// Overrides or clears the worker's default IANA time zone.
+    pub fn set_timezone_override(&mut self, timezone_id: Option<String>) -> Result<(), BrokerError> {
+        match self.send_and_pump(&BrokerMessage::SetTimezoneOverride { timezone_id })? {
+            WorkerMessage::Ack => Ok(()),
+            WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
+            other => Err(BrokerError::Protocol(format!(
+                "expected Ack from worker, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Overrides or clears the worker's default BCP 47 locale.
+    pub fn set_locale_override(&mut self, locale: Option<String>) -> Result<(), BrokerError> {
+        match self.send_and_pump(&BrokerMessage::SetLocaleOverride { locale })? {
+            WorkerMessage::Ack => Ok(()),
+            WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
+            other => Err(BrokerError::Protocol(format!(
+                "expected Ack from worker, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Overrides or clears the worker's `navigator.geolocation` coordinates.
+    pub fn set_geolocation_override(
+        &mut self,
+        geo: Option<crate::GeolocationOverride>,
+    ) -> Result<(), BrokerError> {
+        match self.send_and_pump(&BrokerMessage::SetGeolocationOverride { geo })? {
+            WorkerMessage::Ack => Ok(()),
+            WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
+            other => Err(BrokerError::Protocol(format!(
+                "expected Ack from worker, got {other:?}"
+            ))),
+        }
     }
 
     /// Disables or re-enables HTTP caching for broker-proxied fetches on this tab

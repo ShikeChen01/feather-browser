@@ -156,6 +156,9 @@ impl PageScript {
             accept_language: scripting.accept_language.clone(),
             platform: scripting.platform.clone(),
             emulated_media: scripting.emulated_media,
+            timezone_override: scripting.timezone_override.clone(),
+            locale_override: scripting.locale_override.clone(),
+            geolocation_override: scripting.geolocation_override,
             ..RuntimeOptions::default()
         };
         let layout_assets = Rc::new(RefCell::new(ScriptLayoutAssets::default()));
@@ -211,6 +214,9 @@ impl PageScript {
             accept_language: scripting.accept_language.clone(),
             platform: scripting.platform.clone(),
             emulated_media: scripting.emulated_media,
+            timezone_override: scripting.timezone_override.clone(),
+            locale_override: scripting.locale_override.clone(),
+            geolocation_override: scripting.geolocation_override,
             ..RuntimeOptions::default()
         };
         let layout_assets = Rc::new(RefCell::new(ScriptLayoutAssets::default()));
@@ -356,6 +362,21 @@ impl PageScript {
     /// Disables or re-enables page script execution (timers, animation frames, events).
     pub fn set_script_execution_disabled(&mut self, disabled: bool) {
         self.runtime.set_script_execution_disabled(disabled);
+    }
+
+    /// Overrides or clears the page's IANA time zone.
+    pub fn set_timezone_override(&mut self, timezone_id: Option<String>) {
+        self.runtime.set_timezone_override(timezone_id);
+    }
+
+    /// Overrides or clears the page's BCP 47 locale.
+    pub fn set_locale_override(&mut self, locale: Option<String>) {
+        self.runtime.set_locale_override(locale);
+    }
+
+    /// Overrides or clears `navigator.geolocation` coordinates.
+    pub fn set_geolocation_override(&mut self, geo: Option<feather_runtime::GeolocationOverride>) {
+        self.runtime.set_geolocation_override(geo);
     }
 
     /// Runs `source` as a script of the page.

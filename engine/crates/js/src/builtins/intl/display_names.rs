@@ -57,7 +57,7 @@ fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     let requested = canonicalize_locale_list(cx, locales)?;
     let options = get_options_object(cx, options)?;
     get_string_option(cx, options, "localeMatcher", &["lookup", "best fit"], Some("best fit"))?;
-    let resolved = resolve_locale(&requested, &[], &[], &|_, _| Vec::new());
+    let resolved = resolve_locale(cx, &requested, &[], &[], &|_, _| Vec::new());
     let style = get_string_option(cx, options, "style", &["narrow", "short", "long"], Some("long"))?;
     let style = match style.as_deref() {
         Some("narrow") => "narrow",

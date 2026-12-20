@@ -158,8 +158,11 @@ pub(crate) fn resolve_time_zone(text: &str) -> Option<(String, String)> {
 }
 
 /// DefaultTimeZone.
-pub(crate) fn default_time_zone() -> (String, String) {
-    let id = timezone::system_zone_id();
+pub(crate) fn default_time_zone(cx: &Cx<'_>) -> (String, String) {
+    let id = cx
+        .host
+        .default_timezone_id()
+        .unwrap_or_else(|| timezone::system_zone_id());
     resolve_time_zone(id).unwrap_or_else(|| ("UTC".to_string(), "UTC".to_string()))
 }
 
@@ -399,6 +402,7 @@ fn create_state(
         hour_cycle = None;
     }
     let mut resolved = resolve_locale(
+        cx,
         &requested,
         &["ca", "hc", "nu"],
         &[("ca", calendar), ("hc", hour_cycle.clone()), ("nu", numbering)],
@@ -436,7 +440,7 @@ fn create_state(
         }
         resolve_time_zone(zone).unwrap_or_else(|| (zone.to_string(), zone.to_string()))
     } else if tz_value.is_undefined() {
-        default_time_zone()
+        default_time_zone(cx)
     } else {
         let text = cx.to_rust_string(tz_value)?;
         match resolve_time_zone(&text) {

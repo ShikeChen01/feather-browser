@@ -33,7 +33,10 @@ fn now_ns(cx: &mut Cx<'_>) -> i128 {
 /// The time zone argument, or the system time zone.
 fn zone_arg(cx: &mut Cx<'_>, v: Value) -> JsResult<String> {
     if v.is_undefined() {
-        let id = crate::builtins::timezone::system_zone_id();
+        let id = cx
+            .host
+            .default_timezone_id()
+            .unwrap_or_else(|| crate::builtins::timezone::system_zone_id());
         return Ok(match parse::parse_tz_identifier(id).map(|p| tz_from_parsed(cx, p)) {
             Some(Ok(tz)) => tz,
             _ => "UTC".to_string(),

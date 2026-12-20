@@ -753,6 +753,136 @@ fn nav_null(_cx: &mut Cx<'_>, _this: Value, _: Args) -> JsResult<Value> {
     Ok(Value::NULL)
 }
 
+fn geo_get_current_position(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    let success = args.get(cx, 0);
+    if !cx.is_callable(success) {
+        return Err(cx.type_error(
+            "Failed to execute 'getCurrentPosition' on 'Geolocation': parameter 1 is not of type 'Function'.",
+        ));
+    }
+    let error = args.get(cx, 1);
+    let error_cb = if error.is_nullish() {
+        None
+    } else if cx.is_callable(error) {
+        Some(error)
+    } else {
+        return Err(cx.type_error(
+            "Failed to execute 'getCurrentPosition' on 'Geolocation': parameter 2 is not of type 'Function'.",
+        ));
+    };
+    let h = host!(cx);
+    let slot = h.geo_requests.len() as u32;
+    h.geo_requests.push(Some((success, error_cb)));
+    h.event_loop
+        .post_task(TaskSource::DomManipulation, Task::Geolocation(slot));
+    Ok(Value::UNDEFINED)
+}
+
+fn geo_watch_position(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    let success = args.get(cx, 0);
+    if !cx.is_callable(success) {
+        return Err(cx.type_error(
+            "Failed to execute 'watchPosition' on 'Geolocation': parameter 1 is not of type 'Function'.",
+        ));
+    }
+    let error = args.get(cx, 1);
+    let error_cb = if error.is_nullish() {
+        None
+    } else if cx.is_callable(error) {
+        Some(error)
+    } else {
+        return Err(cx.type_error(
+            "Failed to execute 'watchPosition' on 'Geolocation': parameter 2 is not of type 'Function'.",
+        ));
+    };
+    let h = host!(cx);
+    let id = h.next_geo_watch_id;
+    h.next_geo_watch_id = h.next_geo_watch_id.wrapping_add(1).max(1);
+    h.geo_watches.insert(id, (success, error_cb));
+    h.event_loop
+        .post_task(TaskSource::DomManipulation, Task::GeolocationWatch(id));
+    Ok(Value::from_u32(id))
+}
+
+fn geo_clear_watch(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
+    let id = cx.to_uint32(args.get(cx, 0))?;
+    host!(cx).geo_watches.remove(&id);
+    Ok(Value::UNDEFINED)
+}
+
+fn nav_geolocation(cx: &mut Cx<'_>, _this: Value, _: Args) -> JsResult<Value> {
+    let cached = host!(cx).realm.geolocation;
+    if cached.is_object() {
+        return Ok(cached);
+    }
+    static GET_POS: NativeSpec = NativeSpec::function("getCurrentPosition", 1, geo_get_current_position);
+    static WATCH_POS: NativeSpec = NativeSpec::function("watchPosition", 1, geo_watch_position);
+    static CLEAR_WATCH: NativeSpec = NativeSpec::function("clearWatch", 1, geo_clear_watch);
+    let obj = cx.new_object();
+    let mark = cx.roots_mark();
+    cx.root(Value::object(obj));
+    for (spec, name) in [
+        (&GET_POS, "getCurrentPosition"),
+        (&WATCH_POS, "watchPosition"),
+        (&CLEAR_WATCH, "clearWatch"),
+    ] {
+        let f = cx.native_function_with(spec, name, &[]);
+        cx.define_value(obj, name, Value::object(f), feather_js::ATTR_DEFAULT);
+    }
+    cx.reset_roots(mark);
+    let val = Value::object(obj);
+    host!(cx).realm.geolocation = val;
+    Ok(val)
+}
+
+/// Delivers a `GeolocationPosition` or `GeolocationPositionError` (code 2)
+/// to `(success, error)` callbacks on the event loop.
+pub(crate) fn deliver_geolocation(
+    cx: &mut Cx<'_>,
+    success: Value,
+    error: Option<Value>,
+) -> JsResult<()> {
+    let geo = host!(cx).geolocation_override;
+    let mark = cx.roots_mark();
+    cx.root(success);
+    if let Some(e) = error {
+        cx.root(e);
+    }
+    let result = if let Some(geo) = geo {
+        let coords = cx.new_object();
+        cx.root(Value::object(coords));
+        cx.define_value(coords, "latitude", Value::number(geo.latitude), feather_js::ATTR_DEFAULT);
+        cx.define_value(coords, "longitude", Value::number(geo.longitude), feather_js::ATTR_DEFAULT);
+        cx.define_value(coords, "accuracy", Value::number(geo.accuracy), feather_js::ATTR_DEFAULT);
+        cx.define_value(coords, "altitude", Value::NULL, feather_js::ATTR_DEFAULT);
+        cx.define_value(coords, "altitudeAccuracy", Value::NULL, feather_js::ATTR_DEFAULT);
+        cx.define_value(coords, "heading", Value::NULL, feather_js::ATTR_DEFAULT);
+        cx.define_value(coords, "speed", Value::NULL, feather_js::ATTR_DEFAULT);
+        let pos = cx.new_object();
+        cx.root(Value::object(pos));
+        cx.define_value(pos, "coords", Value::object(coords), feather_js::ATTR_DEFAULT);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_millis() as f64);
+        cx.define_value(pos, "timestamp", Value::number(ts), feather_js::ATTR_DEFAULT);
+        run_callback(cx, success, Value::UNDEFINED, &[Value::object(pos)])
+    } else if let Some(err_cb) = error {
+        let err_obj = cx.new_object();
+        cx.root(Value::object(err_obj));
+        cx.define_value(err_obj, "code", Value::int(2), feather_js::ATTR_DEFAULT);
+        let msg = cx.string("Geolocation position unavailable");
+        cx.define_value(err_obj, "message", msg, feather_js::ATTR_DEFAULT);
+        cx.define_value(err_obj, "PERMISSION_DENIED", Value::int(1), feather_js::ATTR_DEFAULT);
+        cx.define_value(err_obj, "POSITION_UNAVAILABLE", Value::int(2), feather_js::ATTR_DEFAULT);
+        cx.define_value(err_obj, "TIMEOUT", Value::int(3), feather_js::ATTR_DEFAULT);
+        run_callback(cx, err_cb, Value::UNDEFINED, &[Value::object(err_obj)])
+    } else {
+        Ok(())
+    };
+    cx.reset_roots(mark);
+    result
+}
+
 pub(crate) static NAVIGATOR: Interface = Interface {
     attrs: &[
         ro("userAgent", nav_user_agent),
@@ -767,6 +897,7 @@ pub(crate) static NAVIGATOR: Interface = Interface {
         ro("hardwareConcurrency", nav_concurrency),
         ro("maxTouchPoints", nav_zero),
         ro("doNotTrack", nav_null),
+        ro("geolocation", nav_geolocation),
     ],
     methods: &[op!("javaEnabled", 0, nav_false), op!("sendBeacon", 1, nav_false)],
     ..Interface::new("Navigator", None)

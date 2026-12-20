@@ -2539,6 +2539,117 @@ impl EngineWorker {
                 }
                 Ok(JsonValue::empty_object())
             }
+            "Emulation.setTimezoneOverride" => {
+                let raw_tz = params
+                    .get("timezoneId")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing string 'timezoneId' parameter")
+                    })?;
+                let tz = if raw_tz.is_empty() {
+                    None
+                } else {
+                    let canonical = crate::validate_timezone_id(raw_tz).ok_or_else(|| {
+                        CdpError::invalid_params(format!("Invalid timezone ID: '{raw_tz}'"))
+                    })?;
+                    Some(canonical)
+                };
+                let tab = self.find_tab_mut(target_id)?;
+                if let Some(s) = tab.session.scripting.as_mut() {
+                    s.timezone_override = tz.clone();
+                }
+                if let Some(s) = tab.saved_scripting.as_mut() {
+                    s.timezone_override = tz.clone();
+                }
+                if let Some(page) = tab.page.as_mut()
+                    && let Some(script) = page.script.as_mut()
+                {
+                    script.set_timezone_override(tz);
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Emulation.setLocaleOverride" => {
+                let locale = params
+                    .get("locale")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let tab = self.find_tab_mut(target_id)?;
+                if let Some(s) = tab.session.scripting.as_mut() {
+                    s.locale_override = locale.clone();
+                }
+                if let Some(s) = tab.saved_scripting.as_mut() {
+                    s.locale_override = locale.clone();
+                }
+                if let Some(page) = tab.page.as_mut()
+                    && let Some(script) = page.script.as_mut()
+                {
+                    script.set_locale_override(locale);
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Emulation.setGeolocationOverride" => {
+                let geo = match (
+                    params.get("latitude").and_then(JsonValue::as_f64),
+                    params.get("longitude").and_then(JsonValue::as_f64),
+                ) {
+                    (Some(lat), Some(lon)) => {
+                        if !lat.is_finite()
+                            || !lon.is_finite()
+                            || !(-90.0..=90.0).contains(&lat)
+                            || !(-180.0..=180.0).contains(&lon)
+                        {
+                            return Err(CdpError::invalid_params(
+                                "latitude must be in -90..=90 and longitude in -180..=180",
+                            ));
+                        }
+                        let acc = params
+                            .get("accuracy")
+                            .and_then(JsonValue::as_f64)
+                            .filter(|a| a.is_finite() && *a >= 0.0)
+                            .unwrap_or(1.0);
+                        Some(crate::GeolocationOverride {
+                            latitude: lat,
+                            longitude: lon,
+                            accuracy: acc,
+                        })
+                    }
+                    (None, None) => None,
+                    _ => {
+                        return Err(CdpError::invalid_params(
+                            "both 'latitude' and 'longitude' must be provided together",
+                        ));
+                    }
+                };
+                let tab = self.find_tab_mut(target_id)?;
+                if let Some(s) = tab.session.scripting.as_mut() {
+                    s.geolocation_override = geo;
+                }
+                if let Some(s) = tab.saved_scripting.as_mut() {
+                    s.geolocation_override = geo;
+                }
+                if let Some(page) = tab.page.as_mut()
+                    && let Some(script) = page.script.as_mut()
+                {
+                    script.set_geolocation_override(geo);
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Emulation.clearGeolocationOverride" => {
+                let tab = self.find_tab_mut(target_id)?;
+                if let Some(s) = tab.session.scripting.as_mut() {
+                    s.geolocation_override = None;
+                }
+                if let Some(s) = tab.saved_scripting.as_mut() {
+                    s.geolocation_override = None;
+                }
+                if let Some(page) = tab.page.as_mut()
+                    && let Some(script) = page.script.as_mut()
+                {
+                    script.set_geolocation_override(None);
+                }
+                Ok(JsonValue::empty_object())
+            }
             "Emulation.setEmulatedMedia" => {
                 let media = params
                     .get("media")
@@ -2662,9 +2773,6 @@ impl EngineWorker {
             | "Emulation.setDefaultBackgroundColorOverride"
             | "Emulation.setTouchEmulationEnabled"
             | "Emulation.setEmitTouchEventsForMouse"
-            | "Emulation.setLocaleOverride"
-            | "Emulation.setTimezoneOverride"
-            | "Emulation.setGeolocationOverride"
             | "Overlay.setInspectMode"
             | "CSS.enable"
             | "CSS.disable"

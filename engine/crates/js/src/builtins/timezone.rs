@@ -93,6 +93,25 @@ pub(crate) fn offset_ms(id: &str, utc_ms: f64) -> Option<f64> {
     offset.is_finite().then_some(offset)
 }
 
+/// Validates an IANA time zone identifier and returns its canonical primary
+/// identifier, or `None` if unrecognized.
+pub fn validate_timezone_id(id: &str) -> Option<String> {
+    available_named_zone(id).map(|(_, primary)| primary)
+}
+
+/// Signed offset `local - utc` in milliseconds at `utc_ms` for IANA zone `id`.
+pub fn timezone_offset_ms(id: &str, utc_ms: f64) -> Option<f64> {
+    offset_ms(id, utc_ms)
+}
+
+/// Long English display name for IANA zone `id` at `utc_ms` (for `Date.prototype.toString`).
+pub fn timezone_display_name(id: &str, utc_ms: f64) -> Option<String> {
+    if is_utc_alias(id) {
+        return Some("Coordinated Universal Time".to_string());
+    }
+    zone(id).and_then(|z| z.display_name(utc_ms, "en-US"))
+}
+
 pub(crate) fn is_utc_alias(id: &str) -> bool {
     matches!(
         id,

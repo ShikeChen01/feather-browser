@@ -194,6 +194,18 @@ pub trait Host: 'static {
         crate::builtins::date::system_timezone_name(utc_ms)
     }
 
+    /// Optional emulated IANA time zone identifier (e.g. `"America/New_York"`),
+    /// consulted by `Intl.DateTimeFormat` and `Temporal.Now`.
+    fn default_timezone_id(&self) -> Option<&str> {
+        None
+    }
+
+    /// Optional emulated BCP 47 default locale (e.g. `"de-DE"`), consulted by
+    /// `Intl.*` constructors and `String.prototype.toLocale*Case`.
+    fn default_locale(&self) -> Option<&str> {
+        None
+    }
+
     /// HostEnsureCanCompileStrings (19.2.1.2): asked before `eval` of a
     /// string (`parameters` empty; `direct` for a direct eval) and before
     /// the `Function`, `GeneratorFunction`, `AsyncFunction` and

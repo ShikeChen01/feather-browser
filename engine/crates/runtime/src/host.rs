@@ -120,6 +120,10 @@ pub(crate) enum Task {
     /// A media element's task (for the load with that generation, or 0
     /// for any).
     Media(NodeId, u32, crate::media::MediaJob),
+    /// A one-shot `navigator.geolocation.getCurrentPosition` delivery.
+    Geolocation(u32),
+    /// A `navigator.geolocation.watchPosition` delivery for `watch_id`.
+    GeolocationWatch(u32),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -208,6 +212,14 @@ pub(crate) struct HostState {
     pub accept_language: Option<String>,
     pub emulated_media: feather_style::EmulatedMedia,
     pub script_disabled: bool,
+    pub timezone_override: Option<String>,
+    pub locale_override: Option<String>,
+    pub geolocation_override: Option<crate::GeolocationOverride>,
+    /// Pending one-shot `getCurrentPosition` requests: `(success_cb, error_cb)`.
+    pub geo_requests: Vec<Option<(Value, Option<Value>)>>,
+    /// Active `watchPosition` registrations: `watch_id -> (success_cb, error_cb)`.
+    pub geo_watches: HashMap<u32, (Value, Option<Value>)>,
+    pub next_geo_watch_id: u32,
     /// The document is an XML document (its wrapper is an `XMLDocument`).
     pub xml_document: bool,
     /// An `error` event is being fired (an error in `onerror` is not
@@ -412,6 +424,12 @@ impl HostState {
             accept_language: None,
             emulated_media: feather_style::EmulatedMedia::DEFAULT,
             script_disabled: false,
+            timezone_override: None,
+            locale_override: None,
+            geolocation_override: None,
+            geo_requests: Vec::new(),
+            geo_watches: HashMap::new(),
+            next_geo_watch_id: 1,
             xml_document: false,
             reporting_error: false,
             compiled_handlers: HashSet::new(),
@@ -499,6 +517,11 @@ impl HostState {
     }
 
     pub(crate) fn effective_languages(&self) -> Vec<String> {
+        if let Some(ref locale) = self.locale_override
+            && !locale.is_empty()
+        {
+            return vec![locale.clone()];
+        }
         if let Some(ref accept) = self.accept_language {
             let parsed: Vec<String> = accept
                 .split(',')
@@ -770,6 +793,42 @@ impl Host for HostState {
             }
         }
         self.net.trace(mark);
+        for req in self.geo_requests.iter().flatten() {
+            mark(req.0);
+            if let Some(err) = req.1 {
+                mark(err);
+            }
+        }
+        for (succ, err) in self.geo_watches.values() {
+            mark(*succ);
+            if let Some(e) = err {
+                mark(*e);
+            }
+        }
+    }
+
+    fn timezone_offset_ms(&self, utc_ms: f64) -> f64 {
+        if let Some(ref tz) = self.timezone_override
+            && let Some(offset) = feather_js::timezone_offset_ms(tz, utc_ms)
+        {
+            return offset;
+        }
+        feather_js::NoHost.timezone_offset_ms(utc_ms)
+    }
+
+    fn timezone_name(&self, utc_ms: f64) -> Option<String> {
+        if let Some(ref tz) = self.timezone_override {
+            return feather_js::timezone_display_name(tz, utc_ms);
+        }
+        feather_js::NoHost.timezone_name(utc_ms)
+    }
+
+    fn default_timezone_id(&self) -> Option<&str> {
+        self.timezone_override.as_deref()
+    }
+
+    fn default_locale(&self) -> Option<&str> {
+        self.locale_override.as_deref()
     }
 
     fn trace_weak(&mut self, tracer: &mut WeakTracer<'_>) {

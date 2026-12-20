@@ -169,7 +169,7 @@ fn construct(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     {
         return Err(cx.range_error("Invalid numberingSystem"));
     }
-    let resolved = resolve_locale(&requested, &["nu"], &[("nu", numbering)], &|_, locale| {
+    let resolved = resolve_locale(cx, &requested, &["nu"], &[("nu", numbering)], &|_, locale| {
         numbering_data(locale)
     });
     let numbering = resolved.get("nu").unwrap_or("latn").to_string();

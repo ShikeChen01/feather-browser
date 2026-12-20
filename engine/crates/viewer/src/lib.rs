@@ -72,6 +72,7 @@ pub use worker::run_content_worker;
 
 use crate::render::{render_state, render_with_fetcher};
 use crate::resource::{FetcherTransport, ResourceFetcher};
+pub use feather_runtime::{GeolocationOverride, validate_timezone_id};
 pub use feather_style::EmulatedMedia;
 use crate::security::{
     compute_subresource_referrer, evaluate_subresource_url, extract_page_security, verify_sri,
@@ -350,6 +351,12 @@ pub struct Scripting {
     pub platform: Option<String>,
     /// Emulated CSS media type and user-preference features.
     pub emulated_media: EmulatedMedia,
+    /// Optional emulated IANA time zone identifier.
+    pub timezone_override: Option<String>,
+    /// Optional emulated BCP 47 locale.
+    pub locale_override: Option<String>,
+    /// Optional emulated geolocation coordinates.
+    pub geolocation_override: Option<GeolocationOverride>,
 }
 
 impl Default for Scripting {
@@ -362,6 +369,9 @@ impl Default for Scripting {
             accept_language: None,
             platform: None,
             emulated_media: EmulatedMedia::DEFAULT,
+            timezone_override: None,
+            locale_override: None,
+            geolocation_override: None,
         }
     }
 }

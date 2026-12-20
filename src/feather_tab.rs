@@ -26,9 +26,9 @@ use std::time::{Duration, Instant};
 use feather_fetch::{DomainBlocklist, Fetcher};
 use feather_viewer::{
     BrokerError, BrokerEventObserver, BrowserSession, CompactMemoryResult, ConsoleLogEntry,
-    DEFAULT_MAX_FRAME_HEIGHT, DEFAULT_MAX_FRAME_WIDTH, DialogRecord, ExceptionRecord, JsEvalResult,
-    Modifiers, NavigationHistory, NetworkLogEntry, PointerKind, SandboxedTab, SandboxedTabConfig,
-    TabCursor, TabFrameMeta, WorkerSecurityStatus,
+    DEFAULT_MAX_FRAME_HEIGHT, DEFAULT_MAX_FRAME_WIDTH, DialogRecord, ExceptionRecord,
+    GeolocationOverride, JsEvalResult, Modifiers, NavigationHistory, NetworkLogEntry, PointerKind,
+    SandboxedTab, SandboxedTabConfig, TabCursor, TabFrameMeta, WorkerSecurityStatus,
 };
 
 /// Default User-Agent advertised by Feather's Rust engine profile.
@@ -530,6 +530,18 @@ enum TabCmd {
         disabled: bool,
         reply: mpsc::SyncSender<Result<TabFrameMeta, BrokerError>>,
     },
+    SetTimezoneOverride {
+        timezone_id: Option<String>,
+        reply: mpsc::SyncSender<Result<(), BrokerError>>,
+    },
+    SetLocaleOverride {
+        locale: Option<String>,
+        reply: mpsc::SyncSender<Result<(), BrokerError>>,
+    },
+    SetGeolocationOverride {
+        geo: Option<GeolocationOverride>,
+        reply: mpsc::SyncSender<Result<(), BrokerError>>,
+    },
     Tick,
     ScriptTick,
     CapturePng {
@@ -899,6 +911,36 @@ impl FeatherTabHandle {
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx
             .send(TabCmd::SetScriptExecutionDisabled { disabled, reply })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn set_timezone_override_sync(
+        &self,
+        timezone_id: Option<String>,
+    ) -> Result<(), BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::SetTimezoneOverride { timezone_id, reply })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn set_locale_override_sync(&self, locale: Option<String>) -> Result<(), BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::SetLocaleOverride { locale, reply })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn set_geolocation_override_sync(
+        &self,
+        geo: Option<GeolocationOverride>,
+    ) -> Result<(), BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::SetGeolocationOverride { geo, reply })
             .map_err(|_| BrokerError::WorkerCrashed)?;
         rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
     }
@@ -1832,6 +1874,27 @@ fn run_tab_actor(
                     res,
                     Some(reply),
                 );
+            }
+            TabCmd::SetTimezoneOverride { timezone_id, reply } => {
+                let res = sandboxed.set_timezone_override(timezone_id);
+                if matches!(res, Err(BrokerError::WorkerCrashed)) {
+                    crashed = true;
+                }
+                let _ = reply.send(res);
+            }
+            TabCmd::SetLocaleOverride { locale, reply } => {
+                let res = sandboxed.set_locale_override(locale);
+                if matches!(res, Err(BrokerError::WorkerCrashed)) {
+                    crashed = true;
+                }
+                let _ = reply.send(res);
+            }
+            TabCmd::SetGeolocationOverride { geo, reply } => {
+                let res = sandboxed.set_geolocation_override(geo);
+                if matches!(res, Err(BrokerError::WorkerCrashed)) {
+                    crashed = true;
+                }
+                let _ = reply.send(res);
             }
             TabCmd::Tick => {
                 let res = sandboxed.tick();

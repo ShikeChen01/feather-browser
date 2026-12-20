@@ -1294,6 +1294,94 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     ("base64Encoded", JsonValue::Bool(base64_encoded)),
                 ]))
             }
+            "Emulation.setTimezoneOverride" => {
+                let raw_tz = params
+                    .get("timezoneId")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing string 'timezoneId' parameter")
+                    })?;
+                let tz = if raw_tz.is_empty() {
+                    None
+                } else {
+                    let canonical =
+                        feather_viewer::validate_timezone_id(raw_tz).ok_or_else(|| {
+                            CdpError::invalid_params(format!("Invalid timezone ID: '{raw_tz}'"))
+                        })?;
+                    Some(canonical)
+                };
+                let tid = target_id
+                    .ok_or_else(|| CdpError::invalid_params("missing target context"))?;
+                let tab = self.store.resolve_tab(tid)?;
+                tab.set_timezone_override_sync(tz).map_err(|e| {
+                    CdpError::server_error(format!("setTimezoneOverride failed: {e}"))
+                })?;
+                Ok(JsonValue::empty_object())
+            }
+            "Emulation.setLocaleOverride" => {
+                let locale = params
+                    .get("locale")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let tid = target_id
+                    .ok_or_else(|| CdpError::invalid_params("missing target context"))?;
+                let tab = self.store.resolve_tab(tid)?;
+                tab.set_locale_override_sync(locale).map_err(|e| {
+                    CdpError::server_error(format!("setLocaleOverride failed: {e}"))
+                })?;
+                Ok(JsonValue::empty_object())
+            }
+            "Emulation.setGeolocationOverride" => {
+                let geo = match (
+                    params.get("latitude").and_then(JsonValue::as_f64),
+                    params.get("longitude").and_then(JsonValue::as_f64),
+                ) {
+                    (Some(lat), Some(lon)) => {
+                        if !lat.is_finite()
+                            || !lon.is_finite()
+                            || !(-90.0..=90.0).contains(&lat)
+                            || !(-180.0..=180.0).contains(&lon)
+                        {
+                            return Err(CdpError::invalid_params(
+                                "latitude must be in -90..=90 and longitude in -180..=180",
+                            ));
+                        }
+                        let acc = params
+                            .get("accuracy")
+                            .and_then(JsonValue::as_f64)
+                            .filter(|a| a.is_finite() && *a >= 0.0)
+                            .unwrap_or(1.0);
+                        Some(feather_viewer::GeolocationOverride {
+                            latitude: lat,
+                            longitude: lon,
+                            accuracy: acc,
+                        })
+                    }
+                    (None, None) => None,
+                    _ => {
+                        return Err(CdpError::invalid_params(
+                            "both 'latitude' and 'longitude' must be provided together",
+                        ));
+                    }
+                };
+                let tid = target_id
+                    .ok_or_else(|| CdpError::invalid_params("missing target context"))?;
+                let tab = self.store.resolve_tab(tid)?;
+                tab.set_geolocation_override_sync(geo).map_err(|e| {
+                    CdpError::server_error(format!("setGeolocationOverride failed: {e}"))
+                })?;
+                Ok(JsonValue::empty_object())
+            }
+            "Emulation.clearGeolocationOverride" => {
+                let tid = target_id
+                    .ok_or_else(|| CdpError::invalid_params("missing target context"))?;
+                let tab = self.store.resolve_tab(tid)?;
+                tab.set_geolocation_override_sync(None).map_err(|e| {
+                    CdpError::server_error(format!("clearGeolocationOverride failed: {e}"))
+                })?;
+                Ok(JsonValue::empty_object())
+            }
             "Emulation.setEmulatedMedia" => {
                 let media = params
                     .get("media")
@@ -1373,9 +1461,6 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
             | "Emulation.setDefaultBackgroundColorOverride"
             | "Emulation.setTouchEmulationEnabled"
             | "Emulation.setEmitTouchEventsForMouse"
-            | "Emulation.setLocaleOverride"
-            | "Emulation.setTimezoneOverride"
-            | "Emulation.setGeolocationOverride"
             | "Overlay.setInspectMode"
             | "CSS.enable"
             | "CSS.disable"
@@ -4720,6 +4805,135 @@ mod tests {
             .unwrap();
         assert_eq!(eval_str("window.__ran"), "yes");
         assert!(eval_bool("window.matchMedia('(scripting: enabled)').matches"));
+
+        backend.shutdown_store();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cdp_emulation_timezone_locale_and_geolocation_work_end_to_end() {
+        let Ok(worker_exe) = crate::feather_tab::discover_worker_exe(None) else {
+            return;
+        };
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "feather-cdp-tz-loc-geo-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let profile = FeatherProfile::open(tmp_dir.clone(), worker_exe, false, "", None).unwrap();
+        let event_sink_cell = Arc::new(OnceLock::new());
+        let protocol_states = Arc::new(Mutex::new(HashMap::new()));
+        let started_at = Instant::now();
+        let backend = FeatherCdpBackend::new(
+            HeadlessTargetStore::new(
+                Arc::clone(&profile),
+                Arc::clone(&protocol_states),
+                Arc::clone(&event_sink_cell),
+                started_at,
+            ),
+            Arc::clone(&profile),
+            protocol_states,
+            event_sink_cell,
+            started_at,
+        );
+        let target = backend.create_target("about:blank").unwrap();
+        let tid = target.target_id.as_str();
+
+        let eval_str = |expr: &str| -> String {
+            let res = backend
+                .dispatch_command(
+                    Some(tid),
+                    "Runtime.evaluate",
+                    &JsonValue::obj([("expression", JsonValue::from(expr))]),
+                )
+                .unwrap();
+            res.get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let eval_num = |expr: &str| -> f64 {
+            let res = backend
+                .dispatch_command(
+                    Some(tid),
+                    "Runtime.evaluate",
+                    &JsonValue::obj([("expression", JsonValue::from(expr))]),
+                )
+                .unwrap();
+            res.get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(f64::NAN)
+        };
+
+        // 1. Invalid timezone returns invalid_params.
+        let bad_tz = backend.dispatch_command(
+            Some(tid),
+            "Emulation.setTimezoneOverride",
+            &JsonValue::obj([("timezoneId", JsonValue::from("Mars/Olympus_Mons"))]),
+        );
+        assert!(bad_tz.is_err(), "invalid timezone ID must fail");
+        assert_eq!(bad_tz.unwrap_err().code, -32602);
+
+        // 2. Valid timezone override updates Date.getTimezoneOffset & Intl.DateTimeFormat.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Emulation.setTimezoneOverride",
+                &JsonValue::obj([("timezoneId", JsonValue::from("Asia/Tokyo"))]),
+            )
+            .unwrap();
+        assert_eq!(eval_num("new Date(0).getTimezoneOffset()"), -540.0);
+        assert_eq!(
+            eval_str("Intl.DateTimeFormat().resolvedOptions().timeZone"),
+            "Asia/Tokyo"
+        );
+
+        // 3. Locale override updates navigator.language and Intl.DateTimeFormat().resolvedOptions().locale.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Emulation.setLocaleOverride",
+                &JsonValue::obj([("locale", JsonValue::from("de-DE"))]),
+            )
+            .unwrap();
+        assert_eq!(eval_str("navigator.language"), "de-DE");
+        assert_eq!(
+            eval_str("Intl.DateTimeFormat().resolvedOptions().locale"),
+            "de-DE"
+        );
+
+        // 4. Geolocation override delivers GeolocationPosition asynchronously.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Emulation.setGeolocationOverride",
+                &JsonValue::obj([
+                    ("latitude", JsonValue::from(35.6762)),
+                    ("longitude", JsonValue::from(139.6503)),
+                    ("accuracy", JsonValue::from(15.0)),
+                ]),
+            )
+            .unwrap();
+        let _ = eval_str(
+            "window.__geo = null; navigator.geolocation.getCurrentPosition(p => { window.__geo = p.coords.latitude + ',' + p.coords.longitude + ',' + p.coords.accuracy; }); 'ok'",
+        );
+        // Pump one script eval (run_due runs queued geolocation task).
+        assert_eq!(eval_str("window.__geo || ''"), "35.6762,139.6503,15");
+
+        // 5. Clear geolocation override -> error callback gets code 2 (POSITION_UNAVAILABLE).
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Emulation.clearGeolocationOverride",
+                &JsonValue::empty_object(),
+            )
+            .unwrap();
+        let _ = eval_str(
+            "window.__geoErr = 0; navigator.geolocation.getCurrentPosition(() => {}, e => { window.__geoErr = e.code; }); 'ok'",
+        );
+        assert_eq!(eval_num("window.__geoErr"), 2.0);
 
         backend.shutdown_store();
         let _ = std::fs::remove_dir_all(&tmp_dir);

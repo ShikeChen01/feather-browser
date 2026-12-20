@@ -55,6 +55,7 @@ pub use vm::{
     Agent, Cx, ErrorKind, Failure, GcStats, GcTime, Host, Intrinsic, JsResult, Limits, NoHost, Persistent,
     RealmId, Termination, Thrown,
 };
+pub use builtins::timezone::{timezone_display_name, timezone_offset_ms, validate_timezone_id};
 
 pub use ast::{
     AssignOp, BinaryOp, FuncId, FunctionData, FunctionFlags, LogicalOp, MethodKind, Node, NodeId,

@@ -91,6 +91,7 @@ fn initialize(cx: &mut Cx<'_>, locales: Value, options: Value) -> JsResult<Colla
     let numeric = get_bool_option(cx, options, "numeric", None)?;
     let case_first = get_string_option(cx, options, "caseFirst", &["upper", "lower", "false"], None)?;
     let resolved: Resolved = resolve_locale(
+        cx,
         &requested,
         &["co", "kf", "kn"],
         &[
