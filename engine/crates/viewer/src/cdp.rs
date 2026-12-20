@@ -1864,6 +1864,75 @@ impl EngineWorker {
                 let outer_html = page.document.outer_html(node);
                 Ok(JsonValue::obj([("outerHTML", JsonValue::from(outer_html))]))
             }
+            "DOM.resolveNode" => {
+                let node_id = params
+                    .get("nodeId")
+                    .or_else(|| params.get("backendNodeId"))
+                    .and_then(JsonValue::as_i64)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing integer 'nodeId' or 'backendNodeId'")
+                    })?;
+                let object_group = params
+                    .get("objectGroup")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                let tab = self.find_tab_mut(target_id)?;
+                let target_node = u32::try_from(node_id)
+                    .ok()
+                    .and_then(|raw| tab.node_map.get(&raw).copied().or_else(|| NodeId::from_raw(raw)))
+                    .ok_or_else(|| CdpError::invalid_params("No node with given id found"))?;
+                if let Some(page) = tab.page.as_mut()
+                    && page.script.is_none()
+                    && page.syntax == crate::Syntax::Html
+                {
+                    let scripting = tab
+                        .session
+                        .scripting
+                        .clone()
+                        .or_else(|| tab.saved_scripting.clone())
+                        .unwrap_or_default();
+                    page.script = tab.session.attach_script(
+                        &page.url,
+                        &scripting,
+                        tab.interaction.forms.clone(),
+                    );
+                }
+                let Some(page) = tab.page.as_mut() else {
+                    return Err(CdpError::server_error("no document loaded"));
+                };
+                let Some(script) = page.script.as_mut() else {
+                    return Err(CdpError::server_error("scripting unavailable"));
+                };
+                let obj = script
+                    .resolve_node_to_object(&mut page.document, target_node, object_group)
+                    .map_err(CdpError::server_error)?;
+                Ok(JsonValue::obj([(
+                    "object",
+                    crate::cdp_remote_object_to_json(&obj),
+                )]))
+            }
+            "DOM.requestNode" => {
+                let object_id = params
+                    .get("objectId")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing string 'objectId' parameter")
+                    })?;
+                let tab = self.find_tab_mut(target_id)?;
+                let Some(page) = tab.page.as_ref() else {
+                    return Err(CdpError::server_error("no document loaded"));
+                };
+                let Some(script) = page.script.as_ref() else {
+                    return Err(CdpError::invalid_params("Could not find object with given id"));
+                };
+                let Some(node) = script.object_to_node(object_id) else {
+                    return Err(CdpError::invalid_params("Object does not refer to a DOM node"));
+                };
+                Ok(JsonValue::obj([(
+                    "nodeId",
+                    JsonValue::from(i64::from(node.get())),
+                )]))
+            }
             "DOM.getBoxModel" => {
                 let tab = self.find_tab_mut(target_id)?;
                 let Some(rendered) = tab.rendered.as_ref() else {
@@ -2820,6 +2889,114 @@ impl EngineWorker {
                 tab.runtime_events_enabled = false;
                 Ok(JsonValue::empty_object())
             }
+            "Runtime.releaseObject" => {
+                let object_id = params
+                    .get("objectId")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing string 'objectId' parameter")
+                    })?;
+                let tab = self.find_tab_mut(target_id)?;
+                if let Some(page) = tab.page.as_mut()
+                    && let Some(script) = page.script.as_mut()
+                {
+                    let _ = script.release_object(object_id);
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Runtime.releaseObjectGroup" => {
+                let group = params
+                    .get("objectGroup")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing string 'objectGroup' parameter")
+                    })?;
+                let tab = self.find_tab_mut(target_id)?;
+                if let Some(page) = tab.page.as_mut()
+                    && let Some(script) = page.script.as_mut()
+                {
+                    script.release_object_group(group);
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Runtime.callFunctionOn" => {
+                let fn_decl = params
+                    .get("functionDeclaration")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params(
+                            "missing or invalid 'functionDeclaration' parameter",
+                        )
+                    })?;
+                let object_id = params
+                    .get("objectId")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                let arguments = crate::parse_cdp_call_arguments(params);
+                let eval_opts = crate::parse_cdp_eval_options(params);
+                let (eval_reply, nav_event, info_changed) = {
+                    let tab = self.find_tab_mut(target_id)?;
+                    if let Some(page) = tab.page.as_mut()
+                        && page.script.is_none()
+                        && page.syntax == crate::Syntax::Html
+                    {
+                        let scripting = tab
+                            .session
+                            .scripting
+                            .clone()
+                            .or_else(|| tab.saved_scripting.clone())
+                            .unwrap_or_default();
+                        page.script = tab.session.attach_script(
+                            &page.url,
+                            &scripting,
+                            tab.interaction.forms.clone(),
+                        );
+                    }
+                    let Some(page) = tab.page.as_mut() else {
+                        return Err(CdpError::server_error("no document loaded"));
+                    };
+                    let Some(script) = page.script.as_mut() else {
+                        return Err(CdpError::server_error("scripting unavailable"));
+                    };
+                    let outcome = script
+                        .call_function_on(
+                            &mut page.document,
+                            fn_decl,
+                            object_id.as_deref(),
+                            &arguments,
+                            eval_opts,
+                        )
+                        .map_err(CdpError::server_error)?;
+                    let cdp_eval = settle_cdp_outcome_in_tab(script, &mut page.document, outcome)?;
+                    script.run_due(&mut page.document, false);
+                    let changed = script.changed(&page.document);
+                    let sheets_changed = tab.session.refresh_sheets(page);
+                    tab.interaction.sync(page);
+                    let mut info_dirty = false;
+                    if changed || sheets_changed {
+                        tab.node_map = build_node_map(&page.document);
+                        let new_title = title(&page.document).unwrap_or_default();
+                        if new_title != tab.title {
+                            tab.title = new_title;
+                            info_dirty = true;
+                        }
+                        tab.rerender()?;
+                    }
+                    info_dirty |= tab.sync_script_url_and_history();
+                    tab.emit_script_events();
+                    (
+                        crate::cdp_eval_result_to_json(&cdp_eval),
+                        None::<(TargetInfo, bool, Option<(i64, JsonValue)>)>,
+                        info_dirty.then(|| tab.target_info()),
+                    )
+                };
+                if let Some((info, emit, transition)) = nav_event {
+                    self.emit_after_navigation(&info, emit, transition);
+                } else if let Some(info) = info_changed {
+                    self.emit_target_info_changed(&info);
+                }
+                Ok(eval_reply)
+            }
             "Runtime.evaluate" => {
                 let expr = params
                     .get("expression")
@@ -2827,6 +3004,7 @@ impl EngineWorker {
                     .ok_or_else(|| {
                         CdpError::invalid_params("missing or invalid 'expression' parameter")
                     })?;
+                let eval_opts = crate::parse_cdp_eval_options(params);
                 let (eval_reply, nav_event, info_changed) = {
                     let tab = self.find_tab_mut(target_id)?;
                     // A page whose text has no script got no runtime when it
@@ -2867,7 +3045,11 @@ impl EngineWorker {
                     let eval_out = if let Some(page) = tab.page.as_mut()
                         && let Some(script) = page.script.as_mut()
                     {
-                        let evaluation = script.evaluate(&mut page.document, expr);
+                        let outcome = script
+                            .evaluate_cdp(&mut page.document, expr, eval_opts)
+                            .map_err(CdpError::server_error)?;
+                        let cdp_eval =
+                            settle_cdp_outcome_in_tab(script, &mut page.document, outcome)?;
                         script.run_due(&mut page.document, false);
                         let changed = script.changed(&page.document);
                         let nav_url = script.take_navigation_request();
@@ -2885,7 +3067,7 @@ impl EngineWorker {
                             }
                         }
                         Some((
-                            evaluation_json(&evaluation),
+                            crate::cdp_eval_result_to_json(&cdp_eval),
                             changed,
                             sheets_changed,
                             nav_url,
@@ -3449,63 +3631,49 @@ fn quad_json(x0: f32, y0: f32, x1: f32, y1: f32) -> JsonValue {
     ])
 }
 
-/// A `Runtime.evaluate` answer: a `RemoteObject` and, if it threw,
-/// `exceptionDetails`.
-fn evaluation_json(evaluation: &feather_runtime::Evaluation) -> JsonValue {
-    if let Some(exception) = &evaluation.exception {
-        let thrown = JsonValue::obj([
-            ("type", JsonValue::from("object")),
-            ("subtype", JsonValue::from("error")),
-            ("description", JsonValue::from(exception.as_str())),
-        ]);
-        return JsonValue::obj([
-            ("result", thrown.clone()),
-            (
-                "exceptionDetails",
-                JsonValue::obj([
-                    ("exceptionId", JsonValue::from(1)),
-                    ("text", JsonValue::from(format!("Uncaught {exception}"))),
-                    ("lineNumber", JsonValue::from(0)),
-                    ("columnNumber", JsonValue::from(0)),
-                    ("exception", thrown),
-                ]),
-            ),
-        ]);
-    }
-    let result = match evaluation.kind.as_str() {
-        "string" => remote_string(&evaluation.text),
-        "number" => {
-            let n = evaluation.number.unwrap_or(f64::NAN);
-            if n.is_finite() {
-                JsonValue::obj([
-                    ("type", JsonValue::from("number")),
-                    ("value", JsonValue::from(n)),
-                    ("description", JsonValue::from(evaluation.text.as_str())),
-                ])
-            } else {
-                JsonValue::obj([
-                    ("type", JsonValue::from("number")),
-                    ("unserializableValue", JsonValue::from(evaluation.text.as_str())),
-                    ("description", JsonValue::from(evaluation.text.as_str())),
-                ])
+fn settle_cdp_outcome_in_tab(
+    script: &mut PageScript,
+    doc: &mut Document,
+    outcome: crate::CdpEvalOutcome,
+) -> Result<crate::CdpEvalResult, CdpError> {
+    match outcome {
+        crate::CdpEvalOutcome::Ready { result, exception } => {
+            Ok(crate::CdpEvalResult { result, exception })
+        }
+        crate::CdpEvalOutcome::Pending(pending_id) => {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut settled = None;
+            for _ in 0..2_000 {
+                script.run_due(doc, false);
+                if let Some(res) = script.poll_cdp_promise(doc, pending_id) {
+                    settled = Some(res);
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let wait = script
+                    .wakeup()
+                    .map_or(Duration::from_millis(5), |d| d.min(Duration::from_millis(10)))
+                    .min(remaining);
+                if !wait.is_zero() {
+                    thread::sleep(wait);
+                }
+            }
+            match settled {
+                Some(Ok((result, exception))) => Ok(crate::CdpEvalResult { result, exception }),
+                Some(Err(err)) => Err(CdpError::server_error(err)),
+                None => {
+                    script.cancel_cdp_promise(pending_id);
+                    Ok(crate::CdpEvalResult {
+                        result: crate::CdpRemoteObject::undefined(),
+                        exception: Some("Promise did not settle within timeout".to_owned()),
+                    })
+                }
             }
         }
-        "boolean" => JsonValue::obj([
-            ("type", JsonValue::from("boolean")),
-            ("value", JsonValue::from(evaluation.boolean.unwrap_or(false))),
-        ]),
-        "undefined" => JsonValue::obj([("type", JsonValue::from("undefined"))]),
-        "object" if evaluation.text == "null" => JsonValue::obj([
-            ("type", JsonValue::from("object")),
-            ("subtype", JsonValue::from("null")),
-            ("value", JsonValue::Null),
-        ]),
-        kind => JsonValue::obj([
-            ("type", JsonValue::from(kind)),
-            ("description", JsonValue::from(evaluation.text.as_str())),
-        ]),
-    };
-    JsonValue::obj([("result", result)])
+    }
 }
 
 fn remote_string(value: &str) -> JsonValue {

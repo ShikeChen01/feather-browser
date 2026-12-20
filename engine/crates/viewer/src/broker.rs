@@ -404,6 +404,14 @@ pub struct CompactMemoryResult {
     pub after_bytes: u64,
 }
 
+/// Structured CDP evaluation result returned by `Runtime.evaluate` and
+/// `Runtime.callFunctionOn` over the broker/worker IPC boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CdpEvalResult {
+    pub result: crate::CdpRemoteObject,
+    pub exception: Option<String>,
+}
+
 /// Kernel-reported security state probed inside the sandboxed content worker
 /// immediately on startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -504,6 +512,22 @@ pub(crate) enum BrokerMessage {
     EvaluateJs {
         expression: String,
     },
+    EvaluateCdp {
+        expression: String,
+        options: crate::CdpEvalOptions,
+    },
+    CallFunctionOn {
+        function_declaration: String,
+        object_id: Option<String>,
+        arguments: Vec<crate::CdpCallArgument>,
+        options: crate::CdpEvalOptions,
+    },
+    ReleaseObject {
+        object_id: String,
+    },
+    ReleaseObjectGroup {
+        object_group: String,
+    },
     CompactMemory,
     GetConsoleMessages {
         clear: bool,
@@ -555,6 +579,10 @@ pub(crate) enum WorkerMessage {
     NavigationHistory(NavigationHistory),
     EvalResult {
         eval: JsEvalResult,
+        meta: Option<TabFrameMeta>,
+    },
+    CdpEvalResult {
+        eval: CdpEvalResult,
         meta: Option<TabFrameMeta>,
     },
     CompactResult(CompactMemoryResult),
@@ -909,6 +937,58 @@ impl BrokerMessage {
                 ("type", JsonValue::from("EvaluateJs")),
                 ("expression", JsonValue::from(expression.as_str())),
             ]),
+            BrokerMessage::EvaluateCdp {
+                expression,
+                options,
+            } => {
+                let mut obj = JsonValue::obj([
+                    ("type", JsonValue::from("EvaluateCdp")),
+                    ("expression", JsonValue::from(expression.as_str())),
+                    ("return_by_value", JsonValue::Bool(options.return_by_value)),
+                    ("await_promise", JsonValue::Bool(options.await_promise)),
+                    ("silent", JsonValue::Bool(options.silent)),
+                ]);
+                if let Some(grp) = &options.object_group {
+                    obj.set("object_group", JsonValue::from(grp.as_str()));
+                }
+                obj
+            }
+            BrokerMessage::CallFunctionOn {
+                function_declaration,
+                object_id,
+                arguments,
+                options,
+            } => {
+                let mut obj = JsonValue::obj([
+                    ("type", JsonValue::from("CallFunctionOn")),
+                    (
+                        "function_declaration",
+                        JsonValue::from(function_declaration.as_str()),
+                    ),
+                    ("return_by_value", JsonValue::Bool(options.return_by_value)),
+                    ("await_promise", JsonValue::Bool(options.await_promise)),
+                    ("silent", JsonValue::Bool(options.silent)),
+                    (
+                        "arguments",
+                        JsonValue::Array(arguments.iter().map(call_arg_to_json).collect()),
+                    ),
+                ]);
+                if let Some(oid) = object_id {
+                    obj.set("object_id", JsonValue::from(oid.as_str()));
+                }
+                if let Some(grp) = &options.object_group {
+                    obj.set("object_group", JsonValue::from(grp.as_str()));
+                }
+                obj
+            }
+            BrokerMessage::ReleaseObject { object_id } => JsonValue::obj([
+                ("type", JsonValue::from("ReleaseObject")),
+                ("object_id", JsonValue::from(object_id.as_str())),
+            ]),
+            BrokerMessage::ReleaseObjectGroup { object_group } => JsonValue::obj([
+                ("type", JsonValue::from("ReleaseObjectGroup")),
+                ("object_group", JsonValue::from(object_group.as_str())),
+            ]),
             BrokerMessage::CompactMemory => {
                 JsonValue::obj([("type", JsonValue::from("CompactMemory"))])
             }
@@ -1080,6 +1160,25 @@ impl BrokerMessage {
             }),
             "EvaluateJs" => Ok(BrokerMessage::EvaluateJs {
                 expression: req_str(&obj, "expression")?.to_owned(),
+            }),
+            "EvaluateCdp" => Ok(BrokerMessage::EvaluateCdp {
+                expression: req_str(&obj, "expression")?.to_owned(),
+                options: cdp_eval_options_from_json(&obj),
+            }),
+            "CallFunctionOn" => Ok(BrokerMessage::CallFunctionOn {
+                function_declaration: req_str(&obj, "function_declaration")?.to_owned(),
+                object_id: obj
+                    .get("object_id")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned),
+                arguments: call_args_from_json(obj.get("arguments")),
+                options: cdp_eval_options_from_json(&obj),
+            }),
+            "ReleaseObject" => Ok(BrokerMessage::ReleaseObject {
+                object_id: req_str(&obj, "object_id")?.to_owned(),
+            }),
+            "ReleaseObjectGroup" => Ok(BrokerMessage::ReleaseObjectGroup {
+                object_group: req_str(&obj, "object_group")?.to_owned(),
             }),
             "CompactMemory" => Ok(BrokerMessage::CompactMemory),
             "GetConsoleMessages" => Ok(BrokerMessage::GetConsoleMessages {
@@ -1347,6 +1446,19 @@ impl WorkerMessage {
                 }
                 obj
             }
+            WorkerMessage::CdpEvalResult { eval, meta } => {
+                let mut obj = JsonValue::obj([
+                    ("type", JsonValue::from("CdpEvalResult")),
+                    ("result", remote_obj_to_ipc_json(&eval.result)),
+                ]);
+                if let Some(ex) = &eval.exception {
+                    obj.set("exception", JsonValue::from(ex.as_str()));
+                }
+                if let Some(m) = meta {
+                    obj.set("meta", frame_meta_to_json(m));
+                }
+                obj
+            }
             WorkerMessage::CompactResult(res) => JsonValue::obj([
                 ("type", JsonValue::from("CompactResult")),
                 ("before_bytes", JsonValue::from(res.before_bytes)),
@@ -1492,6 +1604,23 @@ impl WorkerMessage {
                 };
                 Ok(WorkerMessage::EvalResult { eval, meta })
             }
+            "CdpEvalResult" => {
+                let res_val = obj
+                    .get("result")
+                    .ok_or_else(|| "missing 'result' in CdpEvalResult".to_owned())?;
+                let eval = CdpEvalResult {
+                    result: remote_obj_from_ipc_json(res_val)?,
+                    exception: obj
+                        .get("exception")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_owned),
+                };
+                let meta = match obj.get("meta") {
+                    Some(m) if !matches!(m, JsonValue::Null) => Some(frame_meta_from_json(m)?),
+                    _ => None,
+                };
+                Ok(WorkerMessage::CdpEvalResult { eval, meta })
+            }
             "CompactResult" => Ok(WorkerMessage::CompactResult(CompactMemoryResult {
                 before_bytes: req_u64(&obj, "before_bytes")?,
                 after_bytes: req_u64(&obj, "after_bytes")?,
@@ -1519,6 +1648,197 @@ impl WorkerMessage {
             other => Err(format!("unknown worker message type '{other}'")),
         }
     }
+}
+
+/// Parses standard CDP `Runtime.evaluate` / `Runtime.callFunctionOn` options.
+pub fn parse_cdp_eval_options(params: &JsonValue) -> crate::CdpEvalOptions {
+    crate::CdpEvalOptions {
+        return_by_value: params
+            .get("returnByValue")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        await_promise: params
+            .get("awaitPromise")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        object_group: params
+            .get("objectGroup")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned),
+        silent: params
+            .get("silent")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+/// Parses standard CDP `Runtime.CallArgument[]` array from `params.arguments`.
+pub fn parse_cdp_call_arguments(params: &JsonValue) -> Vec<crate::CdpCallArgument> {
+    let Some(arr) = params.get("arguments").and_then(JsonValue::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len().min(256));
+    for item in arr.iter().take(256) {
+        if let Some(oid) = item.get("objectId").and_then(JsonValue::as_str) {
+            out.push(crate::CdpCallArgument::ObjectId(oid.to_owned()));
+        } else if let Some(unser) = item.get("unserializableValue").and_then(JsonValue::as_str) {
+            out.push(crate::CdpCallArgument::Unserializable(unser.to_owned()));
+        } else if let Some(val) = item.get("value") {
+            out.push(crate::CdpCallArgument::ValueJson(val.to_json_string()));
+        } else {
+            out.push(crate::CdpCallArgument::Undefined);
+        }
+    }
+    out
+}
+
+/// Converts a [`crate::CdpRemoteObject`] into a standard CDP `Runtime.RemoteObject` JSON object.
+pub fn cdp_remote_object_to_json(obj: &crate::CdpRemoteObject) -> JsonValue {
+    let mut map = JsonValue::obj([("type", JsonValue::from(obj.object_type.as_str()))]);
+    if let Some(s) = &obj.subtype {
+        map.set("subtype", JsonValue::from(s.as_str()));
+    }
+    if let Some(c) = &obj.class_name {
+        map.set("className", JsonValue::from(c.as_str()));
+    }
+    if let Some(vj) = &obj.value_json
+        && let Ok(parsed) = JsonValue::parse(vj)
+    {
+        map.set("value", parsed);
+    }
+    if let Some(u) = &obj.unserializable_value {
+        map.set("unserializableValue", JsonValue::from(u.as_str()));
+    }
+    if let Some(d) = &obj.description {
+        map.set("description", JsonValue::from(d.as_str()));
+    }
+    if let Some(oid) = &obj.object_id {
+        map.set("objectId", JsonValue::from(oid.as_str()));
+    }
+    map
+}
+
+/// Converts a [`CdpEvalResult`] into a standard CDP `Runtime.evaluate` / `Runtime.callFunctionOn` response.
+pub fn cdp_eval_result_to_json(eval: &CdpEvalResult) -> JsonValue {
+    if let Some(ex) = &eval.exception {
+        let thrown = JsonValue::obj([
+            ("type", JsonValue::from("object")),
+            ("subtype", JsonValue::from("error")),
+            ("description", JsonValue::from(ex.as_str())),
+        ]);
+        return JsonValue::obj([
+            ("result", thrown.clone()),
+            (
+                "exceptionDetails",
+                JsonValue::obj([
+                    ("exceptionId", JsonValue::from(1_i64)),
+                    ("text", JsonValue::from(format!("Uncaught {ex}"))),
+                    ("lineNumber", JsonValue::from(0_i64)),
+                    ("columnNumber", JsonValue::from(0_i64)),
+                    ("exception", thrown),
+                ]),
+            ),
+        ]);
+    }
+    JsonValue::obj([("result", cdp_remote_object_to_json(&eval.result))])
+}
+
+fn cdp_eval_options_from_json(obj: &JsonValue) -> crate::CdpEvalOptions {
+    crate::CdpEvalOptions {
+        return_by_value: obj
+            .get("return_by_value")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        await_promise: obj
+            .get("await_promise")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        object_group: obj
+            .get("object_group")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned),
+        silent: obj
+            .get("silent")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+fn call_arg_to_json(arg: &crate::CdpCallArgument) -> JsonValue {
+    match arg {
+        crate::CdpCallArgument::ValueJson(s) => JsonValue::obj([
+            ("kind", JsonValue::from("value")),
+            ("data", JsonValue::from(s.as_str())),
+        ]),
+        crate::CdpCallArgument::Unserializable(s) => JsonValue::obj([
+            ("kind", JsonValue::from("unserializable")),
+            ("data", JsonValue::from(s.as_str())),
+        ]),
+        crate::CdpCallArgument::ObjectId(s) => JsonValue::obj([
+            ("kind", JsonValue::from("object_id")),
+            ("data", JsonValue::from(s.as_str())),
+        ]),
+        crate::CdpCallArgument::Undefined => JsonValue::obj([("kind", JsonValue::from("undefined"))]),
+    }
+}
+
+fn call_args_from_json(val: Option<&JsonValue>) -> Vec<crate::CdpCallArgument> {
+    let Some(arr) = val.and_then(JsonValue::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len().min(256));
+    for item in arr.iter().take(256) {
+        let kind = item.get("kind").and_then(JsonValue::as_str).unwrap_or("");
+        let data = item.get("data").and_then(JsonValue::as_str).unwrap_or("");
+        match kind {
+            "value" => out.push(crate::CdpCallArgument::ValueJson(data.to_owned())),
+            "unserializable" => out.push(crate::CdpCallArgument::Unserializable(data.to_owned())),
+            "object_id" => out.push(crate::CdpCallArgument::ObjectId(data.to_owned())),
+            _ => out.push(crate::CdpCallArgument::Undefined),
+        }
+    }
+    out
+}
+
+fn remote_obj_to_ipc_json(obj: &crate::CdpRemoteObject) -> JsonValue {
+    let mut map = JsonValue::obj([("object_type", JsonValue::from(obj.object_type.as_str()))]);
+    if let Some(s) = &obj.subtype {
+        map.set("subtype", JsonValue::from(s.as_str()));
+    }
+    if let Some(c) = &obj.class_name {
+        map.set("class_name", JsonValue::from(c.as_str()));
+    }
+    if let Some(v) = &obj.value_json {
+        map.set("value_json", JsonValue::from(v.as_str()));
+    }
+    if let Some(u) = &obj.unserializable_value {
+        map.set("unserializable_value", JsonValue::from(u.as_str()));
+    }
+    if let Some(d) = &obj.description {
+        map.set("description", JsonValue::from(d.as_str()));
+    }
+    if let Some(oid) = &obj.object_id {
+        map.set("object_id", JsonValue::from(oid.as_str()));
+    }
+    map
+}
+
+fn remote_obj_from_ipc_json(val: &JsonValue) -> Result<crate::CdpRemoteObject, String> {
+    Ok(crate::CdpRemoteObject {
+        object_type: req_str(val, "object_type")?.to_owned(),
+        subtype: val.get("subtype").and_then(JsonValue::as_str).map(str::to_owned),
+        class_name: val.get("class_name").and_then(JsonValue::as_str).map(str::to_owned),
+        value_json: val.get("value_json").and_then(JsonValue::as_str).map(str::to_owned),
+        unserializable_value: val
+            .get("unserializable_value")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned),
+        description: val
+            .get("description")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned),
+        object_id: val.get("object_id").and_then(JsonValue::as_str).map(str::to_owned),
+    })
 }
 
 fn console_entry_to_json(e: &ConsoleLogEntry) -> JsonValue {
@@ -1976,6 +2296,74 @@ impl SandboxedTab {
             WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
             other => Err(BrokerError::Protocol(format!(
                 "expected EvalResult from worker, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Evaluates a JavaScript `expression` inside the sandboxed page runtime
+    /// with full CDP `Runtime.evaluate` options (`returnByValue`, `awaitPromise`,
+    /// `objectGroup`, `silent`).
+    pub fn evaluate_cdp_with_meta(
+        &mut self,
+        expression: &str,
+        options: crate::CdpEvalOptions,
+    ) -> Result<(CdpEvalResult, Option<TabFrameMeta>), BrokerError> {
+        match self.send_and_pump(&BrokerMessage::EvaluateCdp {
+            expression: expression.to_owned(),
+            options,
+        })? {
+            WorkerMessage::CdpEvalResult { eval, meta } => Ok((eval, meta)),
+            WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
+            other => Err(BrokerError::Protocol(format!(
+                "expected CdpEvalResult from worker, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Invokes `function_declaration` on a pinned RemoteObject (`object_id`) or `window`.
+    pub fn call_function_on_with_meta(
+        &mut self,
+        function_declaration: &str,
+        object_id: Option<String>,
+        arguments: Vec<crate::CdpCallArgument>,
+        options: crate::CdpEvalOptions,
+    ) -> Result<(CdpEvalResult, Option<TabFrameMeta>), BrokerError> {
+        match self.send_and_pump(&BrokerMessage::CallFunctionOn {
+            function_declaration: function_declaration.to_owned(),
+            object_id,
+            arguments,
+            options,
+        })? {
+            WorkerMessage::CdpEvalResult { eval, meta } => Ok((eval, meta)),
+            WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
+            other => Err(BrokerError::Protocol(format!(
+                "expected CdpEvalResult from worker, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Releases a pinned CDP RemoteObject handle in the worker.
+    pub fn release_object(&mut self, object_id: &str) -> Result<(), BrokerError> {
+        match self.send_and_pump(&BrokerMessage::ReleaseObject {
+            object_id: object_id.to_owned(),
+        })? {
+            WorkerMessage::Ack => Ok(()),
+            WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
+            other => Err(BrokerError::Protocol(format!(
+                "expected Ack from worker, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Releases all pinned CDP RemoteObjects belonging to `object_group` in the worker.
+    pub fn release_object_group(&mut self, object_group: &str) -> Result<(), BrokerError> {
+        match self.send_and_pump(&BrokerMessage::ReleaseObjectGroup {
+            object_group: object_group.to_owned(),
+        })? {
+            WorkerMessage::Ack => Ok(()),
+            WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
+            other => Err(BrokerError::Protocol(format!(
+                "expected Ack from worker, got {other:?}"
             ))),
         }
     }

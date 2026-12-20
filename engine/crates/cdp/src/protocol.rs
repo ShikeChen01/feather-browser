@@ -517,7 +517,15 @@ pub fn protocol_descriptor_json() -> JsonValue {
                 ),
                 domain(
                     "Runtime",
-                    &["enable", "disable", "evaluate", "addBinding"],
+                    &[
+                        "enable",
+                        "disable",
+                        "evaluate",
+                        "callFunctionOn",
+                        "releaseObject",
+                        "releaseObjectGroup",
+                        "addBinding",
+                    ],
                     &[
                         "executionContextCreated",
                         "executionContextDestroyed",
@@ -535,6 +543,8 @@ pub fn protocol_descriptor_json() -> JsonValue {
                         "querySelectorAll",
                         "getOuterHTML",
                         "getBoxModel",
+                        "resolveNode",
+                        "requestNode",
                     ],
                     &[],
                 ),

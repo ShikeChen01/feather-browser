@@ -220,6 +220,12 @@ pub(crate) struct HostState {
     /// Active `watchPosition` registrations: `watch_id -> (success_cb, error_cb)`.
     pub geo_watches: HashMap<u32, (Value, Option<Value>)>,
     pub next_geo_watch_id: u32,
+    /// Pinned CDP RemoteObjects: `object_id -> (Value, optional object_group)`.
+    pub remote_objects: HashMap<String, (Value, Option<String>)>,
+    pub next_remote_object_id: u64,
+    /// Pending `awaitPromise: true` CDP evaluations awaiting settlement.
+    pub pending_cdp_promises: HashMap<u64, crate::cdp_remote::PendingCdpPromise>,
+    pub next_cdp_promise_id: u64,
     /// The document is an XML document (its wrapper is an `XMLDocument`).
     pub xml_document: bool,
     /// An `error` event is being fired (an error in `onerror` is not
@@ -430,6 +436,10 @@ impl HostState {
             geo_requests: Vec::new(),
             geo_watches: HashMap::new(),
             next_geo_watch_id: 1,
+            remote_objects: HashMap::new(),
+            next_remote_object_id: 1,
+            pending_cdp_promises: HashMap::new(),
+            next_cdp_promise_id: 1,
             xml_document: false,
             reporting_error: false,
             compiled_handlers: HashSet::new(),
@@ -803,6 +813,16 @@ impl Host for HostState {
             mark(*succ);
             if let Some(e) = err {
                 mark(*e);
+            }
+        }
+        for (val, _) in self.remote_objects.values() {
+            mark(*val);
+        }
+        for pending in self.pending_cdp_promises.values() {
+            match pending.state {
+                crate::cdp_remote::PendingPromiseState::Waiting => {}
+                crate::cdp_remote::PendingPromiseState::Fulfilled(v)
+                | crate::cdp_remote::PendingPromiseState::Rejected(v) => mark(v),
             }
         }
     }

@@ -29,6 +29,7 @@
 
 mod binding;
 mod canvas;
+mod cdp_remote;
 mod collections;
 mod csp;
 mod cssom;
@@ -69,6 +70,7 @@ use crate::host::{FireEvent, HostState, Task};
 pub use feather_forms::{FormState, FormSubmission};
 pub use feather_js::validate_timezone_id;
 pub use feather_style::EmulatedMedia;
+pub use crate::cdp_remote::{CdpCallArgument, CdpEvalOptions, CdpEvalOutcome, CdpRemoteObject};
 pub use crate::input::{InputOutcome, KeyInput, KeyModifiers, PointerInput};
 
 /// Emulated geographic coordinates delivered by `navigator.geolocation`.
@@ -968,6 +970,89 @@ impl Runtime {
     /// Whether the `load` event has been fired.
     pub fn load_fired(&self) -> bool {
         self.host.load_fired
+    }
+
+    /// Evaluates `source` with full CDP `Runtime.evaluate` semantics
+    /// (`returnByValue`, `awaitPromise`, `objectGroup`, `silent`).
+    pub fn evaluate_cdp(
+        &mut self,
+        doc: &mut Document,
+        source: &str,
+        options: CdpEvalOptions,
+    ) -> Result<CdpEvalOutcome, String> {
+        self.host.maybe_tick_external_animations();
+        self.with_cx(doc, |cx| cdp_remote::evaluate_in_cx(cx, source, options))
+    }
+
+    /// Invokes `function_declaration` with `this` resolved from `object_id`
+    /// (or `window` if `None`) and CDP call `arguments`.
+    pub fn call_function_on(
+        &mut self,
+        doc: &mut Document,
+        function_declaration: &str,
+        object_id: Option<&str>,
+        arguments: &[CdpCallArgument],
+        options: CdpEvalOptions,
+    ) -> Result<CdpEvalOutcome, String> {
+        self.host.maybe_tick_external_animations();
+        self.with_cx(doc, |cx| {
+            cdp_remote::call_function_on_in_cx(
+                cx,
+                function_declaration,
+                object_id,
+                arguments,
+                options,
+            )
+        })
+    }
+
+    /// Polls a pending `awaitPromise: true` evaluation handle returned as
+    /// [`CdpEvalOutcome::Pending`]. Returns `None` while still unsettled.
+    pub fn poll_cdp_promise(
+        &mut self,
+        doc: &mut Document,
+        pending_id: u64,
+    ) -> Option<Result<(CdpRemoteObject, Option<String>), String>> {
+        self.with_cx(doc, |cx| cdp_remote::poll_pending_in_cx(cx, pending_id))
+    }
+
+    /// Cancels and removes a pending `awaitPromise: true` evaluation handle.
+    pub fn cancel_cdp_promise(&mut self, pending_id: u64) {
+        self.host.pending_cdp_promises.remove(&pending_id);
+    }
+
+    /// Releases a pinned CDP RemoteObject handle by `object_id`.
+    pub fn release_object(&mut self, object_id: &str) -> bool {
+        self.host.remote_objects.remove(object_id).is_some()
+    }
+
+    /// Releases all pinned CDP RemoteObjects belonging to `object_group`.
+    pub fn release_object_group(&mut self, object_group: &str) {
+        self.host
+            .remote_objects
+            .retain(|_, (_, grp)| grp.as_deref() != Some(object_group));
+    }
+
+    /// Resolves a DOM `NodeId` to a pinned CDP `RemoteObject`.
+    pub fn resolve_node_to_object(
+        &mut self,
+        doc: &mut Document,
+        node: NodeId,
+        object_group: Option<String>,
+    ) -> Result<CdpRemoteObject, String> {
+        self.with_cx(doc, |cx| cdp_remote::resolve_node_in_cx(cx, node, object_group))
+    }
+
+    /// Returns the DOM `NodeId` backed by a pinned CDP `object_id`, if it is a DOM node.
+    pub fn object_to_node(&self, object_id: &str) -> Option<NodeId> {
+        let (val, _) = self.host.remote_objects.get(object_id)?;
+        let word = self.agent.host_data_of(*val)?;
+        let (tag, id) = host::split(word);
+        if tag == host::TAG_NODE {
+            NodeId::from_raw(id)
+        } else {
+            None
+        }
     }
 
     /// Runs `source` as a script and describes its completion value.

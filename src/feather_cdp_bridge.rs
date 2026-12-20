@@ -21,7 +21,7 @@ use feather_cdp::{
 };
 use feather_fetch::{CdpCookieParams, Cookie, SameSite, Url};
 use feather_viewer::{
-    BrokerError, ConsoleLogEntry, DialogRecord, ExceptionRecord, JsEvalResult, Modifiers,
+    BrokerError, ConsoleLogEntry, DialogRecord, ExceptionRecord, Modifiers,
     NetworkLogEntry, PointerKind, key,
 };
 use tao::event_loop::EventLoopProxy;
@@ -1782,6 +1782,61 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                 });
                 Ok(JsonValue::empty_object())
             }
+            "Runtime.releaseObject" => {
+                let tid = self.require_target(target_id)?;
+                let object_id = params
+                    .get("objectId")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing string 'objectId' parameter")
+                    })?;
+                let tab = self.store.resolve_tab(tid)?;
+                tab.release_object_sync(object_id).map_err(map_broker_err)?;
+                Ok(JsonValue::empty_object())
+            }
+            "Runtime.releaseObjectGroup" => {
+                let tid = self.require_target(target_id)?;
+                let group = params
+                    .get("objectGroup")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing string 'objectGroup' parameter")
+                    })?;
+                let tab = self.store.resolve_tab(tid)?;
+                tab.release_object_group_sync(group)
+                    .map_err(map_broker_err)?;
+                Ok(JsonValue::empty_object())
+            }
+            "Runtime.callFunctionOn" => {
+                let tid = self.require_target(target_id)?;
+                let fn_decl = params
+                    .get("functionDeclaration")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params(
+                            "missing or invalid 'functionDeclaration' parameter",
+                        )
+                    })?;
+                let object_id = params
+                    .get("objectId")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                let arguments = feather_viewer::parse_cdp_call_arguments(params);
+                let options = feather_viewer::parse_cdp_eval_options(params);
+                let tab = self.store.resolve_tab(tid)?;
+                let before = tab.snapshot();
+                let eval = tab
+                    .call_function_on_sync(fn_decl, object_id, arguments, options)
+                    .map_err(map_broker_err)?;
+                self.notify_after_command(
+                    tid,
+                    &tab,
+                    before.navigation_seq,
+                    &before.url,
+                    &before.title,
+                );
+                Ok(feather_viewer::cdp_eval_result_to_json(&eval))
+            }
             "Runtime.evaluate" => {
                 let tid = self.require_target(target_id)?;
                 let expr = params
@@ -1790,9 +1845,12 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     .ok_or_else(|| {
                         CdpError::invalid_params("missing or invalid 'expression' parameter")
                     })?;
+                let options = feather_viewer::parse_cdp_eval_options(params);
                 let tab = self.store.resolve_tab(tid)?;
                 let before = tab.snapshot();
-                let eval = tab.evaluate_js_sync(expr).map_err(map_broker_err)?;
+                let eval = tab
+                    .evaluate_cdp_sync(expr, options)
+                    .map_err(map_broker_err)?;
                 self.notify_after_command(
                     tid,
                     &tab,
@@ -1800,7 +1858,7 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     &before.url,
                     &before.title,
                 );
-                Ok(js_eval_to_cdp_json(&eval))
+                Ok(feather_viewer::cdp_eval_result_to_json(&eval))
             }
             "DOM.enable" | "DOM.disable" => {
                 let tid = self.require_target(target_id)?;
@@ -1871,6 +1929,83 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                 let tab = self.store.resolve_tab(tid)?;
                 let script = build_dom_outer_html_js(node_id);
                 self.run_dom_js(&tab, &script)
+            }
+            "DOM.resolveNode" => {
+                let tid = self.require_target(target_id)?;
+                let node_id = params
+                    .get("nodeId")
+                    .or_else(|| params.get("backendNodeId"))
+                    .and_then(JsonValue::as_i64)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing integer 'nodeId' or 'backendNodeId'")
+                    })?;
+                let object_group = params
+                    .get("objectGroup")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                let tab = self.store.resolve_tab(tid)?;
+                let expr = format!(
+                    "(function() {{ {DOM_REGISTRY_PREAMBLE} var n = ({node_id} === 1) ? document : __fNodes[{node_id}]; if (!n) throw new Error('No node with given id found'); return n; }})()"
+                );
+                let eval = tab
+                    .evaluate_cdp_sync(
+                        expr,
+                        feather_viewer::CdpEvalOptions {
+                            return_by_value: false,
+                            await_promise: false,
+                            object_group,
+                            silent: true,
+                        },
+                    )
+                    .map_err(map_broker_err)?;
+                if let Some(ex) = eval.exception {
+                    return Err(CdpError::invalid_params(ex));
+                }
+                Ok(JsonValue::obj([(
+                    "object",
+                    feather_viewer::cdp_remote_object_to_json(&eval.result),
+                )]))
+            }
+            "DOM.requestNode" => {
+                let tid = self.require_target(target_id)?;
+                let object_id = params
+                    .get("objectId")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing string 'objectId' parameter")
+                    })?;
+                let tab = self.store.resolve_tab(tid)?;
+                let fn_decl = format!(
+                    "function() {{ {DOM_REGISTRY_PREAMBLE} if (!this || typeof this.nodeType !== 'number') return 0; return __fReg(this); }}"
+                );
+                let eval = tab
+                    .call_function_on_sync(
+                        fn_decl,
+                        Some(object_id.to_owned()),
+                        Vec::new(),
+                        feather_viewer::CdpEvalOptions {
+                            return_by_value: true,
+                            await_promise: false,
+                            object_group: None,
+                            silent: true,
+                        },
+                    )
+                    .map_err(map_broker_err)?;
+                if let Some(ex) = eval.exception {
+                    return Err(CdpError::invalid_params(ex));
+                }
+                let node_id = eval
+                    .result
+                    .value_json
+                    .as_deref()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                if node_id <= 0 {
+                    return Err(CdpError::invalid_params(
+                        "Object does not refer to a DOM node",
+                    ));
+                }
+                Ok(JsonValue::obj([("nodeId", JsonValue::from(node_id))]))
             }
             "DOM.getBoxModel" => {
                 let tid = self.require_target(target_id)?;
@@ -2838,57 +2973,6 @@ fn virtual_key_from_dom_name(name: &str) -> Option<u32> {
         "a" | "A" => key::A,
         _ => return None,
     })
-}
-
-fn js_eval_to_cdp_json(eval: &JsEvalResult) -> JsonValue {
-    if !eval.ok {
-        let ex = eval.exception.as_deref().unwrap_or("Error");
-        let thrown = JsonValue::obj([
-            ("type", JsonValue::from("object")),
-            ("subtype", JsonValue::from("error")),
-            ("description", JsonValue::from(ex)),
-        ]);
-        return JsonValue::obj([
-            ("result", thrown.clone()),
-            (
-                "exceptionDetails",
-                JsonValue::obj([
-                    ("exceptionId", JsonValue::from(1_i64)),
-                    ("text", JsonValue::from(format!("Uncaught {ex}"))),
-                    ("lineNumber", JsonValue::from(0_i64)),
-                    ("columnNumber", JsonValue::from(0_i64)),
-                    ("exception", thrown),
-                ]),
-            ),
-        ]);
-    }
-
-    let result = match JsonValue::parse(&eval.value_json) {
-        Ok(JsonValue::String(s)) => JsonValue::obj([
-            ("type", JsonValue::from("string")),
-            ("value", JsonValue::from(s)),
-        ]),
-        Ok(JsonValue::Number(n)) => JsonValue::obj([
-            ("type", JsonValue::from("number")),
-            ("value", JsonValue::Number(n)),
-            ("description", JsonValue::from(eval.value_json.as_str())),
-        ]),
-        Ok(JsonValue::Bool(b)) => JsonValue::obj([
-            ("type", JsonValue::from("boolean")),
-            ("value", JsonValue::Bool(b)),
-        ]),
-        Ok(JsonValue::Null) => JsonValue::obj([
-            ("type", JsonValue::from("object")),
-            ("subtype", JsonValue::from("null")),
-            ("value", JsonValue::Null),
-        ]),
-        Ok(other) => JsonValue::obj([("type", JsonValue::from("object")), ("value", other)]),
-        Err(_) => JsonValue::obj([
-            ("type", JsonValue::from("string")),
-            ("value", JsonValue::from(eval.value_json.as_str())),
-        ]),
-    };
-    JsonValue::obj([("result", result)])
 }
 
 fn js_string_literal(s: &str) -> String {
@@ -4934,6 +5018,274 @@ mod tests {
             "window.__geoErr = 0; navigator.geolocation.getCurrentPosition(() => {}, e => { window.__geoErr = e.code; }); 'ok'",
         );
         assert_eq!(eval_num("window.__geoErr"), 2.0);
+
+        backend.shutdown_store();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cdp_runtime_remote_objects_promises_call_function_and_dom_resolve_request() {
+        let Ok(worker_exe) = crate::feather_tab::discover_worker_exe(None) else {
+            return;
+        };
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "feather-cdp-remote-obj-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let profile = FeatherProfile::open(tmp_dir.clone(), worker_exe, false, "", None).unwrap();
+        let event_sink_cell = Arc::new(OnceLock::new());
+        let protocol_states = Arc::new(Mutex::new(HashMap::new()));
+        let started_at = Instant::now();
+        let backend = FeatherCdpBackend::new(
+            HeadlessTargetStore::new(
+                Arc::clone(&profile),
+                Arc::clone(&protocol_states),
+                Arc::clone(&event_sink_cell),
+                started_at,
+            ),
+            Arc::clone(&profile),
+            protocol_states,
+            event_sink_cell,
+            started_at,
+        );
+        let html = "<!doctype html><html><body><div id='hero' data-k='v1'>Hello <b>CDP</b></div></body></html>";
+        let data_url = format!("data:text/html;charset=utf-8,{}", url_encode_simple(html));
+        let target = backend.create_target(&data_url).unwrap();
+        let tid = target.target_id.as_str();
+
+        // 1. undefined vs null vs NaN/Infinity/-0
+        let u = backend
+            .dispatch_command(
+                Some(tid),
+                "Runtime.evaluate",
+                &JsonValue::obj([("expression", JsonValue::from("undefined"))]),
+            )
+            .unwrap();
+        let u_res = u.get("result").unwrap();
+        assert_eq!(u_res.get("type").and_then(JsonValue::as_str), Some("undefined"));
+        assert!(u_res.get("value").is_none(), "undefined must omit 'value'");
+
+        let n = backend
+            .dispatch_command(
+                Some(tid),
+                "Runtime.evaluate",
+                &JsonValue::obj([("expression", JsonValue::from("null"))]),
+            )
+            .unwrap();
+        let n_res = n.get("result").unwrap();
+        assert_eq!(n_res.get("type").and_then(JsonValue::as_str), Some("object"));
+        assert_eq!(n_res.get("subtype").and_then(JsonValue::as_str), Some("null"));
+        assert_eq!(n_res.get("value"), Some(&JsonValue::Null));
+
+        for (expr, expected) in [
+            ("NaN", "NaN"),
+            ("Infinity", "Infinity"),
+            ("-Infinity", "-Infinity"),
+            ("-0", "-0"),
+        ] {
+            let r = backend
+                .dispatch_command(
+                    Some(tid),
+                    "Runtime.evaluate",
+                    &JsonValue::obj([("expression", JsonValue::from(expr))]),
+                )
+                .unwrap();
+            let res = r.get("result").unwrap();
+            assert_eq!(
+                res.get("unserializableValue").and_then(JsonValue::as_str),
+                Some(expected),
+                "expr {expr}"
+            );
+            assert!(res.get("value").is_none());
+        }
+
+        // 2. returnByValue: true deep JSON + cycle detection error.
+        let deep = backend
+            .dispatch_command(
+                Some(tid),
+                "Runtime.evaluate",
+                &JsonValue::obj([
+                    ("expression", JsonValue::from("({ a: 1, b: [true, 'x', null] })")),
+                    ("returnByValue", JsonValue::Bool(true)),
+                ]),
+            )
+            .unwrap();
+        let deep_val = deep.get("result").and_then(|r| r.get("value")).unwrap();
+        assert_eq!(deep_val.get("a").and_then(JsonValue::as_i64), Some(1));
+        assert_eq!(
+            deep_val
+                .get("b")
+                .and_then(JsonValue::as_array)
+                .map(|a| a.len()),
+            Some(3)
+        );
+
+        let cyclic = backend.dispatch_command(
+            Some(tid),
+            "Runtime.evaluate",
+            &JsonValue::obj([
+                ("expression", JsonValue::from("(() => { const o = {}; o.self = o; return o; })()")),
+                ("returnByValue", JsonValue::Bool(true)),
+            ]),
+        );
+        assert!(cyclic.is_err(), "circular object with returnByValue must error");
+
+        // 3. awaitPromise: true resolves microtask & timer-backed Promises and reports rejections.
+        let p_fast = backend
+            .dispatch_command(
+                Some(tid),
+                "Runtime.evaluate",
+                &JsonValue::obj([
+                    ("expression", JsonValue::from("Promise.resolve({ ok: 42 })")),
+                    ("awaitPromise", JsonValue::Bool(true)),
+                    ("returnByValue", JsonValue::Bool(true)),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            p_fast
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(|v| v.get("ok"))
+                .and_then(JsonValue::as_i64),
+            Some(42)
+        );
+
+        let p_timer = backend
+            .dispatch_command(
+                Some(tid),
+                "Runtime.evaluate",
+                &JsonValue::obj([
+                    (
+                        "expression",
+                        JsonValue::from("new Promise(r => setTimeout(() => r('after-timer'), 25))"),
+                    ),
+                    ("awaitPromise", JsonValue::Bool(true)),
+                    ("returnByValue", JsonValue::Bool(true)),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            p_timer
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str),
+            Some("after-timer")
+        );
+
+        let p_rej = backend
+            .dispatch_command(
+                Some(tid),
+                "Runtime.evaluate",
+                &JsonValue::obj([
+                    ("expression", JsonValue::from("Promise.reject(new Error('boom'))")),
+                    ("awaitPromise", JsonValue::Bool(true)),
+                ]),
+            )
+            .unwrap();
+        assert!(
+            p_rej
+                .get("exceptionDetails")
+                .and_then(|e| e.get("text"))
+                .and_then(JsonValue::as_str)
+                .is_some_and(|t| t.contains("boom")),
+            "rejected promise must produce exceptionDetails: {p_rej:?}"
+        );
+
+        // 4. DOM.querySelector -> DOM.resolveNode -> Runtime.callFunctionOn -> DOM.requestNode -> DOM.getOuterHTML.
+        let q = backend
+            .dispatch_command(
+                Some(tid),
+                "DOM.querySelector",
+                &JsonValue::obj([("selector", JsonValue::from("#hero"))]),
+            )
+            .unwrap();
+        let hero_node_id = q.get("nodeId").and_then(JsonValue::as_i64).unwrap();
+        assert!(hero_node_id > 0);
+
+        let resolved = backend
+            .dispatch_command(
+                Some(tid),
+                "DOM.resolveNode",
+                &JsonValue::obj([
+                    ("nodeId", JsonValue::from(hero_node_id)),
+                    ("objectGroup", JsonValue::from("dom-grp")),
+                ]),
+            )
+            .unwrap();
+        let oid = resolved
+            .get("object")
+            .and_then(|o| o.get("objectId"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            resolved
+                .get("object")
+                .and_then(|o| o.get("subtype"))
+                .and_then(JsonValue::as_str),
+            Some("node")
+        );
+
+        let called = backend
+            .dispatch_command(
+                Some(tid),
+                "Runtime.callFunctionOn",
+                &JsonValue::obj([
+                    ("objectId", JsonValue::from(oid.as_str())),
+                    (
+                        "functionDeclaration",
+                        JsonValue::from("function(suffix) { return this.getAttribute('data-k') + ':' + suffix; }"),
+                    ),
+                    (
+                        "arguments",
+                        JsonValue::Array(vec![JsonValue::obj([(
+                            "value",
+                            JsonValue::from("ok"),
+                        )])]),
+                    ),
+                    ("returnByValue", JsonValue::Bool(true)),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            called
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str),
+            Some("v1:ok")
+        );
+
+        let req = backend
+            .dispatch_command(
+                Some(tid),
+                "DOM.requestNode",
+                &JsonValue::obj([("objectId", JsonValue::from(oid.as_str()))]),
+            )
+            .unwrap();
+        assert_eq!(
+            req.get("nodeId").and_then(JsonValue::as_i64),
+            Some(hero_node_id)
+        );
+
+        // 5. Release object group invalidates oid.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Runtime.releaseObjectGroup",
+                &JsonValue::obj([("objectGroup", JsonValue::from("dom-grp"))]),
+            )
+            .unwrap();
+        let after_release = backend.dispatch_command(
+            Some(tid),
+            "Runtime.callFunctionOn",
+            &JsonValue::obj([
+                ("objectId", JsonValue::from(oid.as_str())),
+                ("functionDeclaration", JsonValue::from("function() { return 1; }")),
+            ]),
+        );
+        assert!(after_release.is_err(), "released objectId must fail");
 
         backend.shutdown_store();
         let _ = std::fs::remove_dir_all(&tmp_dir);

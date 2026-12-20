@@ -20,8 +20,8 @@ use feather_security::{base64_decode, base64_encode};
 use feather_url::Url;
 
 use crate::broker::{
-    BrokerFetchRequest, BrokerFetchResponse, BrokerMessage, CompactMemoryResult, ConsoleLogEntry,
-    DialogRecord, ExceptionRecord, JsEvalResult, MAX_BROKER_FETCH_BODY_BYTES,
+    BrokerFetchRequest, BrokerFetchResponse, BrokerMessage, CdpEvalResult, CompactMemoryResult,
+    ConsoleLogEntry, DialogRecord, ExceptionRecord, JsEvalResult, MAX_BROKER_FETCH_BODY_BYTES,
     MAX_CONSOLE_LOG_ENTRIES, MAX_DIALOG_LOG_ENTRIES, NavigationHistory, NavigationHistoryEntry,
     TabCursor, TabFrameMeta, WorkerMessage, WorkerSecurityStatus, export_document_cookies_for_url,
     ingest_response_cookies,
@@ -1979,6 +1979,239 @@ impl ContentWorker {
         Ok((js_result, Some(self.frame_meta())))
     }
 
+    fn ensure_script_attached_for_eval(&mut self) -> Result<bool, String> {
+        if self.page.is_none() {
+            return Ok(false);
+        }
+        if self.rendered.is_none()
+            && self
+                .page
+                .as_ref()
+                .is_some_and(|p| p.script.is_none() && p.syntax == Syntax::Html)
+        {
+            self.ensure_rendered()?;
+        }
+        let scripting = self.scripting();
+        let ipc = self.ipc.clone();
+        let session_fetcher = self.broker_fetcher.clone();
+        let local_storage = Arc::clone(&self.local_storage);
+        let history_len = self.history.len();
+        let cur_scroll = self.scroll;
+        let cur_containers = self.container_scroll_pairs();
+        let script_disabled = self.script_execution_disabled;
+        let Some(page) = self.page.as_mut() else {
+            return Ok(false);
+        };
+        if page.script.is_none() && page.syntax == Syntax::Html {
+            let loader = Box::new(BrokerScriptLoader {
+                ipc,
+                page: page.url.clone(),
+                session_fetcher: session_fetcher.clone(),
+            });
+            let network = feather_runtime::Network {
+                fetcher: session_fetcher,
+                local_storage: Some(local_storage),
+                ..feather_runtime::Network::default()
+            };
+            page.script = PageScript::attach_with_loader(
+                &page.url,
+                &scripting,
+                self.interaction.forms.clone(),
+                loader,
+                Some(network),
+            );
+            if let Some(script) = page.script.as_mut() {
+                script.set_script_execution_disabled(script_disabled);
+                script.set_viewport((self.options.width, self.options.height));
+                script.set_history_length(history_len);
+                script.set_scroll_silent(None, (f64::from(cur_scroll.0), f64::from(cur_scroll.1)));
+                for &(node, (sx, sy)) in &cur_containers {
+                    script.set_scroll_silent(Some(node), (f64::from(sx), f64::from(sy)));
+                }
+                if let Some(rendered) = self.rendered.as_ref() {
+                    script.sync_rendered(&page.document, rendered);
+                }
+                script.mark_drawn(&page.document);
+            }
+        }
+        Ok(self.page.as_ref().is_some_and(|p| p.script.is_some()))
+    }
+
+    fn handle_cdp_eval_common<F>(
+        &mut self,
+        invoke: F,
+    ) -> Result<(CdpEvalResult, Option<TabFrameMeta>), String>
+    where
+        F: FnOnce(&mut PageScript, &mut Document) -> Result<crate::CdpEvalOutcome, String>,
+    {
+        if !self.ensure_script_attached_for_eval()? {
+            return Ok((
+                CdpEvalResult {
+                    result: crate::CdpRemoteObject::undefined(),
+                    exception: Some("scripting is unavailable for this document".to_owned()),
+                },
+                Some(self.frame_meta()),
+            ));
+        }
+
+        let mut fetcher = self.make_fetcher(CacheMode::Default, None);
+        let ipc = self.ipc.clone();
+        let Some(page) = self.page.as_mut() else {
+            return Err("no document loaded".into());
+        };
+        let Some(script) = page.script.as_mut() else {
+            return Err("scripting is unavailable for this document".into());
+        };
+
+        let outcome = invoke(script, &mut page.document)?;
+        let eval_result = match outcome {
+            crate::CdpEvalOutcome::Ready { result, exception } => CdpEvalResult {
+                result,
+                exception,
+            },
+            crate::CdpEvalOutcome::Pending(pending_id) => {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut settled = None;
+                for _ in 0..2_000 {
+                    ipc.pump_fetches(script.has_in_flight_net());
+                    script.run_due(&mut page.document, false);
+                    if let Some(res) = script.poll_cdp_promise(&mut page.document, pending_id) {
+                        settled = Some(res);
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let wait = script
+                        .wakeup()
+                        .map_or(Duration::from_millis(5), |d| d.min(Duration::from_millis(10)))
+                        .min(remaining);
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                }
+                match settled {
+                    Some(Ok((result, exception))) => CdpEvalResult { result, exception },
+                    Some(Err(err)) => return Err(err),
+                    None => {
+                        script.cancel_cdp_promise(pending_id);
+                        CdpEvalResult {
+                            result: crate::CdpRemoteObject::undefined(),
+                            exception: Some("Promise did not settle within timeout".to_owned()),
+                        }
+                    }
+                }
+            }
+        };
+
+        script.run_due(&mut page.document, false);
+        let changed = script.changed(&page.document);
+        let nav_url = script.take_navigation_request();
+        let submission = script.take_submission();
+        let history_req = script.take_history_request();
+
+        let sheets_changed = refresh_sheets_with_fetcher(&mut fetcher, page);
+        self.interaction.sync(page);
+        self.title = title(&page.document).unwrap_or_default();
+        self.sync_script_url_and_history();
+        self.drain_script_logs();
+
+        let submission_target = submission.filter(|sub| {
+            self.page
+                .as_ref()
+                .is_some_and(|p| crate::may_navigate(&p.url, &sub.url))
+        });
+        let nav_target = if submission_target.is_none() {
+            nav_url.and_then(|addr| {
+                let page = self.page.as_ref()?;
+                let url = page.base.join(&addr).ok()?;
+                crate::may_navigate(&page.url, &url).then_some(url)
+            })
+        } else {
+            None
+        };
+
+        let nav_result: Option<Result<TabFrameMeta, String>> =
+            if let Some(sub) = submission_target {
+                let (url, post) = crate::interact::submission_request(&sub);
+                Some(match post {
+                    Some((body, ct)) => self.load_url(
+                        url.href(),
+                        CacheMode::NoStore,
+                        Some((body, ct)),
+                        HistoryOp::Push,
+                    ),
+                    None => self.load_url(url.href(), CacheMode::Default, None, HistoryOp::Push),
+                })
+            } else if let Some(url) = nav_target {
+                if self.try_same_document_fragment(&url)? {
+                    None
+                } else {
+                    Some(self.load_url(url.href(), CacheMode::Default, None, HistoryOp::Push))
+                }
+            } else {
+                history_req.map(|delta| self.handle_history_delta(delta))
+            };
+
+        if let Some(res) = nav_result {
+            match res {
+                Ok(meta) => return Ok((eval_result, Some(meta))),
+                Err(err) => {
+                    if changed || sheets_changed {
+                        let _ = self.rerender_and_publish();
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        if changed || sheets_changed {
+            self.rerender_and_publish()?;
+            if self.sync_script_scrolls() {
+                self.repaint_and_publish()?;
+            }
+        } else if self.sync_script_scrolls() {
+            self.ensure_rendered()?;
+            self.clamp_scrolls();
+            self.repaint_and_publish()?;
+        }
+
+        Ok((eval_result, Some(self.frame_meta())))
+    }
+
+    fn handle_evaluate_cdp(
+        &mut self,
+        expression: &str,
+        options: crate::CdpEvalOptions,
+    ) -> Result<(CdpEvalResult, Option<TabFrameMeta>), String> {
+        self.handle_cdp_eval_common(|script, doc| script.evaluate_cdp(doc, expression, options))
+    }
+
+    fn handle_call_function_on(
+        &mut self,
+        function_declaration: &str,
+        object_id: Option<&str>,
+        arguments: &[crate::CdpCallArgument],
+        options: crate::CdpEvalOptions,
+    ) -> Result<(CdpEvalResult, Option<TabFrameMeta>), String> {
+        self.handle_cdp_eval_common(|script, doc| {
+            script.call_function_on(doc, function_declaration, object_id, arguments, options)
+        })
+    }
+
+    fn handle_release_object(&mut self, object_id: &str) {
+        if let Some(script) = self.page.as_mut().and_then(|p| p.script.as_mut()) {
+            let _ = script.release_object(object_id);
+        }
+    }
+
+    fn handle_release_object_group(&mut self, object_group: &str) {
+        if let Some(script) = self.page.as_mut().and_then(|p| p.script.as_mut()) {
+            script.release_object_group(object_group);
+        }
+    }
+
     fn handle_compact_memory(&mut self) -> CompactMemoryResult {
         let before_bytes = worker_memory_bytes();
         if let Some(page) = self.page.as_mut() {
@@ -2220,6 +2453,35 @@ pub fn run_content_worker() -> Result<(), String> {
                 Ok((eval, meta)) => WorkerMessage::EvalResult { eval, meta },
                 Err(message) => WorkerMessage::Error { message },
             },
+            BrokerMessage::EvaluateCdp {
+                expression,
+                options,
+            } => match worker.handle_evaluate_cdp(&expression, options) {
+                Ok((eval, meta)) => WorkerMessage::CdpEvalResult { eval, meta },
+                Err(message) => WorkerMessage::Error { message },
+            },
+            BrokerMessage::CallFunctionOn {
+                function_declaration,
+                object_id,
+                arguments,
+                options,
+            } => match worker.handle_call_function_on(
+                &function_declaration,
+                object_id.as_deref(),
+                &arguments,
+                options,
+            ) {
+                Ok((eval, meta)) => WorkerMessage::CdpEvalResult { eval, meta },
+                Err(message) => WorkerMessage::Error { message },
+            },
+            BrokerMessage::ReleaseObject { object_id } => {
+                worker.handle_release_object(&object_id);
+                WorkerMessage::Ack
+            }
+            BrokerMessage::ReleaseObjectGroup { object_group } => {
+                worker.handle_release_object_group(&object_group);
+                WorkerMessage::Ack
+            }
             BrokerMessage::CompactMemory => {
                 WorkerMessage::CompactResult(worker.handle_compact_memory())
             }

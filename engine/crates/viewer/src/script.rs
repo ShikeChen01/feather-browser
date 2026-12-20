@@ -384,6 +384,74 @@ impl PageScript {
         self.runtime.evaluate(document, source)
     }
 
+    /// Evaluates `source` with full CDP `Runtime.evaluate` options.
+    pub fn evaluate_cdp(
+        &mut self,
+        document: &mut Document,
+        source: &str,
+        options: feather_runtime::CdpEvalOptions,
+    ) -> Result<feather_runtime::CdpEvalOutcome, String> {
+        self.runtime.evaluate_cdp(document, source, options)
+    }
+
+    /// Invokes `function_declaration` on a pinned RemoteObject (`object_id`) or `window`.
+    pub fn call_function_on(
+        &mut self,
+        document: &mut Document,
+        function_declaration: &str,
+        object_id: Option<&str>,
+        arguments: &[feather_runtime::CdpCallArgument],
+        options: feather_runtime::CdpEvalOptions,
+    ) -> Result<feather_runtime::CdpEvalOutcome, String> {
+        self.runtime.call_function_on(
+            document,
+            function_declaration,
+            object_id,
+            arguments,
+            options,
+        )
+    }
+
+    /// Polls a pending `awaitPromise: true` evaluation handle.
+    pub fn poll_cdp_promise(
+        &mut self,
+        document: &mut Document,
+        pending_id: u64,
+    ) -> Option<Result<(feather_runtime::CdpRemoteObject, Option<String>), String>> {
+        self.runtime.poll_cdp_promise(document, pending_id)
+    }
+
+    /// Cancels a pending `awaitPromise: true` evaluation handle.
+    pub fn cancel_cdp_promise(&mut self, pending_id: u64) {
+        self.runtime.cancel_cdp_promise(pending_id);
+    }
+
+    /// Releases a pinned CDP RemoteObject handle.
+    pub fn release_object(&mut self, object_id: &str) -> bool {
+        self.runtime.release_object(object_id)
+    }
+
+    /// Releases all pinned CDP RemoteObjects belonging to `object_group`.
+    pub fn release_object_group(&mut self, object_group: &str) {
+        self.runtime.release_object_group(object_group);
+    }
+
+    /// Resolves a DOM `NodeId` to a pinned CDP `RemoteObject`.
+    pub fn resolve_node_to_object(
+        &mut self,
+        document: &mut Document,
+        node: NodeId,
+        object_group: Option<String>,
+    ) -> Result<feather_runtime::CdpRemoteObject, String> {
+        self.runtime
+            .resolve_node_to_object(document, node, object_group)
+    }
+
+    /// Returns the DOM `NodeId` backed by `object_id`, if it is a DOM node.
+    pub fn object_to_node(&self, object_id: &str) -> Option<NodeId> {
+        self.runtime.object_to_node(object_id)
+    }
+
     /// A trusted `click` at `node` with its activation behavior (a link
     /// followed, a checkbox ticked), as a keyboard press makes it.
     pub fn click(&mut self, document: &mut Document, node: feather_dom::NodeId) {

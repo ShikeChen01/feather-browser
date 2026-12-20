@@ -25,10 +25,11 @@ use std::time::{Duration, Instant};
 
 use feather_fetch::{DomainBlocklist, Fetcher};
 use feather_viewer::{
-    BrokerError, BrokerEventObserver, BrowserSession, CompactMemoryResult, ConsoleLogEntry,
-    DEFAULT_MAX_FRAME_HEIGHT, DEFAULT_MAX_FRAME_WIDTH, DialogRecord, ExceptionRecord,
-    GeolocationOverride, JsEvalResult, Modifiers, NavigationHistory, NetworkLogEntry, PointerKind,
-    SandboxedTab, SandboxedTabConfig, TabCursor, TabFrameMeta, WorkerSecurityStatus,
+    BrokerError, BrokerEventObserver, BrowserSession, CdpCallArgument, CdpEvalOptions,
+    CdpEvalResult, CompactMemoryResult, ConsoleLogEntry, DEFAULT_MAX_FRAME_HEIGHT,
+    DEFAULT_MAX_FRAME_WIDTH, DialogRecord, ExceptionRecord, GeolocationOverride, JsEvalResult,
+    Modifiers, NavigationHistory, NetworkLogEntry, PointerKind, SandboxedTab, SandboxedTabConfig,
+    TabCursor, TabFrameMeta, WorkerSecurityStatus,
 };
 
 /// Default User-Agent advertised by Feather's Rust engine profile.
@@ -475,6 +476,26 @@ enum TabCmd {
     EvaluateJs {
         expression: String,
         reply: mpsc::SyncSender<Result<JsEvalResult, BrokerError>>,
+    },
+    EvaluateCdp {
+        expression: String,
+        options: CdpEvalOptions,
+        reply: mpsc::SyncSender<Result<CdpEvalResult, BrokerError>>,
+    },
+    CallFunctionOn {
+        function_declaration: String,
+        object_id: Option<String>,
+        arguments: Vec<CdpCallArgument>,
+        options: CdpEvalOptions,
+        reply: mpsc::SyncSender<Result<CdpEvalResult, BrokerError>>,
+    },
+    ReleaseObject {
+        object_id: String,
+        reply: mpsc::SyncSender<Result<(), BrokerError>>,
+    },
+    ReleaseObjectGroup {
+        object_group: String,
+        reply: mpsc::SyncSender<Result<(), BrokerError>>,
     },
     CompactMemory {
         reply: Option<mpsc::SyncSender<Result<CompactMemoryResult, BrokerError>>>,
@@ -1050,6 +1071,67 @@ impl FeatherTabHandle {
         self.tx
             .send(TabCmd::EvaluateJs {
                 expression: expression.into(),
+                reply,
+            })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn evaluate_cdp_sync(
+        &self,
+        expression: impl Into<String>,
+        options: CdpEvalOptions,
+    ) -> Result<CdpEvalResult, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::EvaluateCdp {
+                expression: expression.into(),
+                options,
+                reply,
+            })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn call_function_on_sync(
+        &self,
+        function_declaration: impl Into<String>,
+        object_id: Option<String>,
+        arguments: Vec<CdpCallArgument>,
+        options: CdpEvalOptions,
+    ) -> Result<CdpEvalResult, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::CallFunctionOn {
+                function_declaration: function_declaration.into(),
+                object_id,
+                arguments,
+                options,
+                reply,
+            })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn release_object_sync(&self, object_id: impl Into<String>) -> Result<(), BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::ReleaseObject {
+                object_id: object_id.into(),
+                reply,
+            })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn release_object_group_sync(
+        &self,
+        object_group: impl Into<String>,
+    ) -> Result<(), BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::ReleaseObjectGroup {
+                object_group: object_group.into(),
                 reply,
             })
             .map_err(|_| BrokerError::WorkerCrashed)?;
@@ -1688,57 +1770,17 @@ fn run_tab_actor(
             TabCmd::EvaluateJs { expression, reply } => {
                 match sandboxed.evaluate_js_with_meta(&expression) {
                     Ok((eval, meta_opt)) => {
-                        let blocked_delta = profile
-                            .blocklist()
-                            .blocked_count()
-                            .saturating_sub(block_before);
-                        if let Some(meta) = meta_opt {
-                            next_wakeup = wakeup_deadline(meta.next_wakeup_ms);
-                            let frame_changed = meta.generation != last_generation;
-                            if frame_changed
-                                && let Ok((hdr, rgba)) = sandboxed.read_frame()
-                            {
-                                last_generation = hdr.generation;
-                                store_latest_frame(
-                                    &shared,
-                                    hdr.generation,
-                                    hdr.width,
-                                    hdr.height,
-                                    rgba,
-                                );
-                            }
-                            let info_changed = {
-                                let mut snap = shared
-                                    .snapshot
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                let changed = snap.url != meta.url
-                                    || snap.title != meta.title
-                                    || snap.navigation_seq != meta.navigation_seq;
-                                snap.url = meta.url.clone();
-                                snap.title = meta.title.clone();
-                                snap.can_back = meta.can_go_back;
-                                snap.can_forward = meta.can_go_forward;
-                                snap.cursor = meta.cursor;
-                                snap.memory_bytes = meta.memory_bytes;
-                                snap.navigation_seq = meta.navigation_seq;
-                                if blocked_delta > 0 {
-                                    snap.blocked_count =
-                                        snap.blocked_count.saturating_add(blocked_delta as u32);
-                                }
-                                changed
-                            };
-                            if frame_changed || info_changed {
-                                observer.on_frame(tab_id, &meta);
-                            }
-                        } else if blocked_delta > 0 {
-                            let mut snap = shared
-                                .snapshot
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            snap.blocked_count =
-                                snap.blocked_count.saturating_add(blocked_delta as u32);
-                        }
+                        apply_optional_eval_meta(
+                            tab_id,
+                            &sandboxed,
+                            &shared,
+                            &profile,
+                            &observer,
+                            &mut last_generation,
+                            &mut next_wakeup,
+                            block_before,
+                            meta_opt,
+                        );
                         let _ = reply.send(Ok(eval));
                     }
                     Err(err) => {
@@ -1748,6 +1790,82 @@ fn run_tab_actor(
                         let _ = reply.send(Err(err));
                     }
                 }
+            }
+            TabCmd::EvaluateCdp {
+                expression,
+                options,
+                reply,
+            } => match sandboxed.evaluate_cdp_with_meta(&expression, options) {
+                Ok((eval, meta_opt)) => {
+                    apply_optional_eval_meta(
+                        tab_id,
+                        &sandboxed,
+                        &shared,
+                        &profile,
+                        &observer,
+                        &mut last_generation,
+                        &mut next_wakeup,
+                        block_before,
+                        meta_opt,
+                    );
+                    let _ = reply.send(Ok(eval));
+                }
+                Err(err) => {
+                    if err == BrokerError::WorkerCrashed {
+                        crashed = true;
+                    }
+                    let _ = reply.send(Err(err));
+                }
+            },
+            TabCmd::CallFunctionOn {
+                function_declaration,
+                object_id,
+                arguments,
+                options,
+                reply,
+            } => match sandboxed.call_function_on_with_meta(
+                &function_declaration,
+                object_id,
+                arguments,
+                options,
+            ) {
+                Ok((eval, meta_opt)) => {
+                    apply_optional_eval_meta(
+                        tab_id,
+                        &sandboxed,
+                        &shared,
+                        &profile,
+                        &observer,
+                        &mut last_generation,
+                        &mut next_wakeup,
+                        block_before,
+                        meta_opt,
+                    );
+                    let _ = reply.send(Ok(eval));
+                }
+                Err(err) => {
+                    if err == BrokerError::WorkerCrashed {
+                        crashed = true;
+                    }
+                    let _ = reply.send(Err(err));
+                }
+            },
+            TabCmd::ReleaseObject { object_id, reply } => {
+                let res = sandboxed.release_object(&object_id);
+                if matches!(res, Err(BrokerError::WorkerCrashed)) {
+                    crashed = true;
+                }
+                let _ = reply.send(res);
+            }
+            TabCmd::ReleaseObjectGroup {
+                object_group,
+                reply,
+            } => {
+                let res = sandboxed.release_object_group(&object_group);
+                if matches!(res, Err(BrokerError::WorkerCrashed)) {
+                    crashed = true;
+                }
+                let _ = reply.send(res);
             }
             TabCmd::CompactMemory { reply } => {
                 // Drop any broker-side RGBA pixel duplicate immediately so
@@ -1992,6 +2110,63 @@ fn run_tab_actor(
     shared.pid.store(0, Ordering::Release);
     clear_cached_frame(&shared);
     sandboxed.shutdown();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_optional_eval_meta(
+    tab_id: u32,
+    sandboxed: &SandboxedTab,
+    shared: &Arc<SharedTabState>,
+    profile: &Arc<FeatherProfile>,
+    observer: &Arc<dyn FeatherTabObserver>,
+    last_generation: &mut u64,
+    next_wakeup: &mut Option<Instant>,
+    block_before: u64,
+    meta_opt: Option<TabFrameMeta>,
+) {
+    let blocked_delta = profile
+        .blocklist()
+        .blocked_count()
+        .saturating_sub(block_before);
+    if let Some(meta) = meta_opt {
+        *next_wakeup = wakeup_deadline(meta.next_wakeup_ms);
+        let frame_changed = meta.generation != *last_generation;
+        if frame_changed
+            && let Ok((hdr, rgba)) = sandboxed.read_frame()
+        {
+            *last_generation = hdr.generation;
+            store_latest_frame(shared, hdr.generation, hdr.width, hdr.height, rgba);
+        }
+        let info_changed = {
+            let mut snap = shared
+                .snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let changed = snap.url != meta.url
+                || snap.title != meta.title
+                || snap.navigation_seq != meta.navigation_seq;
+            snap.url = meta.url.clone();
+            snap.title = meta.title.clone();
+            snap.can_back = meta.can_go_back;
+            snap.can_forward = meta.can_go_forward;
+            snap.cursor = meta.cursor;
+            snap.memory_bytes = meta.memory_bytes;
+            snap.navigation_seq = meta.navigation_seq;
+            if blocked_delta > 0 {
+                snap.blocked_count = snap.blocked_count.saturating_add(blocked_delta as u32);
+            }
+            changed
+        };
+        if frame_changed || info_changed {
+            observer.on_frame(tab_id, &meta);
+        }
+    } else if blocked_delta > 0 {
+        let mut snap = shared
+            .snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snap.blocked_count = snap.blocked_count.saturating_add(blocked_delta as u32);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
