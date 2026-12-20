@@ -25,7 +25,7 @@ the property of their authors.
 
 ## Microsoft Edge WebView2 Runtime (OS Component)
 
-Feather Browser Full (`--engine webview2`) uses the Microsoft Edge WebView2
+Feather's Windows Compatibility Host (`--engine webview2`) uses the Microsoft Edge WebView2
 Runtime provided by Windows 10/11 (not redistributed inside Feather's binaries).
-Feather Browser Lite (`--engine feather --native-ui`) runs exclusively on
+Feather's Pure-Rust Engine (`--engine feather`) runs exclusively on
 Feather's clean-room Rust engine and spawns zero WebView2 processes.

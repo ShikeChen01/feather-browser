@@ -11,7 +11,7 @@ Feather is a browser built specifically for **AI agent workloads** (Playwright, 
 
 Feather ships **two complementary modes** behind one CLI and Chrome DevTools Protocol (CDP) interface:
 
-1. **Pure-Rust Headless Engine (`--engine feather`) + Official MCP Server (`mcp/`):** A 28-crate (~309k LOC) clean-room Rust browser engine (HTML5, DOM, Shadow DOM, CSS/Flex/Grid, Canvas 2D, SVG, JS at **98.25% `test262`**, CDP, OS sandbox) intentionally kept small and RAM-first — **~14.9 MB for 1 headless tab, ~58.9 MB for 10 tabs**, zero Chromium, zero JIT, zero GPU process. *Ships on Windows today; **native Linux (and Docker) support is currently in active development** (see [Linux Engine Port Roadmap](docs/LINUX_PORT.md)).*
+1. **Pure-Rust Headless Engine (`--engine feather`) + Official MCP Server (`mcp/`):** A 28-crate (~309k LOC) clean-room Rust browser engine (HTML5, DOM, Shadow DOM, CSS/Flex/Grid, Canvas 2D, SVG, JS at **98.25% `test262`**, CDP, OS sandbox) intentionally kept small and RAM-first — **~14.9 MB for 1 headless tab, ~58.9 MB for 10 tabs**, zero Chromium, zero JIT, zero GPU process. *Ships on Windows today; **native Linux (Docker) and macOS support is in active development** (see [Linux & macOS Engine Port Roadmap](docs/LINUX_PORT.md)).*
 2. **Compatibility Host (`feather` default mode — Linux, macOS, Windows):** A low-overhead Rust host that wraps system Chromium (Linux/macOS) or tuned WebView2 (Windows) with a 4,805-domain ad/tracker blocker, V8/Chromium memory tuning, automatic idle-tab hibernation, and a loopback fleet control API — giving agents **2x–20x lower RAM** than stock Chrome when full Chromium parity is required today.
 
 [![Feather vs Chrome — 15-Second Live 10-Website Demo (click for 1080p MP4)](docs/benchmarks/feather-vs-chrome-preview.gif)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-vs-chrome-15s-demo.mp4)
@@ -24,10 +24,10 @@ Feather ships **two complementary modes** behind one CLI and Chrome DevTools Pro
 
 | Platform | Direct Download | What's Included Today |
 | --- | --- | --- |
-| **Linux (x64)** | **[`feather-linux-x64.tar.gz`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-linux-x64.tar.gz)** | Compatibility host (tuned headless/windowed Chromium + 4,805-domain PAC blocker + RAM watchdog + control API). *Native `--engine feather` Linux port in active development ([roadmap](docs/LINUX_PORT.md)).* |
+| **Linux (x64)** | **[`feather-linux-x64.tar.gz`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-linux-x64.tar.gz)** | Compatibility host (tuned headless/windowed Chromium + 4,805-domain PAC blocker + RAM watchdog + control API). *Native `--engine feather` port in active development ([roadmap](docs/LINUX_PORT.md)).* |
 | **Windows 10/11 (x64)** | **[`FeatherSetup.exe`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/FeatherSetup.exe)** (5.8 MB) · [`Feather-win64.zip`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/Feather-win64.zip) | Full dual-engine build: tuned WebView2 compatibility host **+** sandboxed pure-Rust `--engine feather` engine (`feather-viewer.exe`) |
-| **macOS (Apple Silicon)** | **[`feather-macos-arm64.tar.gz`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-macos-arm64.tar.gz)** | Compatibility host (tuned Chromium + PAC blocker + RAM watchdog + control API) |
-| **macOS (Intel)** | **[`feather-macos-x64.tar.gz`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-macos-x64.tar.gz)** | Compatibility host (tuned Chromium + PAC blocker + RAM watchdog + control API) |
+| **macOS (Apple Silicon)** | **[`feather-macos-arm64.tar.gz`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-macos-arm64.tar.gz)** | Compatibility host (tuned Chromium + PAC blocker + RAM watchdog + control API). *Native `--engine feather` port in active development ([roadmap](docs/LINUX_PORT.md)).* |
+| **macOS (Intel)** | **[`feather-macos-x64.tar.gz`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-macos-x64.tar.gz)** | Compatibility host (tuned Chromium + PAC blocker + RAM watchdog + control API). *Native `--engine feather` port in active development ([roadmap](docs/LINUX_PORT.md)).* |
 
 [Checksums (`SHA256SUMS.txt`)](https://github.com/ShikeChen01/feather-browser/releases/latest/download/SHA256SUMS.txt) · [All Releases](https://github.com/ShikeChen01/feather-browser/releases)
 
@@ -63,7 +63,7 @@ Fleet control endpoints on `127.0.0.1:9333` (no CDP boilerplate required):
 
 ### 2. Pure-Rust Headless Engine (`--engine feather`) & Official MCP Server (`mcp/`)
 
-Run Feather's own 28-crate Rust engine headless with zero Chromium or WebView2 (Windows today; [Linux port in progress](docs/LINUX_PORT.md)):
+Run Feather's own 28-crate Rust engine headless with zero Chromium or WebView2 (Windows today; [Linux & macOS port in progress](docs/LINUX_PORT.md)):
 
 ```powershell
 # Pure-Rust sandboxed headless engine over CDP (~15 MB / 1 tab)
@@ -96,11 +96,11 @@ Feather's pure-Rust engine (`engine/`, ~309k LOC across 28 crates, 20 of which a
 | --- | --- | --- | --- |
 | **JavaScript** | V8 4-tier JIT + WebAssembly | Clean-room bytecode interpreter (**52,860 / 53,801 = 98.25% `test262`**, 0 crashes); JIT-free | Keeps per-tab RAM tiny and enables strict kernel W^X / ACG sandboxing |
 | **Rendering** | Skia + Viz + ANGLE GPU process, WebGL / WebGPU | CPU / 2D painting (HTML5, CSS/Flex/Grid, Canvas 2D, SVG, Shadow DOM); **5,635 / 5,828** WPT CSS2 reftests | Delivers crisp layout, DOM, and screenshots while skipping Chromium's ~100–200 MB GPU process |
-| **Networking** | Custom `//net` + BoringSSL + HTTP/3 | Delegates TLS/HTTP/2/certs to the OS (`WinHTTP` today; Linux backend planned); RFC 6265 cookies, RFC 9111 cache & CORS in Rust | Keeps the binary tiny and lets the host OS handle TLS and root certificates |
-| **Isolation** | Multi-process + OOPIF Site Isolation | Broker + OS-sandboxed content worker (Windows AppContainer + Low-IL + ACG + Job Object; Linux seccomp/Landlock/namespaces planned) | Strong per-tab isolation at ~15 MB/tab with a minimal process tree |
+| **Networking** | Custom `//net` + BoringSSL + HTTP/3 | Delegates TLS/HTTP/2/certs to the OS (`WinHTTP` today; Unix backend planned); RFC 6265 cookies, RFC 9111 cache & CORS in Rust | Keeps the binary tiny and lets the host OS handle TLS and root certificates |
+| **Isolation** | Multi-process + OOPIF Site Isolation | Broker + OS-sandboxed content worker (Windows AppContainer + Low-IL + ACG + Job Object; Linux seccomp/Landlock/namespaces & macOS Seatbelt planned) | Strong per-tab isolation at ~15 MB/tab with a minimal process tree |
 | **Web APIs** | Full desktop web platform | Core agent web: HTML5/XML, DOM, Events, Shadow DOM, Custom Elements, Fetch, WebSockets, WebStorage, History, Timers, CSP, Chrome-compatible CDP + 31 MCP tools | Built for everyday agent browsing; desktop-heavy APIs (WebAssembly, IndexedDB, Service Workers, WebRTC, WebGL/WebGPU, DRM, Extensions) are served by Compatibility Host mode |
 
-Need a heavy WebGL/WebRTC/IndexedDB app today? Run Feather's **Compatibility Host** (default mode on Linux/macOS/Windows) for full Chromium parity while still cutting RAM 2x–20x.
+For workloads requiring WebGL, WebRTC, WebAssembly, or IndexedDB, run Feather's **Compatibility Host** (default on Linux, macOS, and Windows) for full Chromium parity at 2x–20x lower RAM.
 
 ---
 
@@ -127,57 +127,57 @@ Need a heavy WebGL/WebRTC/IndexedDB app today? Run Feather's **Compatibility Hos
 
 ![Feather vs Chrome RAM comparison](docs/benchmarks/ram-comparison-bars.png)
 
-See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for methodology, still frames, **memory-vs-performance tradeoffs**, and raw CSV/JSON telemetry.
+See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for methodology, still frames, **performance profiles & tuning knobs**, and raw CSV/JSON telemetry.
 
-### Honest Memory-vs-Performance Tradeoffs & Tuning Knobs
+### Performance Profiles & Tuning Knobs
 
-Cutting 70%–95% of Chrome's RAM isn't free — every optimization trades away some desktop speed or background convenience. Feather exposes knobs so you can dial **Memory vs. Performance** to fit your workload:
+Feather achieves 70%–95% RAM savings through deliberate defaults tuned for AI agent fleets. Each control is configurable so you can balance memory density against compute throughput or tab-resume latency:
 
-| Optimization | RAM Saved | What You Trade Away | How to Tune It |
+| Mechanism | Memory Impact | Runtime Behavior | Configuration |
 | --- | --- | --- | --- |
-| **V8 `--optimize-for-size`** *(Compatibility Host)* | Smaller JS heaps per tab | Lower peak JS compute throughput & more frequent GC on CPU-heavy apps | Default on for agent fleets |
-| **No BFCache / Prerender2 / SpareRenderer** *(Compatibility Host)* | Removes idle speculative processes & cached pages | Slightly slower cold new-tab loads and Back/Forward navigations (re-fetches instead of instant BFCache restore) | Default on for agent fleets |
-| **Renderer cap (`--renderer-process-limit=6`)** | Prevents multi-tab process explosion | Tabs beyond 6 share renderer processes (less parallel CPU & shared crash domain) | `--renderer-limit <N>` (Linux/macOS) |
-| **Headless `--disable-gpu`** *(Linux/macOS `--headless`)* | Drops dedicated GPU process (~100–200 MB) | Software rasterization only — significantly slower WebGL, CSS 3D, and GPU-heavy Canvas | Runs in headless mode; desktop/windowed keeps GPU enabled |
-| **Auto-freeze (30 s) & auto-unload (600 s / budget)** | **92%–95%** idle RAM reduction | Brief wake-up pause on frozen tabs, full reload (preserving scroll) on unloaded tabs, paused background timers | `--memory-budget-mb <MB>`, `--discard-after-secs <SECS>`, `suspend_after_secs` (`0` = disable) |
-| **Pure-Rust Engine (`--engine feather`)** | **~14.9 MB / 1 tab** (~10x smaller than Chrome) | Bytecode JS interpreter (slower than V8 JIT on heavy compute), CPU 2D painting (no WebGL/WebGPU/60fps GPU shaders), no Wasm/WebRTC/IndexedDB | Switch per workload: `--engine feather` (max density) vs default Compatibility Host (full Chrome parity) |
+| **V8 `--optimize-for-size`** *(Compatibility Host)* | Smaller JS heaps per tab | Compact JS heaps; lower peak throughput on CPU-bound JS loops | Default on for agent fleets |
+| **No BFCache / Prerender2 / SpareRenderer** *(Compatibility Host)* | Removes idle speculative processes & cached pages | Back/Forward navigations re-fetch rather than restoring cached in-memory snapshots | Default on for agent fleets |
+| **Renderer cap (`--renderer-process-limit=6`)** | Prevents multi-tab process explosion | Tabs beyond 6 share existing renderer processes | `--renderer-limit <N>` (Linux/macOS) |
+| **Headless `--disable-gpu`** *(Linux/macOS `--headless`)* | Drops dedicated GPU process (~100–200 MB) | Software rasterization in headless mode (windowed mode keeps GPU acceleration enabled) | Runs in headless mode; desktop/windowed keeps GPU enabled |
+| **Auto-freeze (30 s) & auto-unload (600 s / budget)** | **92%–95%** idle RAM reduction | Brief wake-up on frozen tabs; full reload (preserving scroll) on unloaded tabs; paused background timers | `--memory-budget-mb <MB>`, `--discard-after-secs <SECS>`, `suspend_after_secs` (`0` = disable) |
+| **Pure-Rust Engine (`--engine feather`)** | **~14.9 MB / 1 tab** (~10x smaller than Chrome) | JIT-free bytecode JS VM and CPU 2D renderer; scoped to core agent web APIs (use Compatibility Host for WebGL/Wasm/WebRTC/IndexedDB) | Switch per workload: `--engine feather` (max density) vs default Compatibility Host (full Chrome parity) |
 
-#### Measured Stress Benchmarks (Where Stock Chrome Is Faster)
+#### Compute, Layout & Rendering Microbenchmarks
 
 Reproducible locally via `node tools/bench-tradeoffs.mjs --auto` (Windows 11 x64, NVIDIA RTX 3070 Ti; raw JSON: [`2026-12-16-tradeoffs.json`](docs/results/2026-12-16-tradeoffs.json)):
 
-| Stress Workload (Lower ms = Faster) | Chrome (GPU on) | Chrome (`--disable-gpu` + `--optimize-for-size`)* | Feather WebView2 (GPU on) | Feather Pure-Rust (`--engine feather`) |
+| Workload (Lower ms = Faster) | Chrome (GPU on) | Chrome (`--disable-gpu` + `--optimize-for-size`)* | Feather WebView2 (GPU on) | Feather Pure-Rust (`--engine feather`) |
 | --- | ---: | ---: | ---: | ---: |
-| **WebGL 30-Frame Shader Draw** | **16.2 ms** (1,852 FPS) | **122.4 ms** (**7.6× slower**, SW fallback) | **18.0 ms** (1,667 FPS) | **Unsupported** (CPU 2D only) |
-| **JS Prime Sieve (`n = 150,000`)** | **1.9 ms** (V8 JIT) | **2.4 ms** (1.3×) | **3.2 ms** (1.7×) | **17.1 ms** (**9.0× slower**, JIT-free VM) |
-| **JSON Round-Trip (2,500 objects)** | **0.7 ms** | **1.3 ms** (1.9×) | **1.8 ms** (2.6×) | **9.0 ms** (**12.9× slower**) |
-| **DOM 3,000-Node Reflow** | **12.9 ms** | **11.9 ms** | **16.0 ms** (1.2×) | **24.2 ms** (**1.9× slower**) |
-| **Canvas 2D (1,200 rects × 15f)** | **54.4 ms** (276 FPS) | *deferred SW queue* | **36.5 ms** (411 FPS) | **182.6 ms** (**3.4× slower**, CPU 2D) |
+| **WebGL 30-Frame Shader Draw** | **16.2 ms** (1,852 FPS) | **122.4 ms** (7.6×, SW fallback) | **18.0 ms** (1,667 FPS) | N/A (CPU 2D) |
+| **JS Prime Sieve (`n = 150,000`)** | **1.9 ms** (V8 JIT) | **2.4 ms** (1.3×) | **3.2 ms** (1.7×) | **17.1 ms** (9.0×, JIT-free VM) |
+| **JSON Round-Trip (2,500 objects)** | **0.7 ms** | **1.3 ms** (1.9×) | **1.8 ms** (2.6×) | **9.0 ms** (12.9×) |
+| **DOM 3,000-Node Reflow** | **12.9 ms** | **11.9 ms** | **16.0 ms** (1.2×) | **24.2 ms** (1.9×) |
+| **Canvas 2D (1,200 rects × 15f)** | **54.4 ms** (276 FPS) | *deferred SW queue* | **36.5 ms** (411 FPS) | **182.6 ms** (3.4×, CPU 2D) |
 | **Back Navigation (`history.back`)** | **8.2 ms** (BFCache) | **13.9 ms** (1.7×, BFCache off) | **10.6 ms** (1.3×, BFCache off) | **12.1 ms** (1.5×) |
 
-*\*Exact flags used by Feather's Linux/macOS `--headless` Compatibility Host. See full methodology & notes in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md#5-honest-tradeoffs--where-feather-is-slower).*
+*\*Exact flags used by Feather's Linux/macOS `--headless` Compatibility Host. See full methodology & notes in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md#5-performance-profiles--tuning-knobs).*
 
 ---
 
-## Roadmap: Native Linux Engine Port (In Active Development)
+## Roadmap: Native Linux & macOS Engine Port (In Active Development)
 
-Most AI agent fleets run on **Linux servers and Docker containers**. Today, Feather's Compatibility Host ships natively on Linux, and **we are actively porting the pure-Rust engine (`engine/`) and MCP server to Linux and Docker**.
+Most AI agent fleets run on **Linux servers and Docker containers**, and many developers build on **macOS**. Feather's Compatibility Host ships natively on both today, and **we are actively porting the pure-Rust engine (`engine/`) and MCP server to Linux/Docker and macOS** over a shared `#[cfg(unix)]` layer.
 
-The architecture is already cleanly factored for Linux:
-- **11 crates already compile and pass tests on Linux today** with zero OS dependencies (`dom`, `html`, `xml`, `css`, `url`, `style`, `forms`, `webcore`, `regexp`, `bigint`, `date`).
+The architecture is already cleanly factored for Unix:
+- **11 crates already compile and pass tests on Linux and macOS today** with zero OS dependencies (`dom`, `html`, `xml`, `css`, `url`, `style`, `forms`, `webcore`, `regexp`, `bigint`, `date`).
 - **9 more core crates are pure `#![forbid(unsafe_code)]` Rust** (`cdp`, `security`, `js`, `fetch`, `canvas`, `layout`, `svg`, `runtime`, `reftest`) built purely on top of those leaf abstractions.
-- **Only 8 thin OS-leaf crates** are being given native Linux backends to bring `--engine feather --headless` and `mcp/` natively to Linux and Docker:
+- **Only 8 thin OS-leaf crates** are being given native Unix/Linux/macOS backends to bring `--engine feather --headless` and `mcp/` natively to Linux, Docker, and macOS:
 
-| Leaf Crate | Current Windows Backend | Planned Linux Headless Backend |
+| Leaf Crate | Current Windows Backend | Planned Unix (Linux & macOS) Headless Backend |
 | --- | --- | --- |
-| `wincrypto` *(287 LOC)* | Windows CNG (`bcrypt.dll`) | `getrandom` + SHA-2 / OpenSSL (unlocks `cdp` & `security`) |
-| `encoding` *(only `os.rs`)* | `kernel32` `MultiByteToWideChar` (CJK) | `iconv` or pure-Rust CJK table fallback |
-| `icu` | Windows System32 `icu.dll` | System `libicu` / `icu4x` (unlocks `feather-js` on Linux!) |
-| `net` | WinHTTP | `libcurl` or `rustls` HTTP client (unlocks `feather-fetch`) |
-| `gfx` | Direct2D / DirectWrite / WIC | Headless software 2D + text metrics (e.g., `tiny-skia` / Cairo / FreeType+HarfBuzz) |
+| `wincrypto` *(287 LOC)* | Windows CNG (`bcrypt.dll`) | `getrandom`/OS CSPRNG + OpenSSL/CommonCrypto SHA-2 (unlocks `cdp` & `security`) |
+| `encoding` *(only `os.rs`)* | `kernel32` `MultiByteToWideChar` (CJK) | POSIX `iconv` or pure-Rust CJK table fallback |
+| `icu` | Windows System32 `icu.dll` | System `libicu` / `libicucore` via `dlopen` (unlocks `feather-js` on Linux & macOS) |
+| `net` | WinHTTP | `libcurl` (`dlopen`) or `rustls` HTTP/WS client (unlocks `feather-fetch`) |
+| `gfx` | Direct2D / DirectWrite / WIC | Headless software 2D + FreeType/HarfBuzz/Fontconfig / Cairo (or CoreText on macOS) |
 | `media` | Windows Media Foundation | Headless no-op stub first; GStreamer/FFmpeg later |
-| `sandbox` | AppContainer + Low-IL + ACG + Job Object | `seccomp-bpf` + user/net/mount namespaces + Landlock + `PR_SET_PDEATHSIG` |
-| `viewer` | Win32 window + `kernel32` memory/IPC | Headless-only Linux worker + `/proc` memory + Unix domain sockets |
+| `sandbox` | AppContainer + Low-IL + ACG + Job Object | Linux: `seccomp-bpf` + namespaces + Landlock + `PR_SET_PDEATHSIG`; macOS: Seatbelt + POSIX shm |
+| `viewer` | Win32 window + `kernel32` memory/IPC | Headless Unix worker + `/proc` (Linux) / `proc_pidinfo` (macOS) memory + Unix domain sockets |
 
 Follow our milestone-by-milestone engineering plan in **[`docs/LINUX_PORT.md`](docs/LINUX_PORT.md)**. Contributions to core engine crates, web-platform conformance, `mcp/` tools, and bug reports are always welcome — see **[`CONTRIBUTING.md`](CONTRIBUTING.md)** to get started!
 
@@ -185,7 +185,7 @@ Follow our milestone-by-milestone engineering plan in **[`docs/LINUX_PORT.md`](d
 
 ## Documentation & Community
 
-- **[Linux Engine Port Roadmap](docs/LINUX_PORT.md)** — Exact crate-by-crate plan to bring `--engine feather --headless` & `mcp/` to Linux & Docker
+- **[Linux & macOS Engine Port Roadmap](docs/LINUX_PORT.md)** — Exact crate-by-crate plan to bring `--engine feather --headless` & `mcp/` to Linux, Docker, and macOS
 - **[Official MCP Server](mcp/README.md)** — 31 stdio MCP tools (full Chrome/Playwright MCP parity) for Claude Code, Antigravity, Cursor, and AI agents
 - **[Agent & CLI User Guide](docs/USER_GUIDE.md)** — Linux/Docker/macOS/Windows setup, Playwright/Puppeteer, CLI flags, and HTTP fleet control API
 - **[Architecture](docs/ARCHITECTURE.md)** & **[Engine Internals](engine/docs/ARCHITECTURE.md)** — How both the Compatibility Host and the 28-crate pure-Rust engine work

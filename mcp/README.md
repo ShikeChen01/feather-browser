@@ -8,7 +8,7 @@ Agents read pages as structured text outlines where every link, button, and form
 
 - **Node.js 22** or later.
 - **Windows (supported today):** Feather 1.2+ installed (`feather.exe` with `feather-viewer.exe` beside it), or a local build from this repository (`.\tools\pack-release.ps1 -Build`). *(Core browsing tools also work with Feather 1.0/1.1; console, network inspection, and dialog tools require Feather 1.2+.)*
-- **Linux & Docker (in active development):** The MCP server's TypeScript layer is already cross-platform, and we are actively building the native Linux port of Feather's pure-Rust headless engine (`--engine feather`). Follow our milestone roadmap in [`docs/LINUX_PORT.md`](../docs/LINUX_PORT.md).
+- **Linux, Docker & macOS (in active development):** The MCP server's TypeScript layer is cross-platform; native Unix/Linux/macOS support for Feather's pure-Rust headless engine (`--engine feather`) is in active development (see [`docs/LINUX_PORT.md`](../docs/LINUX_PORT.md)).
 
 Executable lookup order:
 1. `FEATHER_BIN` environment variable (if set).
@@ -128,9 +128,9 @@ claude mcp add --scope user \
   feather -- node <path-to-feather-browser>/mcp/dist/index.js
 ```
 
-## Engine Compatibility & Limitations
+## Engine Compatibility & Scope
 
-The server includes defensive handling so it works cleanly with both current Feather builds and earlier 1.0/1.1 releases (for example, confirming pointer hit targets before mouse presses, handling CSS animations without stalling style reads, and walking the DOM for clean outlines). Recent Feather builds fix all seven underlying headless engine issues directly:
+Core browsing tools remain backward-compatible with Feather 1.0/1.1, while Feather 1.2+ provides full native headless runtime support:
 
 - Headless timers, `fetch()`, `XHR`, and `requestAnimationFrame` wake up automatically without polling CDP traffic.
 - `window.scrollTo`, `scrollIntoView`, element scroll properties, `#fragment` links, and keyboard scrolling stay synchronized with rendered frames, hit-testing, and `DOM.getBoxModel`.
@@ -140,12 +140,12 @@ The server includes defensive handling so it works cleanly with both current Fea
 - Script-initiated navigations (`element.click()`, `location.href`) propagate load errors cleanly while preserving the current document.
 - `innerText` excludes `<style>`, `<script>`, and hidden subtrees.
 
-Known limits of the MCP surface:
-- Currently requires Windows while the Linux port of `--engine feather` is in progress (see [`docs/LINUX_PORT.md`](../docs/LINUX_PORT.md)).
-- Screenshots are PNG only (full-page capped at 6000 px).
-- Same-origin `<iframe>` documents are included automatically in snapshots, waits, and interactions; cross-origin iframes stay opaque per browser security policy.
-- File downloads and browser-level PDF printing are not yet exposed over MCP.
-- Built for everyday agent browsing; for apps relying on desktop-heavy APIs (WebAssembly, IndexedDB, Service Workers, WebGL, WebRTC), pair your agent with Feather's Compatibility Host over CDP for full Chrome parity.
+Current MCP surface scope:
+- **Platform:** Windows today; native Linux (Docker) and macOS engine support is in active development ([`docs/LINUX_PORT.md`](../docs/LINUX_PORT.md)).
+- **Screenshots:** PNG format, viewport or full-page up to 6000 px.
+- **Frames:** Same-origin `<iframe>` documents are traversed automatically in snapshots, waits, and interactions; cross-origin iframes remain isolated per same-origin security policy.
+- **Not exposed over MCP:** File downloads and browser-level PDF printing.
+- **Web APIs:** Built for core agent web standards; for workloads requiring WebAssembly, IndexedDB, Service Workers, WebGL, or WebRTC, connect over CDP to Feather's Compatibility Host.
 
 ## Development & Testing
 

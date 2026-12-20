@@ -39,7 +39,7 @@ Our long-term core is a **28-crate (~309k LOC) clean-room Rust browser engine** 
   - **Rule-of-2 content isolation:** Web parsing, DOM, layout, and JS run inside an unprivileged content worker process (`feather-viewer --content-worker`) with zero direct network or filesystem access; all HTTP fetches, cookies, and framebuffers cross an explicit trusted broker.
 - **Platform status:**
   - **Windows:** Ships today (`feather.exe --engine feather --headless`, ~14.9 MB / 1 tab → ~58.9 MB / 10 tabs) and powers `mcp/`.
-  - **Linux (in active development):** 11 engine crates already compile with zero OS dependencies and 9 more are pure safe Rust; we are actively building Linux backends for the 8 thin OS-leaf crates — see **[`docs/LINUX_PORT.md`](LINUX_PORT.md)**.
+  - **Linux & macOS (in active development):** 11 engine crates already compile and pass tests on Linux and macOS with zero OS dependencies, and 9 more are pure safe Rust; native Unix/Linux backends for the 8 thin OS-leaf crates are in active development — see **[`docs/LINUX_PORT.md`](LINUX_PORT.md)**.
 
 For full crate-by-crate internals, pipeline diagrams, and conformance numbers, see [`engine/docs/ARCHITECTURE.md`](../engine/docs/ARCHITECTURE.md).
 
@@ -47,7 +47,7 @@ For full crate-by-crate internals, pipeline diagrams, and conformance numbers, s
 
 ## Mode 2: Compatibility Host (Linux, macOS, Windows)
 
-When an agent hits a site that relies on heavy desktop browser APIs Feather's Rust engine does not implement yet (WebAssembly, WebGL/WebGPU, WebRTC, IndexedDB, Service Workers), Feather's default compatibility host runs Chromium/WebView2 under strict memory governance — **without forking Chromium's source tree**:
+For workloads requiring full desktop browser APIs (WebAssembly, WebGL/WebGPU, WebRTC, IndexedDB, Service Workers), Feather's default Compatibility Host runs system Chromium or WebView2 under strict memory governance — **without forking Chromium's source tree**:
 
 ### Linux & macOS (`src/unix_host.rs`)
 - **Zero-Dependency Native Rust Binary (`#![forbid(unsafe_code)]`):** Compiles cleanly on `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-apple-darwin`.

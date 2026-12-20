@@ -18,8 +18,8 @@ Jump right in from **Linux, macOS, or Windows** — many of the highest-impact c
    Node.js 22+ TypeScript MCP server (`npm ci && npm run build`) — add agent tools, improve text-outline snapshots, or sharpen error recovery with zero Rust or C++ required.
 3. **Linux & macOS Compatibility Host (`src/unix_host.rs`):**
    Pure `#![forbid(unsafe_code)]` Rust with zero native SDK dependencies (`cargo test` finishes in seconds) — improve CLI flags, Docker ergonomics, or fleet control endpoints.
-4. **Linux native engine testing & feedback:**
-   The native Linux port of the 8 OS-leaf crates in **[`docs/LINUX_PORT.md`](docs/LINUX_PORT.md)** is under active maintainer development; testing on Linux distros, bug reports, and design feedback are always welcome.
+4. **Linux & macOS native engine testing & feedback:**
+   The native Unix/Linux port of the 8 OS-leaf crates in **[`docs/LINUX_PORT.md`](docs/LINUX_PORT.md)** is under active maintainer development (Linux/Docker and macOS); testing on Linux distros and macOS, bug reports, and design feedback are always welcome.
 
 ---
 
@@ -108,7 +108,7 @@ cargo test --manifest-path installer\Cargo.toml --target-dir target\installer
 cd mcp
 npm ci
 npm run build
-# Full end-to-end suite (29 tool checks against headless --engine feather; Windows today, Linux in progress):
+# Full end-to-end suite (39 checks across all 31 tools against headless --engine feather; Windows today, Linux & macOS in progress):
 npm run smoke
 ```
 

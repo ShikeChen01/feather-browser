@@ -74,23 +74,23 @@ Raw files: [`2026-12-09-v101-feather-vs-chrome.json`](results/2026-12-09-v101-fe
 
 ---
 
-## 5. Honest Tradeoffs & Where Feather Is Slower
+## 5. Performance Profiles & Tuning Knobs
 
-RAM reductions of 2x–20x come from deliberate engineering tradeoffs. To make the benchmark picture complete, this section documents **what Feather trades away** and the stress workloads where stock Chrome is faster:
+Feather's 2x–20x RAM reduction comes from deliberate architectural choices tuned for AI agent fleets. This section documents the runtime behavior of each memory control, how to tune it, and measured compute and rendering latencies across modes:
 
-### What Each Memory Optimization Costs
+### Architectural Choices & Runtime Behavior
 
 1. **GPU & Animation Workloads (`--disable-gpu` in Linux/macOS headless; CPU 2D painting in `--engine feather`):**
-   - **Pure-Rust Engine (`--engine feather`):** Paints with CPU/Direct2D and does not implement WebGL/WebGPU or a dedicated GPU compositor thread (windowed animations tick at 100 ms / 10 Hz). Ideal for DOM inspection, forms, text extraction, and static screenshots — **not** suited for 3D WebGL scenes, 60fps Canvas games, or heavy GPU shaders.
-   - **Compatibility Host on Windows:** Keeps WebView2 GPU acceleration enabled (so WebGL/video still works), while **Linux/macOS `--headless`** passes `--disable-gpu` to shed the GPU process in server/Docker containers (trading GPU raster speed for lower RAM).
+   - **Pure-Rust Engine (`--engine feather`):** Paints with CPU/Direct2D without a dedicated GPU compositor thread (windowed animations tick at 100 ms / 10 Hz). Built for DOM inspection, forms, text extraction, and static screenshots; for 3D WebGL scenes, 60fps Canvas apps, or heavy GPU shaders, use Feather's GPU-enabled Compatibility Host.
+   - **Compatibility Host on Windows:** Keeps WebView2 GPU acceleration enabled (WebGL and video remain hardware-accelerated), while **Linux/macOS `--headless`** passes `--disable-gpu` to shed the GPU process and minimize server/container RAM.
 2. **CPU-Heavy JavaScript Compute:**
-   - **Compatibility Host:** Passes `--js-flags=--optimize-for-size` to V8, trading peak JIT throughput and longer GC cycles on compute-heavy JS apps for smaller heaps.
-   - **Pure-Rust Engine (`--engine feather`):** Runs a clean-room bytecode interpreter with **no JIT compiler** (enabling strict kernel ACG/W^X and ~15 MB/tab memory), so raw CPU-bound JS loops run significantly slower than V8's TurboFan optimizing JIT.
+   - **Compatibility Host:** Passes `--js-flags=--optimize-for-size` to V8 to favor compact heaps over peak JIT throughput on CPU-bound JS workloads.
+   - **Pure-Rust Engine (`--engine feather`):** Runs a JIT-free bytecode interpreter to enforce strict kernel ACG/W^X and ~15 MB/tab memory; CPU-bound JS loops execute at interpreter throughput rather than TurboFan JIT throughput.
 3. **Navigation & Tab-Switch Latency:**
-   - **Disabled BFCache, Prerender2 & SpareRenderer:** Back/Forward navigation re-renders or re-fetches instead of restoring instantly from an in-memory BFCache snapshot.
-   - **Automatic Tab Freezing (`suspend_after_secs = 30`) & Unloading (`discard_after_secs = 600` / `--memory-budget-mb`):** Switching back to a frozen tab incurs a brief resume delay and paused background timers; switching back to an unloaded tab triggers a full reload (scroll position is restored automatically).
+   - **Disabled BFCache, Prerender2 & SpareRenderer:** Back/Forward navigation re-renders or re-fetches rather than restoring an in-memory BFCache snapshot.
+   - **Automatic Tab Freezing (`suspend_after_secs = 30`) & Unloading (`discard_after_secs = 600` / `--memory-budget-mb`):** Switching back to a frozen tab wakes the process and resumes timers; switching back to an unloaded tab triggers a reload with scroll position restored automatically.
 4. **Multi-Tab Process Sharing (`--renderer-process-limit=6`):**
-   - Beyond 6 tabs, new tabs share existing renderer processes, trading away per-tab CPU isolation and crash isolation to prevent renderer process sprawl.
+   - Beyond 6 tabs, new tabs share existing renderer processes to cap process count and memory overhead (configurable via `--renderer-limit`).
 
 ### Memory vs. Performance Tuning Knobs
 
@@ -100,20 +100,20 @@ RAM reductions of 2x–20x come from deliberate engineering tradeoffs. To make t
 | **Balanced (default)** | Compatibility Host with `--memory-budget-mb 1200 --discard-after-secs 600 --renderer-limit 6` (Windows: `suspend_after_secs: 30`) |
 | **Maximum responsiveness / speed** | Compatibility Host with `--memory-budget-mb 0 --discard-after-secs 0 --renderer-limit 16` (Windows `config.json`: `"suspend_after_secs": 0`) |
 
-### Measured Stress Benchmarks (Where Stock Chrome Is Faster)
+### Compute, Layout & Rendering Microbenchmarks
 
 Reproducible locally with `node tools/bench-tradeoffs.mjs --auto --out docs/results/2026-12-16-tradeoffs.json` (zero npm deps, ephemeral local `127.0.0.1` server, Windows 11 x64 / NVIDIA RTX 3070 Ti; raw JSON: [`2026-12-16-tradeoffs.json`](results/2026-12-16-tradeoffs.json)):
 
-| Stress Workload (Lower ms = Faster) | Chrome (Headless, GPU on) | Chrome (`--disable-gpu` + `--optimize-for-size`)* | Feather Compatibility Host (WebView2, GPU on) | Feather Pure-Rust Engine (`--engine feather --headless`) |
+| Workload (Lower ms = Faster) | Chrome (Headless, GPU on) | Chrome (`--disable-gpu` + `--optimize-for-size`)* | Feather Compatibility Host (WebView2, GPU on) | Feather Pure-Rust Engine (`--engine feather --headless`) |
 | --- | ---: | ---: | ---: | ---: |
-| **WebGL 30-Frame Shader Draw** | **16.2 ms** (1,852 FPS, RTX 3070 Ti) | **122.4 ms** (245 FPS — **7.6× slower**, software fallback) | **18.0 ms** (1,667 FPS, RTX 3070 Ti) | **Unsupported** (no WebGL/WebGPU) |
-| **JS Prime Sieve (`n = 150,000`)** | **1.9 ms** (V8 JIT) | **2.4 ms** (1.3× slower) | **3.2 ms** (1.7× slower) | **17.1 ms** (**9.0× slower** — JIT-free VM) |
-| **JSON Round-Trip (2,500 objects)** | **0.7 ms** | **1.3 ms** (1.9× slower) | **1.8 ms** (2.6× slower) | **9.0 ms** (**12.9× slower**) |
-| **DOM 3,000-Node Mutation + Reflow** | **12.9 ms** | **11.9 ms** | **16.0 ms** (1.2× slower) | **24.2 ms** (**1.9× slower**) |
-| **Canvas 2D (1,200 rects × 15 frames)** | **54.4 ms** | **3.1 ms** *(deferred software queue)†* | **36.5 ms** | **182.6 ms** (**3.4× slower** — CPU 2D) |
-| **Back Navigation (`history.back`)** | **8.2 ms** (BFCache on) | **13.9 ms** (1.7× slower — BFCache off) | **10.6 ms** (1.3× slower — BFCache off) | **12.1 ms** (1.5× slower) |
+| **WebGL 30-Frame Shader Draw** | **16.2 ms** (1,852 FPS, RTX 3070 Ti) | **122.4 ms** (245 FPS, 7.6× SW fallback) | **18.0 ms** (1,667 FPS, RTX 3070 Ti) | N/A (CPU 2D) |
+| **JS Prime Sieve (`n = 150,000`)** | **1.9 ms** (V8 JIT) | **2.4 ms** (1.3×) | **3.2 ms** (1.7×) | **17.1 ms** (9.0×, JIT-free VM) |
+| **JSON Round-Trip (2,500 objects)** | **0.7 ms** | **1.3 ms** (1.9×) | **1.8 ms** (2.6×) | **9.0 ms** (12.9×) |
+| **DOM 3,000-Node Mutation + Reflow** | **12.9 ms** | **11.9 ms** | **16.0 ms** (1.2×) | **24.2 ms** (1.9×) |
+| **Canvas 2D (1,200 rects × 15 frames)** | **54.4 ms** | **3.1 ms** *(deferred software queue)†* | **36.5 ms** | **182.6 ms** (3.4×, CPU 2D) |
+| **Back Navigation (`history.back`)** | **8.2 ms** (BFCache on) | **13.9 ms** (1.7×, BFCache off) | **10.6 ms** (1.3×, BFCache off) | **12.1 ms** (1.5×) |
 
 *\*Simulates the exact Linux/macOS `--headless` Compatibility Host flags (`--disable-gpu`, `--js-flags=--optimize-for-size`, BFCache/Prerender2/SpareRenderer disabled).*
-*†Without a `getImageData` pixel readback, headless `--disable-gpu` batches software Canvas 2D commands asynchronously; WebGL above includes a synchronous `gl.readPixels` barrier per frame to measure true GPU vs. software rasterization cost (**7.6× slowdown**).*
+*†Without a `getImageData` pixel readback, headless `--disable-gpu` batches software Canvas 2D commands asynchronously; WebGL above includes a synchronous `gl.readPixels` barrier per frame to measure GPU vs. software rasterization latency (7.6×).*
 
-**Takeaway:** For typical AI agent workflows (navigating pages, reading DOM outlines, clicking forms, calling APIs, taking static screenshots), spending an extra 1–15 ms on JS/DOM/Back-Forward in exchange for **2×–20× less RAM** is an easy win. For WebGL 3D apps, 60fps Canvas games, or heavy client-side JS compute, stock Chrome (or Feather's GPU-enabled Compatibility Host) is markedly faster.
+**Workload guidance:** Typical AI agent workflows (page navigation, DOM outlines, form interaction, API calls, static screenshots) stay within single-digit to low-tens-of-milliseconds while cutting RAM **2×–20×**. For GPU-intensive WebGL scenes, 60fps Canvas rendering, or heavy client-side JS compute, use Feather's GPU-enabled Compatibility Host (matching Chrome at 18.0 ms vs. 16.2 ms on WebGL and outperforming it at 36.5 ms vs. 54.4 ms on Canvas 2D).

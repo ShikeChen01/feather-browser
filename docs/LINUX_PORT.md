@@ -1,6 +1,6 @@
-# Linux Native Engine Port Roadmap (`--engine feather`)
+# Linux & macOS Native Engine Port Roadmap (`--engine feather`)
 
-**Goal:** Run Feather's pure-Rust headless browser engine (`--engine feather --headless`) and official 31-tool MCP server (`mcp/`) natively on **Linux (x64 / arm64) and Docker containers** at ~15 MB/tab with zero Chromium dependency.
+**Goal:** Run Feather's pure-Rust headless browser engine (`--engine feather --headless`) and official 31-tool MCP server (`mcp/`) natively on **Linux (x64 / arm64), Docker containers, and macOS** at ~15 MB/tab with zero Chromium dependency — sharing `#[cfg(unix)]` backends across Milestones 1–3.
 
 > **Current status:** Feather's **Compatibility Host** (`src/unix_host.rs`) already runs natively on Linux and macOS (wrapping system Chromium with Feather's memory flags, 4,805-domain PAC blocker, and RAM watchdog). The **28-crate pure-Rust engine** (`engine/`) currently builds and runs on Windows only because 8 thin leaf crates bind to Win32 APIs.
 
@@ -32,7 +32,7 @@ cargo test \
 
 ### 2. Pure Safe Rust Blocked Only by Leaf Crates (9 Crates)
 
-These crates are also `#![forbid(unsafe_code)]`, with zero Win32 code of their own — they become Linux-compatible automatically as soon as the leaf crates below gain `#[cfg(target_os = "linux")]` (or `#[cfg(unix)]`) backends:
+These crates are also `#![forbid(unsafe_code)]`, with zero Win32 code of their own — they become Linux- and macOS-compatible automatically as soon as the leaf crates below gain `#[cfg(unix)]` / `#[cfg(target_os = "linux")]` / `#[cfg(target_os = "macos")]` backends:
 
 | Crate | Blocked Only By |
 | --- | --- |
@@ -54,7 +54,7 @@ Every Windows dependency in `engine/` lives inside these 8 leaf crates. Because 
 
 #### Milestone 1 — Crypto, Encoding & ICU *(Unlocks `feather-js`, `feather-cdp`, `feather-security` on Linux!)*
 
-1. **`engine/crates/wincrypto`** *(~287 LOC — easiest first PR!)*
+1. **`engine/crates/wincrypto`** *(~287 LOC)*
    - **Today:** Wraps Windows CNG (`bcrypt.dll`) for SHA-1 / SHA-256 / SHA-384 / SHA-512 and CSPRNG bytes.
    - **Linux backend:** Add `#[cfg(unix)]` implementation using OS CSPRNG (`getrandom` syscall / `/dev/urandom`) and SHA digests (via OpenSSL `libcrypto` or compact audited SHA implementation) while keeping the existing Rust API intact.
    - **Unlocks:** `feather-cdp` and `feather-security` tests passing on Linux.
@@ -79,7 +79,7 @@ Every Windows dependency in `engine/` lives inside these 8 leaf crates. Because 
 
 #### Milestone 3 — Headless 2D Graphics & Media Stub *(Unlocks `layout`, `canvas`, `svg`, `runtime` on Linux!)*
 
-5. **`engine/crates/media`** *(very quick headless unblock)*
+5. **`engine/crates/media`** *(headless stub first)*
    - **Today:** HTML5 `<audio>` / `<video>` decoding via Windows Media Foundation (`src/wmf.rs`).
    - **Linux headless backend:** Ship a clean, spec-safe headless no-op/metadata stub under `#[cfg(not(windows))]` first so `feather-runtime` compiles and agents don't stall on media elements; optional GStreamer/FFmpeg playback can follow later.
 6. **`engine/crates/gfx`** *(core milestone for layout & screenshots)*
@@ -95,7 +95,7 @@ Every Windows dependency in `engine/` lives inside these 8 leaf crates. Because 
    - **Today:** Windows AppContainer + Low-IL restricted token + private desktop + Win32k lockdown + ACG + Job Object + framed IPC + shared-memory framebuffer (`SharedFrameSlot`).
    - **Linux backend (Rule of 2 parity):**
      - Process isolation: `unshare` / `clone` with user + network + mount + PID namespaces (when unprivileged userns is available), **Landlock LSM** filesystem restriction (zero host file access), **`seccomp-bpf`** syscall allowlist (blocking raw socket creation and `execve`), **`PR_SET_NO_NEW_PRIVS`**, **`PR_SET_PDEATHSIG(SIGKILL)`** (zero orphan workers), `RLIMIT_AS` / cgroup memory cap, and strict FD close-on-exec (only inherited IPC Unix socketpair + `memfd_create` shared framebuffer FD!).
-     - Clean `--no-sandbox` escape hatch for restricted container environments where user namespaces are disabled by host policy (matching Chromium/Docker conventions, loudly documented).
+     - Explicit `--no-sandbox` flag for restricted container environments where user namespaces are disabled by host policy (matching Chromium/Docker conventions).
 8. **`engine/crates/viewer` & `src/unix_host.rs` + `mcp/`**
    - **Today:** `viewer` links Win32 windowing (`native/window.cpp`) and `kernel32` memory counters (`src/memory.rs`), and `src/main.rs` routes `--engine feather` only on Windows.
    - **Linux headless backend:**

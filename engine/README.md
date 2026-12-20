@@ -8,20 +8,20 @@ For the full pipeline walkthrough, JavaScript engine internals, and exact 28-cra
 
 ---
 
-## Platform Focus: Windows Today → Linux Native Next
+## Platform Support: Windows Today → Linux & macOS Next
 
-Today, all 28 crates build and run end-to-end on **Windows** (powering `--engine feather --headless` and the official 21-tool MCP server in [`../mcp/`](../mcp/)).
+Today, all 28 crates build and run end-to-end on **Windows** (powering `--engine feather --headless` and the official 31-tool MCP server in [`../mcp/`](../mcp/)).
 
-Because most AI agent workloads run on **Linux servers and Docker containers**, **bringing `--engine feather --headless` natively to Linux is our #1 priority**:
+Most AI agent workloads run on **Linux servers and Docker containers**, so native Linux/Docker support (with shared `#[cfg(unix)]` backends for macOS) is in active development:
 - **20 of the 28 crates are `#![forbid(unsafe_code)]`** — and the entire 309k-LOC engine uses only **one** external runtime crate (`unicode-id-start`).
 - **11 core crates already compile and pass tests on Linux and macOS today** with zero OS dependencies.
-- **Only 8 thin OS-leaf crates** (`wincrypto`, `encoding`, `icu`, `net`, `gfx`, `media`, `sandbox`, `viewer`) currently bind to Windows APIs and need Linux backends.
+- **Only 8 thin OS-leaf crates** (`wincrypto`, `encoding`, `icu`, `net`, `gfx`, `media`, `sandbox`, `viewer`) currently bind to Windows APIs and are receiving native Unix/Linux/macOS backends.
 
-See **[`../docs/LINUX_PORT.md`](../docs/LINUX_PORT.md)** for the concrete crate-by-crate Linux porting plan.
+See **[`../docs/LINUX_PORT.md`](../docs/LINUX_PORT.md)** for the concrete crate-by-crate porting plan.
 
 ---
 
-## Why It Can Stay Much Smaller Than Chromium
+## Architectural Footprint
 
 Measured from public mirrors (`tools/chromium-size.mjs`, raw numbers in `../docs/results/2026-11-24-chromium-size.json`): Chromium, V8, and Skia hold roughly 32 million lines of code (plus 23 million lines of tests). Most of that weight is desktop browser chrome, mobile/ChromeOS targets, a 4-tier optimizing JIT, a GPU compositor process, media/WebRTC stacks, and reimplementations of networking/crypto/text services the OS already provides.
 
@@ -68,9 +68,9 @@ Feather keeps its footprint tiny by:
 | `crates/runtime` | Needs leaf ports | Web IDL DOM bindings (135+ interfaces), Shadow DOM, Custom Elements, script loading, event loop, timers, animations | WPT testharness (`dom`, `cssom`, `fetch`, `xhr`, `canvas`, `forms`), E2E tests |
 | `crates/reftest` | Needs `viewer` + `gfx` + `net` | WPT reference test runner and Chrome `getBoundingClientRect` box oracle | Drives CSS2 / flex / grid / SVG conformance suites |
 
-### Thin Platform-Leaf Crates (8 Crates — Linux Port Targets)
+### Thin Platform-Leaf Crates (8 Crates — Unix / Linux & macOS Port Targets)
 
-| Crate | Current Windows Binding | Planned Linux Headless Backend |
+| Crate | Current Windows Binding | Planned Unix (Linux & macOS) Headless Backend |
 | --- | --- | --- |
 | `crates/wincrypto` | Windows CNG (`bcrypt.dll`) for SHA digests & CSPRNG | `getrandom` + OpenSSL / audited SHA-2 |
 | `crates/encoding` | WHATWG sniffing/tables in Rust; `kernel32` `MultiByteToWideChar` only in `os.rs` for CJK | POSIX/glibc `iconv` in `os.rs` |

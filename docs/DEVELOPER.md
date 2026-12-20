@@ -16,7 +16,7 @@ cargo build --release
 ```
 
 ### Pure-Rust Engine — Portable Core Crates (`engine/`)
-Even while the 8 thin OS-leaf crates are being ported to Linux (see [`docs/LINUX_PORT.md`](LINUX_PORT.md)), **11 core engine crates compile and pass tests on Linux and macOS today** with zero external native dependencies:
+**11 core engine crates compile and pass tests on Linux and macOS today** with zero external native dependencies; the 8 thin OS-leaf crates are being ported to Unix (Linux & macOS — see [`docs/LINUX_PORT.md`](LINUX_PORT.md)):
 
 ```bash
 cd engine
@@ -34,7 +34,7 @@ TypeScript compilation and linting run on any OS:
 cd mcp
 npm ci
 npm run build
-# End-to-end smoke checks require a headless `--engine feather` binary (Windows today; Linux port in progress):
+# End-to-end smoke checks require a headless `--engine feather` binary (Windows today; Linux & macOS port in progress):
 # npm run smoke
 ```
 

@@ -4,7 +4,7 @@ Feather's browser engine is a compact, clean-room web engine written in Rust (~3
 
 - **20 of the 28 crates are `#![forbid(unsafe_code)]`.**
 - **Only 1 external runtime crate (`unicode-id-start`)** is used across the entire workspace.
-- **Only 8 thin platform-leaf crates** bind to OS services (currently Windows APIs; Linux headless backends are our #1 roadmap priority — see [`../../docs/LINUX_PORT.md`](../../docs/LINUX_PORT.md)).
+- **Only 8 thin platform-leaf crates** bind to OS services (Windows backends shipped; Linux & macOS headless backends in active development — see [`../../docs/LINUX_PORT.md`](../../docs/LINUX_PORT.md)).
 - Trees, styles, boxes, and JS heaps live in compact `u32`-indexed arenas instead of per-node reference-counted allocations.
 
 ---
@@ -55,7 +55,7 @@ flowchart TD
 
 Walking through a page load in `crates/viewer`:
 
-1. **Resolve, enforce policy, and fetch (`url`, `security`, `fetch`, `net`, `viewer`).** `feather_url::Url::parse` normalizes the URL; `feather_fetch` applies the domain blocklist, RFC 6265 cookies, RFC 9111 memory-bounded cache, CORS, and CSP/SRI checks (`crates/security`), delegating TLS/HTTP/2/proxies to `crates/net` (WinHTTP on Windows; Linux backend planned).
+1. **Resolve, enforce policy, and fetch (`url`, `security`, `fetch`, `net`, `viewer`).** `feather_url::Url::parse` normalizes the URL; `feather_fetch` applies the domain blocklist, RFC 6265 cookies, RFC 9111 memory-bounded cache, CORS, and CSP/SRI checks (`crates/security`), delegating TLS/HTTP/2/proxies to `crates/net` (WinHTTP on Windows; Unix backend planned).
 2. **Decode text (`encoding`, `xml`).** Media type chooses HTML or XML strictly (no content sniffing). `feather_encoding` runs BOM, HTTP `charset`, and `<meta>` prescanning before decoding into UTF-8.
 3. **Build DOM & run scripts (`html`, `xml`, `dom`, `webcore`, `forms`, `runtime`, `js`).** Both HTML5 and XML parsers populate a flat `feather_dom::Document` (32-byte nodes, 32-bit `NodeId`s, interned `Atom` names). `crates/runtime` wires 135+ Web IDL interfaces (DOM, events, Shadow DOM, Custom Elements, `MutationObserver`, `Range`, forms, `fetch`/`XHR`, `WebStorage`, `Canvas`, `CSSOM`, timers, `requestAnimationFrame`, History API) into `crates/js`, driving parser-ordered `<script>`, `defer`, `async`, and headless event-loop wakes automatically.
 4. **Stylesheets, fonts, images & cascade (`css`, `style`, `gfx`).** Inline, linked, and `@import` stylesheets are parsed into compact arenas; needed `@font-face` rules and DOM/CSS images are fetched and decoded; `feather_style` computes deduplicated `ComputedStyle` records with `StyleCache` preservation across CSS animations.
@@ -112,14 +112,14 @@ Extracted directly from `cargo metadata --no-deps --manifest-path engine/Cargo.t
 | `feather-svg` | `#![forbid(unsafe_code)]` | Blocked by `gfx` | `canvas`, `css`, `dom`, `gfx`, `style`, `xml` | none |
 | `feather-runtime` | `#![forbid(unsafe_code)]` | Blocked by leaf crates | `canvas`, `css`, `dom`, `encoding`, `fetch`, `forms`, `gfx`, `html`, `js`, `media`, `security`, `style`, `url`, `webcore`, `wincrypto`, `xml` | none |
 | `feather-reftest` | `#![forbid(unsafe_code)]` | Blocked by `viewer`, `gfx`, `net` | `dom`, `gfx`, `net`, `viewer` | none |
-| `feather-wincrypto` | OS FFI (`unsafe`) | **Linux port leaf #1** | none | `cc` (build) |
-| `feather-encoding` | `os.rs` FFI (`unsafe`) | **Linux port leaf #2** | none | none |
-| `feather-icu` | OS FFI (`unsafe`) | **Linux port leaf #3** | none | `cc` (build) |
-| `feather-net` | OS FFI (`unsafe`) | **Linux port leaf #4** | none | `cc` (build) |
-| `feather-media` | OS FFI (`unsafe`) | **Linux port leaf #5** | none | `cc` (build) |
-| `feather-gfx` | OS FFI (`unsafe`) | **Linux port leaf #6** | none | `cc` (build) |
-| `feather-sandbox` | OS FFI (`unsafe`) | **Linux port leaf #7** | none | `cc` (build) |
-| `feather-viewer` | OS FFI (`unsafe`) | **Linux port leaf #8** | `cdp`, `css`, `dom`, `encoding`, `fetch`, `forms`, `gfx`, `html`, `layout`, `net`, `runtime`, `sandbox`, `security`, `style`, `svg`, `url`, `webcore`, `xml` | `cc` (build) |
+| `feather-wincrypto` | OS FFI (`unsafe`) | **Unix/Linux port leaf #1** | none | `cc` (build) |
+| `feather-encoding` | `os.rs` FFI (`unsafe`) | **Unix/Linux port leaf #2** | none | none |
+| `feather-icu` | OS FFI (`unsafe`) | **Unix/Linux port leaf #3** | none | `cc` (build) |
+| `feather-net` | OS FFI (`unsafe`) | **Unix/Linux port leaf #4** | none | `cc` (build) |
+| `feather-media` | OS FFI (`unsafe`) | **Unix/Linux port leaf #5** | none | `cc` (build) |
+| `feather-gfx` | OS FFI (`unsafe`) | **Unix/Linux port leaf #6** | none | `cc` (build) |
+| `feather-sandbox` | OS FFI (`unsafe`) | **Linux/macOS port leaf #7** | none | `cc` (build) |
+| `feather-viewer` | OS FFI (`unsafe`) | **Linux/macOS port leaf #8** | `cdp`, `css`, `dom`, `encoding`, `fetch`, `forms`, `gfx`, `html`, `layout`, `net`, `runtime`, `sandbox`, `security`, `style`, `svg`, `url`, `webcore`, `xml` | `cc` (build) |
 
 ---
 
@@ -142,7 +142,7 @@ Conformance suites are pinned in `engine/conformance/suites.json`, fetched with 
 | `crates/layout` & `reftest` | WPT CSS2 / Flexbox / Grid / Writing Modes / SVG reftests; Chrome box oracle | **5,635 / 5,828** CSS2 reftests; 814 flexbox, 678 grid, 974 / 1,130 writing-modes, 312 / 554 SVG; 7,518 / 7,768 pages' boxes within 1 px of Chrome 159 |
 | `crates/runtime` | WPT testharness (`dom`, `cssom`, `fetch`, `xhr`, `canvas`, `media`, `animations`) | 57,974+ DOM subtests, 2,167 fetch, 2,275 transitions, 1,499 canvas, 0 crashes |
 | `crates/sandbox` | Kernel enforcement probe (`tests/sandbox.rs`) | Verified AppContainer file/loopback block, Low-IL write block, ACG RWX block, Win32k lockdown, child-process block, Job Object cap & kill-on-close, zero-copy 1080p RGBA shared framebuffer |
-| End-to-end headless + `mcp/` | Headless CDP & 21-tool MCP smoke suite | **14.9 MB** (1 tab) → **58.9 MB** (10 tabs), 17 / 17 local CDP checks, 29 / 29 MCP checks |
+| End-to-end headless + `mcp/` | Headless CDP & 31-tool MCP smoke suite | **14.9 MB** (1 tab) → **58.9 MB** (10 tabs), 17 / 17 local CDP checks, 39 / 39 MCP checks |
 
 ---
 
