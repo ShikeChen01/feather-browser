@@ -291,6 +291,7 @@ pub fn boxes_command(arguments: &[String]) {
                     width: VIEWPORT.0,
                     height: VIEWPORT.1,
                     scale: 1.0,
+                    ..RenderOptions::default()
                 };
                 if let Ok(drawn) = feather_viewer::render(&loaded, &client, &options)
                     && let Some(ours) = engine_boxes(&drawn, &elements)

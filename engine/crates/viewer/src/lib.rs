@@ -72,6 +72,7 @@ pub use worker::run_content_worker;
 
 use crate::render::{render_state, render_with_fetcher};
 use crate::resource::{FetcherTransport, ResourceFetcher};
+pub use feather_style::EmulatedMedia;
 use crate::security::{
     compute_subresource_referrer, evaluate_subresource_url, extract_page_security, verify_sri,
 };
@@ -347,6 +348,8 @@ pub struct Scripting {
     pub accept_language: Option<String>,
     /// Optional `navigator.platform` override.
     pub platform: Option<String>,
+    /// Emulated CSS media type and user-preference features.
+    pub emulated_media: EmulatedMedia,
 }
 
 impl Default for Scripting {
@@ -358,6 +361,7 @@ impl Default for Scripting {
             dialog_policy: feather_runtime::DialogPolicy::default(),
             accept_language: None,
             platform: None,
+            emulated_media: EmulatedMedia::DEFAULT,
         }
     }
 }

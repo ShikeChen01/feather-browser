@@ -28,6 +28,7 @@ impl Engine {
             width: VIEWPORT.0,
             height: VIEWPORT.1,
             scale: 1.0,
+            ..RenderOptions::default()
         };
         // A panic anywhere in the engine is a bug to count, not a reason
         // to stop the run.

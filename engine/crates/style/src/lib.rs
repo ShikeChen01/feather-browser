@@ -71,7 +71,10 @@ pub use computed::{
     Paint, PaintExtra, Sizing, Text, TextExtra,
 };
 pub use interaction::{ElementState, InteractionState, StateDependencies};
-pub use media::Viewport;
+pub use media::{
+    ColorScheme, Contrast, EmulatedMedia, ForcedColors, InvertedColors, MediaFeatures, MediaType,
+    ReducedData, ReducedMotion, ReducedTransparency, Viewport,
+};
 pub use options::{FontMetrics, Options};
 pub use selector::{
     Selector, SelectorError, matches, matches_with_state, query_selector, query_selector_all,

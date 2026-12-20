@@ -7,16 +7,284 @@ use crate::calc::{self, LengthContext};
 use crate::computed::DEFAULT_FONT_SIZE;
 use crate::parse::{self, Cur};
 
-/// The viewport styles are computed for: its size in CSS pixels and whether
-/// scripting is enabled. It decides the `vw`/`vh` units and which `@media`
-/// rules apply. The medium is always `screen`, in a light colour scheme, with
-/// a mouse.
+/// Emulated or actual CSS media type (`@media screen`, `@media print`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum MediaType {
+    #[default]
+    Screen,
+    Print,
+}
+
+impl MediaType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MediaType::Screen => "screen",
+            MediaType::Print => "print",
+        }
+    }
+
+    pub fn from_cdp(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("print") {
+            MediaType::Print
+        } else {
+            MediaType::Screen
+        }
+    }
+}
+
+/// `@media (prefers-color-scheme)` value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ColorScheme {
+    #[default]
+    Light,
+    Dark,
+}
+
+impl ColorScheme {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ColorScheme::Light => "light",
+            ColorScheme::Dark => "dark",
+        }
+    }
+}
+
+/// `@media (prefers-reduced-motion)` value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ReducedMotion {
+    #[default]
+    NoPreference,
+    Reduce,
+}
+
+impl ReducedMotion {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ReducedMotion::NoPreference => "no-preference",
+            ReducedMotion::Reduce => "reduce",
+        }
+    }
+}
+
+/// `@media (forced-colors)` value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ForcedColors {
+    #[default]
+    None,
+    Active,
+}
+
+impl ForcedColors {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ForcedColors::None => "none",
+            ForcedColors::Active => "active",
+        }
+    }
+}
+
+/// `@media (prefers-contrast)` value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Contrast {
+    #[default]
+    NoPreference,
+    More,
+    Less,
+    Custom,
+}
+
+impl Contrast {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Contrast::NoPreference => "no-preference",
+            Contrast::More => "more",
+            Contrast::Less => "less",
+            Contrast::Custom => "custom",
+        }
+    }
+}
+
+/// `@media (prefers-reduced-transparency)` value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ReducedTransparency {
+    #[default]
+    NoPreference,
+    Reduce,
+}
+
+impl ReducedTransparency {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ReducedTransparency::NoPreference => "no-preference",
+            ReducedTransparency::Reduce => "reduce",
+        }
+    }
+}
+
+/// `@media (prefers-reduced-data)` value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ReducedData {
+    #[default]
+    NoPreference,
+    Reduce,
+}
+
+impl ReducedData {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ReducedData::NoPreference => "no-preference",
+            ReducedData::Reduce => "reduce",
+        }
+    }
+}
+
+/// `@media (inverted-colors)` value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum InvertedColors {
+    #[default]
+    None,
+    Inverted,
+}
+
+impl InvertedColors {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            InvertedColors::None => "none",
+            InvertedColors::Inverted => "inverted",
+        }
+    }
+}
+
+/// User-preference media features evaluated by `@media` and `matchMedia()`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct MediaFeatures {
+    pub color_scheme: ColorScheme,
+    pub reduced_motion: ReducedMotion,
+    pub forced_colors: ForcedColors,
+    pub contrast: Contrast,
+    pub reduced_transparency: ReducedTransparency,
+    pub reduced_data: ReducedData,
+    pub inverted_colors: InvertedColors,
+}
+
+impl MediaFeatures {
+    pub const DEFAULT: Self = Self {
+        color_scheme: ColorScheme::Light,
+        reduced_motion: ReducedMotion::NoPreference,
+        forced_colors: ForcedColors::None,
+        contrast: Contrast::NoPreference,
+        reduced_transparency: ReducedTransparency::NoPreference,
+        reduced_data: ReducedData::NoPreference,
+        inverted_colors: InvertedColors::None,
+    };
+
+    /// Applies a single CDP media feature `(name, value)` pair.
+    pub fn apply_feature(&mut self, name: &str, value: &str) {
+        if name.eq_ignore_ascii_case("prefers-color-scheme") {
+            self.color_scheme = if value.eq_ignore_ascii_case("dark") {
+                ColorScheme::Dark
+            } else {
+                ColorScheme::Light
+            };
+        } else if name.eq_ignore_ascii_case("prefers-reduced-motion") {
+            self.reduced_motion = if value.eq_ignore_ascii_case("reduce") {
+                ReducedMotion::Reduce
+            } else {
+                ReducedMotion::NoPreference
+            };
+        } else if name.eq_ignore_ascii_case("forced-colors") {
+            self.forced_colors = if value.eq_ignore_ascii_case("active") {
+                ForcedColors::Active
+            } else {
+                ForcedColors::None
+            };
+        } else if name.eq_ignore_ascii_case("prefers-contrast") {
+            self.contrast = if value.eq_ignore_ascii_case("more") {
+                Contrast::More
+            } else if value.eq_ignore_ascii_case("less") {
+                Contrast::Less
+            } else if value.eq_ignore_ascii_case("custom") {
+                Contrast::Custom
+            } else {
+                Contrast::NoPreference
+            };
+        } else if name.eq_ignore_ascii_case("prefers-reduced-transparency") {
+            self.reduced_transparency = if value.eq_ignore_ascii_case("reduce") {
+                ReducedTransparency::Reduce
+            } else {
+                ReducedTransparency::NoPreference
+            };
+        } else if name.eq_ignore_ascii_case("prefers-reduced-data") {
+            self.reduced_data = if value.eq_ignore_ascii_case("reduce") {
+                ReducedData::Reduce
+            } else {
+                ReducedData::NoPreference
+            };
+        } else if name.eq_ignore_ascii_case("inverted-colors") {
+            self.inverted_colors = if value.eq_ignore_ascii_case("inverted") {
+                InvertedColors::Inverted
+            } else {
+                InvertedColors::None
+            };
+        }
+    }
+}
+
+/// Combined media type and user-preference media features (for CDP
+/// `Emulation.setEmulatedMedia` and print-to-PDF).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct EmulatedMedia {
+    pub media_type: MediaType,
+    pub features: MediaFeatures,
+}
+
+impl EmulatedMedia {
+    pub const DEFAULT: Self = Self {
+        media_type: MediaType::Screen,
+        features: MediaFeatures::DEFAULT,
+    };
+
+    pub const fn print() -> Self {
+        Self {
+            media_type: MediaType::Print,
+            features: MediaFeatures::DEFAULT,
+        }
+    }
+
+    /// Updates this media configuration using CDP `Emulation.setEmulatedMedia`
+    /// semantics: omitted fields preserve existing values, empty strings/arrays
+    /// reset to defaults, and omitting both resets everything to default.
+    pub fn apply_cdp(&mut self, media: Option<&str>, features: Option<&[(String, String)]>) {
+        if media.is_none() && features.is_none() {
+            *self = Self::DEFAULT;
+            return;
+        }
+        if let Some(m) = media {
+            self.media_type = MediaType::from_cdp(m);
+        }
+        if let Some(list) = features {
+            let mut next = MediaFeatures::DEFAULT;
+            for (name, value) in list {
+                next.apply_feature(name, value);
+            }
+            self.features = next;
+        }
+    }
+}
+
+/// The viewport styles are computed for: its size in CSS pixels, whether
+/// scripting is enabled, and the active media type and user-preference media
+/// features. Defaults to `screen`, light colour scheme, and mouse input.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Viewport {
     pub width: f32,
     pub height: f32,
     /// Whether scripting is enabled in the document (`@media (scripting)`).
     pub scripting: bool,
+    /// Active CSS media type (`screen` or `print`).
+    pub media_type: MediaType,
+    /// Active user-preference media features.
+    pub features: MediaFeatures,
 }
 
 impl Viewport {
@@ -25,12 +293,33 @@ impl Viewport {
             width,
             height,
             scripting: false,
+            media_type: MediaType::Screen,
+            features: MediaFeatures::DEFAULT,
         }
     }
 
     /// Returns this viewport with `@media (scripting)` enabled or disabled.
     pub fn with_scripting(mut self, scripting: bool) -> Viewport {
         self.scripting = scripting;
+        self
+    }
+
+    /// Returns this viewport with the given CSS media type (`screen` or `print`).
+    pub fn with_media_type(mut self, media_type: MediaType) -> Viewport {
+        self.media_type = media_type;
+        self
+    }
+
+    /// Returns this viewport with the given user-preference media features.
+    pub fn with_features(mut self, features: MediaFeatures) -> Viewport {
+        self.features = features;
+        self
+    }
+
+    /// Returns this viewport with both media type and features from `emulated`.
+    pub fn with_emulated_media(mut self, emulated: EmulatedMedia) -> Viewport {
+        self.media_type = emulated.media_type;
+        self.features = emulated.features;
         self
     }
 }
@@ -189,7 +478,9 @@ fn media_query(values: &[ComponentValue], arena: &CssArena, viewport: &Viewport)
     if let Some(media_type) = c.ident() {
         let mut buffer = [0u8; 16];
         let known = match calc::lowercase(media_type, &mut buffer) {
-            Some("all" | "screen") => true,
+            Some("all") => true,
+            Some("screen") => viewport.media_type == MediaType::Screen,
+            Some("print") => viewport.media_type == MediaType::Print,
             // These cannot be media types.
             Some("and" | "or" | "not" | "only" | "layer") => return None,
             _ => false,
@@ -457,29 +748,39 @@ fn evaluate_feature(
         "device-pixel-ratio" => numeric(1.0, number),
         "color" => numeric(8.0, number),
         "color-index" | "monochrome" | "grid" => numeric(0.0, number),
-        "prefers-color-scheme" => keyword("light", "", &["light", "dark"]),
+        "prefers-color-scheme" => {
+            keyword(viewport.features.color_scheme.as_str(), "", &["light", "dark"])
+        }
         "prefers-reduced-motion" => keyword(
-            "no-preference",
+            viewport.features.reduced_motion.as_str(),
             "no-preference",
             &["no-preference", "reduce"],
         ),
         "prefers-reduced-transparency" => keyword(
-            "no-preference",
+            viewport.features.reduced_transparency.as_str(),
             "no-preference",
             &["no-preference", "reduce"],
         ),
         "prefers-reduced-data" => keyword(
-            "no-preference",
+            viewport.features.reduced_data.as_str(),
             "no-preference",
             &["no-preference", "reduce"],
         ),
         "prefers-contrast" => keyword(
-            "no-preference",
+            viewport.features.contrast.as_str(),
             "no-preference",
             &["no-preference", "more", "less", "custom"],
         ),
-        "forced-colors" => keyword("none", "none", &["none", "active"]),
-        "inverted-colors" => keyword("none", "none", &["none", "inverted"]),
+        "forced-colors" => keyword(
+            viewport.features.forced_colors.as_str(),
+            "none",
+            &["none", "active"],
+        ),
+        "inverted-colors" => keyword(
+            viewport.features.inverted_colors.as_str(),
+            "none",
+            &["none", "inverted"],
+        ),
         "hover" | "any-hover" => keyword("hover", "none", &["none", "hover"]),
         "pointer" | "any-pointer" => keyword("fine", "none", &["none", "coarse", "fine"]),
         "update" => keyword("fast", "none", &["none", "slow", "fast"]),
@@ -774,5 +1075,52 @@ mod tests {
         assert!(!supports("not frob(1)"));
         assert!(!supports("(display: flex) and"));
         assert!(!supports(""));
+    }
+
+    #[test]
+    fn emulated_media_type_and_features() {
+        let matches_vp = |query: &str, vp: &Viewport| {
+            let list = feather_css::parse_component_value_list(query);
+            media_matches(list.slice(), &list.arena, vp)
+        };
+
+        let default_vp = Viewport::new(1024.0, 768.0);
+        assert!(matches_vp("screen", &default_vp));
+        assert!(!matches_vp("print", &default_vp));
+        assert!(matches_vp("(prefers-color-scheme: light)", &default_vp));
+        assert!(!matches_vp("(prefers-color-scheme: dark)", &default_vp));
+
+        let mut em = EmulatedMedia::DEFAULT;
+        em.apply_cdp(
+            Some("print"),
+            Some(&[
+                ("prefers-color-scheme".into(), "dark".into()),
+                ("prefers-reduced-motion".into(), "reduce".into()),
+                ("forced-colors".into(), "active".into()),
+                ("prefers-contrast".into(), "more".into()),
+                ("prefers-reduced-transparency".into(), "reduce".into()),
+                ("prefers-reduced-data".into(), "reduce".into()),
+                ("inverted-colors".into(), "inverted".into()),
+            ]),
+        );
+        let vp = Viewport::new(800.0, 600.0).with_emulated_media(em);
+        assert!(matches_vp("print", &vp));
+        assert!(!matches_vp("screen", &vp));
+        assert!(matches_vp("all", &vp));
+        assert!(matches_vp("(prefers-color-scheme: dark)", &vp));
+        assert!(!matches_vp("(prefers-color-scheme: light)", &vp));
+        assert!(matches_vp("(prefers-reduced-motion: reduce)", &vp));
+        assert!(matches_vp("(forced-colors: active)", &vp));
+        assert!(matches_vp("(prefers-contrast: more)", &vp));
+        assert!(matches_vp("(prefers-reduced-transparency: reduce)", &vp));
+        assert!(matches_vp("(prefers-reduced-data: reduce)", &vp));
+        assert!(matches_vp("(inverted-colors: inverted)", &vp));
+
+        // Reset via empty CDP call.
+        em.apply_cdp(None, None);
+        let reset_vp = Viewport::new(800.0, 600.0).with_emulated_media(em);
+        assert!(matches_vp("screen", &reset_vp));
+        assert!(!matches_vp("print", &reset_vp));
+        assert!(matches_vp("(prefers-color-scheme: light)", &reset_vp));
     }
 }

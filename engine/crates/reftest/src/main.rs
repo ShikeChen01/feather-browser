@@ -273,6 +273,7 @@ fn load_all(chosen: &Suite, filter: Option<&str>) {
             width: 800,
             height: 600,
             scale: 1.0,
+            ..feather_viewer::RenderOptions::default()
         };
         let drawn = match feather_viewer::render(&page, &client, &options) {
             Ok(drawn) => drawn,

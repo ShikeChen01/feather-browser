@@ -206,6 +206,8 @@ pub(crate) struct HostState {
     pub user_agent: String,
     pub platform_override: Option<String>,
     pub accept_language: Option<String>,
+    pub emulated_media: feather_style::EmulatedMedia,
+    pub script_disabled: bool,
     /// The document is an XML document (its wrapper is an `XMLDocument`).
     pub xml_document: bool,
     /// An `error` event is being fired (an error in `onerror` is not
@@ -408,6 +410,8 @@ impl HostState {
             user_agent,
             platform_override: None,
             accept_language: None,
+            emulated_media: feather_style::EmulatedMedia::DEFAULT,
+            script_disabled: false,
             xml_document: false,
             reporting_error: false,
             compiled_handlers: HashSet::new(),

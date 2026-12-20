@@ -39,6 +39,7 @@ fn a_script_that_changes_the_page_shows_in_the_picture() {
         width: 200,
         height: 300,
         scale: 1.0,
+        ..RenderOptions::default()
     };
 
     let mut page = load_scripted(&client, &address, &Scripting::default()).unwrap();
@@ -129,6 +130,7 @@ impl Used {
             width: 300,
             height: 200,
             scale: 1.0,
+            ..RenderOptions::default()
         };
         let mut cache = feather_viewer::RenderCache::new();
         let drawn = session.render_interactive(&page, &options, &mut cache, &state, None).unwrap();
@@ -285,6 +287,7 @@ fn what_script_draws_on_a_canvas_is_painted() {
         width: 200,
         height: 200,
         scale: 1.0,
+        ..RenderOptions::default()
     };
     let mut page = load_scripted(&client, &address, &Scripting::default()).unwrap();
     let script = page.script.as_mut().expect("scripts");
@@ -318,6 +321,7 @@ fn what_script_does_to_the_sheets_is_drawn() {
         width: 100,
         height: 200,
         scale: 1.0,
+        ..RenderOptions::default()
     };
     let page = load_scripted(&client, &address, &Scripting::default()).unwrap();
     assert!(page.script.as_ref().expect("scripts").errors().is_empty());

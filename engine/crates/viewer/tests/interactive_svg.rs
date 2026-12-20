@@ -98,6 +98,7 @@ fn external_data_uri_sniffed_and_background_svg_render_crisply_at_scaled_size() 
             width: 100,
             height: 200,
             scale: 1.0,
+            ..RenderOptions::default()
         },
     )
     .unwrap();
@@ -148,6 +149,7 @@ fn external_data_uri_sniffed_and_background_svg_render_crisply_at_scaled_size() 
             width: 100,
             height: 200,
             scale: 2.0,
+            ..RenderOptions::default()
         },
     )
     .unwrap();
@@ -176,6 +178,7 @@ fn inline_svg_elements_size_and_render_in_html() {
             width: 120,
             height: 120,
             scale: 1.0,
+            ..RenderOptions::default()
         },
     )
     .unwrap();
@@ -237,6 +240,7 @@ fn find_link_at_resolves_nested_links_base_and_container_scroll() {
             width: 300,
             height: 200,
             scale: 1.0,
+            ..RenderOptions::default()
         },
     )
     .unwrap();
@@ -354,6 +358,7 @@ fn browser_session_history_http_cache_reuse_and_cookies_across_navigations() {
         width: 200,
         height: 100,
         scale: 1.0,
+        ..RenderOptions::default()
     };
 
     // 1. Navigate to /a -> sets cookie, caches /a, /shared.css, and /logo.svg.
@@ -523,6 +528,7 @@ fn inline_svg_is_styled_by_the_page_css_and_inherits_from_its_parent() {
             width: 100,
             height: 60,
             scale: 1.0,
+            ..RenderOptions::default()
         },
     )
     .unwrap();
@@ -590,6 +596,7 @@ fn inline_svg_image_is_fetched_through_the_page_and_obeys_csp_img_src() {
         width: 60,
         height: 60,
         scale: 1.0,
+        ..RenderOptions::default()
     };
 
     let page = load(&client, &format!("{origin}/page")).unwrap();

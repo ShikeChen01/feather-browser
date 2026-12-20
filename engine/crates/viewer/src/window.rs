@@ -994,6 +994,7 @@ fn window_options(window: &Window) -> RenderOptions {
         width: ((width as f32 / scale).ceil() as u32).max(1),
         height: ((height as f32 / scale).ceil() as u32).max(1),
         scale,
+        media: crate::EmulatedMedia::DEFAULT,
     }
 }
 

@@ -125,6 +125,7 @@ const OPTIONS: RenderOptions = RenderOptions {
     width: 400,
     height: 300,
     scale: 1.0,
+    media: feather_viewer::EmulatedMedia::DEFAULT,
 };
 
 /// A page being used: the session, the page, what is drawn.

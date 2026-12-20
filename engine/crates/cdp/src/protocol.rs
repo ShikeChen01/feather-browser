@@ -549,6 +549,8 @@ pub fn protocol_descriptor_json() -> JsonValue {
                         "setDeviceMetricsOverride",
                         "clearDeviceMetricsOverride",
                         "setUserAgentOverride",
+                        "setEmulatedMedia",
+                        "setScriptExecutionDisabled",
                     ],
                     &[],
                 ),

@@ -521,6 +521,15 @@ enum TabCmd {
         platform: Option<String>,
         reply: mpsc::SyncSender<Result<(), BrokerError>>,
     },
+    SetEmulatedMedia {
+        media: Option<String>,
+        features: Option<Vec<(String, String)>>,
+        reply: mpsc::SyncSender<Result<TabFrameMeta, BrokerError>>,
+    },
+    SetScriptExecutionDisabled {
+        disabled: bool,
+        reply: mpsc::SyncSender<Result<TabFrameMeta, BrokerError>>,
+    },
     Tick,
     ScriptTick,
     CapturePng {
@@ -863,6 +872,33 @@ impl FeatherTabHandle {
                 platform,
                 reply,
             })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn set_emulated_media_sync(
+        &self,
+        media: Option<String>,
+        features: Option<Vec<(String, String)>>,
+    ) -> Result<TabFrameMeta, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::SetEmulatedMedia {
+                media,
+                features,
+                reply,
+            })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn set_script_execution_disabled_sync(
+        &self,
+        disabled: bool,
+    ) -> Result<TabFrameMeta, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::SetScriptExecutionDisabled { disabled, reply })
             .map_err(|_| BrokerError::WorkerCrashed)?;
         rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
     }
@@ -1762,6 +1798,40 @@ fn run_tab_actor(
                     crashed = true;
                 }
                 let _ = reply.send(res);
+            }
+            TabCmd::SetEmulatedMedia {
+                media,
+                features,
+                reply,
+            } => {
+                let res = sandboxed.set_emulated_media(media, features);
+                crashed = handle_frame_result(
+                    tab_id,
+                    &sandboxed,
+                    &shared,
+                    &profile,
+                    &observer,
+                    &mut last_generation,
+                    &mut next_wakeup,
+                    block_before,
+                    res,
+                    Some(reply),
+                );
+            }
+            TabCmd::SetScriptExecutionDisabled { disabled, reply } => {
+                let res = sandboxed.set_script_execution_disabled(disabled);
+                crashed = handle_frame_result(
+                    tab_id,
+                    &sandboxed,
+                    &shared,
+                    &profile,
+                    &observer,
+                    &mut last_generation,
+                    &mut next_wakeup,
+                    block_before,
+                    res,
+                    Some(reply),
+                );
             }
             TabCmd::Tick => {
                 let res = sandboxed.tick();

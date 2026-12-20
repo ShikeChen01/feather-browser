@@ -379,6 +379,7 @@ fn pictures_the_page_shows() {
         width: 200,
         height: 100,
         scale: 1.0,
+        ..feather_viewer::RenderOptions::default()
     };
     let drawn = feather_viewer::render(&page, &client, &options).unwrap();
     let images = &drawn.images;
@@ -535,6 +536,7 @@ fn scaled_image_decoding_and_hidden_images() {
         width: 200,
         height: 150,
         scale: 1.0,
+        ..feather_viewer::RenderOptions::default()
     };
     let drawn = feather_viewer::render(&page, &client, &options).unwrap();
     assert_eq!(drawn.images.len(), 3, "{:?}", drawn.images.failed);
@@ -580,6 +582,7 @@ fn scaled_image_decoding_and_hidden_images() {
         width: 400,
         height: 300,
         scale: 2.0,
+        ..feather_viewer::RenderOptions::default()
     };
     let drawn_2x = feather_viewer::render(&page, &client, &options_2x).unwrap();
     assert_eq!(
@@ -659,6 +662,7 @@ fn resize_cache_avoids_refetching_images() {
             width: 800,
             height: 600,
             scale: 1.0,
+            ..feather_viewer::RenderOptions::default()
         },
         &mut cache,
     )
@@ -681,6 +685,7 @@ fn resize_cache_avoids_refetching_images() {
             width: 400,
             height: 300,
             scale: 1.0,
+            ..feather_viewer::RenderOptions::default()
         },
         &mut cache,
     )
@@ -722,6 +727,7 @@ fn resize_cache_avoids_refetching_images() {
             width: 400,
             height: 300,
             scale: 2.0,
+            ..feather_viewer::RenderOptions::default()
         },
         &mut cache,
     )

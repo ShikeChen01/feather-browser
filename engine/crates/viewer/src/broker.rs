@@ -524,6 +524,13 @@ pub(crate) enum BrokerMessage {
         accept_language: Option<String>,
         platform: Option<String>,
     },
+    SetEmulatedMedia {
+        media: Option<String>,
+        features: Option<Vec<(String, String)>>,
+    },
+    SetScriptExecutionDisabled {
+        disabled: bool,
+    },
     Tick {
         animations: bool,
     },
@@ -942,6 +949,20 @@ impl BrokerMessage {
                 }
                 obj
             }
+            BrokerMessage::SetEmulatedMedia { media, features } => {
+                let mut obj = JsonValue::obj([("type", JsonValue::from("SetEmulatedMedia"))]);
+                if let Some(m) = media {
+                    obj.set("media", JsonValue::from(m.as_str()));
+                }
+                if let Some(feats) = features {
+                    obj.set("features", headers_to_json(feats));
+                }
+                obj
+            }
+            BrokerMessage::SetScriptExecutionDisabled { disabled } => JsonValue::obj([
+                ("type", JsonValue::from("SetScriptExecutionDisabled")),
+                ("disabled", JsonValue::Bool(*disabled)),
+            ]),
             BrokerMessage::Tick { animations } => JsonValue::obj([
                 ("type", JsonValue::from("Tick")),
                 ("animations", JsonValue::Bool(*animations)),
@@ -1073,6 +1094,21 @@ impl BrokerMessage {
                     .get("platform")
                     .and_then(JsonValue::as_str)
                     .map(str::to_owned),
+            }),
+            "SetEmulatedMedia" => Ok(BrokerMessage::SetEmulatedMedia {
+                media: obj
+                    .get("media")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned),
+                features: obj
+                    .get("features")
+                    .map(|v| headers_from_json(Some(v))),
+            }),
+            "SetScriptExecutionDisabled" => Ok(BrokerMessage::SetScriptExecutionDisabled {
+                disabled: obj
+                    .get("disabled")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false),
             }),
             "Tick" => Ok(BrokerMessage::Tick {
                 animations: obj
@@ -1993,6 +2029,26 @@ impl SandboxedTab {
                 "expected Ack from worker, got {other:?}"
             ))),
         }
+    }
+
+    /// Emulates CSS media type (`"screen"`, `"print"`, `""`) and media features
+    /// (`prefers-color-scheme`, `prefers-reduced-motion`, etc.), re-rendering
+    /// the current page into [`SharedFrameSlot`].
+    pub fn set_emulated_media(
+        &mut self,
+        media: Option<String>,
+        features: Option<Vec<(String, String)>>,
+    ) -> Result<TabFrameMeta, BrokerError> {
+        self.send_expect_frame(&BrokerMessage::SetEmulatedMedia { media, features })
+    }
+
+    /// Disables or re-enables page script execution in the content worker,
+    /// updating `<noscript>` parsing, `@media (scripting)`, and timer/event suppression.
+    pub fn set_script_execution_disabled(
+        &mut self,
+        disabled: bool,
+    ) -> Result<TabFrameMeta, BrokerError> {
+        self.send_expect_frame(&BrokerMessage::SetScriptExecutionDisabled { disabled })
     }
 
     /// Disables or re-enables HTTP caching for broker-proxied fetches on this tab

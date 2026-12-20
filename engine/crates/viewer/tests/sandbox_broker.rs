@@ -641,6 +641,7 @@ fn profile_persistence_and_tracker_blocklist() {
                     width: 320,
                     height: 240,
                     scale: 1.0,
+                    ..RenderOptions::default()
                 },
             )
             .unwrap();
@@ -1315,6 +1316,7 @@ fn video_poster_renders_fetched_image() {
                 width: 128,
                 height: 128,
                 scale: 1.0,
+                ..RenderOptions::default()
             },
         )
         .unwrap();

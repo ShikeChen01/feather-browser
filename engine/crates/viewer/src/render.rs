@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use feather_gfx::{FaceOverride, Font, FontDesc, FontLibrary, FontStyle, Image, Surface};
 use feather_layout::Input;
 use feather_net::Client;
-use feather_style::{FontFamily, Options, SheetRef, Styles, Viewport};
+use feather_style::{EmulatedMedia, FontFamily, Options, SheetRef, Styles, Viewport};
 
 use crate::images::{ProbedFile, SvgHost};
 use crate::interact::{FormElements, Interaction};
@@ -26,6 +26,8 @@ pub struct RenderOptions {
     /// high-density one. The picture is `width * scale` by
     /// `height * scale` pixels.
     pub scale: f32,
+    /// Emulated CSS media type (`screen` / `print`) and media features.
+    pub media: EmulatedMedia,
 }
 
 impl Default for RenderOptions {
@@ -34,6 +36,7 @@ impl Default for RenderOptions {
             width: 1024,
             height: 768,
             scale: 1.0,
+            media: EmulatedMedia::DEFAULT,
         }
     }
 }
@@ -340,7 +343,8 @@ fn compute_styles(
     animations: &mut feather_style::Animations,
 ) -> Styles {
     let window = Viewport::new(options.width as f32, options.height as f32)
-        .with_scripting(page.scripting_enabled || page.script.is_some());
+        .with_scripting(page.scripting_enabled)
+        .with_emulated_media(options.media);
     let sheets: Vec<SheetRef<'_>> = page
         .sheets
         .iter()
@@ -429,7 +433,8 @@ pub(crate) fn render_state(
         &SvgHost {
             sheets: &page.sheets,
             viewport: Viewport::new(options.width as f32, options.height as f32)
-                .with_scripting(page.scripting_enabled || page.script.is_some()),
+                .with_scripting(page.scripting_enabled)
+                .with_emulated_media(options.media),
             fonts: Some(Rc::clone(&fonts)),
             scale: options.scale,
         },

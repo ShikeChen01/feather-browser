@@ -1294,6 +1294,48 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     ("base64Encoded", JsonValue::Bool(base64_encoded)),
                 ]))
             }
+            "Emulation.setEmulatedMedia" => {
+                let media = params
+                    .get("media")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                let features = params
+                    .get("features")
+                    .and_then(JsonValue::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                let name = item.get("name").and_then(JsonValue::as_str)?;
+                                let value = item
+                                    .get("value")
+                                    .and_then(JsonValue::as_str)
+                                    .unwrap_or("");
+                                Some((name.to_owned(), value.to_owned()))
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                let tid = target_id
+                    .ok_or_else(|| CdpError::invalid_params("missing target context"))?;
+                let tab = self.store.resolve_tab(tid)?;
+                tab.set_emulated_media_sync(media, features)
+                    .map_err(|e| CdpError::server_error(format!("setEmulatedMedia failed: {e}")))?;
+                Ok(JsonValue::empty_object())
+            }
+            "Emulation.setScriptExecutionDisabled" => {
+                let disabled = params
+                    .get("value")
+                    .and_then(JsonValue::as_bool)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing boolean 'value' parameter")
+                    })?;
+                let tid = target_id
+                    .ok_or_else(|| CdpError::invalid_params("missing target context"))?;
+                let tab = self.store.resolve_tab(tid)?;
+                tab.set_script_execution_disabled_sync(disabled).map_err(|e| {
+                    CdpError::server_error(format!("setScriptExecutionDisabled failed: {e}"))
+                })?;
+                Ok(JsonValue::empty_object())
+            }
             "Network.setUserAgentOverride" | "Emulation.setUserAgentOverride" => {
                 let user_agent = params
                     .get("userAgent")
@@ -1328,14 +1370,12 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
             | "Page.setFontSizes"
             | "Page.setAdBlockingEnabled"
             | "Emulation.setFocusEmulationEnabled"
-            | "Emulation.setEmulatedMedia"
             | "Emulation.setDefaultBackgroundColorOverride"
             | "Emulation.setTouchEmulationEnabled"
             | "Emulation.setEmitTouchEventsForMouse"
             | "Emulation.setLocaleOverride"
             | "Emulation.setTimezoneOverride"
             | "Emulation.setGeolocationOverride"
-            | "Emulation.setScriptExecutionDisabled"
             | "Overlay.setInspectMode"
             | "CSS.enable"
             | "CSS.disable"
@@ -4520,5 +4560,181 @@ mod tests {
         let _ = TcpStream::connect(addr);
         let _ = server_thread.join();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cdp_emulated_media_and_script_execution_disabled_work_end_to_end() {
+        let Ok(worker_exe) = crate::feather_tab::discover_worker_exe(None) else {
+            return;
+        };
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "feather-cdp-media-js-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let profile = FeatherProfile::open(tmp_dir.clone(), worker_exe, false, "", None).unwrap();
+        let event_sink_cell = Arc::new(OnceLock::new());
+        let protocol_states = Arc::new(Mutex::new(HashMap::new()));
+        let started_at = Instant::now();
+        let backend = FeatherCdpBackend::new(
+            HeadlessTargetStore::new(
+                Arc::clone(&profile),
+                Arc::clone(&protocol_states),
+                Arc::clone(&event_sink_cell),
+                started_at,
+            ),
+            Arc::clone(&profile),
+            protocol_states,
+            event_sink_cell,
+            started_at,
+        );
+        let html = "<!doctype html><html><head><style>\
+            #box { color: rgb(1, 2, 3); }\
+            @media (prefers-color-scheme: dark) { #box { color: rgb(200, 210, 220); } }\
+            @media print { #box { color: rgb(10, 20, 30); } }\
+            @media (scripting: none) { #sc { color: rgb(99, 88, 77); } }\
+            </style></head><body>\
+            <div id=box>hello</div><div id=sc>s</div>\
+            <noscript><p id=ns>fallback-text</p></noscript>\
+            <script>window.__ran = 'yes';</script>\
+            </body></html>";
+        let data_url = format!("data:text/html;charset=utf-8,{}", url_encode_simple(html));
+        let target = backend.create_target(&data_url).unwrap();
+        let tid = target.target_id.as_str();
+
+        let eval_str = |expr: &str| -> String {
+            let res = backend
+                .dispatch_command(
+                    Some(tid),
+                    "Runtime.evaluate",
+                    &JsonValue::obj([("expression", JsonValue::from(expr))]),
+                )
+                .unwrap();
+            res.get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let eval_bool = |expr: &str| -> bool {
+            let res = backend
+                .dispatch_command(
+                    Some(tid),
+                    "Runtime.evaluate",
+                    &JsonValue::obj([("expression", JsonValue::from(expr))]),
+                )
+                .unwrap();
+            res.get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false)
+        };
+
+        // Default: screen + light + scripting enabled.
+        assert_eq!(eval_str("window.__ran"), "yes");
+        assert!(eval_bool("window.matchMedia('screen').matches"));
+        assert!(!eval_bool("window.matchMedia('print').matches"));
+        assert!(eval_bool("window.matchMedia('(prefers-color-scheme: light)').matches"));
+        assert!(!eval_bool("window.matchMedia('(prefers-color-scheme: dark)').matches"));
+        assert_eq!(
+            eval_str("getComputedStyle(document.getElementById('box')).color"),
+            "rgb(1, 2, 3)"
+        );
+
+        // 1. Emulate dark mode.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Emulation.setEmulatedMedia",
+                &JsonValue::obj([(
+                    "features",
+                    JsonValue::Array(vec![JsonValue::obj([
+                        ("name", JsonValue::from("prefers-color-scheme")),
+                        ("value", JsonValue::from("dark")),
+                    ])]),
+                )]),
+            )
+            .unwrap();
+        assert!(eval_bool("window.matchMedia('(prefers-color-scheme: dark)').matches"));
+        assert!(!eval_bool("window.matchMedia('(prefers-color-scheme: light)').matches"));
+        assert_eq!(
+            eval_str("getComputedStyle(document.getElementById('box')).color"),
+            "rgb(200, 210, 220)"
+        );
+
+        // 2. Emulate print media.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Emulation.setEmulatedMedia",
+                &JsonValue::obj([("media", JsonValue::from("print"))]),
+            )
+            .unwrap();
+        assert!(eval_bool("window.matchMedia('print').matches"));
+        assert!(!eval_bool("window.matchMedia('screen').matches"));
+        assert_eq!(
+            eval_str("getComputedStyle(document.getElementById('box')).color"),
+            "rgb(10, 20, 30)"
+        );
+
+        // 3. Disable script execution and reload: <script> skipped, <noscript> parsed, @media (scripting: none) matches.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Emulation.setScriptExecutionDisabled",
+                &JsonValue::obj([("value", JsonValue::Bool(true))]),
+            )
+            .unwrap();
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Page.navigate",
+                &JsonValue::obj([("url", JsonValue::from(data_url.as_str()))]),
+            )
+            .unwrap();
+        assert_eq!(eval_str("typeof window.__ran"), "undefined");
+        assert_eq!(
+            eval_str("document.getElementById('ns') ? document.getElementById('ns').textContent : ''"),
+            "fallback-text"
+        );
+        assert!(eval_bool("window.matchMedia('(scripting: none)').matches"));
+        assert_eq!(
+            eval_str("getComputedStyle(document.getElementById('sc')).color"),
+            "rgb(99, 88, 77)"
+        );
+
+        // Re-enable script execution: navigation runs <script> again.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Emulation.setScriptExecutionDisabled",
+                &JsonValue::obj([("value", JsonValue::Bool(false))]),
+            )
+            .unwrap();
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Page.navigate",
+                &JsonValue::obj([("url", JsonValue::from(data_url.as_str()))]),
+            )
+            .unwrap();
+        assert_eq!(eval_str("window.__ran"), "yes");
+        assert!(eval_bool("window.matchMedia('(scripting: enabled)').matches"));
+
+        backend.shutdown_store();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn url_encode_simple(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() * 2);
+        for b in s.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(b as char);
+                }
+                _ => out.push_str(&format!("%{b:02X}")),
+            }
+        }
+        out
     }
 }

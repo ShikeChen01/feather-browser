@@ -419,6 +419,8 @@ struct TabState {
     loader_seq: u64,
     /// Hover, press, focus and form state driven by `Input.*` events.
     interaction: Interaction,
+    script_execution_disabled: bool,
+    saved_scripting: Option<crate::Scripting>,
 }
 
 impl TabState {
@@ -458,6 +460,8 @@ impl TabState {
             next_history_id: 1,
             loader_seq: 0,
             interaction: Interaction::new(),
+            script_execution_disabled: false,
+            saved_scripting: None,
         }
     }
 
@@ -1730,6 +1734,7 @@ impl EngineWorker {
                     width,
                     height,
                     scale,
+                    media: tab.options.media,
                 };
                 if let Some(scripting) = tab.session.scripting.as_mut() {
                     scripting.viewport = (width, height);
@@ -1744,7 +1749,11 @@ impl EngineWorker {
             }
             "Emulation.clearDeviceMetricsOverride" => {
                 let tab = self.find_tab_mut(target_id)?;
-                tab.options = RenderOptions::default();
+                let saved_media = tab.options.media;
+                tab.options = RenderOptions {
+                    media: saved_media,
+                    ..RenderOptions::default()
+                };
                 if let Some(scripting) = tab.session.scripting.as_mut() {
                     scripting.viewport = (tab.options.width, tab.options.height);
                 }
@@ -2530,6 +2539,79 @@ impl EngineWorker {
                 }
                 Ok(JsonValue::empty_object())
             }
+            "Emulation.setEmulatedMedia" => {
+                let media = params
+                    .get("media")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                let features = params
+                    .get("features")
+                    .and_then(JsonValue::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                let name = item.get("name").and_then(JsonValue::as_str)?;
+                                let value = item
+                                    .get("value")
+                                    .and_then(JsonValue::as_str)
+                                    .unwrap_or("");
+                                Some((name.to_owned(), value.to_owned()))
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                let tab = self.find_tab_mut(target_id)?;
+                tab.options
+                    .media
+                    .apply_cdp(media.as_deref(), features.as_deref());
+                if let Some(scripting) = tab.session.scripting.as_mut() {
+                    scripting.emulated_media = tab.options.media;
+                }
+                if let Some(saved) = tab.saved_scripting.as_mut() {
+                    saved.emulated_media = tab.options.media;
+                }
+                if let Some(page) = tab.page.as_mut()
+                    && let Some(script) = page.script.as_mut()
+                {
+                    script.set_emulated_media(tab.options.media);
+                }
+                if tab.page.is_some() {
+                    tab.rerender()?;
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Emulation.setScriptExecutionDisabled" => {
+                let disabled = params
+                    .get("value")
+                    .and_then(JsonValue::as_bool)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing boolean 'value' parameter")
+                    })?;
+                let tab = self.find_tab_mut(target_id)?;
+                tab.script_execution_disabled = disabled;
+                if disabled {
+                    if let Some(s) = tab.session.scripting.take() {
+                        tab.saved_scripting = Some(s);
+                    }
+                } else if tab.session.scripting.is_none() {
+                    tab.session.scripting = Some(
+                        tab.saved_scripting
+                            .take()
+                            .unwrap_or_else(|| crate::Scripting {
+                                viewport: (tab.options.width, tab.options.height),
+                                emulated_media: tab.options.media,
+                                ..crate::Scripting::default()
+                            }),
+                    );
+                }
+                if let Some(page) = tab.page.as_mut() {
+                    page.scripting_enabled = !disabled && page.syntax == crate::Syntax::Html;
+                    if let Some(script) = page.script.as_mut() {
+                        script.set_script_execution_disabled(disabled);
+                    }
+                    tab.rerender()?;
+                }
+                Ok(JsonValue::empty_object())
+            }
             "Network.setUserAgentOverride" | "Emulation.setUserAgentOverride" => {
                 let user_agent = params
                     .get("userAgent")
@@ -2577,14 +2659,12 @@ impl EngineWorker {
             | "Page.setFontSizes"
             | "Page.setAdBlockingEnabled"
             | "Emulation.setFocusEmulationEnabled"
-            | "Emulation.setEmulatedMedia"
             | "Emulation.setDefaultBackgroundColorOverride"
             | "Emulation.setTouchEmulationEnabled"
             | "Emulation.setEmitTouchEventsForMouse"
             | "Emulation.setLocaleOverride"
             | "Emulation.setTimezoneOverride"
             | "Emulation.setGeolocationOverride"
-            | "Emulation.setScriptExecutionDisabled"
             | "Overlay.setInspectMode"
             | "CSS.enable"
             | "CSS.disable"

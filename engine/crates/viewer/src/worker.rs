@@ -691,6 +691,7 @@ struct ContentWorker {
     user_agent: String,
     accept_language: Option<String>,
     platform_override: Option<String>,
+    script_execution_disabled: bool,
 }
 
 impl ContentWorker {
@@ -741,6 +742,7 @@ impl ContentWorker {
             user_agent: WORKER_USER_AGENT.to_owned(),
             accept_language: None,
             platform_override: None,
+            script_execution_disabled: false,
         }
     }
 
@@ -766,6 +768,7 @@ impl ContentWorker {
             dialog_policy: self.dialog_policy.clone(),
             accept_language: self.accept_language.clone(),
             platform: self.platform_override.clone(),
+            emulated_media: self.options.media,
         }
     }
 
@@ -910,6 +913,36 @@ impl ContentWorker {
                 self.platform_override.clone(),
             );
         }
+    }
+
+    fn handle_set_emulated_media(
+        &mut self,
+        media: Option<&str>,
+        features: Option<&[(String, String)]>,
+    ) -> Result<TabFrameMeta, String> {
+        self.options.media.apply_cdp(media, features);
+        if let Some(script) = self.page.as_mut().and_then(|p| p.script.as_mut()) {
+            script.set_emulated_media(self.options.media);
+        }
+        if self.page.is_some() {
+            self.rerender_and_publish()?;
+        }
+        Ok(self.frame_meta())
+    }
+
+    fn handle_set_script_execution_disabled(
+        &mut self,
+        disabled: bool,
+    ) -> Result<TabFrameMeta, String> {
+        self.script_execution_disabled = disabled;
+        if let Some(page) = self.page.as_mut() {
+            page.scripting_enabled = !disabled && page.syntax == Syntax::Html;
+            if let Some(script) = page.script.as_mut() {
+                script.set_script_execution_disabled(disabled);
+            }
+            self.rerender_and_publish()?;
+        }
+        Ok(self.frame_meta())
     }
 
     fn can_go_back(&self) -> bool {
@@ -1214,11 +1247,11 @@ impl ContentWorker {
     ) -> Result<TabFrameMeta, String> {
         let trimmed = raw_url.trim();
         let is_blank = trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank");
-        let scripting = self.scripting();
+        let scripting = (!self.script_execution_disabled).then(|| self.scripting());
 
         let mut fetcher = self.make_fetcher(cache_mode, post);
         let mut page = if is_blank {
-            let mut blank = load_with_fetcher(&mut fetcher, ABOUT_BLANK_DATA_URL, Some(&scripting))
+            let mut blank = load_with_fetcher(&mut fetcher, ABOUT_BLANK_DATA_URL, scripting.as_ref())
                 .map_err(|e| format!("about:blank load failed: {e}"))?;
             if let Ok(about_url) = Url::parse("about:blank", None) {
                 blank.url = about_url.clone();
@@ -1226,7 +1259,7 @@ impl ContentWorker {
             }
             blank
         } else {
-            load_with_fetcher(&mut fetcher, trimmed, Some(&scripting))
+            load_with_fetcher(&mut fetcher, trimmed, scripting.as_ref())
                 .map_err(|e| format!("load failed: {e}"))?
         };
 
@@ -1487,6 +1520,7 @@ impl ContentWorker {
             } else {
                 1.0
             },
+            media: self.options.media,
         };
         self.load_url(url, CacheMode::Default, None, HistoryOp::Push)
     }
@@ -1550,6 +1584,7 @@ impl ContentWorker {
             } else {
                 1.0
             },
+            media: self.options.media,
         };
         if let Some(page) = self.page.as_mut()
             && let Some(script) = page.script.as_mut()
@@ -1811,6 +1846,7 @@ impl ContentWorker {
                 Some(network),
             );
             if let Some(script) = page.script.as_mut() {
+                script.set_script_execution_disabled(self.script_execution_disabled);
                 script.set_viewport((self.options.width, self.options.height));
                 script.set_history_length(history_len);
                 script.set_scroll_silent(None, (f64::from(cur_scroll.0), f64::from(cur_scroll.1)));
@@ -2184,6 +2220,12 @@ pub fn run_content_worker() -> Result<(), String> {
             } => {
                 worker.handle_set_user_agent_override(user_agent, accept_language, platform);
                 WorkerMessage::Ack
+            }
+            BrokerMessage::SetEmulatedMedia { media, features } => wrap_frame(
+                worker.handle_set_emulated_media(media.as_deref(), features.as_deref()),
+            ),
+            BrokerMessage::SetScriptExecutionDisabled { disabled } => {
+                wrap_frame(worker.handle_set_script_execution_disabled(disabled))
             }
             BrokerMessage::Tick { animations } => wrap_frame(worker.handle_tick(animations)),
             BrokerMessage::Shutdown => {

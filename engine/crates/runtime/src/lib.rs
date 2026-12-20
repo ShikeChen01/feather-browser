@@ -67,6 +67,7 @@ use crate::event::TargetKey;
 use crate::host::{FireEvent, HostState, Task};
 
 pub use feather_forms::{FormState, FormSubmission};
+pub use feather_style::EmulatedMedia;
 pub use crate::input::{InputOutcome, KeyInput, KeyModifiers, PointerInput};
 
 /// The level of a console message.
@@ -257,6 +258,8 @@ pub struct RuntimeOptions {
     pub accept_language: Option<String>,
     /// Optional `navigator.platform` override.
     pub platform: Option<String>,
+    /// Emulated CSS media type and user-preference features (`matchMedia` / `getComputedStyle`).
+    pub emulated_media: EmulatedMedia,
 }
 
 impl Default for RuntimeOptions {
@@ -271,6 +274,7 @@ impl Default for RuntimeOptions {
             dialog_policy: DialogPolicy::default(),
             accept_language: None,
             platform: None,
+            emulated_media: EmulatedMedia::DEFAULT,
         }
     }
 }
@@ -553,6 +557,7 @@ impl Runtime {
         host.dialog_policy = options.dialog_policy;
         host.accept_language = options.accept_language.filter(|s| !s.is_empty());
         host.platform_override = options.platform.filter(|s| !s.is_empty());
+        host.emulated_media = options.emulated_media;
         let mut runtime = Runtime {
             agent,
             host,
@@ -607,6 +612,26 @@ impl Runtime {
         }
         self.host.accept_language = accept_language.filter(|s| !s.is_empty());
         self.host.platform_override = platform.filter(|s| !s.is_empty());
+    }
+
+    /// Updates the emulated CSS media type and media features (`matchMedia`,
+    /// `getComputedStyle`), invalidating cached computed styles.
+    pub fn set_emulated_media(&mut self, media: EmulatedMedia) {
+        if self.host.emulated_media != media {
+            self.host.emulated_media = media;
+            self.host.styles = None;
+            self.host.style_generation = self.host.style_generation.wrapping_add(1);
+        }
+    }
+
+    /// Disables or re-enables page script execution (timers, animation frames,
+    /// and DOM event handlers) and updates `@media (scripting)`.
+    pub fn set_script_execution_disabled(&mut self, disabled: bool) {
+        if self.host.script_disabled != disabled {
+            self.host.script_disabled = disabled;
+            self.host.styles = None;
+            self.host.style_generation = self.host.style_generation.wrapping_add(1);
+        }
     }
 
     /// Gives the page its network (the session's fetcher, sockets) and
@@ -728,6 +753,9 @@ impl Runtime {
     /// limit, for at most `budget` of wall time. Returns true if work that
     /// is due now is left.
     pub fn run_until_idle(&mut self, doc: &mut Document, budget: Duration) -> bool {
+        if self.host.script_disabled {
+            return false;
+        }
         let start = Instant::now();
         self.enter(doc);
         let mut more = false;
@@ -763,6 +791,9 @@ impl Runtime {
     /// Runs the animation frame callbacks (the "update the rendering"
     /// step); returns how many ran.
     pub fn run_animation_frame(&mut self, doc: &mut Document) -> usize {
+        if self.host.script_disabled {
+            return 0;
+        }
         if !self.host.anim_external {
             // Update animations and send events: styling moves the
             // timeline and finds what started, iterated and ended.
@@ -947,6 +978,9 @@ impl Runtime {
         doc: &mut Document,
         f: impl FnOnce(&mut Cx<'_>) -> JsResult<InputOutcome>,
     ) -> InputOutcome {
+        if self.host.script_disabled {
+            return InputOutcome::default();
+        }
         self.with_cx(doc, |cx| {
             let mut outcome = InputOutcome::default();
             let r = f(cx).map(|o| outcome = o);

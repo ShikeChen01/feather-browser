@@ -45,6 +45,7 @@ fn options() -> RenderOptions {
         width: 200,
         height: 100,
         scale: 1.0,
+        ..RenderOptions::default()
     }
 }
 

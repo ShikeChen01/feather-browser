@@ -363,7 +363,8 @@ fn w_match_media(cx: &mut Cx<'_>, this: Value, args: Args) -> JsResult<Value> {
     let matched = {
         let h = host!(cx);
         let vp = feather_style::Viewport::new(h.viewport.0 as f32, h.viewport.1 as f32)
-            .with_scripting(true);
+            .with_scripting(!h.script_disabled)
+            .with_emulated_media(h.emulated_media);
         feather_style::media_matches(&query, &vp)
     };
     let o = cx.new_object();

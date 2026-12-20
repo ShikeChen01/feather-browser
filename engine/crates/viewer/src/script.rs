@@ -155,6 +155,7 @@ impl PageScript {
             dialog_policy: scripting.dialog_policy.clone(),
             accept_language: scripting.accept_language.clone(),
             platform: scripting.platform.clone(),
+            emulated_media: scripting.emulated_media,
             ..RuntimeOptions::default()
         };
         let layout_assets = Rc::new(RefCell::new(ScriptLayoutAssets::default()));
@@ -209,6 +210,7 @@ impl PageScript {
             dialog_policy: scripting.dialog_policy.clone(),
             accept_language: scripting.accept_language.clone(),
             platform: scripting.platform.clone(),
+            emulated_media: scripting.emulated_media,
             ..RuntimeOptions::default()
         };
         let layout_assets = Rc::new(RefCell::new(ScriptLayoutAssets::default()));
@@ -344,6 +346,16 @@ impl PageScript {
     ) {
         self.runtime
             .set_user_agent_override(user_agent, accept_language, platform);
+    }
+
+    /// Updates emulated CSS media type and media features (`matchMedia`, `getComputedStyle`).
+    pub fn set_emulated_media(&mut self, media: feather_style::EmulatedMedia) {
+        self.runtime.set_emulated_media(media);
+    }
+
+    /// Disables or re-enables page script execution (timers, animation frames, events).
+    pub fn set_script_execution_disabled(&mut self, disabled: bool) {
+        self.runtime.set_script_execution_disabled(disabled);
     }
 
     /// Runs `source` as a script of the page.
