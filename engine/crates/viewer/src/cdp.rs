@@ -10,7 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,7 +20,8 @@ use feather_cdp::{
     ServerHandle, TargetInfo,
 };
 use feather_dom::{Document, Namespace, NodeId, NodeKind, QuirksMode};
-use feather_fetch::{CdpCookieParams, Cookie, DomainBlocklist, SameSite};
+use feather_fetch::{CdpCookieParams, Cookie, DomainBlocklist, Fetcher, SameSite, Transport};
+use feather_net::{CancelToken, Client, Redirects};
 use feather_url::Url;
 
 use crate::interact::{
@@ -133,6 +134,16 @@ impl ViewerCdpBackend {
     }
 
     fn shutdown_worker(&self) {
+        let hubs: Vec<Arc<crate::FetchInterceptHub>> = {
+            let map = self
+                .fetch_hubs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.values().cloned().collect()
+        };
+        for hub in hubs {
+            hub.disable();
+        }
         if let Ok(mut guard) = self.tx.lock()
             && let Some(tx) = guard.take()
         {
@@ -384,15 +395,19 @@ pub fn start_cdp_server_with_options(
     let server_config = options.server;
     let port = server_config.port;
 
+    let fetch_hubs: Arc<Mutex<HashMap<String, Arc<crate::FetchInterceptHub>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let worker_hubs = Arc::clone(&fetch_hubs);
+
     let worker = thread::Builder::new()
         .name("feather-viewer-cdp-engine".to_owned())
-        .spawn(move || run_engine_worker(rx, worker_sink, profile_dir, blocklist))
+        .spawn(move || run_engine_worker(rx, worker_sink, profile_dir, blocklist, worker_hubs))
         .map_err(|e| format!("failed to spawn viewer CDP engine worker: {e}"))?;
 
     let backend = Arc::new(ViewerCdpBackend {
         tx: Mutex::new(Some(tx)),
         closed: AtomicBool::new(false),
-        fetch_hubs: Arc::new(Mutex::new(HashMap::new())),
+        fetch_hubs,
     });
 
     // Create and load the initial page target before accepting TCP clients.
@@ -1387,6 +1402,170 @@ impl TabState {
     }
 }
 
+struct CdpInterceptTransport {
+    client: Client,
+    fetch_hubs: Arc<Mutex<HashMap<String, Arc<crate::FetchInterceptHub>>>>,
+    event_sink: Arc<OnceLock<EventSink>>,
+    current_target: Arc<Mutex<Option<String>>>,
+    next_net_id: AtomicU64,
+}
+
+impl CdpInterceptTransport {
+    fn active_hub(&self) -> Option<(Option<String>, Arc<crate::FetchInterceptHub>)> {
+        let cur = self
+            .current_target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let map = self
+            .fetch_hubs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ref tid) = cur
+            && let Some(hub) = map.get(tid)
+            && hub.is_enabled()
+        {
+            return Some((Some(tid.clone()), Arc::clone(hub)));
+        }
+        if let Some(hub) = map.get("__default__")
+            && hub.is_enabled()
+        {
+            return Some((cur, Arc::clone(hub)));
+        }
+        for (k, hub) in map.iter() {
+            if hub.is_enabled() {
+                let tid = if k == "__default__" {
+                    cur
+                } else {
+                    Some(k.clone())
+                };
+                return Some((tid, Arc::clone(hub)));
+            }
+        }
+        None
+    }
+
+    fn send_impl(
+        &self,
+        request: &feather_net::Request<'_>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<feather_net::Response, feather_net::Error> {
+        if let Some((target_id, hub)) = self.active_hub() {
+            let net_id = self.next_net_id.fetch_add(1, Ordering::Relaxed);
+            let hdrs: Vec<(String, String)> = request
+                .headers
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            let post_data = request
+                .body
+                .filter(|b| !b.is_empty())
+                .map(|b| String::from_utf8_lossy(b).into_owned());
+            let frame_id = target_id.as_deref().unwrap_or("");
+            if let Some(decision) = hub.pause_if_matched(
+                net_id,
+                request.method,
+                request.url,
+                &hdrs,
+                post_data,
+                "Fetch",
+                |info| {
+                    if let Some(sink) = self.event_sink.get() {
+                        sink.emit_event(
+                            target_id.as_deref(),
+                            "Fetch.requestPaused",
+                            crate::paused_request_to_cdp_json(info, frame_id),
+                        );
+                    }
+                },
+            ) {
+                match decision {
+                    crate::FetchDecision::Fulfill {
+                        status,
+                        status_text,
+                        headers,
+                        body,
+                    } => {
+                        return Ok(feather_net::Response {
+                            url: request.url.to_owned(),
+                            status,
+                            status_text,
+                            headers,
+                            body,
+                        });
+                    }
+                    crate::FetchDecision::Fail { .. } => {
+                        return Err(feather_net::Error::Connect { code: 0 });
+                    }
+                    crate::FetchDecision::Continue {
+                        url,
+                        method,
+                        headers,
+                        post_data,
+                    } => {
+                        let eff_url = url.as_deref().unwrap_or(request.url);
+                        let eff_method = method.as_deref().unwrap_or(request.method);
+                        let owned_headers: Vec<(String, String)>;
+                        let header_refs: Vec<(&str, &str)> = if let Some(override_hdrs) = headers {
+                            owned_headers = override_hdrs;
+                            owned_headers
+                                .iter()
+                                .map(|(k, v)| (k.as_str(), v.as_str()))
+                                .collect()
+                        } else {
+                            request.headers.clone()
+                        };
+                        let eff_body: Option<&[u8]> = match post_data.as_deref() {
+                            Some(b) => Some(b),
+                            None => request.body,
+                        };
+                        let next_req = feather_net::Request {
+                            method: eff_method,
+                            url: eff_url,
+                            headers: header_refs,
+                            body: eff_body,
+                        };
+                        return match cancel {
+                            Some(tok) => self.client.send_cancellable(
+                                &next_req,
+                                Redirects::Manual,
+                                tok,
+                            ),
+                            None => self.client.send_with_redirects(&next_req, Redirects::Manual),
+                        };
+                    }
+                }
+            }
+        }
+        match cancel {
+            Some(tok) => self
+                .client
+                .send_cancellable(request, Redirects::Manual, tok),
+            None => self.client.send_with_redirects(request, Redirects::Manual),
+        }
+    }
+}
+
+impl Transport for CdpInterceptTransport {
+    fn send(
+        &self,
+        request: &feather_net::Request<'_>,
+    ) -> Result<feather_net::Response, feather_net::Error> {
+        self.send_impl(request, None)
+    }
+
+    fn send_cancellable(
+        &self,
+        request: &feather_net::Request<'_>,
+        cancel: &CancelToken,
+    ) -> Result<feather_net::Response, feather_net::Error> {
+        if cancel.is_canceled() {
+            return Err(feather_net::Error::Canceled);
+        }
+        self.send_impl(request, Some(cancel))
+    }
+}
+
 struct EngineWorker {
     tabs: Vec<TabState>,
     active_target_id: Option<String>,
@@ -1394,16 +1573,39 @@ struct EngineWorker {
     profile_dir: Option<PathBuf>,
     blocklist: Option<Arc<DomainBlocklist>>,
     event_sink: Arc<OnceLock<EventSink>>,
+    fetch_hubs: Arc<Mutex<HashMap<String, Arc<crate::FetchInterceptHub>>>>,
+    current_target: Arc<Mutex<Option<String>>>,
     started_at: Instant,
 }
 
 impl EngineWorker {
+    fn build_session(
+        fetch_hubs: &Arc<Mutex<HashMap<String, Arc<crate::FetchInterceptHub>>>>,
+        event_sink: &Arc<OnceLock<EventSink>>,
+        current_target: &Arc<Mutex<Option<String>>>,
+    ) -> Result<BrowserSession, String> {
+        let client = Client::new(DEFAULT_USER_AGENT).map_err(|e| e.to_string())?;
+        let transport = Arc::new(CdpInterceptTransport {
+            client,
+            fetch_hubs: Arc::clone(fetch_hubs),
+            event_sink: Arc::clone(event_sink),
+            current_target: Arc::clone(current_target),
+            next_net_id: AtomicU64::new(1),
+        });
+        let fetcher = Fetcher::new(DEFAULT_USER_AGENT)
+            .map_err(|e| e.to_string())?
+            .with_transport(transport);
+        Ok(BrowserSession::from_fetcher(fetcher))
+    }
+
     fn new(
         event_sink: Arc<OnceLock<EventSink>>,
         profile_dir: Option<PathBuf>,
         blocklist: Option<Arc<DomainBlocklist>>,
+        fetch_hubs: Arc<Mutex<HashMap<String, Arc<crate::FetchInterceptHub>>>>,
     ) -> Self {
-        let mut shared_session = BrowserSession::new(DEFAULT_USER_AGENT).ok();
+        let current_target = Arc::new(Mutex::new(None));
+        let mut shared_session = Self::build_session(&fetch_hubs, &event_sink, &current_target).ok();
         if let Some(session) = shared_session.as_mut() {
             if let Some(ref dir) = profile_dir {
                 let _ = session.load_profile(dir);
@@ -1419,8 +1621,17 @@ impl EngineWorker {
             profile_dir,
             blocklist,
             event_sink,
+            fetch_hubs,
+            current_target,
             started_at: Instant::now(),
         }
+    }
+
+    fn set_current_target(&self, target_id: Option<&str>) {
+        *self
+            .current_target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = target_id.map(str::to_owned);
     }
 
     fn new_tab_session(&mut self) -> Result<BrowserSession, CdpError> {
@@ -1434,8 +1645,9 @@ impl EngineWorker {
             }
             return Ok(session);
         }
-        let mut session = BrowserSession::new(DEFAULT_USER_AGENT)
-            .map_err(|e| CdpError::internal_error(format!("failed to create session: {e}")))?;
+        let mut session =
+            Self::build_session(&self.fetch_hubs, &self.event_sink, &self.current_target)
+                .map_err(|e| CdpError::internal_error(format!("failed to create session: {e}")))?;
         if let Some(ref dir) = self.profile_dir {
             let _ = session.load_profile(dir);
         }
@@ -1470,6 +1682,7 @@ impl EngineWorker {
             }
         };
         let session = self.new_tab_session()?;
+        self.set_current_target(Some(&id));
         let mut tab = TabState::new(id, session, Arc::clone(&self.event_sink), self.started_at);
         tab.load_and_render(url, false)?;
         let info = tab.target_info();
@@ -1479,6 +1692,14 @@ impl EngineWorker {
     }
 
     fn close_target(&mut self, target_id: &str) -> Result<bool, CdpError> {
+        if let Some(hub) = self
+            .fetch_hubs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(target_id)
+        {
+            hub.disable();
+        }
         let before = self.tabs.len();
         self.tabs.retain(|t| t.id != target_id);
         let closed = self.tabs.len() != before;
@@ -1563,6 +1784,9 @@ impl EngineWorker {
         method: &str,
         params: &JsonValue,
     ) -> Result<JsonValue, CdpError> {
+        if let Some(tid) = target_id {
+            self.set_current_target(Some(tid));
+        }
         match method {
             "Page.enable" => {
                 let tab = self.find_tab_mut(target_id)?;
@@ -3739,8 +3963,9 @@ fn run_engine_worker(
     event_sink: Arc<OnceLock<EventSink>>,
     profile_dir: Option<PathBuf>,
     blocklist: Option<Arc<DomainBlocklist>>,
+    fetch_hubs: Arc<Mutex<HashMap<String, Arc<crate::FetchInterceptHub>>>>,
 ) {
-    let mut worker = EngineWorker::new(event_sink, profile_dir, blocklist);
+    let mut worker = EngineWorker::new(event_sink, profile_dir, blocklist, fetch_hubs);
     loop {
         let request = match worker.next_script_wakeup() {
             Some(wait) => {

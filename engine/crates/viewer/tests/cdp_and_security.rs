@@ -679,12 +679,12 @@ impl WsTestClient {
         }
     }
 
-    fn send_rpc(
+    fn send_rpc_async(
         &mut self,
         method: &str,
         params: JsonValue,
         session_id: Option<&str>,
-    ) -> JsonValue {
+    ) -> i64 {
         let id = self.next_id;
         self.next_id += 1;
         let mut req = JsonValue::obj([
@@ -704,6 +704,16 @@ impl WsTestClient {
             Some([0x12, 0x34, 0x56, 0x78]),
         )
         .unwrap();
+        id
+    }
+
+    fn send_rpc(
+        &mut self,
+        method: &str,
+        params: JsonValue,
+        session_id: Option<&str>,
+    ) -> JsonValue {
+        let id = self.send_rpc_async(method, params, session_id);
 
         loop {
             let msg = self.read_json_message();
@@ -1788,6 +1798,113 @@ fn cdp_timers_scroll_history_images_and_script_nav_errors() {
             .and_then(|r| r.get("value"))
             .and_then(JsonValue::as_str),
         Some(page1_url.as_str())
+    );
+
+    ws.close();
+    cdp.shutdown();
+}
+
+#[test]
+fn cdp_fetch_interception_fulfills_paused_request() {
+    let server = TestHttpServer::start(|path| match path {
+        "/index" => HttpReply::new(
+            "200 OK",
+            "text/html; charset=utf-8",
+            "<!doctype html><html><head><title>FetchTest</title></head><body>ok</body></html>",
+        ),
+        "/secret" => HttpReply::new("200 OK", "text/plain", b"FROM-ORIGIN".to_vec()),
+        _ => HttpReply::new("404 Not Found", "text/plain", b"missing".to_vec()),
+    });
+
+    let index_url = format!("{}/index", server.origin());
+    let secret_url = format!("{}/secret", server.origin());
+    let cdp = start_cdp_server(0, Some(&index_url)).unwrap();
+    let port = cdp.port();
+
+    let targets = http_get_json(port, "/json/list");
+    let target_id = targets.as_array().unwrap()[0]
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_owned();
+
+    let mut ws = WsTestClient::connect(port, &format!("/devtools/page/{target_id}"));
+    let enable = ws.send_rpc(
+        "Fetch.enable",
+        JsonValue::obj([(
+            "patterns",
+            JsonValue::Array(vec![JsonValue::obj([(
+                "urlPattern",
+                JsonValue::from("*secret*"),
+            )])]),
+        )]),
+        None,
+    );
+    assert!(
+        enable.get("result").is_some(),
+        "Fetch.enable failed: {enable}"
+    );
+
+    let eval_id = ws.send_rpc_async(
+        "Runtime.evaluate",
+        JsonValue::obj([
+            (
+                "expression",
+                JsonValue::from(format!("fetch('{secret_url}').then(r => r.text())")),
+            ),
+            ("awaitPromise", JsonValue::from(true)),
+            ("returnByValue", JsonValue::from(true)),
+        ]),
+        None,
+    );
+
+    let mut fulfilled = false;
+    let eval_reply = loop {
+        let msg = ws.read_json_message();
+        if msg.get("method").and_then(JsonValue::as_str) == Some("Fetch.requestPaused") {
+            let req_id = msg
+                .get("params")
+                .and_then(|p| p.get("requestId"))
+                .and_then(JsonValue::as_str)
+                .expect("Fetch.requestPaused missing requestId")
+                .to_owned();
+            let _ = ws.send_rpc_async(
+                "Fetch.fulfillRequest",
+                JsonValue::obj([
+                    ("requestId", JsonValue::from(req_id)),
+                    ("responseCode", JsonValue::from(200_i64)),
+                    (
+                        "responseHeaders",
+                        JsonValue::Array(vec![JsonValue::obj([
+                            ("name", JsonValue::from("Content-Type")),
+                            ("value", JsonValue::from("text/plain")),
+                        ])]),
+                    ),
+                    ("body", JsonValue::from("SU5URVJDRVBURUQ=")), // "INTERCEPTED"
+                ]),
+                None,
+            );
+            fulfilled = true;
+        } else if msg.get("id").and_then(JsonValue::as_i64) == Some(eval_id) {
+            break msg;
+        }
+    };
+
+    assert!(fulfilled, "expected Fetch.requestPaused event");
+    assert_eq!(
+        eval_reply
+            .get("result")
+            .and_then(|r| r.get("result"))
+            .and_then(|r| r.get("value"))
+            .and_then(JsonValue::as_str),
+        Some("INTERCEPTED"),
+        "unexpected eval_reply: {eval_reply}"
+    );
+
+    let disable = ws.send_rpc("Fetch.disable", JsonValue::empty_object(), None);
+    assert!(
+        disable.get("result").is_some(),
+        "Fetch.disable failed: {disable}"
     );
 
     ws.close();
