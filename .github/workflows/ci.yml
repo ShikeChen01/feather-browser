@@ -1,4 +1,4 @@
-name: CI (Fast Linux, Portable Engine & MCP Checks)
+name: CI (Linux Engine, macOS Build & MCP Checks)
 
 on:
   pull_request:
@@ -10,9 +10,116 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  linux-shell-and-portable-engine:
-    name: Linux Shell + 11 Portable Engine Crates (No Sandbox CI)
+  linux-engine-and-shell:
+    name: Linux Shell + Native Engine Tests & Build
     runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native runtime libraries for dlopen engine backends
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libicu-dev \
+            libcurl4 \
+            libcairo2 \
+            libfreetype6 \
+            libfontconfig1 \
+            libharfbuzz0b \
+            libjpeg-turbo8 \
+            libwebp7 \
+            fonts-dejavu-core
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry & targets
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            engine -> engine/target
+
+      - name: Format, clippy & test root shell (Linux)
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test -- --nocapture
+
+      - name: Clippy native Linux engine crates
+        working-directory: engine
+        run: |
+          set -euo pipefail
+          cargo clippy --no-deps --all-targets \
+            -p feather-wincrypto \
+            -p feather-encoding \
+            -p feather-icu \
+            -p feather-net \
+            -p feather-fetch \
+            -p feather-cdp \
+            -p feather-security \
+            -p feather-media \
+            -p feather-gfx \
+            -p feather-canvas \
+            -p feather-svg \
+            -p feather-sandbox \
+            -p feather-runtime \
+            -p feather-viewer \
+            -- -D warnings
+
+      - name: Test 11 pure-Rust core engine crates
+        working-directory: engine
+        run: |
+          set -euo pipefail
+          cargo test \
+            -p feather-bigint \
+            -p feather-date \
+            -p feather-dom \
+            -p feather-forms \
+            -p feather-regexp \
+            -p feather-style \
+            -p feather-webcore \
+            -p feather-xml
+          cargo test -p feather-css --lib --test robustness --test selectors
+          cargo test -p feather-html --lib --test parsing
+          cargo test -p feather-url --lib
+
+      - name: Test native Linux OS-leaf & runtime/viewer engine crates
+        working-directory: engine
+        run: |
+          set -euo pipefail
+          cargo build -p feather-sandbox --example sandbox_probe
+          cargo test \
+            -p feather-wincrypto \
+            -p feather-icu \
+            -p feather-net \
+            -p feather-fetch \
+            -p feather-cdp \
+            -p feather-security \
+            -p feather-media \
+            -p feather-svg \
+            -p feather-sandbox \
+            -p feather-runtime \
+            -p feather-viewer
+          cargo test -p feather-encoding --lib
+          cargo test -p feather-canvas --lib --test canvas_suite
+          cargo test -p feather-gfx --lib --test deferred --test l5b --test layers --test pixels --test scaled
+
+      - name: Build release feather-viewer and feather binaries (Linux)
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path engine/Cargo.toml -p feather-viewer
+          cargo build --release
+
+  macos-engine-and-shell:
+    name: macOS Shell + Native Engine Check & Core Tests
+    runs-on: macos-latest
 
     steps:
       - name: Checkout repository
@@ -30,30 +137,28 @@ jobs:
             . -> target
             engine -> engine/target
 
-      - name: Check formatting, clippy & tests (Linux Compatibility Host)
+      - name: Format, clippy & test root shell (macOS)
         run: |
           set -euo pipefail
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
           cargo test -- --nocapture
 
-      - name: Test 11 zero-OS-dependency pure-Rust engine crates
+      - name: Check feather-viewer and test native macOS engine crates
         working-directory: engine
         run: |
           set -euo pipefail
-          cargo fmt --check
+          cargo check -p feather-viewer
+          cargo build -p feather-sandbox --example sandbox_probe
           cargo test \
-            -p feather-bigint \
-            -p feather-css \
-            -p feather-date \
-            -p feather-dom \
-            -p feather-forms \
-            -p feather-html \
-            -p feather-regexp \
-            -p feather-style \
-            -p feather-url \
-            -p feather-webcore \
-            -p feather-xml
+            -p feather-wincrypto \
+            -p feather-icu \
+            -p feather-net \
+            -p feather-media \
+            -p feather-sandbox \
+            -p feather-viewer
+          cargo test -p feather-encoding --lib
+          cargo test -p feather-gfx --lib --test deferred --test l5b --test layers --test pixels --test scaled
 
   mcp-build:
     name: Official MCP Server (TypeScript Build)
