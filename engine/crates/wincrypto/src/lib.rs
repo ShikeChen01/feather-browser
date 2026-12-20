@@ -21,7 +21,12 @@
 
 #![deny(unsafe_code)]
 
+#[cfg(windows)]
 #[allow(unsafe_code)]
+mod ffi;
+#[cfg(unix)]
+#[allow(unsafe_code)]
+#[path = "unix.rs"]
 mod ffi;
 
 use std::fmt;
@@ -84,11 +89,22 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Windows CNG call failed (NTSTATUS 0x{:08X})",
-            self.status as u32
-        )
+        #[cfg(windows)]
+        {
+            write!(
+                f,
+                "Windows CNG call failed (NTSTATUS 0x{:08X})",
+                self.status as u32
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            write!(
+                f,
+                "system crypto call failed (status 0x{:08X})",
+                self.status as u32
+            )
+        }
     }
 }
 
