@@ -11,14 +11,7 @@
 
 #include "feather_icu.h"
 #include "feather_icu_intl.h"
-
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
+#include "icu_dl.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -73,6 +66,7 @@ constexpr int32_t URES_ARRAY = 8;
 constexpr int32_t UDAT_PATTERN = -2;
 
 struct Api {
+  feather_icu_dl::IcuLibrary lib;
   bool loaded = false;
   UEnumeration* (*ucal_getKeywordValuesForLocale)(const char*, const char*, UBool,
                                                   UErrorCode*) = nullptr;
@@ -185,24 +179,15 @@ struct Api {
                           UErrorCode*) = nullptr;
 };
 
-template <typename Fn>
-bool sym(HMODULE mod, const char* name, Fn& out) {
-  FARPROC proc = GetProcAddress(mod, name);
-  if (!proc) return false;
-  static_assert(sizeof(out) == sizeof(proc), "function pointer size mismatch");
-  std::memcpy(&out, &proc, sizeof(out));
-  return true;
-}
-
 Api g_api;
 std::once_flag g_once;
 
 const Api* api() {
   std::call_once(g_once, []() {
-    HMODULE m = LoadLibraryExW(L"icu.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!m) return;
+    feather_icu_dl::IcuLibrary lib;
+    if (!lib.open()) return;
     bool all = true;
-#define S(name) all = sym(m, #name, g_api.name) && all
+#define S(name) all = lib.load_sym(#name, g_api.name) && all
     S(ucal_getKeywordValuesForLocale);
     S(ucol_getKeywordValuesForLocale);
     S(ucol_getKeywordValues);
@@ -236,7 +221,12 @@ const Api* api() {
     S(udatpg_close);
     S(udatpg_getBestPatternWithOptions);
     S(udatpg_getDefaultHourCycle);
+#ifdef _WIN32
     S(udatpg_getFieldDisplayName);
+#else
+    // Optional on older Unix ICU versions (< 71).
+    lib.load_sym("udatpg_getFieldDisplayName", g_api.udatpg_getFieldDisplayName);
+#endif
     S(udat_open);
     S(udat_close);
     S(udat_toPattern);
@@ -290,9 +280,10 @@ const Api* api() {
     S(u_strToLower);
 #undef S
     if (!all) {
-      FreeLibrary(m);
+      lib.close();
       return;
     }
+    g_api.lib = std::move(lib);
     g_api.loaded = true;
   });
   return g_api.loaded ? &g_api : nullptr;
@@ -847,7 +838,7 @@ extern "C" int32_t feather_icu_dtpg_field_display_name(const char* locale, size_
     }
     *out = {};
     const Api* a = api();
-    if (!a) return FEATHER_ICU_UNAVAILABLE;
+    if (!a || !a->udatpg_getFieldDisplayName) return FEATHER_ICU_UNAVAILABLE;
     std::string loc;
     int32_t st = to_icu_locale(a, locale, locale_len, loc);
     if (st != FEATHER_ICU_OK) return st;

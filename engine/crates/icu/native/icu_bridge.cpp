@@ -12,14 +12,11 @@
 //   are guarded by a global mutex.
 
 #include "feather_icu.h"
+#include "icu_dl.h"
 
-#ifndef NOMINMAX
-#define NOMINMAX
+#ifndef _WIN32
+#include <unistd.h>
 #endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
 
 #include <cmath>
 #include <cstdio>
@@ -159,7 +156,7 @@ constexpr int32_t UBRK_DONE = -1;
 // Dynamic icu.dll function table
 // ---------------------------------------------------------------------------
 struct IcuApi {
-  HMODULE module = nullptr;
+  feather_icu_dl::IcuLibrary lib;
   bool loaded = false;
 
   // Version
@@ -301,18 +298,22 @@ struct IcuApi {
   int32_t (*ubrk_next)(UBreakIterator*) = nullptr;
   int32_t (*ubrk_getRuleStatus)(UBreakIterator*) = nullptr;
 
+#ifdef _WIN32
   // Optional kernel32 helper for ISO-3166 region lookup (Win10 1709+).
   int(WINAPI* get_user_default_geo_name)(LPWSTR, int) = nullptr;
+#endif
 };
 
+#ifdef _WIN32
 template <typename Fn>
-bool load_sym(HMODULE mod, const char* name, Fn& out) {
+bool load_win_sym(HMODULE mod, const char* name, Fn& out) {
   FARPROC proc = GetProcAddress(mod, name);
   if (!proc) return false;
   static_assert(sizeof(out) == sizeof(proc), "function pointer size mismatch");
   std::memcpy(&out, &proc, sizeof(out));
   return true;
 }
+#endif
 
 IcuApi g_api;
 std::once_flag g_api_once;
@@ -320,108 +321,113 @@ std::mutex g_host_tz_mutex;
 
 const IcuApi* get_api() {
   std::call_once(g_api_once, []() {
-    // LOAD_LIBRARY_SEARCH_SYSTEM32 ensures we only ever load the OS icu.dll.
-    HMODULE mod = LoadLibraryExW(L"icu.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!mod) return;
+    feather_icu_dl::IcuLibrary lib;
+    if (!lib.open()) return;
 
     bool ok = true;
-    ok = ok && load_sym(mod, "u_getVersion", g_api.u_getVersion);
-    ok = ok && load_sym(mod, "ucal_open", g_api.ucal_open);
-    ok = ok && load_sym(mod, "ucal_close", g_api.ucal_close);
-    ok = ok && load_sym(mod, "ucal_setMillis", g_api.ucal_setMillis);
-    ok = ok && load_sym(mod, "ucal_get", g_api.ucal_get);
-    ok = ok && load_sym(mod, "ucal_inDaylightTime", g_api.ucal_inDaylightTime);
-    ok = ok && load_sym(mod, "ucal_getTimeZoneDisplayName", g_api.ucal_getTimeZoneDisplayName);
-    ok = ok && load_sym(mod, "ucal_getCanonicalTimeZoneID", g_api.ucal_getCanonicalTimeZoneID);
-    ok = ok && load_sym(mod, "ucal_getDefaultTimeZone", g_api.ucal_getDefaultTimeZone);
-    ok = ok && load_sym(mod, "ucal_getTimeZoneIDForWindowsID", g_api.ucal_getTimeZoneIDForWindowsID);
-    ok = ok && load_sym(mod, "ucal_openTimeZoneIDEnumeration", g_api.ucal_openTimeZoneIDEnumeration);
-    ok = ok && load_sym(mod, "ucal_getTZDataVersion", g_api.ucal_getTZDataVersion);
-    ok = ok && load_sym(mod, "uenum_close", g_api.uenum_close);
-    ok = ok && load_sym(mod, "uenum_unext", g_api.uenum_unext);
-    ok = ok && load_sym(mod, "uloc_getDefault", g_api.uloc_getDefault);
-    ok = ok && load_sym(mod, "uloc_forLanguageTag", g_api.uloc_forLanguageTag);
-    ok = ok && load_sym(mod, "uloc_toLanguageTag", g_api.uloc_toLanguageTag);
-    ok = ok && load_sym(mod, "uloc_addLikelySubtags", g_api.uloc_addLikelySubtags);
-    ok = ok && load_sym(mod, "uloc_minimizeSubtags", g_api.uloc_minimizeSubtags);
-    ok = ok && load_sym(mod, "uldn_openForContext", g_api.uldn_openForContext);
-    ok = ok && load_sym(mod, "uldn_close", g_api.uldn_close);
-    ok = ok && load_sym(mod, "uldn_languageDisplayName", g_api.uldn_languageDisplayName);
-    ok = ok && load_sym(mod, "uldn_regionDisplayName", g_api.uldn_regionDisplayName);
-    ok = ok && load_sym(mod, "uldn_scriptDisplayName", g_api.uldn_scriptDisplayName);
-    ok = ok && load_sym(mod, "uldn_keyValueDisplayName", g_api.uldn_keyValueDisplayName);
-    ok = ok && load_sym(mod, "uldn_localeDisplayName", g_api.uldn_localeDisplayName);
-    ok = ok && load_sym(mod, "ucurr_getName", g_api.ucurr_getName);
-    ok = ok && load_sym(mod, "ucol_open", g_api.ucol_open);
-    ok = ok && load_sym(mod, "ucol_close", g_api.ucol_close);
-    ok = ok && load_sym(mod, "ucol_setAttribute", g_api.ucol_setAttribute);
-    ok = ok && load_sym(mod, "ucol_strcoll", g_api.ucol_strcoll);
-    ok = ok && load_sym(mod, "ucol_strcollUTF8", g_api.ucol_strcollUTF8);
-    ok = ok && load_sym(mod, "unumf_openForSkeletonAndLocale", g_api.unumf_openForSkeletonAndLocale);
-    ok = ok && load_sym(mod, "unumf_close", g_api.unumf_close);
-    ok = ok && load_sym(mod, "unumf_openResult", g_api.unumf_openResult);
-    ok = ok && load_sym(mod, "unumf_closeResult", g_api.unumf_closeResult);
-    ok = ok && load_sym(mod, "unumf_formatDouble", g_api.unumf_formatDouble);
-    ok = ok && load_sym(mod, "unumf_formatInt", g_api.unumf_formatInt);
-    ok = ok && load_sym(mod, "unumf_formatDecimal", g_api.unumf_formatDecimal);
-    ok = ok && load_sym(mod, "unumf_resultAsValue", g_api.unumf_resultAsValue);
-    ok = ok && load_sym(mod, "ufmtval_getString", g_api.ufmtval_getString);
-    ok = ok && load_sym(mod, "ufmtval_nextPosition", g_api.ufmtval_nextPosition);
-    ok = ok && load_sym(mod, "ucfpos_open", g_api.ucfpos_open);
-    ok = ok && load_sym(mod, "ucfpos_close", g_api.ucfpos_close);
-    ok = ok && load_sym(mod, "ucfpos_constrainCategory", g_api.ucfpos_constrainCategory);
-    ok = ok && load_sym(mod, "ucfpos_getCategory", g_api.ucfpos_getCategory);
-    ok = ok && load_sym(mod, "ucfpos_getField", g_api.ucfpos_getField);
-    ok = ok && load_sym(mod, "ucfpos_getIndexes", g_api.ucfpos_getIndexes);
-    ok = ok && load_sym(mod, "ufieldpositer_open", g_api.ufieldpositer_open);
-    ok = ok && load_sym(mod, "ufieldpositer_close", g_api.ufieldpositer_close);
-    ok = ok && load_sym(mod, "ufieldpositer_next", g_api.ufieldpositer_next);
-    ok = ok && load_sym(mod, "uplrules_openForType", g_api.uplrules_openForType);
-    ok = ok && load_sym(mod, "uplrules_close", g_api.uplrules_close);
-    ok = ok && load_sym(mod, "uplrules_select", g_api.uplrules_select);
-    ok = ok && load_sym(mod, "ulistfmt_openForType", g_api.ulistfmt_openForType);
-    ok = ok && load_sym(mod, "ulistfmt_close", g_api.ulistfmt_close);
-    ok = ok && load_sym(mod, "ulistfmt_format", g_api.ulistfmt_format);
-    ok = ok && load_sym(mod, "ulistfmt_openResult", g_api.ulistfmt_openResult);
-    ok = ok && load_sym(mod, "ulistfmt_closeResult", g_api.ulistfmt_closeResult);
-    ok = ok && load_sym(mod, "ulistfmt_formatStringsToResult", g_api.ulistfmt_formatStringsToResult);
-    ok = ok && load_sym(mod, "ulistfmt_resultAsValue", g_api.ulistfmt_resultAsValue);
-    ok = ok && load_sym(mod, "udatpg_open", g_api.udatpg_open);
-    ok = ok && load_sym(mod, "udatpg_close", g_api.udatpg_close);
-    ok = ok && load_sym(mod, "udatpg_getBestPattern", g_api.udatpg_getBestPattern);
-    ok = ok && load_sym(mod, "udat_open", g_api.udat_open);
-    ok = ok && load_sym(mod, "udat_close", g_api.udat_close);
-    ok = ok && load_sym(mod, "udat_format", g_api.udat_format);
-    ok = ok && load_sym(mod, "udat_formatForFields", g_api.udat_formatForFields);
-    ok = ok && load_sym(mod, "ureldatefmt_open", g_api.ureldatefmt_open);
-    ok = ok && load_sym(mod, "ureldatefmt_close", g_api.ureldatefmt_close);
-    ok = ok && load_sym(mod, "ureldatefmt_openResult", g_api.ureldatefmt_openResult);
-    ok = ok && load_sym(mod, "ureldatefmt_closeResult", g_api.ureldatefmt_closeResult);
-    ok = ok && load_sym(mod, "ureldatefmt_formatToResult", g_api.ureldatefmt_formatToResult);
+    ok = ok && lib.load_sym("u_getVersion", g_api.u_getVersion);
+    ok = ok && lib.load_sym("ucal_open", g_api.ucal_open);
+    ok = ok && lib.load_sym("ucal_close", g_api.ucal_close);
+    ok = ok && lib.load_sym("ucal_setMillis", g_api.ucal_setMillis);
+    ok = ok && lib.load_sym("ucal_get", g_api.ucal_get);
+    ok = ok && lib.load_sym("ucal_inDaylightTime", g_api.ucal_inDaylightTime);
+    ok = ok && lib.load_sym("ucal_getTimeZoneDisplayName", g_api.ucal_getTimeZoneDisplayName);
+    ok = ok && lib.load_sym("ucal_getCanonicalTimeZoneID", g_api.ucal_getCanonicalTimeZoneID);
+    ok = ok && lib.load_sym("ucal_getDefaultTimeZone", g_api.ucal_getDefaultTimeZone);
+#ifdef _WIN32
+    ok = ok && lib.load_sym("ucal_getTimeZoneIDForWindowsID", g_api.ucal_getTimeZoneIDForWindowsID);
+#else
+    lib.load_sym("ucal_getTimeZoneIDForWindowsID", g_api.ucal_getTimeZoneIDForWindowsID);
+#endif
+    ok = ok && lib.load_sym("ucal_openTimeZoneIDEnumeration", g_api.ucal_openTimeZoneIDEnumeration);
+    ok = ok && lib.load_sym("ucal_getTZDataVersion", g_api.ucal_getTZDataVersion);
+    ok = ok && lib.load_sym("uenum_close", g_api.uenum_close);
+    ok = ok && lib.load_sym("uenum_unext", g_api.uenum_unext);
+    ok = ok && lib.load_sym("uloc_getDefault", g_api.uloc_getDefault);
+    ok = ok && lib.load_sym("uloc_forLanguageTag", g_api.uloc_forLanguageTag);
+    ok = ok && lib.load_sym("uloc_toLanguageTag", g_api.uloc_toLanguageTag);
+    ok = ok && lib.load_sym("uloc_addLikelySubtags", g_api.uloc_addLikelySubtags);
+    ok = ok && lib.load_sym("uloc_minimizeSubtags", g_api.uloc_minimizeSubtags);
+    ok = ok && lib.load_sym("uldn_openForContext", g_api.uldn_openForContext);
+    ok = ok && lib.load_sym("uldn_close", g_api.uldn_close);
+    ok = ok && lib.load_sym("uldn_languageDisplayName", g_api.uldn_languageDisplayName);
+    ok = ok && lib.load_sym("uldn_regionDisplayName", g_api.uldn_regionDisplayName);
+    ok = ok && lib.load_sym("uldn_scriptDisplayName", g_api.uldn_scriptDisplayName);
+    ok = ok && lib.load_sym("uldn_keyValueDisplayName", g_api.uldn_keyValueDisplayName);
+    ok = ok && lib.load_sym("uldn_localeDisplayName", g_api.uldn_localeDisplayName);
+    ok = ok && lib.load_sym("ucurr_getName", g_api.ucurr_getName);
+    ok = ok && lib.load_sym("ucol_open", g_api.ucol_open);
+    ok = ok && lib.load_sym("ucol_close", g_api.ucol_close);
+    ok = ok && lib.load_sym("ucol_setAttribute", g_api.ucol_setAttribute);
+    ok = ok && lib.load_sym("ucol_strcoll", g_api.ucol_strcoll);
+    ok = ok && lib.load_sym("ucol_strcollUTF8", g_api.ucol_strcollUTF8);
+    ok = ok && lib.load_sym("unumf_openForSkeletonAndLocale", g_api.unumf_openForSkeletonAndLocale);
+    ok = ok && lib.load_sym("unumf_close", g_api.unumf_close);
+    ok = ok && lib.load_sym("unumf_openResult", g_api.unumf_openResult);
+    ok = ok && lib.load_sym("unumf_closeResult", g_api.unumf_closeResult);
+    ok = ok && lib.load_sym("unumf_formatDouble", g_api.unumf_formatDouble);
+    ok = ok && lib.load_sym("unumf_formatInt", g_api.unumf_formatInt);
+    ok = ok && lib.load_sym("unumf_formatDecimal", g_api.unumf_formatDecimal);
+    ok = ok && lib.load_sym("unumf_resultAsValue", g_api.unumf_resultAsValue);
+    ok = ok && lib.load_sym("ufmtval_getString", g_api.ufmtval_getString);
+    ok = ok && lib.load_sym("ufmtval_nextPosition", g_api.ufmtval_nextPosition);
+    ok = ok && lib.load_sym("ucfpos_open", g_api.ucfpos_open);
+    ok = ok && lib.load_sym("ucfpos_close", g_api.ucfpos_close);
+    ok = ok && lib.load_sym("ucfpos_constrainCategory", g_api.ucfpos_constrainCategory);
+    ok = ok && lib.load_sym("ucfpos_getCategory", g_api.ucfpos_getCategory);
+    ok = ok && lib.load_sym("ucfpos_getField", g_api.ucfpos_getField);
+    ok = ok && lib.load_sym("ucfpos_getIndexes", g_api.ucfpos_getIndexes);
+    ok = ok && lib.load_sym("ufieldpositer_open", g_api.ufieldpositer_open);
+    ok = ok && lib.load_sym("ufieldpositer_close", g_api.ufieldpositer_close);
+    ok = ok && lib.load_sym("ufieldpositer_next", g_api.ufieldpositer_next);
+    ok = ok && lib.load_sym("uplrules_openForType", g_api.uplrules_openForType);
+    ok = ok && lib.load_sym("uplrules_close", g_api.uplrules_close);
+    ok = ok && lib.load_sym("uplrules_select", g_api.uplrules_select);
+    ok = ok && lib.load_sym("ulistfmt_openForType", g_api.ulistfmt_openForType);
+    ok = ok && lib.load_sym("ulistfmt_close", g_api.ulistfmt_close);
+    ok = ok && lib.load_sym("ulistfmt_format", g_api.ulistfmt_format);
+    ok = ok && lib.load_sym("ulistfmt_openResult", g_api.ulistfmt_openResult);
+    ok = ok && lib.load_sym("ulistfmt_closeResult", g_api.ulistfmt_closeResult);
+    ok = ok && lib.load_sym("ulistfmt_formatStringsToResult", g_api.ulistfmt_formatStringsToResult);
+    ok = ok && lib.load_sym("ulistfmt_resultAsValue", g_api.ulistfmt_resultAsValue);
+    ok = ok && lib.load_sym("udatpg_open", g_api.udatpg_open);
+    ok = ok && lib.load_sym("udatpg_close", g_api.udatpg_close);
+    ok = ok && lib.load_sym("udatpg_getBestPattern", g_api.udatpg_getBestPattern);
+    ok = ok && lib.load_sym("udat_open", g_api.udat_open);
+    ok = ok && lib.load_sym("udat_close", g_api.udat_close);
+    ok = ok && lib.load_sym("udat_format", g_api.udat_format);
+    ok = ok && lib.load_sym("udat_formatForFields", g_api.udat_formatForFields);
+    ok = ok && lib.load_sym("ureldatefmt_open", g_api.ureldatefmt_open);
+    ok = ok && lib.load_sym("ureldatefmt_close", g_api.ureldatefmt_close);
+    ok = ok && lib.load_sym("ureldatefmt_openResult", g_api.ureldatefmt_openResult);
+    ok = ok && lib.load_sym("ureldatefmt_closeResult", g_api.ureldatefmt_closeResult);
+    ok = ok && lib.load_sym("ureldatefmt_formatToResult", g_api.ureldatefmt_formatToResult);
     ok = ok &&
-         load_sym(mod, "ureldatefmt_formatNumericToResult", g_api.ureldatefmt_formatNumericToResult);
-    ok = ok && load_sym(mod, "ureldatefmt_resultAsValue", g_api.ureldatefmt_resultAsValue);
-    ok = ok && load_sym(mod, "ubrk_open", g_api.ubrk_open);
-    ok = ok && load_sym(mod, "ubrk_close", g_api.ubrk_close);
-    ok = ok && load_sym(mod, "ubrk_setText", g_api.ubrk_setText);
-    ok = ok && load_sym(mod, "ubrk_first", g_api.ubrk_first);
-    ok = ok && load_sym(mod, "ubrk_next", g_api.ubrk_next);
-    ok = ok && load_sym(mod, "ubrk_getRuleStatus", g_api.ubrk_getRuleStatus);
+         lib.load_sym("ureldatefmt_formatNumericToResult", g_api.ureldatefmt_formatNumericToResult);
+    ok = ok && lib.load_sym("ureldatefmt_resultAsValue", g_api.ureldatefmt_resultAsValue);
+    ok = ok && lib.load_sym("ubrk_open", g_api.ubrk_open);
+    ok = ok && lib.load_sym("ubrk_close", g_api.ubrk_close);
+    ok = ok && lib.load_sym("ubrk_setText", g_api.ubrk_setText);
+    ok = ok && lib.load_sym("ubrk_first", g_api.ubrk_first);
+    ok = ok && lib.load_sym("ubrk_next", g_api.ubrk_next);
+    ok = ok && lib.load_sym("ubrk_getRuleStatus", g_api.ubrk_getRuleStatus);
 
-    // Optional newer ICU exports (present on Win11 ICU 72.1).
-    load_sym(mod, "ucal_getHostTimeZone", g_api.ucal_getHostTimeZone);
-    load_sym(mod, "ucal_getTimeZoneOffsetFromLocal", g_api.ucal_getTimeZoneOffsetFromLocal);
+    // Optional newer ICU exports (present on Win11 ICU 72.1 / modern libicu).
+    lib.load_sym("ucal_getHostTimeZone", g_api.ucal_getHostTimeZone);
+    lib.load_sym("ucal_getTimeZoneOffsetFromLocal", g_api.ucal_getTimeZoneOffsetFromLocal);
 
+#ifdef _WIN32
     if (HMODULE k32 = GetModuleHandleW(L"kernel32.dll")) {
-      load_sym(k32, "GetUserDefaultGeoName", g_api.get_user_default_geo_name);
+      load_win_sym(k32, "GetUserDefaultGeoName", g_api.get_user_default_geo_name);
     }
+#endif
 
     if (!ok) {
-      FreeLibrary(mod);
+      lib.close();
       return;
     }
 
-    g_api.module = mod;
+    g_api.lib = std::move(lib);
     g_api.loaded = true;
   });
   return g_api.loaded ? &g_api : nullptr;
@@ -749,6 +755,7 @@ struct SegmenterHandle {
   UBreakIterator* bi = nullptr;
 };
 
+#ifdef _WIN32
 // Helper to query user region (ISO-3166-1 alpha-2 ASCII) without spawning any process.
 bool get_windows_region_ascii(const IcuApi* api, char out_region[16]) {
   out_region[0] = '\0';
@@ -765,6 +772,7 @@ bool get_windows_region_ascii(const IcuApi* api, char out_region[16]) {
   out_region[out_len] = '\0';
   return out_len >= 2;
 }
+#endif
 
 bool is_etc_unknown(const std::vector<uint16_t>& id) {
   static constexpr char kUnknown[] = "Etc/Unknown";
@@ -806,6 +814,56 @@ int32_t canonicalize_tz_vec(const IcuApi* api,
   }
   return FEATHER_ICU_OK;
 }
+
+#ifndef _WIN32
+bool ascii_to_u16_tz(const char* s, size_t len, std::vector<uint16_t>& out) {
+  out.clear();
+  if (!s || len == 0 || len > kMaxTzIdUnits) return false;
+  out.reserve(len);
+  for (size_t i = 0; i < len; ++i) {
+    const auto b = static_cast<unsigned char>(s[i]);
+    if (b < 0x21 || b >= 0x7F) return false;
+    out.push_back(static_cast<uint16_t>(b));
+  }
+  return true;
+}
+
+bool try_unix_tz_candidate(const IcuApi* api,
+                           const char* raw,
+                           size_t len,
+                           std::vector<uint16_t>& out_canon) {
+  while (len > 0 && (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n')) {
+    ++raw;
+    --len;
+  }
+  while (len > 0 && (raw[len - 1] == ' ' || raw[len - 1] == '\t' || raw[len - 1] == '\r' ||
+                     raw[len - 1] == '\n')) {
+    --len;
+  }
+  if (len == 0) return false;
+  if (raw[0] == ':') {
+    ++raw;
+    --len;
+  }
+  std::string sv(raw, len);
+  constexpr char kZoneinfo[] = "zoneinfo/";
+  const size_t pos = sv.rfind(kZoneinfo);
+  if (pos != std::string::npos) {
+    sv = sv.substr(pos + sizeof(kZoneinfo) - 1);
+  }
+  if (sv.rfind("posix/", 0) == 0 || sv.rfind("right/", 0) == 0) {
+    sv = sv.substr(6);
+  }
+  while (!sv.empty() && sv.front() == '/') {
+    sv.erase(sv.begin());
+  }
+  std::vector<uint16_t> u16;
+  if (!ascii_to_u16_tz(sv.data(), sv.size(), u16)) return false;
+  return canonicalize_tz_vec(api, u16.data(), u16.size(), true /* require_system */, out_canon,
+                             nullptr) == FEATHER_ICU_OK &&
+         !out_canon.empty();
+}
+#endif
 
 // Wrap top-level C entry points so C++ exceptions never cross FFI boundaries.
 template <typename Fn>
@@ -918,11 +976,12 @@ extern "C" int32_t feather_icu_tz_local_id(FeatherIcuU16Buf* out) {
 
     std::vector<uint16_t> candidate;
 
+#ifdef _WIN32
     // 1. In-process Windows Dynamic Time Zone + CLDR Windows->IANA mapping.
     DYNAMIC_TIME_ZONE_INFORMATION dtzi = {};
     DWORD dtzi_res = GetDynamicTimeZoneInformation(&dtzi);
     if (dtzi_res != TIME_ZONE_ID_INVALID && !dtzi.DynamicDaylightTimeDisabled &&
-        dtzi.TimeZoneKeyName[0] != L'\0') {
+        dtzi.TimeZoneKeyName[0] != L'\0' && api->ucal_getTimeZoneIDForWindowsID) {
       size_t key_len = 0;
       while (key_len < std::size(dtzi.TimeZoneKeyName) && dtzi.TimeZoneKeyName[key_len] != L'\0') {
         ++key_len;
@@ -954,6 +1013,35 @@ extern "C" int32_t feather_icu_tz_local_id(FeatherIcuU16Buf* out) {
         }
       }
     }
+#else
+    // 1a. TZ environment variable.
+    if (const char* tz_env = std::getenv("TZ")) {
+      if (tz_env[0] != '\0') {
+        try_unix_tz_candidate(api, tz_env, std::strlen(tz_env), candidate);
+      }
+    }
+
+    // 1b. Symlink target of /etc/localtime (extract IANA ID after "zoneinfo/").
+    if (candidate.empty()) {
+      char link_buf[512] = {};
+      const ssize_t n = readlink("/etc/localtime", link_buf, sizeof(link_buf) - 1);
+      if (n > 0) {
+        link_buf[n] = '\0';
+        try_unix_tz_candidate(api, link_buf, static_cast<size_t>(n), candidate);
+      }
+    }
+
+    // 1c. /etc/timezone (Debian/Ubuntu).
+    if (candidate.empty()) {
+      if (FILE* f = std::fopen("/etc/timezone", "r")) {
+        char line[256] = {};
+        if (std::fgets(line, static_cast<int>(sizeof(line)), f)) {
+          try_unix_tz_candidate(api, line, std::strlen(line), candidate);
+        }
+        std::fclose(f);
+      }
+    }
+#endif
 
     // 2. Fallback: ucal_getHostTimeZone (handles DynamicDaylightTimeDisabled / custom zones).
     if (candidate.empty() && api->ucal_getHostTimeZone) {
@@ -2387,8 +2475,8 @@ std::once_flag g_tz_transition_once;
 TzTransitionFn get_tz_transition() {
   std::call_once(g_tz_transition_once, []() {
     const IcuApi* api = get_api();
-    if (!api || !api->module) return;
-    load_sym(api->module, "ucal_getTimeZoneTransitionDate", g_tz_transition);
+    if (!api || !api->lib.is_open()) return;
+    api->lib.load_sym("ucal_getTimeZoneTransitionDate", g_tz_transition);
   });
   return g_tz_transition;
 }

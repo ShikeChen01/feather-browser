@@ -31,9 +31,36 @@ fn utc_ms(year: i64, month: i64, day: i64, hour: i64, min: i64, sec: i64) -> f64
     (secs as f64) * 1_000.0
 }
 
+fn require_icu() -> bool {
+    #[cfg(windows)]
+    {
+        assert!(
+            is_available(),
+            "System32\\icu.dll should be available on Windows 11"
+        );
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        is_available()
+    }
+}
+
 #[test]
 fn windows_icu_version_and_availability() {
-    assert!(is_available(), "System32\\icu.dll should be available on Windows 11");
+    if !require_icu() {
+        assert_eq!(try_icu_version(), Err(IcuError::Unavailable));
+        assert!(icu_version().is_empty());
+        assert_eq!(tzdata_version(), Err(IcuError::Unavailable));
+        assert_eq!(default_locale(), Err(IcuError::Unavailable));
+        assert_eq!(TimeZone::local(), Err(IcuError::Unavailable));
+        assert_eq!(TimeZone::from_iana("UTC"), Err(IcuError::Unavailable));
+        assert_eq!(canonical_timezone_id("UTC"), None);
+        assert!(available_timezones().is_empty());
+        assert_eq!(canonicalize_locale("en-US"), Err(IcuError::Unavailable));
+        assert!(Collator::new("en-US", &CollatorOptions::default()).is_err());
+        return;
+    }
     let ver = icu_version();
     let try_ver = try_icu_version().expect("try_icu_version should succeed");
     assert_eq!(ver, try_ver);
@@ -44,17 +71,20 @@ fn windows_icu_version_and_availability() {
         .expect("version should have major component")
         .parse()
         .expect("major version should be numeric");
-    assert!(major >= 68, "expected modern Windows ICU version, got {ver}");
+    assert!(major >= 66, "expected modern ICU version, got {ver}");
 
     let tz_ver = tzdata_version().expect("tzdata_version should succeed");
     assert!(!tz_ver.is_empty());
     let def_loc = default_locale().expect("default_locale should succeed");
     assert!(!def_loc.is_empty());
-    println!("Detected Windows ICU version: {ver}, TZDB: {tz_ver}, default locale: {def_loc}");
+    println!("Detected ICU version: {ver}, TZDB: {tz_ver}, default locale: {def_loc}");
 }
 
 #[test]
 fn timezone_local_and_iana_zones_and_historical_dst() {
+    if !require_icu() {
+        return;
+    }
     // Local host timezone (in-process, zero child processes).
     let local = TimeZone::local().expect("TimeZone::local should succeed");
     assert!(!local.id().is_empty());
@@ -77,7 +107,9 @@ fn timezone_local_and_iana_zones_and_historical_dst() {
     assert_eq!(utc.offset_for_utc_ms(jan_2024), 0.0);
     assert_eq!(utc.offset_for_utc_ms(jul_2024), 0.0);
     assert_eq!(utc.is_daylight_time(jul_2024), Some(false));
-    let utc_name = utc.display_name(jan_2024, "en-US").expect("UTC display name");
+    let utc_name = utc
+        .display_name(jan_2024, "en-US")
+        .expect("UTC display name");
     assert!(
         utc_name.contains("Universal") || utc_name.contains("UTC"),
         "unexpected UTC display name: {utc_name}"
@@ -102,8 +134,16 @@ fn timezone_local_and_iana_zones_and_historical_dst() {
         ny.name_for_utc(jan_2024).as_deref(),
         Some("Eastern Standard Time")
     );
-    assert_eq!(ny.display_name_with_style(jan_2024, "en-US", true).as_deref(), Some("EST"));
-    assert_eq!(ny.display_name_with_style(jul_2024, "en-US", true).as_deref(), Some("EDT"));
+    assert_eq!(
+        ny.display_name_with_style(jan_2024, "en-US", true)
+            .as_deref(),
+        Some("EST")
+    );
+    assert_eq!(
+        ny.display_name_with_style(jul_2024, "en-US", true)
+            .as_deref(),
+        Some("EDT")
+    );
 
     // Historical DST law change in America/New_York:
     // - 2006-03-15 was standard time (-5h) before the 2007 Energy Policy Act moved DST to March
@@ -181,7 +221,11 @@ fn timezone_local_and_iana_zones_and_historical_dst() {
     );
 
     let zones = available_timezones();
-    assert!(zones.len() > 300, "expected >300 canonical zones, got {}", zones.len());
+    assert!(
+        zones.len() > 300,
+        "expected >300 canonical zones, got {}",
+        zones.len()
+    );
     assert!(zones.iter().any(|z| z == "America/New_York"));
     assert!(zones.iter().any(|z| z == "Australia/Lord_Howe"));
     assert!(zones.iter().any(|z| z == "Europe/London"));
@@ -195,10 +239,16 @@ fn timezone_local_and_iana_zones_and_historical_dst() {
 
 #[test]
 fn locale_canonicalization_likely_subtags_and_display_names() {
+    if !require_icu() {
+        return;
+    }
     assert_eq!(canonicalize_locale("en-us").unwrap(), "en-US");
     assert_eq!(canonicalize_locale("zh-hant-tw").unwrap(), "zh-Hant-TW");
     assert_eq!(canonicalize_locale("SR-CYRL-RS").unwrap(), "sr-Cyrl-RS");
-    assert_eq!(canonicalize_locale("en-u-ca-gregory").unwrap(), "en-u-ca-gregory");
+    assert_eq!(
+        canonicalize_locale("en-u-ca-gregory").unwrap(),
+        "en-u-ca-gregory"
+    );
     assert_eq!(canonicalize_locale("und").unwrap(), "und");
 
     assert_eq!(maximize_locale("en").unwrap(), "en-Latn-US");
@@ -211,31 +261,45 @@ fn locale_canonicalization_likely_subtags_and_display_names() {
 
     // Display names across kinds and locales
     assert_eq!(
-        display_name("en-US", DisplayNameKind::Language, "fr").unwrap().as_deref(),
+        display_name("en-US", DisplayNameKind::Language, "fr")
+            .unwrap()
+            .as_deref(),
         Some("French")
     );
     assert_eq!(
-        display_name("de-DE", DisplayNameKind::Language, "fr").unwrap().as_deref(),
+        display_name("de-DE", DisplayNameKind::Language, "fr")
+            .unwrap()
+            .as_deref(),
         Some("Französisch")
     );
     assert_eq!(
-        display_name("en-US", DisplayNameKind::Region, "JP").unwrap().as_deref(),
+        display_name("en-US", DisplayNameKind::Region, "JP")
+            .unwrap()
+            .as_deref(),
         Some("Japan")
     );
     assert_eq!(
-        display_name("de-DE", DisplayNameKind::Region, "US").unwrap().as_deref(),
+        display_name("de-DE", DisplayNameKind::Region, "US")
+            .unwrap()
+            .as_deref(),
         Some("Vereinigte Staaten")
     );
     assert_eq!(
-        display_name("en-US", DisplayNameKind::Script, "Cyrl").unwrap().as_deref(),
+        display_name("en-US", DisplayNameKind::Script, "Cyrl")
+            .unwrap()
+            .as_deref(),
         Some("Cyrillic")
     );
     assert_eq!(
-        display_name("en-US", DisplayNameKind::Currency, "USD").unwrap().as_deref(),
+        display_name("en-US", DisplayNameKind::Currency, "USD")
+            .unwrap()
+            .as_deref(),
         Some("US Dollar")
     );
     assert_eq!(
-        display_name("en-US", DisplayNameKind::Currency, "EUR").unwrap().as_deref(),
+        display_name("en-US", DisplayNameKind::Currency, "EUR")
+            .unwrap()
+            .as_deref(),
         Some("Euro")
     );
     assert_eq!(
@@ -315,6 +379,9 @@ fn locale_canonicalization_likely_subtags_and_display_names() {
 
 #[test]
 fn collator_options_and_locales() {
+    if !require_icu() {
+        return;
+    }
     // Sensitivity::Base — case and accents ignored
     let base = Collator::new(
         "en-US",
@@ -421,6 +488,9 @@ fn collator_options_and_locales() {
 
 #[test]
 fn number_formatter_styles_and_parts() {
+    if !require_icu() {
+        return;
+    }
     // Decimal en-US vs de-DE
     let en_dec = NumberFormatter::new("en-US", &NumberFormatOptions::default()).unwrap();
     let de_dec = NumberFormatter::new("de-DE", &NumberFormatOptions::default()).unwrap();
@@ -556,10 +626,25 @@ fn number_formatter_styles_and_parts() {
 
     // NaN & Infinity
     let nan_parts = en_dec.format_f64_to_parts(f64::NAN).unwrap();
-    assert!(nan_parts.parts.iter().any(|p| p.kind == NumberPartKind::Nan));
+    assert!(
+        nan_parts
+            .parts
+            .iter()
+            .any(|p| p.kind == NumberPartKind::Nan)
+    );
     let inf_parts = en_dec.format_f64_to_parts(f64::NEG_INFINITY).unwrap();
-    assert!(inf_parts.parts.iter().any(|p| p.kind == NumberPartKind::MinusSign));
-    assert!(inf_parts.parts.iter().any(|p| p.kind == NumberPartKind::Infinity));
+    assert!(
+        inf_parts
+            .parts
+            .iter()
+            .any(|p| p.kind == NumberPartKind::MinusSign)
+    );
+    assert!(
+        inf_parts
+            .parts
+            .iter()
+            .any(|p| p.kind == NumberPartKind::Infinity)
+    );
 
     // format_i64 & exact format_decimal (BigInt-scale precision!)
     assert_eq!(en_dec.format_i64(9_876_543_210).unwrap(), "9,876,543,210");
@@ -571,6 +656,9 @@ fn number_formatter_styles_and_parts() {
 
 #[test]
 fn plural_rules_cardinal_and_ordinal_across_locales() {
+    if !require_icu() {
+        return;
+    }
     // English cardinal
     let en_card = PluralRules::new("en", PluralType::Cardinal).unwrap();
     assert_eq!(en_card.select(0.0), PluralCategory::Other);
@@ -613,6 +701,9 @@ fn plural_rules_cardinal_and_ordinal_across_locales() {
 
 #[test]
 fn list_formatter_locales_styles_and_parts() {
+    if !require_icu() {
+        return;
+    }
     let en_and = ListFormatter::new("en-US", ListType::Conjunction, ListStyle::Long).unwrap();
     assert_eq!(en_and.format(&["A", "B", "C"]).unwrap(), "A, B, and C");
     assert_eq!(en_and.format(&["A", "B"]).unwrap(), "A and B");
@@ -650,6 +741,9 @@ fn list_formatter_locales_styles_and_parts() {
 
 #[test]
 fn datetime_formatter_timezones_skeletons_styles_and_parts() {
+    if !require_icu() {
+        return;
+    }
     // Fixed instant: 2024-07-04T18:30:00Z
     // - UTC:              2024-07-04 18:30
     // - America/New_York: 2024-07-04 14:30 (EDT = UTC-4)
@@ -683,9 +777,24 @@ fn datetime_formatter_timezones_skeletons_styles_and_parts() {
     let parts = styled.format_to_parts(instant).unwrap();
     let joined: String = parts.parts.iter().map(|p| p.value.as_str()).collect();
     assert_eq!(joined, parts.text);
-    assert!(parts.parts.iter().any(|p| p.kind == DateTimePartKind::Year && p.value == "2024"));
-    assert!(parts.parts.iter().any(|p| p.kind == DateTimePartKind::Month && p.value == "July"));
-    assert!(parts.parts.iter().any(|p| p.kind == DateTimePartKind::Day && p.value == "4"));
+    assert!(
+        parts
+            .parts
+            .iter()
+            .any(|p| p.kind == DateTimePartKind::Year && p.value == "2024")
+    );
+    assert!(
+        parts
+            .parts
+            .iter()
+            .any(|p| p.kind == DateTimePartKind::Month && p.value == "July")
+    );
+    assert!(
+        parts
+            .parts
+            .iter()
+            .any(|p| p.kind == DateTimePartKind::Day && p.value == "4")
+    );
     assert!(
         parts
             .parts
@@ -696,15 +805,24 @@ fn datetime_formatter_timezones_skeletons_styles_and_parts() {
 
 #[test]
 fn relative_time_formatter_and_parts() {
-    let en_auto = RelativeTimeFormatter::new(
-        "en-US",
-        RelativeTimeStyle::Long,
-        RelativeTimeNumeric::Auto,
-    )
-    .unwrap();
-    assert_eq!(en_auto.format(-1.0, RelativeTimeUnit::Day).unwrap(), "yesterday");
-    assert_eq!(en_auto.format(1.0, RelativeTimeUnit::Day).unwrap(), "tomorrow");
-    assert_eq!(en_auto.format(2.0, RelativeTimeUnit::Day).unwrap(), "in 2 days");
+    if !require_icu() {
+        return;
+    }
+    let en_auto =
+        RelativeTimeFormatter::new("en-US", RelativeTimeStyle::Long, RelativeTimeNumeric::Auto)
+            .unwrap();
+    assert_eq!(
+        en_auto.format(-1.0, RelativeTimeUnit::Day).unwrap(),
+        "yesterday"
+    );
+    assert_eq!(
+        en_auto.format(1.0, RelativeTimeUnit::Day).unwrap(),
+        "tomorrow"
+    );
+    assert_eq!(
+        en_auto.format(2.0, RelativeTimeUnit::Day).unwrap(),
+        "in 2 days"
+    );
 
     let en_always = RelativeTimeFormatter::new(
         "en-US",
@@ -712,17 +830,22 @@ fn relative_time_formatter_and_parts() {
         RelativeTimeNumeric::Always,
     )
     .unwrap();
-    assert_eq!(en_always.format(-1.0, RelativeTimeUnit::Day).unwrap(), "1 day ago");
+    assert_eq!(
+        en_always.format(-1.0, RelativeTimeUnit::Day).unwrap(),
+        "1 day ago"
+    );
 
-    let de_auto = RelativeTimeFormatter::new(
-        "de-DE",
-        RelativeTimeStyle::Long,
-        RelativeTimeNumeric::Auto,
-    )
-    .unwrap();
-    assert_eq!(de_auto.format(-1.0, RelativeTimeUnit::Day).unwrap(), "gestern");
+    let de_auto =
+        RelativeTimeFormatter::new("de-DE", RelativeTimeStyle::Long, RelativeTimeNumeric::Auto)
+            .unwrap();
+    assert_eq!(
+        de_auto.format(-1.0, RelativeTimeUnit::Day).unwrap(),
+        "gestern"
+    );
 
-    let parts = en_always.format_to_parts(5.0, RelativeTimeUnit::Minute).unwrap();
+    let parts = en_always
+        .format_to_parts(5.0, RelativeTimeUnit::Minute)
+        .unwrap();
     assert_eq!(parts.text, "in 5 minutes");
     let joined: String = parts.parts.iter().map(|p| p.value.as_str()).collect();
     assert_eq!(joined, parts.text);
@@ -731,18 +854,28 @@ fn relative_time_formatter_and_parts() {
             && p.value == "5"
             && p.unit == Some(RelativeTimeUnit::Minute)
     }));
-    assert!(parts.parts.iter().any(|p| {
-        p.kind == NumberPartKind::Literal && p.unit.is_none()
-    }));
+    assert!(
+        parts
+            .parts
+            .iter()
+            .any(|p| { p.kind == NumberPartKind::Literal && p.unit.is_none() })
+    );
 }
 
 #[test]
 fn segmenter_grapheme_word_and_sentence() {
+    if !require_icu() {
+        return;
+    }
     // Grapheme: ZWJ emoji family is 1 grapheme cluster!
     let grapheme = Segmenter::new("en-US", Granularity::Grapheme).unwrap();
     let family = "👨‍👩‍👧‍👦";
     let family_segs = grapheme.segment(family).unwrap();
-    assert_eq!(family_segs.len(), 1, "ZWJ emoji should be 1 grapheme: {family_segs:?}");
+    assert_eq!(
+        family_segs.len(),
+        1,
+        "ZWJ emoji should be 1 grapheme: {family_segs:?}"
+    );
     assert_eq!(family_segs[0].text, family);
     assert_eq!(family_segs[0].byte_start, 0);
     assert_eq!(family_segs[0].byte_end, family.len());
@@ -787,9 +920,7 @@ fn segmenter_grapheme_word_and_sentence() {
 
     // Sentence segmentation
     let sentence = Segmenter::new("en-US", Granularity::Sentence).unwrap();
-    let sent_segs = sentence
-        .segment("Hello world. How are you? Fine!")
-        .unwrap();
+    let sent_segs = sentence.segment("Hello world. How are you? Fine!").unwrap();
     assert_eq!(sent_segs.len(), 3, "expected 3 sentences: {sent_segs:?}");
     assert_eq!(sent_segs[0].text.trim(), "Hello world.");
     assert_eq!(sent_segs[1].text.trim(), "How are you?");
@@ -798,13 +929,26 @@ fn segmenter_grapheme_word_and_sentence() {
 
 #[test]
 fn handles_are_thread_safe_under_concurrent_use() {
+    if !require_icu() {
+        return;
+    }
     let tz = TimeZone::from_iana("America/New_York").unwrap();
-    let coll = Collator::new("en-US", &CollatorOptions { numeric: true, ..Default::default() }).unwrap();
+    let coll = Collator::new(
+        "en-US",
+        &CollatorOptions {
+            numeric: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let nf = NumberFormatter::new("en-US", &NumberFormatOptions::default()).unwrap();
     let pr = PluralRules::new("en", PluralType::Ordinal).unwrap();
     let lf = ListFormatter::new("en-US", ListType::Conjunction, ListStyle::Long).unwrap();
-    let dtf = DateTimeFormatter::from_pattern("en-US", "America/New_York", "yyyy-MM-dd HH:mm").unwrap();
-    let rtf = RelativeTimeFormatter::new("en-US", RelativeTimeStyle::Long, RelativeTimeNumeric::Auto).unwrap();
+    let dtf =
+        DateTimeFormatter::from_pattern("en-US", "America/New_York", "yyyy-MM-dd HH:mm").unwrap();
+    let rtf =
+        RelativeTimeFormatter::new("en-US", RelativeTimeStyle::Long, RelativeTimeNumeric::Auto)
+            .unwrap();
     let seg = Segmenter::new("en-US", Granularity::Grapheme).unwrap();
 
     let jan = utc_ms(2024, 1, 15, 12, 0, 0);
@@ -835,7 +979,10 @@ fn handles_are_thread_safe_under_concurrent_use() {
                     assert_eq!(lf.format(&["A", "B", "C"]).unwrap(), "A, B, and C");
                     let formatted = dtf.format(instant).unwrap();
                     assert!(formatted.starts_with("2024-"));
-                    assert_eq!(rtf.format(-1.0, RelativeTimeUnit::Day).unwrap(), "yesterday");
+                    assert_eq!(
+                        rtf.format(-1.0, RelativeTimeUnit::Day).unwrap(),
+                        "yesterday"
+                    );
                     assert_eq!(seg.segment("👨‍👩‍👧‍👦!").unwrap().len(), 2);
                 }
             });
@@ -845,6 +992,9 @@ fn handles_are_thread_safe_under_concurrent_use() {
 
 #[test]
 fn hostile_inputs_never_panic() {
+    if !require_icu() {
+        return;
+    }
     let huge_100k = "a".repeat(100_000);
     let huge_subtags = "en-".repeat(40_000);
 
@@ -893,7 +1043,10 @@ fn hostile_inputs_never_panic() {
 
     // Empty, NUL, and 100 KB invalid timezone IDs
     for bad_tz in ["", "\0", "UTC\0", "Not/Real", huge_100k.as_str()] {
-        assert_eq!(TimeZone::from_iana(bad_tz).unwrap_err(), IcuError::InvalidTimeZone);
+        assert_eq!(
+            TimeZone::from_iana(bad_tz).unwrap_err(),
+            IcuError::InvalidTimeZone
+        );
         assert_eq!(canonical_timezone_id(bad_tz), None);
         assert!(DateTimeFormatter::from_skeleton("en-US", bad_tz, "yMd").is_err());
     }
@@ -932,16 +1085,25 @@ fn hostile_inputs_never_panic() {
 
     let dtf = DateTimeFormatter::from_skeleton("en-US", "UTC", "yMd").unwrap();
     assert_eq!(dtf.format(f64::NAN).unwrap_err(), IcuError::InvalidArgument);
-    assert_eq!(dtf.format(f64::INFINITY).unwrap_err(), IcuError::InvalidArgument);
-    assert_eq!(dtf.format(f64::NEG_INFINITY).unwrap_err(), IcuError::InvalidArgument);
+    assert_eq!(
+        dtf.format(f64::INFINITY).unwrap_err(),
+        IcuError::InvalidArgument
+    );
+    assert_eq!(
+        dtf.format(f64::NEG_INFINITY).unwrap_err(),
+        IcuError::InvalidArgument
+    );
 
-    let rtf = RelativeTimeFormatter::new("en-US", RelativeTimeStyle::Long, RelativeTimeNumeric::Auto).unwrap();
+    let rtf =
+        RelativeTimeFormatter::new("en-US", RelativeTimeStyle::Long, RelativeTimeNumeric::Auto)
+            .unwrap();
     assert_eq!(
         rtf.format(f64::NAN, RelativeTimeUnit::Day).unwrap_err(),
         IcuError::InvalidArgument
     );
     assert_eq!(
-        rtf.format(f64::INFINITY, RelativeTimeUnit::Day).unwrap_err(),
+        rtf.format(f64::INFINITY, RelativeTimeUnit::Day)
+            .unwrap_err(),
         IcuError::InvalidArgument
     );
 
@@ -961,6 +1123,9 @@ fn hostile_inputs_never_panic() {
 
 #[test]
 fn extended_formatting_and_edge_cases() {
+    if !require_icu() {
+        return;
+    }
     use feather_icu::{CollatorUsage, DisplayNameStyle, UnitDisplay};
 
     // Scientific & engineering notation + parts
@@ -1003,7 +1168,12 @@ fn extended_formatting_and_edge_cases() {
     .unwrap();
     let km_parts = km.format_f64_to_parts(42.5).unwrap();
     assert!(km_parts.text.contains("42.5") && km_parts.text.contains("km"));
-    assert!(km_parts.parts.iter().any(|p| p.kind == NumberPartKind::Unit));
+    assert!(
+        km_parts
+            .parts
+            .iter()
+            .any(|p| p.kind == NumberPartKind::Unit)
+    );
 
     // Currency display variants (Code, Name, NarrowSymbol) & precision-integer & significant digits
     let usd_code = NumberFormatter::new(
@@ -1140,13 +1310,25 @@ fn extended_formatting_and_edge_cases() {
 // ---- Temporal / time-zone transitions ----
 #[test]
 fn timezone_offset_transitions() {
+    if !require_icu() {
+        return;
+    }
     let ny = TimeZone::from_iana("America/New_York").expect("New York");
     // 2021: DST began 2021-03-14T07:00Z and ended 2021-11-07T06:00Z.
     let jan = utc_ms(2021, 1, 1, 0, 0, 0);
-    assert_eq!(ny.offset_transition_ms(jan, true), Some(utc_ms(2021, 3, 14, 7, 0, 0)));
+    assert_eq!(
+        ny.offset_transition_ms(jan, true),
+        Some(utc_ms(2021, 3, 14, 7, 0, 0))
+    );
     let next = utc_ms(2021, 3, 14, 7, 0, 0);
-    assert_eq!(ny.offset_transition_ms(next, true), Some(utc_ms(2021, 11, 7, 6, 0, 0)));
-    assert_eq!(ny.offset_transition_ms(next, false), Some(utc_ms(2020, 11, 1, 6, 0, 0)));
+    assert_eq!(
+        ny.offset_transition_ms(next, true),
+        Some(utc_ms(2021, 11, 7, 6, 0, 0))
+    );
+    assert_eq!(
+        ny.offset_transition_ms(next, false),
+        Some(utc_ms(2020, 11, 1, 6, 0, 0))
+    );
     // Zones without transitions, and hostile inputs.
     let utc = TimeZone::from_iana("UTC").expect("UTC");
     assert_eq!(utc.offset_transition_ms(jan, true), None);
@@ -1161,6 +1343,9 @@ fn timezone_offset_transitions() {
 /// ranges, plural selection, case mapping and UTF-16 segmentation.
 #[test]
 fn intl_module_primitives() {
+    if !require_icu() {
+        return;
+    }
     use feather_icu::intl::{
         IntervalFormatter, KeywordKind, MATCH_HOUR_FIELD_LENGTH, NumberRangeFormatter,
         PatternFormatter, PluralSelector, available_locales, best_pattern, case_map,
@@ -1176,36 +1361,58 @@ fn intl_module_primitives() {
     assert!(numbering.iter().any(|n| n == "arab") && numbering.iter().any(|n| n == "latn"));
     assert!(keyword_values(KeywordKind::Calendar, "", false).is_err());
     assert_eq!(default_numbering_system("ar-EG").expect("nu").0, "arab");
-    assert_eq!(default_numbering_system("en").expect("nu"), ("latn".to_string(), false));
+    assert_eq!(
+        default_numbering_system("en").expect("nu"),
+        ("latn".to_string(), false)
+    );
     assert_eq!(currency_digits("JPY").expect("JPY"), 0);
     assert_eq!(currency_digits("USD").expect("USD"), 2);
     // en-US: Sunday first (1), weekend Saturday..Sunday.
     assert_eq!(week_info("en-US").expect("week").0, 1);
     // en-US uses h12, de h23 (UDateFormatHourCycle 1 and 2).
-    assert_ne!(default_hour_cycle("en-US").expect("hc"), default_hour_cycle("de").expect("hc"));
+    assert_ne!(
+        default_hour_cycle("en-US").expect("hc"),
+        default_hour_cycle("de").expect("hc")
+    );
 
     let p = best_pattern("en-US", "yMMMd", MATCH_HOUR_FIELD_LENGTH).expect("pattern");
     assert_eq!(p, "MMM d, y");
-    assert!(styles_pattern("en-US", 0, -1).expect("full date").contains("EEEE"));
+    assert!(
+        styles_pattern("en-US", 0, -1)
+            .expect("full date")
+            .contains("EEEE")
+    );
 
     let f = PatternFormatter::new("en-US", "UTC", "MMM d, y HH:mm").expect("formatter");
     let out = f.format(utc_ms(2024, 3, 5, 13, 45, 0)).expect("format");
     assert_eq!(text(&out), "Mar 5, 2024 13:45");
     // Field 3 (day of month) covers "5".
-    let day = out.fields.iter().find(|x| x.category == 1 && x.field == 3).expect("day field");
+    let day = out
+        .fields
+        .iter()
+        .find(|x| x.category == 1 && x.field == 3)
+        .expect("day field");
     assert_eq!(&out.text[day.start..day.end], &units("5")[..]);
     let f = PatternFormatter::new("en-US", "Asia/Tokyo", "HH:mm").expect("formatter");
-    assert_eq!(text(&f.format(utc_ms(2024, 3, 5, 13, 45, 0)).expect("tokyo")), "22:45");
+    assert_eq!(
+        text(&f.format(utc_ms(2024, 3, 5, 13, 45, 0)).expect("tokyo")),
+        "22:45"
+    );
 
     let i = IntervalFormatter::new("en-US", "UTC", "yMMMd").expect("interval");
-    let r = i.format(utc_ms(2024, 3, 5, 0, 0, 0), utc_ms(2024, 3, 9, 0, 0, 0)).expect("range");
+    let r = i
+        .format(utc_ms(2024, 3, 5, 0, 0, 0), utc_ms(2024, 3, 9, 0, 0, 0))
+        .expect("range");
     assert_eq!(text(&r), "Mar 5\u{2009}\u{2013}\u{2009}9, 2024");
     assert!(r.fields.iter().any(|x| x.category == 0x1005));
 
     let n = NumberFormatter::from_skeleton("en-US", "precision-integer").expect("number");
     let out = n.format_f64_raw(1234.5).expect("format");
     assert_eq!(text(&out), "1,234");
-    assert_eq!(text(&n.format_decimal_raw("12345678901234567890").expect("big")), "12,345,678,901,234,567,890");
+    assert_eq!(
+        text(&n.format_decimal_raw("12345678901234567890").expect("big")),
+        "12,345,678,901,234,567,890"
+    );
     let range = NumberRangeFormatter::new("en-US", "currency/EUR").expect("range");
     let out = range.format("3", "5").expect("range");
     assert!(text(&out).contains('3') && text(&out).contains('5'));
@@ -1214,24 +1421,34 @@ fn intl_module_primitives() {
     let plural = PluralSelector::new("en", true, "").expect("ordinal");
     assert_eq!(plural.select("2").expect("2"), "two");
     assert_eq!(plural.select("11").expect("11"), "other");
-    assert!(plural.keywords().expect("keywords").iter().any(|k| k == "few"));
+    assert!(
+        plural
+            .keywords()
+            .expect("keywords")
+            .iter()
+            .any(|k| k == "few")
+    );
     let plural = PluralSelector::new("en", false, "precision-integer").expect("cardinal");
     assert_eq!(plural.select("1").expect("1"), "one");
-    let (kw, fmt) = plural.select_with_formatted("1.0").expect("select_with_formatted");
+    let (kw, fmt) = plural
+        .select_with_formatted("1.0")
+        .expect("select_with_formatted");
     assert_eq!(kw, "one");
     assert_eq!(String::from_utf16_lossy(&fmt), "1");
 
     // CLDR pluralRanges resource bundle (used by Intl.PluralRules.prototype.selectRange).
-    let pr_locales = feather_icu::intl::resource_pairs("pluralRanges", "locales")
-        .expect("pluralRanges/locales");
-    assert!(pr_locales.chunks_exact(2).any(|p| p[0] == "en"));
+    let pr_locales =
+        feather_icu::intl::resource_pairs("pluralRanges", "locales").expect("pluralRanges/locales");
+    assert!(pr_locales.as_chunks::<2>().0.iter().any(|p| p[0] == "en"));
     let pr_set = feather_icu::intl::resource_pairs("pluralRanges", "rules/set04")
         .expect("pluralRanges/rules/set04");
     assert!(!pr_set.is_empty());
 
     // Proleptic Gregorian formatting for extreme negative dates (-271821-04-19T12:00:00Z).
     let ext = PatternFormatter::new("en-US", "UTC", "yyyy-MM-dd G").expect("proleptic");
-    let ext_out = ext.format(utc_ms(-271_821, 4, 19, 12, 0, 0)).expect("ext format");
+    let ext_out = ext
+        .format(utc_ms(-271_821, 4, 19, 12, 0, 0))
+        .expect("ext format");
     assert_eq!(text(&ext_out), "271822-04-19 BC");
 
     // ICU astronomical / observational calendar year tables.
@@ -1242,12 +1459,14 @@ fn intl_module_primitives() {
     let dangi_2023 = calendar_year_info(CalendarKind::Dangi, 2023).expect("dangi 2023");
     assert_eq!(dangi_2023.month_count, 13);
     assert_eq!(dangi_2023.leap_month, 2);
-    let umal_1445 =
-        calendar_year_info(CalendarKind::IslamicUmalqura, 1445).expect("umalqura 1445");
+    let umal_1445 = calendar_year_info(CalendarKind::IslamicUmalqura, 1445).expect("umalqura 1445");
     assert_eq!(umal_1445.month_count, 12);
     assert_eq!(umal_1445.leap_month, 0);
 
-    assert_eq!(case_map("tr", &units("i"), true).expect("tr"), units("\u{130}"));
+    assert_eq!(
+        case_map("tr", &units("i"), true).expect("tr"),
+        units("\u{130}")
+    );
     assert_eq!(case_map("en", &units("I"), false).expect("en"), units("i"));
 
     let s = Segmenter::new("en", Granularity::Word).expect("segmenter");
