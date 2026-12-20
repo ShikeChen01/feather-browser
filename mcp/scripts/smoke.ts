@@ -7,7 +7,7 @@
  */
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -22,7 +22,9 @@ const EXPECTED_TOOLS = [
   "feather_click",
   "feather_close_tab",
   "feather_console_messages",
+  "feather_delete_cookies",
   "feather_drag",
+  "feather_emulate",
   "feather_evaluate",
   "feather_fill_form",
   "feather_get_cookies",
@@ -32,9 +34,11 @@ const EXPECTED_TOOLS = [
   "feather_handle_dialog",
   "feather_hover",
   "feather_list_tabs",
+  "feather_mock_network",
   "feather_navigate",
   "feather_network_requests",
   "feather_new_tab",
+  "feather_pdf",
   "feather_press_key",
   "feather_reload",
   "feather_resize",
@@ -42,6 +46,8 @@ const EXPECTED_TOOLS = [
   "feather_scroll",
   "feather_select_option",
   "feather_select_tab",
+  "feather_set_content",
+  "feather_set_cookie",
   "feather_set_headers",
   "feather_snapshot",
   "feather_status",
@@ -638,6 +644,30 @@ try {
   assert.match((await ok("feather_get_cookies")).text, /holds no cookies/);
   passed("cookies: list without values, with values on request, clear");
 
+  // ---- Cookie CRUD (set_cookie + delete_cookies) ----
+  const setTok = await ok("feather_set_cookie", {
+    name: "agent_tok",
+    value: "tok-xyz-123",
+    url: base,
+    http_only: true,
+    same_site: "Lax"
+  });
+  assert.match(setTok.text, /Set cookie "agent_tok"/);
+  await ok("feather_set_cookie", { name: "keep_me", value: "stay-v1", url: base });
+  const afterSet = await ok("feather_get_cookies", { include_values: true, response_format: "json" });
+  const setList = afterSet.structured?.cookies as Array<{ name: string; value: string; http_only: boolean }>;
+  assert.equal(setList.find(c => c.name === "agent_tok")?.value, "tok-xyz-123");
+  assert.equal(setList.find(c => c.name === "agent_tok")?.http_only, true);
+  assert.equal(setList.find(c => c.name === "keep_me")?.value, "stay-v1");
+  const delTok = await ok("feather_delete_cookies", { name: "agent_tok", url: base });
+  assert.match(delTok.text, /Deleted cookie "agent_tok"/);
+  const afterDel = await ok("feather_get_cookies", { include_values: true, response_format: "json" });
+  const delList = afterDel.structured?.cookies as Array<{ name: string; value: string }>;
+  assert.equal(delList.find(c => c.name === "agent_tok"), undefined, "deleted cookie must be gone");
+  assert.equal(delList.find(c => c.name === "keep_me")?.value, "stay-v1", "unrelated cookie must remain");
+  await ok("feather_clear_cookies");
+  passed("set_cookie and delete_cookies manage individual cookies without disturbing others");
+
   // ---- Hover, drag-and-drop, file upload, batch fill_form ----
   await ok("feather_navigate", { url: `${base}/interact` });
   const hovered = await ok("feather_hover", { label: "Hover me" });
@@ -773,6 +803,115 @@ try {
   await ok("feather_click", { label: "Frame Button" });
   assert.match((await ok("feather_snapshot", { contains: "frame button clicked" })).text, /frame button clicked/);
   passed("same-origin iframes appear in snapshots and their controls can be clicked");
+
+  // ---- PDF export ----
+  await ok("feather_navigate", { url: base, include_snapshot: false });
+  const pdfPath = path.join(dataRoot, "export.pdf");
+  const pdfOut = await ok("feather_pdf", {
+    save_to: pdfPath,
+    landscape: true,
+    print_background: true,
+    scale: 0.9,
+    page_ranges: "1"
+  });
+  assert.match(pdfOut.text, /Saved PDF of .* to .*export\.pdf/);
+  const pdfBuf = readFileSync(pdfPath);
+  assert.ok(pdfBuf.subarray(0, 8).toString("latin1").startsWith("%PDF-1.4"), "saved file must have %PDF-1.4 header");
+  assert.ok(pdfBuf.toString("latin1").includes("%%EOF"), "saved PDF must contain %%EOF trailer");
+  await fails("feather_pdf", { save_to: pdfPath }, /already exists and will not be overwritten/);
+  await fails("feather_pdf", { save_to: "relative.pdf" }, /must be an absolute path/);
+  await fails("feather_pdf", { save_to: path.join(dataRoot, "bad.txt") }, /must end in \.pdf/);
+  passed("pdf exports valid %PDF-1.4 files with options and refuses overwrites");
+
+  // ---- Network mocking (Fetch interception) ----
+  const mockTab = await ok("feather_new_tab", { url: base, include_snapshot: false });
+  assert.match(mockTab.text, /in new tab t\d+/);
+  const mocked = await ok("feather_mock_network", {
+    rules: [
+      {
+        url_pattern: "*/mock-json*",
+        action: "fulfill",
+        status: 201,
+        headers: { "Content-Type": "application/json", "X-Mocked": "feather-v1.5" },
+        body: JSON.stringify({ mocked: true, count: 7 })
+      },
+      {
+        url_pattern: "*/mock-abort*",
+        action: "abort"
+      }
+    ]
+  });
+  assert.match(mocked.text, /Enabled 2 network mock rules/);
+  const mockJsonRes = JSON.parse(
+    (
+      await ok("feather_evaluate", {
+        code: "fetch('/mock-json').then(function (r) { return r.json().then(function (j) { return { status: r.status, hdr: r.headers.get('x-mocked'), data: j }; }); })"
+      })
+    ).text
+  ) as { status: number; hdr: string | null; data: { mocked: boolean; count: number } };
+  assert.equal(mockJsonRes.status, 201);
+  assert.equal(mockJsonRes.hdr, "feather-v1.5");
+  assert.deepEqual(mockJsonRes.data, { mocked: true, count: 7 });
+  const mockAbortRes = (
+    await ok("feather_evaluate", {
+      code: "fetch('/mock-abort').then(function () { return 'unexpected-ok'; }, function () { return 'aborted-ok'; })"
+    })
+  ).text;
+  assert.equal(mockAbortRes, "aborted-ok");
+  await fails("feather_mock_network", { clear: true, rules: [{ url_pattern: "*", action: "abort" }] }, /either clear=true or rules/);
+  const clearedMock = await ok("feather_mock_network", { clear: true });
+  assert.match(clearedMock.text, /Cleared all network mock rules/);
+  assert.equal((await ok("feather_evaluate", { code: "fetch('/api').then(function (r) { return r.text(); })" })).text, "fetched from api");
+  await ok("feather_close_tab");
+  passed("mock_network fulfills synthetic JSON responses, aborts matching requests, and clears cleanly");
+
+  // ---- Environment emulation (media, UA, timezone, locale, geolocation, JS/cache) ----
+  await ok("feather_new_tab", { url: base, include_snapshot: false });
+  const emu = await ok("feather_emulate", {
+    color_scheme: "dark",
+    reduced_motion: "reduce",
+    user_agent: "FeatherAgent/1.5",
+    platform: "Linux x86_64",
+    timezone: "America/New_York",
+    locale: "fr-FR",
+    latitude: 37.7749,
+    longitude: -122.4194,
+    accuracy: 15,
+    cache_disabled: true
+  });
+  assert.match(emu.text, /color_scheme=dark/);
+  assert.match(emu.text, /timezone=America\/New_York/);
+  const emuCheck = JSON.parse(
+    (
+      await ok("feather_evaluate", {
+        code: "(function () { return new Promise(function (resolve) { navigator.geolocation.getCurrentPosition(function (pos) { resolve({ dark: window.matchMedia('(prefers-color-scheme: dark)').matches, reduced: window.matchMedia('(prefers-reduced-motion: reduce)').matches, ua: navigator.userAgent, platform: navigator.platform, tz: Intl.DateTimeFormat().resolvedOptions().timeZone, lat: pos.coords.latitude, lon: pos.coords.longitude }); }, function (err) { resolve({ err: err.message }); }); }); })()"
+      })
+    ).text
+  ) as { dark: boolean; reduced: boolean; ua: string; platform: string; tz: string; lat: number; lon: number };
+  assert.equal(emuCheck.dark, true);
+  assert.equal(emuCheck.reduced, true);
+  assert.equal(emuCheck.ua, "FeatherAgent/1.5");
+  assert.equal(emuCheck.platform, "Linux x86_64");
+  assert.equal(emuCheck.tz, "America/New_York");
+  assert.ok(Math.abs(emuCheck.lat - 37.7749) < 0.0001 && Math.abs(emuCheck.lon - -122.4194) < 0.0001);
+  await ok("feather_emulate", { clear_geolocation: true, javascript_disabled: true });
+  await ok("feather_emulate", { javascript_disabled: false, color_scheme: "", timezone: "", cache_disabled: false });
+  assert.equal((await ok("feather_evaluate", { code: "window.matchMedia('(prefers-color-scheme: dark)').matches" })).text, "false");
+  await fails("feather_emulate", { latitude: 10 }, /both latitude and longitude/);
+  await fails("feather_emulate", {}, /at least one emulation setting/);
+  await ok("feather_close_tab");
+  passed("emulate configures dark mode, UA/platform, timezone, locale, geolocation, JS toggle, and cache");
+
+  // ---- Direct HTML injection (set_content) ----
+  const injected = await ok("feather_set_content", {
+    html: "<!doctype html><html><head><title>Injected Content</title></head><body><h1>Direct HTML</h1><button id=\"hi\" onclick=\"document.getElementById('msg').textContent='clicked-direct'\">Say Hi</button><p id=\"msg\">idle</p></body></html>"
+  });
+  assert.match(injected.text, /Page: Injected Content/);
+  assert.match(injected.text, /# Direct HTML/);
+  assert.match(injected.text, /\[button: Say Hi\]\(e\d+\)/);
+  await ok("feather_click", { label: "Say Hi" });
+  assert.match((await ok("feather_snapshot", { contains: "clicked-direct" })).text, /clicked-direct/);
+  passed("set_content loads raw HTML directly and supports immediate snapshot and interaction");
 
   // ---- Bad addresses ----
   await fails("feather_navigate", { url: "file:///C:/Windows/win.ini" }, /can open http and https addresses/);

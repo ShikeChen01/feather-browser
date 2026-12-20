@@ -17,10 +17,13 @@ const INSTRUCTIONS = `Browse and inspect the web with Feather, a lightweight bro
 
 Typical flow: feather_navigate opens a page and returns its outline, in which every link, button and field (including inside same-origin iframes) is marked [label](eN). Act on controls with feather_click, feather_hover, feather_drag, feather_type, feather_select_option, feather_fill_form or feather_upload_file using that ref (or visible label). Use feather_snapshot to re-read, page through, or search a page with contains.
 
-Debugging & session tools:
+Debugging, emulation & session tools:
 - feather_console_messages reads console.log/warn/error output and uncaught JS errors captured natively by Feather's engine.
 - feather_network_requests and feather_get_network_request inspect HTTP/HTTPS requests, headers, timings and response body previews captured by the broker.
-- feather_handle_dialog configures accept/dismiss/prompt answers for alert()/confirm()/prompt() and reads dialog history.
+- feather_mock_network intercepts matching requests to fulfill with synthetic responses or abort them.
+- feather_emulate configures media/color-scheme/reduced-motion, User-Agent/platform, timezone, locale, geolocation, JavaScript toggle, and cache bypass.
+- feather_set_content loads raw HTML directly into a tab; feather_pdf exports the page to PDF.
+- feather_set_cookie and feather_delete_cookies manage individual cookies; feather_handle_dialog configures alert()/confirm()/prompt() answers.
 - feather_set_headers attaches custom HTTP headers per tab; feather_resize changes viewport size for responsive testing and screenshots.
 
 Things to know:

@@ -245,6 +245,57 @@ export interface NetworkEntryDetail extends NetworkEntry {
   bodyPreview?: string;
 }
 
+export interface PdfOptions {
+  landscape?: boolean | undefined;
+  printBackground?: boolean | undefined;
+  scale?: number | undefined;
+  paperWidth?: number | undefined;
+  paperHeight?: number | undefined;
+  marginTop?: number | undefined;
+  marginBottom?: number | undefined;
+  marginLeft?: number | undefined;
+  marginRight?: number | undefined;
+  pageRanges?: string | undefined;
+}
+
+export interface CookieSpec {
+  name: string;
+  value: string;
+  url?: string | undefined;
+  domain?: string | undefined;
+  path?: string | undefined;
+  secure?: boolean | undefined;
+  httpOnly?: boolean | undefined;
+  sameSite?: "Strict" | "Lax" | "None" | undefined;
+  expires?: number | undefined;
+}
+
+export interface NetworkMockRule {
+  urlPattern: string;
+  action: "fulfill" | "abort" | "continue";
+  status?: number | undefined;
+  headers?: Record<string, string> | undefined;
+  body?: string | undefined;
+  errorReason?: string | undefined;
+}
+
+export interface EmulateOptions {
+  media?: "screen" | "print" | "" | undefined;
+  colorScheme?: "light" | "dark" | "" | undefined;
+  reducedMotion?: "reduce" | "no-preference" | "" | undefined;
+  userAgent?: string | undefined;
+  acceptLanguage?: string | undefined;
+  platform?: string | undefined;
+  timezone?: string | undefined;
+  locale?: string | undefined;
+  latitude?: number | undefined;
+  longitude?: number | undefined;
+  accuracy?: number | undefined;
+  clearGeolocation?: boolean | undefined;
+  javascriptDisabled?: boolean | undefined;
+  cacheDisabled?: boolean | undefined;
+}
+
 const MAX_UPLOAD_FILE_BYTES = 8 * 1024 * 1024;
 const MAX_UPLOAD_TOTAL_BYTES = 16 * 1024 * 1024;
 
@@ -423,6 +474,44 @@ function headersObjectToList(raw: unknown): NetworkHeader[] {
   return list;
 }
 
+/** Iterative glob matcher supporting `*`, `?`, and `\*`/`\?` escapes (matches Feather's FetchPattern). */
+function wildcardMatch(pattern: string, text: string): boolean {
+  if (pattern === "" || pattern === "*") return true;
+  let pi = 0;
+  let ti = 0;
+  let starPi = -1;
+  let starTi = 0;
+  while (ti < text.length) {
+    if (pi < pattern.length) {
+      if (pattern[pi] === "\\" && pi + 1 < pattern.length) {
+        if (pattern[pi + 1] === text[ti]) {
+          pi += 2;
+          ti += 1;
+          continue;
+        }
+      } else if (pattern[pi] === "*") {
+        starPi = pi;
+        starTi = ti;
+        pi += 1;
+        continue;
+      } else if (pattern[pi] === "?" || pattern[pi] === text[ti]) {
+        pi += 1;
+        ti += 1;
+        continue;
+      }
+    }
+    if (starPi !== -1) {
+      starTi += 1;
+      ti = starTi;
+      pi = starPi + 1;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === "*") pi += 1;
+  return pi === pattern.length;
+}
+
 export class Tab {
   private sessionId: string | undefined;
   private unsubEvents: (() => void) | undefined;
@@ -438,6 +527,11 @@ export class Tab {
   private eventNetwork = new Map<string, NetworkEventRecord>();
   private eventNetworkOrder: string[] = [];
   private nextNetworkId = 1;
+  private mockRules: NetworkMockRule[] = [];
+  private emulatedMedia: string | undefined;
+  private emulatedColorScheme: string | undefined;
+  private emulatedReducedMotion: string | undefined;
+  private emulatedUserAgent = "";
   /** Last known address and title, for listings that must not touch the page. */
   url = "about:blank";
   title = "";
@@ -458,6 +552,7 @@ export class Tab {
     this.pendingDialog = undefined;
     this.eventNetwork.clear();
     this.eventNetworkOrder = [];
+    this.mockRules = [];
   }
 
   // ---- Talking to the page ------------------------------------------------
@@ -644,9 +739,47 @@ export class Tab {
         }
         break;
       }
+      case "Fetch.requestPaused": {
+        this.onFetchRequestPaused(params);
+        break;
+      }
       default:
         break;
     }
+  }
+
+  private onFetchRequestPaused(params: Record<string, unknown>): void {
+    const sessionId = this.sessionId;
+    const requestId = typeof params.requestId === "string" ? params.requestId : "";
+    if (!sessionId || !requestId) return;
+    const req = (params.request && typeof params.request === "object" ? params.request : {}) as { url?: unknown };
+    const url = typeof req.url === "string" ? req.url : "";
+    const matched = this.mockRules.find(rule => wildcardMatch(rule.urlPattern, url));
+    const sendOpts = { sessionId, timeoutMs: this.cfg.commandTimeoutMs };
+    if (!matched || matched.action === "continue") {
+      const continueParams: Record<string, unknown> = { requestId };
+      if (matched?.headers && Object.keys(matched.headers).length > 0) {
+        continueParams.headers = Object.entries(matched.headers).map(([name, value]) => ({ name, value }));
+      }
+      void this.conn.send("Fetch.continueRequest", continueParams, sendOpts).catch(() => undefined);
+      return;
+    }
+    if (matched.action === "abort") {
+      void this.conn
+        .send("Fetch.failRequest", { requestId, errorReason: matched.errorReason ?? "Failed" }, sendOpts)
+        .catch(() => undefined);
+      return;
+    }
+    const responseHeaders = Object.entries(matched.headers ?? {}).map(([name, value]) => ({ name, value }));
+    const fulfillParams: Record<string, unknown> = {
+      requestId,
+      responseCode: matched.status ?? 200,
+      responseHeaders
+    };
+    if (matched.body !== undefined) {
+      fulfillParams.body = Buffer.from(matched.body, "utf8").toString("base64");
+    }
+    void this.conn.send("Fetch.fulfillRequest", fulfillParams, sendOpts).catch(() => undefined);
   }
 
   async send<T = Record<string, unknown>>(method: string, params: object = {}, timeoutMs?: number): Promise<T> {
@@ -795,6 +928,13 @@ export class Tab {
 
   async navigate(url: string, timeoutMs?: number): Promise<PageInfo> {
     await this.load(url, timeoutMs ?? this.cfg.navTimeoutMs);
+    return this.refresh();
+  }
+
+  async setContent(html: string, timeoutMs?: number): Promise<PageInfo> {
+    this.cached = undefined;
+    await this.send("Page.setDocumentContent", { frameId: this.targetId, html }, timeoutMs ?? this.cfg.navTimeoutMs);
+    await this.settle();
     return this.refresh();
   }
 
@@ -1129,7 +1269,7 @@ export class Tab {
   async uploadFile(target: Target, paths: string[]): Promise<UploadFileResult> {
     this.cached = undefined;
     if (paths.length === 0) throw new ToolError("Give at least one file path to attach.");
-    const files: Array<{ name: string; mimeType: string; lastModified: number; base64: string }> = [];
+    const validated: Array<{ filePath: string; name: string; mimeType: string; lastModified: number; size: number }> = [];
     let totalBytes = 0;
     for (const filePath of paths) {
       if (!path.isAbsolute(filePath)) {
@@ -1151,15 +1291,72 @@ export class Tab {
       if (totalBytes > MAX_UPLOAD_TOTAL_BYTES) {
         throw new ToolError(`Total upload size exceeds the 16 MB per-call limit.`);
       }
-      const bytes = readFileSync(filePath);
-      files.push({
+      validated.push({
+        filePath,
         name: path.basename(filePath),
         mimeType: mimeFromPath(filePath),
         lastModified: Math.round(stat.mtimeMs),
-        base64: bytes.toString("base64")
+        size: stat.size
       });
     }
-    const done = await this.call<{ count: number; names: string[]; desc: string; ref: string }>("setFiles", { target, files });
+
+    const ctrl = await this.call<{
+      ref: string;
+      tag: string;
+      type: string;
+      desc: string;
+      disabled: boolean;
+      multiple: boolean;
+    }>("describeControl", target);
+    if (ctrl.tag !== "input" || ctrl.type !== "file") {
+      throw new ToolError(`${ctrl.desc} is not an <input type="file"> element. ${HINTS.not_file_input}`);
+    }
+    if (ctrl.disabled) {
+      throw new ToolError(`${ctrl.desc} is disabled.`);
+    }
+    if (validated.length > 1 && !ctrl.multiple) {
+      throw new ToolError(`${ctrl.desc} accepts only one file (missing multiple attribute). ${HINTS.single_file_only}`);
+    }
+
+    // Prefer broker-validated standard CDP DOM.setFileInputFiles, falling back to agent.js on older builds.
+    let usedCdp = false;
+    try {
+      const resolved = await this.send<{ result?: { objectId?: string } }>("Runtime.evaluate", {
+        expression: `window.__fmcp && window.__fmcp.byRef && window.__fmcp.byRef[${forScript(ctrl.ref)}]`,
+        returnByValue: false
+      });
+      const objectId = resolved.result?.objectId;
+      if (objectId) {
+        try {
+          await this.send("DOM.setFileInputFiles", { files: paths, objectId });
+          usedCdp = true;
+        } finally {
+          await this.send("Runtime.releaseObject", { objectId }).catch(() => undefined);
+        }
+      }
+    } catch (error) {
+      if (!isMethodNotFound(error)) {
+        // If DOM.setFileInputFiles rejected the element (e.g. cross-frame handle), fall back cleanly to agent.js.
+        usedCdp = false;
+      }
+    }
+
+    if (usedCdp) {
+      await this.settle(500, 120);
+      const names = validated.map(item => item.name);
+      return { desc: ctrl.desc, ref: ctrl.ref, names, count: names.length, totalBytes };
+    }
+
+    const files = validated.map(item => ({
+      name: item.name,
+      mimeType: item.mimeType,
+      lastModified: item.lastModified,
+      base64: readFileSync(item.filePath).toString("base64")
+    }));
+    const done = await this.call<{ count: number; names: string[]; desc: string; ref: string }>("setFiles", {
+      target: { ref: ctrl.ref },
+      files
+    });
     await this.settle(500, 120);
     return { desc: done.desc, ref: done.ref, names: done.names, count: done.count, totalBytes };
   }
@@ -1310,6 +1507,132 @@ export class Tab {
       }
     }
     await this.send("Network.setExtraHTTPHeaders", { headers });
+  }
+
+  // ---- PDF, cookies, mocking, emulation -----------------------------------
+
+  async printToPdf(options: PdfOptions = {}): Promise<Buffer> {
+    const params: Record<string, unknown> = {};
+    if (options.landscape !== undefined) params.landscape = options.landscape;
+    if (options.printBackground !== undefined) params.printBackground = options.printBackground;
+    if (options.scale !== undefined) params.scale = options.scale;
+    if (options.paperWidth !== undefined) params.paperWidth = options.paperWidth;
+    if (options.paperHeight !== undefined) params.paperHeight = options.paperHeight;
+    if (options.marginTop !== undefined) params.marginTop = options.marginTop;
+    if (options.marginBottom !== undefined) params.marginBottom = options.marginBottom;
+    if (options.marginLeft !== undefined) params.marginLeft = options.marginLeft;
+    if (options.marginRight !== undefined) params.marginRight = options.marginRight;
+    if (options.pageRanges !== undefined) params.pageRanges = options.pageRanges;
+    const reply = await this.send<{ data: string }>("Page.printToPDF", params, this.cfg.navTimeoutMs);
+    return Buffer.from(reply.data, "base64");
+  }
+
+  async setCookie(spec: CookieSpec): Promise<void> {
+    const params: Record<string, unknown> = { name: spec.name, value: spec.value };
+    if (spec.url !== undefined) params.url = spec.url;
+    if (spec.domain !== undefined) params.domain = spec.domain;
+    if (spec.path !== undefined) params.path = spec.path;
+    if (spec.secure !== undefined) params.secure = spec.secure;
+    if (spec.httpOnly !== undefined) params.httpOnly = spec.httpOnly;
+    if (spec.sameSite !== undefined) params.sameSite = spec.sameSite;
+    if (spec.expires !== undefined) params.expires = spec.expires;
+    const reply = await this.send<{ success?: boolean }>("Network.setCookie", params);
+    if (reply.success === false) {
+      throw new ToolError("Feather rejected the cookie. Check that url or domain is valid and flags (such as secure with SameSite=None) are compatible.");
+    }
+  }
+
+  async deleteCookies(filter: { name: string; url?: string | undefined; domain?: string | undefined; path?: string | undefined }): Promise<void> {
+    const params: Record<string, unknown> = { name: filter.name };
+    if (filter.url !== undefined) params.url = filter.url;
+    if (filter.domain !== undefined) params.domain = filter.domain;
+    if (filter.path !== undefined) params.path = filter.path;
+    await this.send("Network.deleteCookies", params);
+  }
+
+  async mockNetwork(rules: NetworkMockRule[]): Promise<void> {
+    for (const rule of rules) {
+      if (rule.headers) {
+        for (const [k, v] of Object.entries(rule.headers)) {
+          if (!k.trim()) throw new ToolError("Header names must not be empty.");
+          if (/[\r\n\0]/.test(k) || /[\r\n\0]/.test(v)) {
+            throw new ToolError(`Header "${k}" contains forbidden CR, LF, or NUL characters.`);
+          }
+        }
+      }
+    }
+    this.mockRules = [...rules];
+    if (rules.length === 0) {
+      await this.send("Fetch.disable");
+      return;
+    }
+    await this.send("Fetch.enable", {
+      patterns: rules.map(rule => ({ urlPattern: rule.urlPattern }))
+    });
+  }
+
+  async emulate(options: EmulateOptions): Promise<string[]> {
+    const applied: string[] = [];
+    if (options.media !== undefined || options.colorScheme !== undefined || options.reducedMotion !== undefined) {
+      if (options.media !== undefined) this.emulatedMedia = options.media;
+      if (options.colorScheme !== undefined) this.emulatedColorScheme = options.colorScheme || undefined;
+      if (options.reducedMotion !== undefined) this.emulatedReducedMotion = options.reducedMotion || undefined;
+      const params: Record<string, unknown> = {};
+      if (options.media !== undefined) params.media = this.emulatedMedia ?? "";
+      if (options.colorScheme !== undefined || options.reducedMotion !== undefined) {
+        const features: Array<{ name: string; value: string }> = [];
+        if (this.emulatedColorScheme) features.push({ name: "prefers-color-scheme", value: this.emulatedColorScheme });
+        if (this.emulatedReducedMotion) features.push({ name: "prefers-reduced-motion", value: this.emulatedReducedMotion });
+        params.features = features;
+      }
+      await this.send("Emulation.setEmulatedMedia", params);
+      if (options.media !== undefined) applied.push(`media=${options.media || "default"}`);
+      if (options.colorScheme !== undefined) applied.push(`color_scheme=${options.colorScheme || "default"}`);
+      if (options.reducedMotion !== undefined) applied.push(`reduced_motion=${options.reducedMotion || "default"}`);
+    }
+
+    if (options.userAgent !== undefined || options.acceptLanguage !== undefined || options.platform !== undefined) {
+      if (options.userAgent !== undefined) this.emulatedUserAgent = options.userAgent;
+      const params: Record<string, unknown> = { userAgent: this.emulatedUserAgent };
+      if (options.acceptLanguage !== undefined) params.acceptLanguage = options.acceptLanguage;
+      if (options.platform !== undefined) params.platform = options.platform;
+      await this.send("Emulation.setUserAgentOverride", params);
+      if (options.userAgent !== undefined) applied.push(`user_agent=${options.userAgent || "default"}`);
+      if (options.acceptLanguage !== undefined) applied.push(`accept_language=${options.acceptLanguage || "default"}`);
+      if (options.platform !== undefined) applied.push(`platform=${options.platform || "default"}`);
+    }
+
+    if (options.timezone !== undefined) {
+      await this.send("Emulation.setTimezoneOverride", { timezoneId: options.timezone });
+      applied.push(`timezone=${options.timezone || "default"}`);
+    }
+
+    if (options.locale !== undefined) {
+      await this.send("Emulation.setLocaleOverride", { locale: options.locale });
+      applied.push(`locale=${options.locale || "default"}`);
+    }
+
+    if (options.clearGeolocation) {
+      await this.send("Emulation.clearGeolocationOverride");
+      applied.push("geolocation=cleared");
+    } else if (options.latitude !== undefined && options.longitude !== undefined) {
+      const geoParams: Record<string, unknown> = { latitude: options.latitude, longitude: options.longitude };
+      if (options.accuracy !== undefined) geoParams.accuracy = options.accuracy;
+      await this.send("Emulation.setGeolocationOverride", geoParams);
+      applied.push(`geolocation=(${options.latitude}, ${options.longitude})`);
+    }
+
+    if (options.javascriptDisabled !== undefined) {
+      await this.send("Emulation.setScriptExecutionDisabled", { value: options.javascriptDisabled });
+      applied.push(`javascript_disabled=${options.javascriptDisabled}`);
+    }
+
+    if (options.cacheDisabled !== undefined) {
+      await this.send("Network.setCacheDisabled", { cacheDisabled: options.cacheDisabled });
+      applied.push(`cache_disabled=${options.cacheDisabled}`);
+    }
+
+    return applied;
   }
 
   // ---- Screenshots --------------------------------------------------------

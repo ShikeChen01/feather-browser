@@ -14,6 +14,7 @@ import {
   type EncodedValue,
   type FillField,
   type NetworkEntry,
+  type NetworkMockRule,
   type Outline,
   type PageInfo,
   type PageMark,
@@ -358,11 +359,34 @@ Examples:
         })
     );
   };
+  server.registerTool(
+    "feather_set_content",
+    {
+      title: "Load HTML directly into a tab",
+      description: `Load raw HTML markup directly into the tab without fetching from a URL, and return the page outline.
+
+Useful for testing HTML snippets, rendering generated reports before calling feather_pdf or feather_screenshot, or reproducing a markup issue offline. Scripts inside the HTML execute immediately unless disabled via feather_emulate.`,
+      inputSchema: z.strictObject({
+        html: z.string().max(2_000_000).describe("HTML markup to load into the tab."),
+        tab_id: tabId,
+        include_snapshot: z.boolean().default(true).describe("Append the start of the page outline to the result. Set false when only confirmation is needed."),
+        timeout_ms: timeoutMs("loading the HTML", "45000")
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ html, tab_id, include_snapshot, timeout_ms }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab(tab_id);
+        await tab.setContent(html, timeout_ms);
+        return report(tab, [`Loaded ${plural(Buffer.byteLength(html, "utf8"), "byte")} of HTML into tab ${tab.id}.`], { snapshot: include_snapshot });
+      })
+  );
+
   historyTool(
     "feather_go_back",
     "Go back one page",
     -1,
-    "Return to the page this tab showed before the current one, by loading its address again. Form entries and scroll position on that page are not restored, and a page that was the result of a submitted form is requested afresh. Fails when the tab has no earlier page."
+    "Return to the previous page in this tab's navigation history using standard browser history traversal. Fails when the tab has no earlier page."
   );
   historyTool(
     "feather_go_forward",
@@ -529,6 +553,78 @@ Returns the visible 1024x768 area by default; full_page=true captures from the t
           return text(...lines);
         }
         return { content: [{ type: "text", text: lines.join("\n") }, { type: "image", data: shot.png.toString("base64"), mimeType: "image/png" }] };
+      })
+  );
+
+  server.registerTool(
+    "feather_pdf",
+    {
+      title: "Save the page as a PDF",
+      description: `Render the current page using @media print rules and save it as a PDF 1.4 document to save_to.
+
+Supports portrait or landscape orientation, background colors/images, scale (0.1 to 2.0), custom paper dimensions and margins in inches (default US Letter 8.5x11 in with 0.4 in margins), and page ranges such as "1-2, 4". The destination folder must exist and the target file must not already exist.`,
+      inputSchema: z.strictObject({
+        save_to: z
+          .string()
+          .min(1)
+          .max(1000)
+          .describe('Absolute path ending in .pdf where the PDF should be saved, e.g. "/tmp/report.pdf" or "C:\\\\Users\\\\me\\\\report.pdf". The folder must exist and the file must not.'),
+        landscape: z.boolean().optional().describe("Print in landscape orientation (default false)."),
+        print_background: z.boolean().optional().describe("Include CSS background colors and images (default false)."),
+        scale: z.number().min(0.1).max(2.0).optional().describe("Scale factor for rendering the page (0.1-2.0, default 1.0)."),
+        paper_width: z.number().min(1).max(100).optional().describe("Paper width in inches (1-100, default 8.5)."),
+        paper_height: z.number().min(1).max(100).optional().describe("Paper height in inches (1-100, default 11.0)."),
+        margin_top: z.number().min(0).max(50).optional().describe("Top margin in inches (0-50, default 0.4)."),
+        margin_bottom: z.number().min(0).max(50).optional().describe("Bottom margin in inches (0-50, default 0.4)."),
+        margin_left: z.number().min(0).max(50).optional().describe("Left margin in inches (0-50, default 0.4)."),
+        margin_right: z.number().min(0).max(50).optional().describe("Right margin in inches (0-50, default 0.4)."),
+        page_ranges: z.string().min(1).max(200).optional().describe('Page ranges to print, e.g. "1-2, 4". Omit for all pages.'),
+        tab_id: tabId
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+    },
+    ({
+      save_to,
+      landscape,
+      print_background,
+      scale,
+      paper_width,
+      paper_height,
+      margin_top,
+      margin_bottom,
+      margin_left,
+      margin_right,
+      page_ranges,
+      tab_id
+    }) =>
+      engine.exclusive(async () => {
+        if (!path.isAbsolute(save_to)) throw new ToolError(`save_to must be an absolute path; "${save_to}" is relative.`);
+        if (path.extname(save_to).toLowerCase() !== ".pdf") throw new ToolError("save_to must end in .pdf: the output is a PDF document.");
+        const folder = path.dirname(save_to);
+        if (!existsSync(folder) || !statSync(folder).isDirectory()) throw new ToolError(`The folder ${folder} does not exist. Create it first or choose another path.`);
+        if (existsSync(save_to)) throw new ToolError(`${save_to} already exists and will not be overwritten. Choose another file name.`);
+
+        const tab = await engine.tab(tab_id);
+        const pdf = await tab.printToPdf({
+          landscape,
+          printBackground: print_background,
+          scale,
+          paperWidth: paper_width,
+          paperHeight: paper_height,
+          marginTop: margin_top,
+          marginBottom: margin_bottom,
+          marginLeft: margin_left,
+          marginRight: margin_right,
+          pageRanges: page_ranges
+        });
+        try {
+          writeFileSync(save_to, pdf, { flag: "wx" });
+        } catch (error) {
+          throw new ToolError(`Could not save the PDF to ${save_to}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        const info = await tab.refresh();
+        const size = pdf.length >= 1024 * 1024 ? megabytes(pdf.length) : `${(pdf.length / 1024).toFixed(1)} KB`;
+        return text(...engine.takeNotices(), `Saved PDF of ${clip(info.url, 200)} (tab ${tab.id}) to ${save_to} (${size}).`);
       })
   );
 
@@ -1239,6 +1335,139 @@ Replaces any previously set extra headers for this tab; pass headers={} to clear
       })
   );
 
+  server.registerTool(
+    "feather_mock_network",
+    {
+      title: "Mock or block network requests",
+      description: `Intercept matching outgoing HTTP/HTTPS requests in this tab and fulfill them with synthetic responses, abort them, or let them continue with modified headers.
+
+Each rule specifies a glob url_pattern (supporting * and ?, e.g. "*/api/user*" or "*analytics*") and an action ("fulfill", "abort", or "continue"). Rules are evaluated in order; the first match wins. Call with clear=true (or an empty rules array) to disable interception and restore live networking.`,
+      inputSchema: z.strictObject({
+        rules: z
+          .array(
+            z.strictObject({
+              url_pattern: z.string().min(1).max(1000).describe('Glob URL pattern to intercept, e.g. "*/api/*" or "*://example.com/data.json".'),
+              action: z.enum(["fulfill", "abort", "continue"]).describe('"fulfill" returns a mock response, "abort" fails the request, "continue" forwards it (optionally with extra headers).'),
+              status: z.number().int().min(100).max(599).optional().describe('HTTP status code for action="fulfill" (default 200).'),
+              headers: z.record(z.string().min(1).max(200), z.string().max(8000)).optional().describe('Response headers for "fulfill" (e.g. {"Content-Type": "application/json"}) or request headers for "continue".'),
+              body: z.string().max(2_000_000).optional().describe('UTF-8 response body for action="fulfill".'),
+              error_reason: z.string().min(1).max(100).optional().describe('Failure reason for action="abort" (default "Failed").')
+            })
+          )
+          .max(64)
+          .optional()
+          .describe("Ordered list of interception rules. Omit when passing clear=true."),
+        clear: z.boolean().default(false).describe("Disable request interception and clear all active rules for this tab."),
+        tab_id: tabId
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ rules, clear, tab_id }) =>
+      engine.exclusive(async () => {
+        if (clear && rules !== undefined && rules.length > 0) {
+          throw new ToolError("Give either clear=true or rules, not both.");
+        }
+        if (!clear && rules === undefined) {
+          throw new ToolError("Provide rules to intercept or pass clear=true to disable mocking.");
+        }
+        const tab = await engine.tab(tab_id);
+        if (clear || !rules || rules.length === 0) {
+          await tab.mockNetwork([]);
+          return text(...engine.takeNotices(), `Cleared all network mock rules and disabled interception for tab ${tab.id}.`);
+        }
+        const mapped: NetworkMockRule[] = rules.map(rule => ({
+          urlPattern: rule.url_pattern,
+          action: rule.action,
+          status: rule.status,
+          headers: rule.headers,
+          body: rule.body,
+          errorReason: rule.error_reason
+        }));
+        await tab.mockNetwork(mapped);
+        return text(
+          ...engine.takeNotices(),
+          `Enabled ${plural(mapped.length, "network mock rule")} for tab ${tab.id}:`,
+          ...mapped.map((r, i) => `${i + 1}. ${r.action} ${r.urlPattern}${r.action === "fulfill" ? ` (status ${r.status ?? 200})` : ""}`)
+        );
+      })
+  );
+
+  server.registerTool(
+    "feather_emulate",
+    {
+      title: "Emulate media, locale, UA, timezone, or geolocation",
+      description: `Configure browser environment emulation for this tab in a single call: CSS media type and user preferences (dark mode, reduced motion), User-Agent / Accept-Language / platform, IANA timezone, BCP 47 locale, GPS geolocation, JavaScript execution toggle, and HTTP cache bypass.
+
+Only the parameters you supply are changed; pass "" to reset string overrides (media, color_scheme, reduced_motion, user_agent, timezone, locale) or clear_geolocation=true to clear geolocation.`,
+      inputSchema: z.strictObject({
+        media: z.enum(["screen", "print", ""]).optional().describe('Emulated CSS media type: "screen", "print", or "" to reset.'),
+        color_scheme: z.enum(["light", "dark", ""]).optional().describe('Emulate prefers-color-scheme: "light", "dark", or "" to reset.'),
+        reduced_motion: z.enum(["reduce", "no-preference", ""]).optional().describe('Emulate prefers-reduced-motion: "reduce", "no-preference", or "" to reset.'),
+        user_agent: z.string().max(1000).optional().describe('Custom User-Agent string (or "" to reset to Feather default).'),
+        accept_language: z.string().max(500).optional().describe('Custom Accept-Language header & navigator.language value, e.g. "fr-FR,fr;q=0.9".'),
+        platform: z.string().max(200).optional().describe('Custom navigator.platform value, e.g. "Linux x86_64" or "MacIntel".'),
+        timezone: z.string().max(100).optional().describe('IANA timezone ID, e.g. "America/New_York" or "UTC" (or "" to reset).'),
+        locale: z.string().max(100).optional().describe('BCP 47 locale for Intl APIs, e.g. "de-DE" or "ja-JP" (or "" to reset).'),
+        latitude: z.number().min(-90).max(90).optional().describe("Emulated GPS latitude (-90 to 90). Must be paired with longitude."),
+        longitude: z.number().min(-180).max(180).optional().describe("Emulated GPS longitude (-180 to 180). Must be paired with latitude."),
+        accuracy: z.number().min(0).max(1_000_000).optional().describe("Emulated GPS accuracy in meters (default 1)."),
+        clear_geolocation: z.boolean().optional().describe("Set true to remove any active geolocation override."),
+        javascript_disabled: z.boolean().optional().describe("Disable (true) or re-enable (false) JavaScript execution in this tab."),
+        cache_disabled: z.boolean().optional().describe("Disable (true) or re-enable (false) the HTTP response cache for this tab."),
+        tab_id: tabId
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({
+      media,
+      color_scheme,
+      reduced_motion,
+      user_agent,
+      accept_language,
+      platform,
+      timezone,
+      locale,
+      latitude,
+      longitude,
+      accuracy,
+      clear_geolocation,
+      javascript_disabled,
+      cache_disabled,
+      tab_id
+    }) =>
+      engine.exclusive(async () => {
+        if (clear_geolocation && (latitude !== undefined || longitude !== undefined || accuracy !== undefined)) {
+          throw new ToolError("Give either clear_geolocation=true or latitude/longitude, not both.");
+        }
+        if ((latitude !== undefined) !== (longitude !== undefined)) {
+          throw new ToolError("Give both latitude and longitude together.");
+        }
+        const tab = await engine.tab(tab_id);
+        const applied = await tab.emulate({
+          media,
+          colorScheme: color_scheme,
+          reducedMotion: reduced_motion,
+          userAgent: user_agent,
+          acceptLanguage: accept_language,
+          platform,
+          timezone,
+          locale,
+          latitude,
+          longitude,
+          accuracy,
+          clearGeolocation: clear_geolocation,
+          javascriptDisabled: javascript_disabled,
+          cacheDisabled: cache_disabled
+        });
+        if (applied.length === 0) {
+          throw new ToolError(
+            "Give at least one emulation setting to apply (media, color_scheme, reduced_motion, user_agent, accept_language, platform, timezone, locale, latitude/longitude, clear_geolocation, javascript_disabled, or cache_disabled)."
+          );
+        }
+        return text(...engine.takeNotices(), `Updated emulation for tab ${tab.id}: ${applied.join(", ")}.`);
+      })
+  );
+
   // ---- Tabs -----------------------------------------------------------------
 
   server.registerTool(
@@ -1384,6 +1613,88 @@ Replaces any previously set extra headers for this tab; pass headers={} to clear
           }),
           hasMore ? `More: call again with offset=${next}.` : undefined
         );
+      })
+  );
+
+  server.registerTool(
+    "feather_set_cookie",
+    {
+      title: "Set a cookie",
+      description: `Set or update a single HTTP cookie in Feather's cookie jar using standard CDP Network.setCookie.
+
+Provide name, value, and either url (e.g. "https://example.com") or domain (e.g. "example.com"). If both url and domain are omitted, the active tab's current http/https URL is used. Supports path, secure, http_only, same_site ("Strict", "Lax", or "None"), and expires (Unix timestamp in seconds).`,
+      inputSchema: z.strictObject({
+        name: z.string().min(1).max(200).describe("Cookie name."),
+        value: z.string().max(8000).describe("Cookie value."),
+        url: z.string().min(1).max(2000).optional().describe('URL associated with the cookie (determines default domain, path, and secure flag), e.g. "https://example.com/app".'),
+        domain: z.string().min(1).max(255).optional().describe('Cookie domain, e.g. "example.com" or ".example.com".'),
+        path: z.string().min(1).max(1000).optional().describe('Cookie path (default "/").'),
+        secure: z.boolean().optional().describe("Restrict cookie to HTTPS requests."),
+        http_only: z.boolean().optional().describe("Hide cookie from document.cookie in JavaScript."),
+        same_site: z.enum(["Strict", "Lax", "None"]).optional().describe('SameSite policy: "Strict", "Lax", or "None".'),
+        expires: z.number().finite().optional().describe("Expiration time as a Unix timestamp in seconds. Omit for a session cookie."),
+        tab_id: tabId
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ name, value, url, domain, path: cookiePath, secure, http_only, same_site, expires, tab_id }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab(tab_id);
+        let effectiveUrl = url;
+        if (effectiveUrl === undefined && domain === undefined) {
+          if (/^https?:\/\//i.test(tab.url)) {
+            effectiveUrl = tab.url;
+          } else {
+            throw new ToolError("Give either url or domain when setting a cookie (or navigate to an http/https page first).");
+          }
+        }
+        await tab.setCookie({
+          name,
+          value,
+          url: effectiveUrl,
+          domain,
+          path: cookiePath,
+          secure,
+          httpOnly: http_only,
+          sameSite: same_site,
+          expires
+        });
+        const scope = domain ?? effectiveUrl ?? "";
+        return text(...engine.takeNotices(), `Set cookie "${name}" for ${clip(scope, 200)}${cookiePath ? ` (path ${cookiePath})` : ""}.`);
+      })
+  );
+
+  server.registerTool(
+    "feather_delete_cookies",
+    {
+      title: "Delete specific cookies",
+      description: `Delete cookies matching a given name (and optional url, domain, or path) from Feather's cookie jar.
+
+Use this to remove individual session or preference cookies without clearing every site's cookies (use feather_clear_cookies to wipe all cookies).`,
+      inputSchema: z.strictObject({
+        name: z.string().min(1).max(200).describe("Name of the cookie to delete."),
+        url: z.string().min(1).max(2000).optional().describe('If specified, match cookies that apply to this URL, e.g. "https://example.com/".'),
+        domain: z.string().min(1).max(255).optional().describe('If specified, match cookies with this domain, e.g. "example.com".'),
+        path: z.string().min(1).max(1000).optional().describe('If specified, match cookies with this path, e.g. "/".'),
+        tab_id: tabId
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
+    },
+    ({ name, url, domain, path: cookiePath, tab_id }) =>
+      engine.exclusive(async () => {
+        if (!engine.isRunning) return text("Feather is not running, so there are no cookies to delete.");
+        if (tab_id !== undefined) {
+          const tab = await engine.tab(tab_id);
+          await tab.deleteCookies({ name, url, domain, path: cookiePath });
+        } else {
+          const params: Record<string, unknown> = { name };
+          if (url !== undefined) params.url = url;
+          if (domain !== undefined) params.domain = domain;
+          if (cookiePath !== undefined) params.path = cookiePath;
+          await engine.browserCommand("Network.deleteCookies", params);
+        }
+        const scope = [domain ? `domain=${domain}` : "", url ? `url=${clip(url, 150)}` : "", cookiePath ? `path=${cookiePath}` : ""].filter(Boolean).join(", ");
+        return text(...engine.takeNotices(), `Deleted cookie "${name}"${scope ? ` (${scope})` : ""}.`);
       })
   );
 
