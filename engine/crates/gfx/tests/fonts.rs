@@ -104,7 +104,7 @@ fn draw_run(
 /// `paper` everywhere else: not one pixel of anti-aliased fringe.
 fn assert_exactly(rgba: &[u8], width: u32, boxes: &[Box], ink: Color, paper: Color, what: &str) {
     let mut wrong = Vec::new();
-    for (i, pixel) in rgba.chunks_exact(4).enumerate() {
+    for (i, pixel) in rgba.as_chunks::<4>().0.iter().enumerate() {
         let (x, y) = (i as u32 % width, i as u32 / width);
         let inside = boxes
             .iter()
@@ -127,7 +127,7 @@ fn assert_exactly(rgba: &[u8], width: u32, boxes: &[Box], ink: Color, paper: Col
 /// `paper` (partly covered ones).
 fn count_ink(rgba: &[u8], ink: Color, paper: Color) -> (usize, usize) {
     let (mut solid, mut soft) = (0, 0);
-    for pixel in rgba.chunks_exact(4) {
+    for pixel in rgba.as_chunks::<4>().0 {
         let colour = Color::rgba(pixel[0], pixel[1], pixel[2], pixel[3]);
         if colour == ink {
             solid += 1;
@@ -435,7 +435,12 @@ fn a_loaded_font_draws_exactly_as_the_same_font_installed() {
         let (solid, soft) = count_ink(&ours, BLACK, WHITE);
         assert!(solid > 200, "{solid} fully covered pixels");
         assert!(soft > 200, "{soft} partly covered pixels");
-        assert!(ours.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]));
+        assert!(
+            ours.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[0] == p[1] && p[1] == p[2])
+        );
     }
 }
 
@@ -461,7 +466,12 @@ fn named_instances_of_a_variable_font_are_separate_faces() {
     // the installed copy is, and heavier means more ink.
     let ink = |font: &Font| {
         let (rgba, _) = draw_run(font, "Hamburg", (8, 8), (200, 50), 1, BLACK, WHITE);
-        let covered: usize = rgba.chunks_exact(4).map(|p| 255 - p[0] as usize).sum();
+        let covered: usize = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| 255 - p[0] as usize)
+            .sum();
         (rgba, covered)
     };
     let mut last = 0;

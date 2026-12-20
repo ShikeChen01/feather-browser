@@ -41,7 +41,7 @@ fn draw(font: &Font, text: &str, scale: f32) -> Result<Drawn> {
         ink_box: None,
         soft: 0,
     };
-    for (i, pixel) in rgba.chunks_exact(4).enumerate() {
+    for (i, pixel) in rgba.as_chunks::<4>().0.iter().enumerate() {
         let (x, y) = (i as u32 % width, i as u32 / width);
         let colour = Color::rgba(pixel[0], pixel[1], pixel[2], pixel[3]);
         if colour == INK {

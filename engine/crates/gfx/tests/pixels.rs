@@ -2,6 +2,7 @@
 //! pixels back, never by comparing against stored images, so the results do
 //! not depend on the exact anti-aliasing of this machine's fonts.
 
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::path::PathBuf;
 
@@ -601,36 +602,66 @@ fn zero_size_font_measures_and_draws_nothing() {
 
 #[test]
 fn first_installed_family_wins_and_generics_resolve() {
-    assert_eq!(font(&["serif"], 16.0).family(), "Times New Roman");
-    assert_eq!(font(&["sans-serif"], 16.0).family(), "Arial");
-    assert_eq!(font(&["monospace"], 16.0).family(), "Consolas");
-    assert_eq!(
-        font(&["SANS-SERIF"], 16.0).family(),
-        "Arial",
-        "generic names ignore case"
-    );
-    assert_eq!(
-        font(&["No Such Font 7f3a", "Georgia", "serif"], 16.0).family(),
-        "Georgia"
-    );
-    assert_eq!(
-        font(&["No Such Font 7f3a", " sans-serif "], 16.0).family(),
-        "Arial"
-    );
-    assert_eq!(
-        font(&["segoe ui"], 16.0).family(),
-        "Segoe UI",
-        "family names ignore case"
-    );
-    // Nothing usable: the default serif, not an error.
-    assert_eq!(
-        font(&["No Such Font 7f3a"], 16.0).family(),
-        "Times New Roman"
-    );
-    assert_eq!(font(&[] as &[&str], 16.0).family(), "Times New Roman");
-    assert_eq!(font(&["", "\u{0}", "Arial"], 16.0).family(), "Arial");
+    #[cfg(windows)]
+    {
+        assert_eq!(font(&["serif"], 16.0).family(), "Times New Roman");
+        assert_eq!(font(&["sans-serif"], 16.0).family(), "Arial");
+        assert_eq!(font(&["monospace"], 16.0).family(), "Consolas");
+        assert_eq!(
+            font(&["SANS-SERIF"], 16.0).family(),
+            "Arial",
+            "generic names ignore case"
+        );
+        assert_eq!(
+            font(&["No Such Font 7f3a", "Georgia", "serif"], 16.0).family(),
+            "Georgia"
+        );
+        assert_eq!(
+            font(&["No Such Font 7f3a", " sans-serif "], 16.0).family(),
+            "Arial"
+        );
+        assert_eq!(
+            font(&["segoe ui"], 16.0).family(),
+            "Segoe UI",
+            "family names ignore case"
+        );
+        // Nothing usable: the default serif, not an error.
+        assert_eq!(
+            font(&["No Such Font 7f3a"], 16.0).family(),
+            "Times New Roman"
+        );
+        assert_eq!(font(&[] as &[&str], 16.0).family(), "Times New Roman");
+        assert_eq!(font(&["", "\u{0}", "Arial"], 16.0).family(), "Arial");
+    }
+    #[cfg(unix)]
+    {
+        let serif = font(&["serif"], 16.0).family().to_owned();
+        let sans = font(&["sans-serif"], 16.0).family().to_owned();
+        let mono = font(&["monospace"], 16.0).family().to_owned();
+        assert!(!serif.is_empty() && !sans.is_empty() && !mono.is_empty());
+        assert_ne!(serif, mono);
+        assert_eq!(
+            font(&["SANS-SERIF"], 16.0).family(),
+            sans,
+            "generic names ignore case"
+        );
+        assert_eq!(
+            font(&["No Such Font 7f3a", " sans-serif "], 16.0).family(),
+            sans
+        );
+        assert_eq!(
+            font(&[&sans.to_lowercase()], 16.0).family(),
+            sans,
+            "family names ignore case"
+        );
+        // Nothing usable: the default serif, not an error.
+        assert_eq!(font(&["No Such Font 7f3a"], 16.0).family(), serif);
+        assert_eq!(font(&[] as &[&str], 16.0).family(), serif);
+        assert_eq!(font(&["", "\u{0}", "sans-serif"], 16.0).family(), sans);
+    }
 }
 
+#[cfg(windows)]
 #[test]
 fn gdi_style_family_names_are_found() {
     // DirectWrite files these faces under "Arial" and "Segoe UI"; pages name
@@ -794,8 +825,9 @@ fn text_is_anti_aliased_in_the_requested_colour() {
 
 #[test]
 fn non_latin_text_measures_and_draws_through_font_fallback() {
-    // Times New Roman has no Chinese glyphs, and none of these scripts are in
-    // Consolas, so every sample needs the system fallback.
+    // Times New Roman / Liberation Serif has no Chinese glyphs, and none of
+    // these scripts are in monospace, so every sample needs system fallback.
+    #[cfg(windows)]
     let samples = [
         (
             "Chinese",
@@ -822,6 +854,33 @@ fn non_latin_text_measures_and_draws_through_font_fallback() {
             "\u{92E}",
         ),
         ("Korean", "\u{C548}\u{B155}", "\u{C548}", "\u{B155}"),
+    ];
+    #[cfg(unix)]
+    let samples = [
+        (
+            "Chinese",
+            "\u{4F60}\u{597D}\u{4E16}\u{754C}",
+            "\u{4F60}",
+            "\u{597D}",
+        ),
+        (
+            "Arabic",
+            "\u{645}\u{631}\u{62D}\u{628}\u{627}",
+            "\u{645}",
+            "\u{62D}",
+        ),
+        (
+            "Japanese",
+            "\u{3053}\u{3093}\u{306B}\u{3061}\u{306F}",
+            "\u{3053}",
+            "\u{306B}",
+        ),
+        (
+            "Hebrew",
+            "\u{5E9}\u{5DC}\u{5D5}\u{5DD}",
+            "\u{5E9}",
+            "\u{5DC}",
+        ),
     ];
     for family in ["serif", "monospace"] {
         let font = font(&[family], 24.0);
@@ -863,6 +922,7 @@ fn right_to_left_text_fills_its_measured_width_from_the_left_edge() {
     assert_eq!(outside, 0, "Arabic ink outside x .. x + width");
 }
 
+#[cfg(windows)]
 #[test]
 fn emoji_draw_in_their_own_colours() {
     let font = font(&["sans-serif"], 40.0);
@@ -1475,6 +1535,7 @@ fn bad_arguments_are_errors() {
 
 // ---- Windows, threads, lifetime ---------------------------------------------
 
+#[cfg(windows)]
 #[link(name = "user32")]
 unsafe extern "system" {
     fn CreateWindowExW(
@@ -1495,6 +1556,7 @@ unsafe extern "system" {
     fn IsWindowVisible(hwnd: isize) -> i32;
 }
 
+#[cfg(windows)]
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn CreateCompatibleDC(hdc: isize) -> isize;
@@ -1507,6 +1569,7 @@ unsafe extern "system" {
 
 /// 32 x 16: green on the left, pink on the right, and a blue band along the
 /// bottom four rows, so a copy that is mirrored either way is noticed.
+#[cfg(windows)]
 fn three_colour_surface() -> Surface {
     let mut surface = Surface::new(32, 16, 1.0).unwrap();
     surface.clear(Color::rgb(10, 200, 30)).unwrap();
@@ -1519,6 +1582,7 @@ fn three_colour_surface() -> Surface {
     surface
 }
 
+#[cfg(windows)]
 #[test]
 fn presents_into_a_window_that_is_never_shown() {
     let surface = three_colour_surface();
@@ -1573,6 +1637,7 @@ fn presents_into_a_window_that_is_never_shown() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn presents_the_right_pixels_into_a_device_context() {
     let surface = three_colour_surface();
@@ -1718,9 +1783,21 @@ fn rounded_rect_uniform_and_asymmetric_corners_and_clamping() {
     assert_eq!(pixels.at(50, 12), RED);
     assert_eq!(pixels.at(12, 50), RED);
     assert_eq!(pixels.at(11, 11), WHITE, "top-left corner clipped by curve");
-    assert_eq!(pixels.at(88, 11), WHITE, "top-right corner clipped by curve");
-    assert_eq!(pixels.at(88, 88), WHITE, "bottom-right corner clipped by curve");
-    assert_eq!(pixels.at(11, 88), WHITE, "bottom-left corner clipped by curve");
+    assert_eq!(
+        pixels.at(88, 11),
+        WHITE,
+        "top-right corner clipped by curve"
+    );
+    assert_eq!(
+        pixels.at(88, 88),
+        WHITE,
+        "bottom-right corner clipped by curve"
+    );
+    assert_eq!(
+        pixels.at(11, 88),
+        WHITE,
+        "bottom-left corner clipped by curve"
+    );
 
     // Asymmetric corners: only top-left is rounded (radius 30), other 3 are sharp.
     let mut surface = white_surface(100, 100, 1.0);
@@ -1801,7 +1878,11 @@ fn rounded_clip_clips_contents_to_curve() {
 
     let pixels = Pixels::of(&surface);
     assert_eq!(pixels.at(50, 50), RED);
-    assert_eq!(pixels.at(12, 12), WHITE, "corner clipped out by rounded clip");
+    assert_eq!(
+        pixels.at(12, 12),
+        WHITE,
+        "corner clipped out by rounded clip"
+    );
     assert_eq!(pixels.at(87, 87), WHITE, "bottom-right clipped out");
     assert_eq!(pixels.at(2, 2), BLUE, "unclipped after pop");
 }
@@ -1826,7 +1907,10 @@ fn linear_and_radial_gradients_interpolate_and_repeat() {
     let mid = pixels.at(50, 20);
     let right = pixels.at(98, 20);
     assert!(left.r > 240 && left.b < 15, "left={left:?}");
-    assert!(mid.r > 100 && mid.r < 160 && mid.b > 100 && mid.b < 160, "mid={mid:?}");
+    assert!(
+        mid.r > 100 && mid.r < 160 && mid.b > 100 && mid.b < 160,
+        "mid={mid:?}"
+    );
     assert!(right.b > 240 && right.r < 15, "right={right:?}");
 
     // Repeating linear gradient: [0.0..0.25] repeats 4 times across 100px.
@@ -1848,10 +1932,26 @@ fn linear_and_radial_gradients_interpolate_and_repeat() {
         )
         .unwrap();
     let pixels = Pixels::of(&surface);
-    assert!(pixels.at(5, 10).r > 220, "cycle 1 red: {:?}", pixels.at(5, 10));
-    assert!(pixels.at(20, 10).b > 220, "cycle 1 blue: {:?}", pixels.at(20, 10));
-    assert!(pixels.at(30, 10).r > 220, "cycle 2 red: {:?}", pixels.at(30, 10));
-    assert!(pixels.at(45, 10).b > 220, "cycle 2 blue: {:?}", pixels.at(45, 10));
+    assert!(
+        pixels.at(5, 10).r > 220,
+        "cycle 1 red: {:?}",
+        pixels.at(5, 10)
+    );
+    assert!(
+        pixels.at(20, 10).b > 220,
+        "cycle 1 blue: {:?}",
+        pixels.at(20, 10)
+    );
+    assert!(
+        pixels.at(30, 10).r > 220,
+        "cycle 2 red: {:?}",
+        pixels.at(30, 10)
+    );
+    assert!(
+        pixels.at(45, 10).b > 220,
+        "cycle 2 blue: {:?}",
+        pixels.at(45, 10)
+    );
 
     // Radial gradient centred at (50, 50) with radius 40: red in centre, green at rim.
     let mut surface = white_surface(100, 100, 1.0);
@@ -2027,8 +2127,16 @@ fn outer_and_inset_box_shadows_sharp_and_blurred() {
         )
         .unwrap();
     let pixels = Pixels::of(&surface);
-    assert_eq!(pixels.at(40, 40), WHITE, "outer shadow excluded from box interior");
-    assert_eq!(pixels.at(65, 50), BLACK, "outer shadow visible right of box");
+    assert_eq!(
+        pixels.at(40, 40),
+        WHITE,
+        "outer shadow excluded from box interior"
+    );
+    assert_eq!(
+        pixels.at(65, 50),
+        BLACK,
+        "outer shadow visible right of box"
+    );
     assert_eq!(pixels.at(50, 65), BLACK, "outer shadow visible below box");
     assert_eq!(pixels.at(72, 50), WHITE, "outside shadow extent");
 
@@ -2046,7 +2154,11 @@ fn outer_and_inset_box_shadows_sharp_and_blurred() {
         )
         .unwrap();
     let pixels = Pixels::of(&surface);
-    assert_eq!(pixels.at(50, 50), WHITE, "blurred outer shadow excluded inside box");
+    assert_eq!(
+        pixels.at(50, 50),
+        WHITE,
+        "blurred outer shadow excluded inside box"
+    );
     let near_edge = pixels.at(72, 50).r;
     let mid_blur = pixels.at(76, 50).r;
     let far_out = pixels.at(105, 50).r;
@@ -2088,7 +2200,11 @@ fn outer_and_inset_box_shadows_sharp_and_blurred() {
         )
         .unwrap();
     let pixels = Pixels::of(&surface);
-    assert_eq!(pixels.at(18, 50), WHITE, "blurred inset never leaks outside");
+    assert_eq!(
+        pixels.at(18, 50),
+        WHITE,
+        "blurred inset never leaks outside"
+    );
     let rim = pixels.at(22, 50).r;
     let middle = pixels.at(50, 50).r;
     assert!(rim < middle && middle > 240, "rim={rim}, middle={middle}");

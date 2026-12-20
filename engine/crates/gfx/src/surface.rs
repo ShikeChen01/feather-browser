@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::fmt;
 use std::mem;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{self, NonNull};
@@ -394,8 +395,12 @@ fn rect_is_finite(rect: Rect) -> bool {
 fn device_bounds_of(rect: Rect, m: [f32; 6], scale: f32) -> (f32, f32, f32, f32) {
     let xs = [rect.x, rect.x + rect.width.max(0.0)];
     let ys = [rect.y, rect.y + rect.height.max(0.0)];
-    let (mut x0, mut y0, mut x1, mut y1) =
-        (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let (mut x0, mut y0, mut x1, mut y1) = (
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    );
     for x in xs {
         for y in ys {
             let dx = (x * m[0] + y * m[2] + m[4]) * scale;
@@ -1513,9 +1518,7 @@ impl Surface {
             .map_err(|_| Error::new(ErrorKind::OutOfMemory))?;
         out.resize(byte_len, 0);
         // SAFETY: `root_raw` is a live surface; `out` is writable for the `out.len()` bytes passed.
-        check(unsafe {
-            ffi::fg_surface_read_rgba(self.root_raw(), out.as_mut_ptr(), out.len())
-        })?;
+        check(unsafe { ffi::fg_surface_read_rgba(self.root_raw(), out.as_mut_ptr(), out.len()) })?;
         Ok(out)
     }
 
@@ -1525,13 +1528,25 @@ impl Surface {
         if !self.pixels {
             return Err(Error::new(ErrorKind::InvalidArgument));
         }
-        let mut wide: Vec<u16> = path.as_ref().as_os_str().encode_wide().collect();
-        if wide.contains(&0) {
-            return Err(Error::new(ErrorKind::InvalidArgument));
+        #[cfg(windows)]
+        {
+            let mut wide: Vec<u16> = path.as_ref().as_os_str().encode_wide().collect();
+            if wide.contains(&0) {
+                return Err(Error::new(ErrorKind::InvalidArgument));
+            }
+            wide.push(0);
+            // SAFETY: `root_raw` is a live surface; `wide` is NUL-terminated UTF-16.
+            check(unsafe { ffi::fg_surface_save_png(self.root_raw(), wide.as_ptr()) })
         }
-        wide.push(0);
-        // SAFETY: `root_raw` is a live surface; `wide` is NUL-terminated UTF-16.
-        check(unsafe { ffi::fg_surface_save_png(self.root_raw(), wide.as_ptr()) })
+        #[cfg(unix)]
+        {
+            let path_ref = path.as_ref();
+            if path_ref.as_os_str().as_encoded_bytes().contains(&0) {
+                return Err(Error::new(ErrorKind::InvalidArgument));
+            }
+            let png = self.encode_png()?;
+            std::fs::write(path_ref, png).map_err(|error| Error::io(&error))
+        }
     }
 
     /// Encodes the surface as PNG bytes completely in memory (zero temporary

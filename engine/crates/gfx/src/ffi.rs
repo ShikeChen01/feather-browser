@@ -180,7 +180,8 @@ unsafe extern "C" {
 
     pub fn fg_font_library_create(ctx: *mut FgContext, out: *mut *mut FgFontLibrary) -> FgStatus;
     pub fn fg_font_library_destroy(library: *mut FgFontLibrary);
-    pub fn fg_font_library_set_partition(library: *mut FgFontLibrary, partition: FgStr) -> FgStatus;
+    pub fn fg_font_library_set_partition(library: *mut FgFontLibrary, partition: FgStr)
+    -> FgStatus;
     pub fn fg_font_library_add(
         library: *mut FgFontLibrary,
         bytes: *const u8,
@@ -394,6 +395,7 @@ unsafe extern "C" {
         inset: u8,
     ) -> FgStatus;
     pub fn fg_surface_read_rgba(surface: *mut FgSurface, out: *mut u8, out_len: usize) -> FgStatus;
+    #[cfg(windows)]
     pub fn fg_surface_save_png(surface: *mut FgSurface, path: *const u16) -> FgStatus;
     pub fn fg_surface_encode_png(
         surface: *mut FgSurface,

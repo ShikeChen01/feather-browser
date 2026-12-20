@@ -38,9 +38,15 @@ fn font_file(name: &str) -> Vec<u8> {
 /// the widths it measured.
 fn page(ahem: &[u8], woff2: &[u8]) -> Vec<f32> {
     let mut library = FontLibrary::new().unwrap();
-    library.add_bytes_as(ahem, &FaceOverride::new("Ahem")).unwrap();
-    library.add_bytes_as(woff2, &FaceOverride::new("Mono")).unwrap();
-    library.add_bytes_as(woff2, &FaceOverride::new("Mono Again").weight(700)).unwrap();
+    library
+        .add_bytes_as(ahem, &FaceOverride::new("Ahem"))
+        .unwrap();
+    library
+        .add_bytes_as(woff2, &FaceOverride::new("Mono"))
+        .unwrap();
+    library
+        .add_bytes_as(woff2, &FaceOverride::new("Mono Again").weight(700))
+        .unwrap();
     let descs = [
         FontDesc::new(&["Ahem"], 20.0),
         FontDesc::new(&["Mono", "monospace"], 16.0),
@@ -114,7 +120,10 @@ fn a_second_page_reuses_the_font_cache() {
     // Installed fonts: faces and text formats made for the first page are
     // found again (three descriptions name only installed fonts here).
     assert!(two.format_hits >= 3, "{two:?}");
-    assert!(two.format_misses <= 2, "only the web fonts' formats are made again: {two:?}");
+    assert!(
+        two.format_misses <= 2,
+        "only the web fonts' formats are made again: {two:?}"
+    );
     assert!(two.face_misses <= 2, "{two:?}");
 
     // A second page open at the same time shares the library's collection,
@@ -122,7 +131,9 @@ fn a_second_page_reuses_the_font_cache() {
     let mut a = FontLibrary::new().unwrap();
     let mut b = FontLibrary::new().unwrap();
     for library in [&mut a, &mut b] {
-        library.add_bytes_as(&ahem, &FaceOverride::new("Ahem")).unwrap();
+        library
+            .add_bytes_as(&ahem, &FaceOverride::new("Ahem"))
+            .unwrap();
     }
     let before = font_cache_stats();
     let font_a = Font::with_library(&FontDesc::new(&["Ahem"], 20.0), &a).unwrap();
@@ -159,7 +170,11 @@ fn identical_bytes_are_held_once() {
         .map(|library| Font::with_library(&FontDesc::new(&["Lato"], 16.0), library).unwrap())
         .collect();
     let width = fonts[0].width("shared").unwrap();
-    assert!(fonts.iter().all(|font| font.width("shared").unwrap() == width));
+    assert!(
+        fonts
+            .iter()
+            .all(|font| font.width("shared").unwrap() == width)
+    );
     let held = feather_gfx::process_private_bytes().saturating_sub(private_before);
     let stats = font_cache_stats();
     println!("50 libraries with the same 637 KiB font: {held} bytes, {stats:?}");
@@ -179,9 +194,14 @@ fn packed_fonts_stay_packed_until_text_is_shaped_with_them() {
     trim_font_cache();
     let woff2 = font_file("hasubi-mono/HasubiMono-Regular.woff2");
     let mut library = FontLibrary::new().unwrap();
-    library.add_bytes_as(&woff2, &FaceOverride::new("Packed")).unwrap();
+    library
+        .add_bytes_as(&woff2, &FaceOverride::new("Packed"))
+        .unwrap();
     let added = font_cache_stats();
-    assert_eq!(added.unpacked_bytes, 0, "checked, then let go of: {added:?}");
+    assert_eq!(
+        added.unpacked_bytes, 0,
+        "checked, then let go of: {added:?}"
+    );
     assert_eq!(added.file_bytes, woff2.len() as u64);
 
     let font = Font::with_library(&FontDesc::new(&["Packed"], 16.0), &library).unwrap();
@@ -243,8 +263,10 @@ fn threads_share_the_cache() {
     let _context = Context::acquire().unwrap();
     // One library on this thread holds the files while the others come and go.
     let mut here = FontLibrary::new().unwrap();
-    here.add_bytes_as(&ahem, &FaceOverride::new("Ahem")).unwrap();
-    here.add_bytes_as(&woff2, &FaceOverride::new("Mono")).unwrap();
+    here.add_bytes_as(&ahem, &FaceOverride::new("Ahem"))
+        .unwrap();
+    here.add_bytes_as(&woff2, &FaceOverride::new("Mono"))
+        .unwrap();
     let mono = Font::with_library(&FontDesc::new(&["Mono"], 16.0), &here).unwrap();
     let expected = mono.width("threads").unwrap();
     let before = font_cache_stats();
@@ -254,25 +276,35 @@ fn threads_share_the_cache() {
             scope.spawn(move || {
                 for round in 0..25 {
                     let mut library = FontLibrary::new().unwrap();
-                    library.add_bytes_as(ahem, &FaceOverride::new("Ahem")).unwrap();
-                    library.add_bytes_as(woff2, &FaceOverride::new("Mono")).unwrap();
+                    library
+                        .add_bytes_as(ahem, &FaceOverride::new("Ahem"))
+                        .unwrap();
+                    library
+                        .add_bytes_as(woff2, &FaceOverride::new("Mono"))
+                        .unwrap();
                     let size = 10.0 + ((t * 25 + round) % 7) as f32;
                     let ahem_font =
                         Font::with_library(&FontDesc::new(&["Ahem"], size), &library).unwrap();
                     assert_eq!(ahem_font.width("XXXX").unwrap(), 4.0 * size);
-                    let mono = Font::with_library(&FontDesc::new(&["Mono"], 16.0), &library).unwrap();
+                    let mono =
+                        Font::with_library(&FontDesc::new(&["Mono"], 16.0), &library).unwrap();
                     assert_eq!(mono.width("threads").unwrap(), expected);
                     let system = Font::new(&FontDesc::new(&["Arial"], size)).unwrap();
                     assert!(system.width("threads").unwrap() > 0.0);
                     let mut surface = Surface::new(64, 32, 1.0).unwrap();
-                    surface.draw_text(&mono, "abc", 2.0, 20.0, Color::BLACK).unwrap();
+                    surface
+                        .draw_text(&mono, "abc", 2.0, 20.0, Color::BLACK)
+                        .unwrap();
                     surface.read_pixels().unwrap();
                 }
             });
         }
     });
     let after = font_cache_stats();
-    assert_eq!(after.file_misses, before.file_misses, "every thread found the files: {after:?}");
+    assert_eq!(
+        after.file_misses, before.file_misses,
+        "every thread found the files: {after:?}"
+    );
     assert_eq!(after.file_hits - before.file_hits, 200);
     drop(mono);
     drop(here);
@@ -294,8 +326,7 @@ fn the_glyph_budget_keeps_the_glyph_cache_bounded() {
     let fonts: Vec<Font> = (0..120)
         .map(|i| {
             let family = ["Georgia", "Segoe UI", "Consolas", "Arial"][i % 4];
-            Font::new(&FontDesc::new(&[family], 12.0 + (i / 4) as f32).italic(i % 3 == 0))
-                .unwrap()
+            Font::new(&FontDesc::new(&[family], 12.0 + (i / 4) as f32).italic(i % 3 == 0)).unwrap()
         })
         .collect();
     for chunk in fonts.chunks(20) {
@@ -351,8 +382,15 @@ fn the_glyph_budget_keeps_the_glyph_cache_bounded() {
     let font = Font::with_library(&FontDesc::new(&["Ahem"], 20.0), &library).unwrap();
     let mut exact = Surface::new(40, 20, 1.0).unwrap();
     exact.clear(Color::WHITE).unwrap();
-    exact.draw_text(&font, "XX", 0.0, 16.0, Color::BLACK).unwrap();
+    exact
+        .draw_text(&font, "XX", 0.0, 16.0, Color::BLACK)
+        .unwrap();
     let rgba = exact.read_pixels().unwrap();
-    assert!(rgba.chunks(4).all(|p| p == [0, 0, 0, 255]), "Ahem fills its em boxes exactly");
-    context.set_glyph_budget(feather_gfx::DEFAULT_GLYPH_BUDGET).unwrap();
+    assert!(
+        rgba.chunks(4).all(|p| p == [0, 0, 0, 255]),
+        "Ahem fills its em boxes exactly"
+    );
+    context
+        .set_glyph_budget(feather_gfx::DEFAULT_GLYPH_BUDGET)
+        .unwrap();
 }

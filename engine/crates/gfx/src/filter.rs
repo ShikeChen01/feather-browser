@@ -164,7 +164,7 @@ fn alloc_f64_buf(len: usize) -> Result<Vec<f64>> {
 }
 
 fn apply_color_matrix(rgba: &mut [u8], m: [f32; 9]) {
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         if px[3] == 0 {
             continue;
         }
@@ -178,7 +178,7 @@ fn apply_color_matrix(rgba: &mut [u8], m: [f32; 9]) {
 }
 
 fn apply_linear_transfer(rgba: &mut [u8], slope: f32, intercept: f32) {
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         if px[3] == 0 {
             continue;
         }
@@ -281,8 +281,7 @@ fn box_blur_v(
             (Some(ly), Some(ey)) => {
                 let l = &src[ly * w..ly * w + w];
                 let e = &src[ey * w..ey * w + w];
-                for (((sum, out_px), &ev), &lv) in
-                    sums.iter_mut().zip(out.iter_mut()).zip(e).zip(l)
+                for (((sum, out_px), &ev), &lv) in sums.iter_mut().zip(out.iter_mut()).zip(e).zip(l)
                 {
                     *sum += f64::from(ev) - f64::from(lv);
                     *out_px = (*sum * inv) as f32;
@@ -393,26 +392,34 @@ fn apply_blur(w: usize, h: usize, rgba: &mut [u8], sigma: f32) -> Result<()> {
 
     // Blur alpha first (kept separate so original alpha stays available to
     // premultiply R, G, B in place without a second full RGBA copy).
-    for (i, px) in rgba.chunks_exact(4).enumerate() {
+    for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
         blurred_a[i] = f32::from(px[3]) * INV_255;
     }
-    blur_plane(&mut blurred_a, &mut tmp, &mut sums, w, h, s, EdgeMode::Clamp);
+    blur_plane(
+        &mut blurred_a,
+        &mut tmp,
+        &mut sums,
+        w,
+        h,
+        s,
+        EdgeMode::Clamp,
+    );
 
     // Premultiply each colour channel by original alpha, blur, and unpremultiply
     // against the blurred alpha.
     for ch in 0..3 {
-        for (i, px) in rgba.chunks_exact(4).enumerate() {
+        for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
             let a = f32::from(px[3]) * INV_255;
             plane[i] = f32::from(px[ch]) * INV_255 * a;
         }
         blur_plane(&mut plane, &mut tmp, &mut sums, w, h, s, EdgeMode::Clamp);
-        for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+        for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let a = blurred_a[i];
             px[ch] = if a > 1e-6 { to_u8(plane[i] / a) } else { 0 };
         }
     }
 
-    for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+    for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         px[3] = to_u8(blurred_a[i]);
     }
     Ok(())
@@ -473,7 +480,15 @@ fn apply_drop_shadow(
     if sigma > 0.0 {
         let mut tmp = alloc_f32_buf(pixels)?;
         let mut sums = alloc_f64_buf(w)?;
-        blur_plane(&mut shadow_a, &mut tmp, &mut sums, w, h, sigma, EdgeMode::Zero);
+        blur_plane(
+            &mut shadow_a,
+            &mut tmp,
+            &mut sums,
+            w,
+            h,
+            sigma,
+            EdgeMode::Zero,
+        );
     }
 
     let cr = f32::from(color.r) * INV_255;
@@ -482,7 +497,7 @@ fn apply_drop_shadow(
     let ca = f32::from(color.a) * INV_255;
 
     // Composite original source OVER tinted blurred shadow (Porter-Duff source-over).
-    for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+    for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let sha = (shadow_a[i] * ca).clamp(0.0, 1.0);
         if sha <= 0.0 {
             continue;
@@ -527,9 +542,7 @@ pub fn apply_filters_rgba(
     }
     let w = width as usize;
     let h = height as usize;
-    let pixels = w
-        .checked_mul(h)
-        .ok_or(Error::new(ErrorKind::TooLarge))?;
+    let pixels = w.checked_mul(h).ok_or(Error::new(ErrorKind::TooLarge))?;
     if pixels > MAX_FILTER_PIXELS {
         return Err(Error::new(ErrorKind::TooLarge));
     }
@@ -592,7 +605,7 @@ pub fn apply_filters_rgba(
             }
             FilterOp::Opacity(amount) => {
                 let p = amount.clamp(0.0, 1.0);
-                for px in rgba.chunks_exact_mut(4) {
+                for px in rgba.as_chunks_mut::<4>().0 {
                     let a = to_u8(f32::from(px[3]) * INV_255 * p);
                     px[3] = a;
                     if a == 0 {

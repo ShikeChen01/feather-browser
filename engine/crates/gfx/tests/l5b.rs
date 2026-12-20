@@ -106,8 +106,18 @@ fn surface_encode_jpeg_has_magic_decodes_and_respects_quality() {
         pixel_at(&px, 64, 4, 4)
     );
     // Out-of-range finite qualities clamp cleanly to 0..=1.
-    assert!(surface.encode_jpeg(-0.5).unwrap().starts_with(&[0xFF, 0xD8, 0xFF]));
-    assert!(surface.encode_jpeg(2.5).unwrap().starts_with(&[0xFF, 0xD8, 0xFF]));
+    assert!(
+        surface
+            .encode_jpeg(-0.5)
+            .unwrap()
+            .starts_with(&[0xFF, 0xD8, 0xFF])
+    );
+    assert!(
+        surface
+            .encode_jpeg(2.5)
+            .unwrap()
+            .starts_with(&[0xFF, 0xD8, 0xFF])
+    );
     // Non-finite quality is rejected.
     assert_eq!(
         surface.encode_jpeg(f32::NAN).unwrap_err().kind(),
@@ -179,7 +189,9 @@ fn standalone_encode_rgba_png_and_jpeg_roundtrip_and_validate_hostile_inputs() {
         ErrorKind::InvalidArgument
     );
     assert_eq!(
-        encode_rgba_png(MAX_ENCODE_SIDE + 1, 1, &[]).unwrap_err().kind(),
+        encode_rgba_png(MAX_ENCODE_SIDE + 1, 1, &[])
+            .unwrap_err()
+            .kind(),
         ErrorKind::TooLarge
     );
     assert_eq!(
@@ -201,7 +213,10 @@ fn standalone_encode_rgba_png_and_jpeg_roundtrip_and_validate_hostile_inputs() {
 
     // Probe surface rejects encoding.
     let probe = Surface::probe(16, 16, 1.0).unwrap();
-    assert_eq!(probe.encode_png().unwrap_err().kind(), ErrorKind::InvalidArgument);
+    assert_eq!(
+        probe.encode_png().unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
     assert_eq!(
         probe.encode_jpeg(0.8).unwrap_err().kind(),
         ErrorKind::InvalidArgument
@@ -229,7 +244,9 @@ fn image_interpolation_nearest_preserves_crisp_blocks_while_linear_blends() {
         .draw_image_with_interpolation(&checker, dst, ImageInterpolation::Nearest)
         .unwrap();
     let mut s_nearest_shorthand = Surface::new(40, 40, 1.0).unwrap();
-    s_nearest_shorthand.draw_image_nearest(&checker, dst).unwrap();
+    s_nearest_shorthand
+        .draw_image_nearest(&checker, dst)
+        .unwrap();
 
     let mut s_linear = Surface::new(40, 40, 1.0).unwrap();
     s_linear
@@ -397,7 +414,9 @@ fn clip_path_handles_empty_degenerate_and_hostile_inputs() {
     let bounds = Rect::new(0.0, 0.0, 40.0, 40.0);
 
     // Empty path clips everything out.
-    surface.push_clip_path(&[], FillRule::NonZero, bounds).unwrap();
+    surface
+        .push_clip_path(&[], FillRule::NonZero, bounds)
+        .unwrap();
     surface.fill_rect(bounds, RED).unwrap();
     surface.pop_clip_path().unwrap();
     assert_eq!(pixel_at(&surface.read_pixels().unwrap(), 40, 20, 20), WHITE);
@@ -410,7 +429,9 @@ fn clip_path_handles_empty_degenerate_and_hostile_inputs() {
         PathCmd::LineTo(35.0, 35.0),
         PathCmd::LineTo(5.0, 35.0),
     ];
-    surface.push_clip_path(&weird, FillRule::NonZero, bounds).unwrap();
+    surface
+        .push_clip_path(&weird, FillRule::NonZero, bounds)
+        .unwrap();
     surface.fill_rect(bounds, BLUE).unwrap();
     surface.pop_clip_path().unwrap();
     assert_eq!(pixel_at(&surface.read_pixels().unwrap(), 40, 20, 20), BLUE);
@@ -498,7 +519,10 @@ fn filter_ops_exact_color_primitives() {
     let g = single_pixel(RED, &[FilterOp::Grayscale(1.0)]);
     assert_eq!(g.r, g.g);
     assert_eq!(g.g, g.b);
-    assert!(near(g, Color::rgb(54, 54, 54), 1), "grayscale(1) red = {g:?}");
+    assert!(
+        near(g, Color::rgb(54, 54, 54), 1),
+        "grayscale(1) red = {g:?}"
+    );
     assert_eq!(single_pixel(RED, &[FilterOp::Grayscale(0.0)]), RED);
 
     // invert(1) turns #FF0000 to #00FFFF; invert(0.5) turns any color to mid-gray.
@@ -561,7 +585,10 @@ fn filter_ops_exact_color_primitives() {
     assert_eq!(sat0.g, sat0.b);
     let muted = Color::rgb(180, 100, 100);
     let sat2 = single_pixel(muted, &[FilterOp::Saturate(2.0)]);
-    assert!(sat2.r > muted.r && sat2.g < muted.g, "saturate(2) = {sat2:?}");
+    assert!(
+        sat2.r > muted.r && sat2.g < muted.g,
+        "saturate(2) = {sat2:?}"
+    );
 
     // opacity(0.5) halves alpha; opacity(0) makes transparent black.
     let op50 = single_pixel(RED, &[FilterOp::Opacity(0.5)]);
@@ -691,7 +718,8 @@ fn surface_filter_layer_renders_native_d2d_subtrees_and_nests() {
         // Blurred blue box at CSS (50..70, 10..30) spreads into white surroundings.
         s.push_filter_layer(Rect::new(50.0, 10.0, 20.0, 20.0), &[FilterOp::Blur(4.0)])
             .unwrap();
-        s.fill_rect(Rect::new(50.0, 10.0, 20.0, 20.0), BLUE).unwrap();
+        s.fill_rect(Rect::new(50.0, 10.0, 20.0, 20.0), BLUE)
+            .unwrap();
         s.pop_filter_layer().unwrap();
 
         // Drop-shadowed red box at CSS (20..40, 50..70) casting green shadow (+12, +10).
@@ -709,9 +737,7 @@ fn surface_filter_layer_renders_native_d2d_subtrees_and_nests() {
         s.pop_filter_layer().unwrap();
 
         let px = s.read_pixels().unwrap();
-        let at_css = |cx: f32, cy: f32| {
-            pixel_at(&px, w, (cx * scale) as u32, (cy * scale) as u32)
-        };
+        let at_css = |cx: f32, cy: f32| pixel_at(&px, w, (cx * scale) as u32, (cy * scale) as u32);
         assert_eq!(
             at_css(20.0, 20.0),
             Color::rgb(0, 255, 255),
@@ -737,9 +763,7 @@ fn surface_filter_layer_renders_native_d2d_subtrees_and_nests() {
 
     // 2) Nested filter layer inside transform + clip + opacity.
     let mut nested = white_surface(80, 80, 1.0);
-    nested
-        .push_clip(Rect::new(10.0, 10.0, 60.0, 60.0))
-        .unwrap();
+    nested.push_clip(Rect::new(10.0, 10.0, 60.0, 60.0)).unwrap();
     nested.push_opacity(1.0).unwrap();
     nested
         .push_transform([1.0, 0.0, 0.0, 1.0, 10.0, 10.0])
@@ -835,11 +859,8 @@ fn filter_hostile_inputs_culled_layers_and_display_list_unwind() {
     );
 
     // Out-of-bounds culled filter layer handles nested clips/transforms cleanly.
-    s.push_filter_layer(
-        Rect::new(500.0, 500.0, 10.0, 10.0),
-        &[FilterOp::Blur(2.0)],
-    )
-    .unwrap();
+    s.push_filter_layer(Rect::new(500.0, 500.0, 10.0, 10.0), &[FilterOp::Blur(2.0)])
+        .unwrap();
     s.push_clip(Rect::new(0.0, 0.0, 40.0, 40.0)).unwrap();
     s.push_transform([1.0, 0.0, 0.0, 1.0, 5.0, 5.0]).unwrap();
     s.fill_rect(Rect::new(0.0, 0.0, 40.0, 40.0), RED).unwrap();
