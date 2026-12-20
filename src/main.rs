@@ -35,10 +35,10 @@ mod view;
 #[cfg(windows)]
 mod win_main;
 
-#[cfg(windows)]
-pub(crate) use win_main::{Ev, Key};
 #[cfg(all(windows, test))]
 pub(crate) use win_main::BUILTIN_BLOCKLIST;
+#[cfg(windows)]
+pub(crate) use win_main::{Ev, Key};
 
 #[cfg(not(windows))]
 mod unix_host;

@@ -220,15 +220,7 @@ impl NativeToolbar {
         // SAFETY: `parent_hwnd` is a live top-level Win32 HWND and `callback_state`
         // outlives the C++ toolbar host (destroyed first in `Drop`).
         let raw = unsafe {
-            ffi::feather_toolbar_create(
-                parent_hwnd,
-                0,
-                0,
-                w,
-                h,
-                toolbar_ui_trampoline,
-                user_data,
-            )
+            ffi::feather_toolbar_create(parent_hwnd, 0, 0, w, h, toolbar_ui_trampoline, user_data)
         };
         let Some(raw) = NonNull::new(raw) else {
             return Err("failed to create native Win32 toolbar window".to_owned());

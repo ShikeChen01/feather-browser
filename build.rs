@@ -7,10 +7,22 @@ mod win_build {
     fn parse_win_version_quad(semver: &str) -> (u16, u16, u16, u16) {
         let core = semver.split(['-', '+']).next().unwrap_or(semver);
         let mut parts = core.split('.');
-        let major = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
-        let minor = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(1);
-        let patch = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
-        let build = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+        let major = parts
+            .next()
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let minor = parts
+            .next()
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(1);
+        let patch = parts
+            .next()
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let build = parts
+            .next()
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
         (major, minor, patch, build)
     }
 

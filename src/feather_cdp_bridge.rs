@@ -21,8 +21,8 @@ use feather_cdp::{
 };
 use feather_fetch::{CdpCookieParams, Cookie, SameSite, Url};
 use feather_viewer::{
-    BrokerError, ConsoleLogEntry, DialogRecord, ExceptionRecord, Modifiers,
-    NetworkLogEntry, PausedRequestInfo, PointerKind, key,
+    BrokerError, ConsoleLogEntry, DialogRecord, ExceptionRecord, Modifiers, NetworkLogEntry,
+    PausedRequestInfo, PointerKind, key,
 };
 use tao::event_loop::EventLoopProxy;
 
@@ -1235,9 +1235,7 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                 let arr = params
                     .get("cookies")
                     .and_then(JsonValue::as_array)
-                    .ok_or_else(|| {
-                        CdpError::invalid_params("missing array 'cookies' parameter")
-                    })?;
+                    .ok_or_else(|| CdpError::invalid_params("missing array 'cookies' parameter"))?;
                 let mut parsed_list = Vec::with_capacity(arr.len());
                 for item in arr {
                     parsed_list.push(parse_cdp_cookie_param(item)?);
@@ -1279,10 +1277,12 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                 };
                 let domain = params.get("domain").and_then(JsonValue::as_str);
                 let path = params.get("path").and_then(JsonValue::as_str);
-                self.profile
-                    .fetcher()
-                    .cookies()
-                    .delete_cookies(name, parsed_url.as_ref(), domain, path);
+                self.profile.fetcher().cookies().delete_cookies(
+                    name,
+                    parsed_url.as_ref(),
+                    domain,
+                    path,
+                );
                 self.sync_cookies_to_tabs(primary.as_ref());
                 Ok(JsonValue::empty_object())
             }
@@ -1373,8 +1373,8 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                         })?;
                     Some(canonical)
                 };
-                let tid = target_id
-                    .ok_or_else(|| CdpError::invalid_params("missing target context"))?;
+                let tid =
+                    target_id.ok_or_else(|| CdpError::invalid_params("missing target context"))?;
                 let tab = self.store.resolve_tab(tid)?;
                 tab.set_timezone_override_sync(tz).map_err(|e| {
                     CdpError::server_error(format!("setTimezoneOverride failed: {e}"))
@@ -1387,8 +1387,8 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     .and_then(JsonValue::as_str)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let tid = target_id
-                    .ok_or_else(|| CdpError::invalid_params("missing target context"))?;
+                let tid =
+                    target_id.ok_or_else(|| CdpError::invalid_params("missing target context"))?;
                 let tab = self.store.resolve_tab(tid)?;
                 tab.set_locale_override_sync(locale).map_err(|e| {
                     CdpError::server_error(format!("setLocaleOverride failed: {e}"))
@@ -1428,8 +1428,8 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                         ));
                     }
                 };
-                let tid = target_id
-                    .ok_or_else(|| CdpError::invalid_params("missing target context"))?;
+                let tid =
+                    target_id.ok_or_else(|| CdpError::invalid_params("missing target context"))?;
                 let tab = self.store.resolve_tab(tid)?;
                 tab.set_geolocation_override_sync(geo).map_err(|e| {
                     CdpError::server_error(format!("setGeolocationOverride failed: {e}"))
@@ -1437,8 +1437,8 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                 Ok(JsonValue::empty_object())
             }
             "Emulation.clearGeolocationOverride" => {
-                let tid = target_id
-                    .ok_or_else(|| CdpError::invalid_params("missing target context"))?;
+                let tid =
+                    target_id.ok_or_else(|| CdpError::invalid_params("missing target context"))?;
                 let tab = self.store.resolve_tab(tid)?;
                 tab.set_geolocation_override_sync(None).map_err(|e| {
                     CdpError::server_error(format!("clearGeolocationOverride failed: {e}"))
@@ -1457,16 +1457,14 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                         arr.iter()
                             .filter_map(|item| {
                                 let name = item.get("name").and_then(JsonValue::as_str)?;
-                                let value = item
-                                    .get("value")
-                                    .and_then(JsonValue::as_str)
-                                    .unwrap_or("");
+                                let value =
+                                    item.get("value").and_then(JsonValue::as_str).unwrap_or("");
                                 Some((name.to_owned(), value.to_owned()))
                             })
                             .collect::<Vec<_>>()
                     });
-                let tid = target_id
-                    .ok_or_else(|| CdpError::invalid_params("missing target context"))?;
+                let tid =
+                    target_id.ok_or_else(|| CdpError::invalid_params("missing target context"))?;
                 let tab = self.store.resolve_tab(tid)?;
                 tab.set_emulated_media_sync(media, features)
                     .map_err(|e| CdpError::server_error(format!("setEmulatedMedia failed: {e}")))?;
@@ -1476,15 +1474,14 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                 let disabled = params
                     .get("value")
                     .and_then(JsonValue::as_bool)
-                    .ok_or_else(|| {
-                        CdpError::invalid_params("missing boolean 'value' parameter")
-                    })?;
-                let tid = target_id
-                    .ok_or_else(|| CdpError::invalid_params("missing target context"))?;
+                    .ok_or_else(|| CdpError::invalid_params("missing boolean 'value' parameter"))?;
+                let tid =
+                    target_id.ok_or_else(|| CdpError::invalid_params("missing target context"))?;
                 let tab = self.store.resolve_tab(tid)?;
-                tab.set_script_execution_disabled_sync(disabled).map_err(|e| {
-                    CdpError::server_error(format!("setScriptExecutionDisabled failed: {e}"))
-                })?;
+                tab.set_script_execution_disabled_sync(disabled)
+                    .map_err(|e| {
+                        CdpError::server_error(format!("setScriptExecutionDisabled failed: {e}"))
+                    })?;
                 Ok(JsonValue::empty_object())
             }
             "Network.setUserAgentOverride" | "Emulation.setUserAgentOverride" => {
@@ -1503,11 +1500,13 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     .get("platform")
                     .and_then(JsonValue::as_str)
                     .map(str::to_owned);
-                let tid = target_id
-                    .ok_or_else(|| CdpError::invalid_params("missing target context"))?;
+                let tid =
+                    target_id.ok_or_else(|| CdpError::invalid_params("missing target context"))?;
                 let tab = self.store.resolve_tab(tid)?;
                 tab.set_user_agent_override_sync(user_agent, accept_language, platform)
-                    .map_err(|e| CdpError::server_error(format!("setUserAgentOverride failed: {e}")))?;
+                    .map_err(|e| {
+                        CdpError::server_error(format!("setUserAgentOverride failed: {e}"))
+                    })?;
                 Ok(JsonValue::empty_object())
             }
             "Network.setBypassServiceWorker"
@@ -1828,16 +1827,16 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     .map_err(|_| CdpError::invalid_params("No entry with passed id"))?;
                 let tab = self.store.resolve_tab(tid)?;
                 let before = tab.snapshot();
-                let _meta = tab
-                    .navigate_to_history_entry_sync(entry_id)
-                    .map_err(|err| match err {
-                        BrokerError::WorkerError(ref msg)
-                            if msg == "No entry with passed id" =>
-                        {
-                            CdpError::invalid_params(msg.clone())
-                        }
-                        other => map_broker_err(other),
-                    })?;
+                let _meta =
+                    tab.navigate_to_history_entry_sync(entry_id)
+                        .map_err(|err| match err {
+                            BrokerError::WorkerError(ref msg)
+                                if msg == "No entry with passed id" =>
+                            {
+                                CdpError::invalid_params(msg.clone())
+                            }
+                            other => map_broker_err(other),
+                        })?;
                 self.notify_after_command(
                     tid,
                     &tab,
@@ -2100,9 +2099,9 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     .ok_or_else(|| CdpError::invalid_params("missing array 'files' parameter"))?;
                 let mut paths = Vec::with_capacity(raw_files.len());
                 for item in raw_files {
-                    let s = item
-                        .as_str()
-                        .ok_or_else(|| CdpError::invalid_params("'files' entries must be strings"))?;
+                    let s = item.as_str().ok_or_else(|| {
+                        CdpError::invalid_params("'files' entries must be strings")
+                    })?;
                     paths.push(s.to_owned());
                 }
                 // Rule of 2: read and validate host files strictly inside the trusted broker;
@@ -2111,33 +2110,35 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     .map_err(CdpError::invalid_params)?;
                 let fn_decl = feather_viewer::build_set_file_input_files_fn_declaration(&validated);
                 let tab = self.store.resolve_tab(tid)?;
-                let (object_id, release_after) =
-                    if let Some(oid) = params.get("objectId").and_then(JsonValue::as_str) {
-                        (oid.to_owned(), false)
-                    } else {
-                        let node_id = self.resolve_dom_node_id_from_params(&tab, params)?;
-                        let expr = format!(
-                            "(function() {{ {DOM_REGISTRY_PREAMBLE} var n = __fNodes[{node_id}]; if (!n) throw new Error('No node with given id found'); return n; }})()"
-                        );
-                        let res = tab
-                            .evaluate_cdp_sync(
-                                expr,
-                                feather_viewer::CdpEvalOptions {
-                                    return_by_value: false,
-                                    await_promise: false,
-                                    object_group: None,
-                                    silent: true,
-                                },
-                            )
-                            .map_err(map_broker_err)?;
-                        if let Some(ex) = res.exception {
-                            return Err(CdpError::invalid_params(ex));
-                        }
-                        let oid = res.result.object_id.ok_or_else(|| {
-                            CdpError::invalid_params("Could not resolve target node")
-                        })?;
-                        (oid, true)
-                    };
+                let (object_id, release_after) = if let Some(oid) =
+                    params.get("objectId").and_then(JsonValue::as_str)
+                {
+                    (oid.to_owned(), false)
+                } else {
+                    let node_id = self.resolve_dom_node_id_from_params(&tab, params)?;
+                    let expr = format!(
+                        "(function() {{ {DOM_REGISTRY_PREAMBLE} var n = __fNodes[{node_id}]; if (!n) throw new Error('No node with given id found'); return n; }})()"
+                    );
+                    let res = tab
+                        .evaluate_cdp_sync(
+                            expr,
+                            feather_viewer::CdpEvalOptions {
+                                return_by_value: false,
+                                await_promise: false,
+                                object_group: None,
+                                silent: true,
+                            },
+                        )
+                        .map_err(map_broker_err)?;
+                    if let Some(ex) = res.exception {
+                        return Err(CdpError::invalid_params(ex));
+                    }
+                    let oid = res
+                        .result
+                        .object_id
+                        .ok_or_else(|| CdpError::invalid_params("Could not resolve target node"))?;
+                    (oid, true)
+                };
                 let eval = tab
                     .call_function_on_sync(
                         fn_decl,
@@ -2459,7 +2460,9 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                 let headers_obj = params
                     .get("headers")
                     .and_then(JsonValue::as_object)
-                    .ok_or_else(|| CdpError::invalid_params("missing object 'headers' parameter"))?;
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing object 'headers' parameter")
+                    })?;
                 let mut headers = Vec::with_capacity(headers_obj.len());
                 for (k, v) in headers_obj {
                     let Some(val) = v.as_str() else {
@@ -2476,7 +2479,8 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     }
                     headers.push((k.clone(), val.to_owned()));
                 }
-                tab.set_extra_headers_sync(headers).map_err(map_broker_err)?;
+                tab.set_extra_headers_sync(headers)
+                    .map_err(map_broker_err)?;
                 Ok(JsonValue::empty_object())
             }
             "Page.handleJavaScriptDialog" | "Feather.setDialogPolicy" => {
@@ -2485,7 +2489,9 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                 let accept = params
                     .get("accept")
                     .and_then(JsonValue::as_bool)
-                    .ok_or_else(|| CdpError::invalid_params("missing boolean 'accept' parameter"))?;
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing boolean 'accept' parameter")
+                    })?;
                 let prompt_text = params
                     .get("promptText")
                     .and_then(JsonValue::as_str)
@@ -2762,9 +2768,8 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
             "Fetch.continueRequest" => {
                 let tid = self.require_target(target_id)?;
                 let tab = self.store.resolve_tab(tid)?;
-                let (request_id, decision) =
-                    feather_viewer::parse_fetch_continue_decision(params)
-                        .map_err(CdpError::invalid_params)?;
+                let (request_id, decision) = feather_viewer::parse_fetch_continue_decision(params)
+                    .map_err(CdpError::invalid_params)?;
                 tab.intercept_hub()
                     .resolve(&request_id, decision)
                     .map_err(CdpError::invalid_params)?;
@@ -2773,9 +2778,8 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
             "Fetch.fulfillRequest" => {
                 let tid = self.require_target(target_id)?;
                 let tab = self.store.resolve_tab(tid)?;
-                let (request_id, decision) =
-                    feather_viewer::parse_fetch_fulfill_decision(params)
-                        .map_err(CdpError::invalid_params)?;
+                let (request_id, decision) = feather_viewer::parse_fetch_fulfill_decision(params)
+                    .map_err(CdpError::invalid_params)?;
                 tab.intercept_hub()
                     .resolve(&request_id, decision)
                     .map_err(CdpError::invalid_params)?;
@@ -2784,9 +2788,8 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
             "Fetch.failRequest" => {
                 let tid = self.require_target(target_id)?;
                 let tab = self.store.resolve_tab(tid)?;
-                let (request_id, decision) =
-                    feather_viewer::parse_fetch_fail_decision(params)
-                        .map_err(CdpError::invalid_params)?;
+                let (request_id, decision) = feather_viewer::parse_fetch_fail_decision(params)
+                    .map_err(CdpError::invalid_params)?;
                 tab.intercept_hub()
                     .resolve(&request_id, decision)
                     .map_err(CdpError::invalid_params)?;
@@ -3204,8 +3207,7 @@ fn cdp_resource_type(is_subresource: bool, mime_type: &str) -> &'static str {
         "Font"
     } else if mime_type.starts_with("audio/") || mime_type.starts_with("video/") {
         "Media"
-    } else if mime_type.contains("json") || mime_type.contains("xml") || mime_type == "text/plain"
-    {
+    } else if mime_type.contains("json") || mime_type.contains("xml") || mime_type == "text/plain" {
         "Fetch"
     } else {
         "Other"
@@ -3788,8 +3790,8 @@ mod tests {
         use std::thread;
         use std::time::Duration;
 
-        let worker_exe = crate::feather_tab::discover_worker_exe(None)
-            .expect("locate built feather-viewer.exe");
+        let worker_exe =
+            crate::feather_tab::discover_worker_exe(None).expect("locate built feather-viewer.exe");
 
         // Build a real 200x180 RGBA PNG using feather_canvas::encode_png.
         let pixels = vec![0x33u8; 200 * 180 * 4];
@@ -4038,7 +4040,10 @@ mod tests {
             .and_then(|r| r.get("value"))
             .and_then(JsonValue::as_f64)
             .unwrap();
-        assert!(scrolled_y > 100.0, "PageDown must scroll viewport, got {scrolled_y}");
+        assert!(
+            scrolled_y > 100.0,
+            "PageDown must scroll viewport, got {scrolled_y}"
+        );
         let _ = eval("window.scrollTo(0, 0)").unwrap();
 
         // Issue 6: element.click() to an unreachable host returns an error and preserves page1.
@@ -4100,7 +4105,10 @@ mod tests {
             .unwrap();
         let entries = hist.get("entries").and_then(JsonValue::as_array).unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(hist.get("currentIndex").and_then(JsonValue::as_i64), Some(1));
+        assert_eq!(
+            hist.get("currentIndex").and_then(JsonValue::as_i64),
+            Some(1)
+        );
         let entry0_id = entries[0].get("id").and_then(JsonValue::as_i64).unwrap();
 
         assert!(
@@ -4285,8 +4293,8 @@ mod tests {
             }
         }
 
-        let worker_exe = crate::feather_tab::discover_worker_exe(None)
-            .expect("locate built feather-viewer.exe");
+        let worker_exe =
+            crate::feather_tab::discover_worker_exe(None).expect("locate built feather-viewer.exe");
 
         let pixels = vec![0x77u8; 4 * 4 * 4];
         let png_bytes = feather_canvas::encode_png(4, 4, &pixels).expect("encode png");
@@ -4388,9 +4396,21 @@ mod tests {
             .to_owned();
 
         let mut ws = WsClient::connect(cdp_server.addr(), &format!("/devtools/page/{tid}"));
-        assert!(ws.send_cmd("Runtime.enable", JsonValue::empty_object()).get("error").is_none());
-        assert!(ws.send_cmd("Page.enable", JsonValue::empty_object()).get("error").is_none());
-        assert!(ws.send_cmd("Network.enable", JsonValue::empty_object()).get("error").is_none());
+        assert!(
+            ws.send_cmd("Runtime.enable", JsonValue::empty_object())
+                .get("error")
+                .is_none()
+        );
+        assert!(
+            ws.send_cmd("Page.enable", JsonValue::empty_object())
+                .get("error")
+                .is_none()
+        );
+        assert!(
+            ws.send_cmd("Network.enable", JsonValue::empty_object())
+                .get("error")
+                .is_none()
+        );
         assert!(
             ws.send_cmd(
                 "Page.handleJavaScriptDialog",
@@ -4437,11 +4457,9 @@ mod tests {
         );
         for _ in 0..10 {
             ws.drain_events_for(Duration::from_millis(60));
-            if ws
-                .events
-                .iter()
-                .any(|e| e.get("method").and_then(JsonValue::as_str) == Some("Network.loadingFailed"))
-            {
+            if ws.events.iter().any(|e| {
+                e.get("method").and_then(JsonValue::as_str) == Some("Network.loadingFailed")
+            }) {
                 break;
             }
         }
@@ -4484,8 +4502,7 @@ mod tests {
         );
         assert!(
             ws.events.iter().any(|e| {
-                e.get("method").and_then(JsonValue::as_str)
-                    == Some("Page.javascriptDialogOpening")
+                e.get("method").and_then(JsonValue::as_str) == Some("Page.javascriptDialogOpening")
                     && e.get("params")
                         .and_then(|p| p.get("type"))
                         .and_then(JsonValue::as_str)
@@ -4606,8 +4623,8 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         use std::thread;
 
-        let worker_exe = crate::feather_tab::discover_worker_exe(None)
-            .expect("locate built feather-viewer.exe");
+        let worker_exe =
+            crate::feather_tab::discover_worker_exe(None).expect("locate built feather-viewer.exe");
 
         let cached_hits = Arc::new(AtomicUsize::new(0));
         let cached_hits_srv = Arc::clone(&cached_hits);
@@ -4747,7 +4764,10 @@ mod tests {
                 ]),
             )
             .unwrap();
-        assert_eq!(set_res.get("success").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            set_res.get("success").and_then(JsonValue::as_bool),
+            Some(true)
+        );
         assert!(
             eval_str("document.cookie").contains("visible=yes123"),
             "worker document.cookie must reflect Network.setCookie immediately"
@@ -4795,13 +4815,23 @@ mod tests {
                 )]),
             )
             .unwrap();
-        let arr = filtered.get("cookies").and_then(JsonValue::as_array).unwrap();
-        assert_eq!(arr.len(), 2, "expected 2 cookies for {echo_url}, got {arr:?}");
+        let arr = filtered
+            .get("cookies")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(
+            arr.len(),
+            2,
+            "expected 2 cookies for {echo_url}, got {arr:?}"
+        );
         let vis_cookie = arr
             .iter()
             .find(|c| c.get("name").and_then(JsonValue::as_str) == Some("visible"))
             .unwrap();
-        assert_eq!(vis_cookie.get("session").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(
+            vis_cookie.get("session").and_then(JsonValue::as_bool),
+            Some(false)
+        );
         assert_eq!(
             vis_cookie.get("sameSite").and_then(JsonValue::as_str),
             Some("Strict")
@@ -4817,8 +4847,14 @@ mod tests {
             .iter()
             .find(|c| c.get("name").and_then(JsonValue::as_str) == Some("secret"))
             .unwrap();
-        assert_eq!(sec_cookie.get("session").and_then(JsonValue::as_bool), Some(true));
-        assert_eq!(sec_cookie.get("expires").and_then(JsonValue::as_f64), Some(-1.0));
+        assert_eq!(
+            sec_cookie.get("session").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            sec_cookie.get("expires").and_then(JsonValue::as_f64),
+            Some(-1.0)
+        );
 
         // Navigate to /echo-cookie and confirm both visible + HttpOnly secret arrived over HTTP.
         backend
@@ -4990,10 +5026,8 @@ mod tests {
             }
         });
 
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "feather-cdp-ua-test-{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("feather-cdp-ua-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
         let profile = FeatherProfile::open(tmp_dir.clone(), worker_exe, false, "", None).unwrap();
         let event_sink_cell = Arc::new(OnceLock::new());
@@ -5057,10 +5091,7 @@ mod tests {
         assert_eq!(eval_str("navigator.userAgent"), "FeatherTestBot/2.0");
         assert_eq!(eval_str("navigator.platform"), "Linux x86_64");
         assert_eq!(eval_str("navigator.language"), "fr-FR");
-        assert_eq!(
-            eval_str("navigator.languages.join(',')"),
-            "fr-FR,fr,en"
-        );
+        assert_eq!(eval_str("navigator.languages.join(',')"), "fr-FR,fr,en");
 
         // 2. Emulation.setUserAgentOverride dynamically updates the live page without reload.
         backend
@@ -5090,10 +5121,8 @@ mod tests {
         let Ok(worker_exe) = crate::feather_tab::discover_worker_exe(None) else {
             return;
         };
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "feather-cdp-media-js-test-{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("feather-cdp-media-js-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
         let profile = FeatherProfile::open(tmp_dir.clone(), worker_exe, false, "", None).unwrap();
         let event_sink_cell = Arc::new(OnceLock::new());
@@ -5157,8 +5186,12 @@ mod tests {
         assert_eq!(eval_str("window.__ran"), "yes");
         assert!(eval_bool("window.matchMedia('screen').matches"));
         assert!(!eval_bool("window.matchMedia('print').matches"));
-        assert!(eval_bool("window.matchMedia('(prefers-color-scheme: light)').matches"));
-        assert!(!eval_bool("window.matchMedia('(prefers-color-scheme: dark)').matches"));
+        assert!(eval_bool(
+            "window.matchMedia('(prefers-color-scheme: light)').matches"
+        ));
+        assert!(!eval_bool(
+            "window.matchMedia('(prefers-color-scheme: dark)').matches"
+        ));
         assert_eq!(
             eval_str("getComputedStyle(document.getElementById('box')).color"),
             "rgb(1, 2, 3)"
@@ -5178,8 +5211,12 @@ mod tests {
                 )]),
             )
             .unwrap();
-        assert!(eval_bool("window.matchMedia('(prefers-color-scheme: dark)').matches"));
-        assert!(!eval_bool("window.matchMedia('(prefers-color-scheme: light)').matches"));
+        assert!(eval_bool(
+            "window.matchMedia('(prefers-color-scheme: dark)').matches"
+        ));
+        assert!(!eval_bool(
+            "window.matchMedia('(prefers-color-scheme: light)').matches"
+        ));
         assert_eq!(
             eval_str("getComputedStyle(document.getElementById('box')).color"),
             "rgb(200, 210, 220)"
@@ -5217,7 +5254,9 @@ mod tests {
             .unwrap();
         assert_eq!(eval_str("typeof window.__ran"), "undefined");
         assert_eq!(
-            eval_str("document.getElementById('ns') ? document.getElementById('ns').textContent : ''"),
+            eval_str(
+                "document.getElementById('ns') ? document.getElementById('ns').textContent : ''"
+            ),
             "fallback-text"
         );
         assert!(eval_bool("window.matchMedia('(scripting: none)').matches"));
@@ -5242,7 +5281,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(eval_str("window.__ran"), "yes");
-        assert!(eval_bool("window.matchMedia('(scripting: enabled)').matches"));
+        assert!(eval_bool(
+            "window.matchMedia('(scripting: enabled)').matches"
+        ));
 
         backend.shutdown_store();
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -5417,7 +5458,10 @@ mod tests {
             )
             .unwrap();
         let u_res = u.get("result").unwrap();
-        assert_eq!(u_res.get("type").and_then(JsonValue::as_str), Some("undefined"));
+        assert_eq!(
+            u_res.get("type").and_then(JsonValue::as_str),
+            Some("undefined")
+        );
         assert!(u_res.get("value").is_none(), "undefined must omit 'value'");
 
         let n = backend
@@ -5428,8 +5472,14 @@ mod tests {
             )
             .unwrap();
         let n_res = n.get("result").unwrap();
-        assert_eq!(n_res.get("type").and_then(JsonValue::as_str), Some("object"));
-        assert_eq!(n_res.get("subtype").and_then(JsonValue::as_str), Some("null"));
+        assert_eq!(
+            n_res.get("type").and_then(JsonValue::as_str),
+            Some("object")
+        );
+        assert_eq!(
+            n_res.get("subtype").and_then(JsonValue::as_str),
+            Some("null")
+        );
         assert_eq!(n_res.get("value"), Some(&JsonValue::Null));
 
         for (expr, expected) in [
@@ -5460,7 +5510,10 @@ mod tests {
                 Some(tid),
                 "Runtime.evaluate",
                 &JsonValue::obj([
-                    ("expression", JsonValue::from("({ a: 1, b: [true, 'x', null] })")),
+                    (
+                        "expression",
+                        JsonValue::from("({ a: 1, b: [true, 'x', null] })"),
+                    ),
                     ("returnByValue", JsonValue::Bool(true)),
                 ]),
             )
@@ -5479,11 +5532,17 @@ mod tests {
             Some(tid),
             "Runtime.evaluate",
             &JsonValue::obj([
-                ("expression", JsonValue::from("(() => { const o = {}; o.self = o; return o; })()")),
+                (
+                    "expression",
+                    JsonValue::from("(() => { const o = {}; o.self = o; return o; })()"),
+                ),
                 ("returnByValue", JsonValue::Bool(true)),
             ]),
         );
-        assert!(cyclic.is_err(), "circular object with returnByValue must error");
+        assert!(
+            cyclic.is_err(),
+            "circular object with returnByValue must error"
+        );
 
         // 3. awaitPromise: true resolves microtask & timer-backed Promises and reports rejections.
         let p_fast = backend
@@ -5533,7 +5592,10 @@ mod tests {
                 Some(tid),
                 "Runtime.evaluate",
                 &JsonValue::obj([
-                    ("expression", JsonValue::from("Promise.reject(new Error('boom'))")),
+                    (
+                        "expression",
+                        JsonValue::from("Promise.reject(new Error('boom'))"),
+                    ),
                     ("awaitPromise", JsonValue::Bool(true)),
                 ]),
             )
@@ -5636,7 +5698,10 @@ mod tests {
             "Runtime.callFunctionOn",
             &JsonValue::obj([
                 ("objectId", JsonValue::from(oid.as_str())),
-                ("functionDeclaration", JsonValue::from("function() { return 1; }")),
+                (
+                    "functionDeclaration",
+                    JsonValue::from("function() { return 1; }"),
+                ),
             ]),
         );
         assert!(after_release.is_err(), "released objectId must fail");
@@ -5650,10 +5715,8 @@ mod tests {
         let Ok(worker_exe) = crate::feather_tab::discover_worker_exe(None) else {
             return;
         };
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "feather-cdp-dom-file-test-{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("feather-cdp-dom-file-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
         let sample_file = tmp_dir.join("hello-upload.txt");
         std::fs::write(&sample_file, b"hello from trusted broker").unwrap();
@@ -5789,7 +5852,10 @@ mod tests {
                 ),
             ]),
         );
-        assert!(dir_err.is_err(), "directory path must be rejected by broker");
+        assert!(
+            dir_err.is_err(),
+            "directory path must be rejected by broker"
+        );
 
         // 4. DOM.setFileInputFiles uploads validated file, sets fakepath, fires input+change, readable via FileReader.
         backend
@@ -5837,15 +5903,27 @@ mod tests {
                 ]),
             )
             .unwrap();
-        let uv = upload_check.get("result").and_then(|r| r.get("value")).unwrap();
+        let uv = upload_check
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .unwrap();
         assert_eq!(
             uv.get("value").and_then(JsonValue::as_str),
             Some(r"C:\fakepath\hello-upload.txt")
         );
-        assert_eq!(uv.get("name").and_then(JsonValue::as_str), Some("hello-upload.txt"));
-        assert_eq!(uv.get("type").and_then(JsonValue::as_str), Some("text/plain"));
+        assert_eq!(
+            uv.get("name").and_then(JsonValue::as_str),
+            Some("hello-upload.txt")
+        );
+        assert_eq!(
+            uv.get("type").and_then(JsonValue::as_str),
+            Some("text/plain")
+        );
         assert_eq!(uv.get("size").and_then(JsonValue::as_i64), Some(25));
-        assert_eq!(uv.get("events").and_then(JsonValue::as_str), Some("input,change"));
+        assert_eq!(
+            uv.get("events").and_then(JsonValue::as_str),
+            Some("input,change")
+        );
         assert_eq!(
             uv.get("text").and_then(JsonValue::as_str),
             Some("hello from trusted broker")
@@ -5924,7 +6002,10 @@ mod tests {
                 .to_owned()
         };
         assert_eq!(eval_str("document.title"), "Injected Title");
-        assert_eq!(eval_str("document.getElementById('h').textContent"), "Hello Content");
+        assert_eq!(
+            eval_str("document.getElementById('h').textContent"),
+            "Hello Content"
+        );
         assert_eq!(eval_str("window.__injected"), "yes");
 
         backend.shutdown_store();
@@ -6189,7 +6270,10 @@ mod tests {
                         ("value", JsonValue::from("text/html; charset=utf-8")),
                     ])]),
                 ),
-                ("body", JsonValue::from(base64_encode(synth_html.as_bytes()))),
+                (
+                    "body",
+                    JsonValue::from(base64_encode(synth_html.as_bytes())),
+                ),
             ]),
         );
         assert!(
@@ -6244,7 +6328,10 @@ mod tests {
             "Fetch.continueRequest",
             JsonValue::obj([
                 ("requestId", JsonValue::from(req_id2)),
-                ("url", JsonValue::from(format!("http://{http_addr}/rewritten"))),
+                (
+                    "url",
+                    JsonValue::from(format!("http://{http_addr}/rewritten")),
+                ),
                 (
                     "headers",
                     JsonValue::Array(vec![JsonValue::obj([
@@ -6351,10 +6438,8 @@ mod tests {
         let Ok(worker_exe) = crate::feather_tab::discover_worker_exe(None) else {
             return;
         };
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "feather-cdp-print-pdf-test-{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("feather-cdp-print-pdf-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
 
@@ -6428,7 +6513,9 @@ mod tests {
                 .to_owned()
         };
         assert_eq!(
-            eval_str("window.innerWidth + 'x' + window.innerHeight + ':' + matchMedia('screen').matches + ':' + matchMedia('print').matches"),
+            eval_str(
+                "window.innerWidth + 'x' + window.innerHeight + ':' + matchMedia('screen').matches + ':' + matchMedia('print').matches"
+            ),
             "640x480:true:false"
         );
 
@@ -6509,15 +6596,15 @@ mod tests {
                 ]),
             )
             .unwrap();
-        let subset_bytes = decode_b64(
-            subset_resp.get("data").and_then(JsonValue::as_str).unwrap(),
-        );
+        let subset_bytes = decode_b64(subset_resp.get("data").and_then(JsonValue::as_str).unwrap());
         let subset_text = String::from_utf8_lossy(&subset_bytes);
         assert!(subset_text.contains("/Type /Pages /Count 2 "));
 
         // Verify viewport and screen media were restored cleanly!
         assert_eq!(
-            eval_str("window.innerWidth + 'x' + window.innerHeight + ':' + matchMedia('screen').matches + ':' + matchMedia('print').matches"),
+            eval_str(
+                "window.innerWidth + 'x' + window.innerHeight + ':' + matchMedia('screen').matches + ':' + matchMedia('print').matches"
+            ),
             "640x480:true:false"
         );
 

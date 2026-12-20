@@ -600,7 +600,14 @@ impl App {
         let title = tab.title.clone();
         let added = config::toggle_bookmark(&mut self.bookmarks, &url, &title);
         config::save_bookmarks(&self.data_dir, &self.bookmarks);
-        self.set_status(if added { "Bookmarked" } else { "Bookmark removed" }, 3);
+        self.set_status(
+            if added {
+                "Bookmarked"
+            } else {
+                "Bookmark removed"
+            },
+            3,
+        );
     }
 
     fn adjust_lite_zoom(&mut self, next_zoom: f32) {
@@ -685,11 +692,13 @@ impl App {
             if let Ok(res) = handle.evaluate_js_sync(script)
                 && res.ok
             {
-                let parsed = serde_json::from_str::<[u32; 2]>(&res.value_json).ok().or_else(|| {
-                    serde_json::from_str::<String>(&res.value_json)
-                        .ok()
-                        .and_then(|inner| serde_json::from_str::<[u32; 2]>(&inner).ok())
-                });
+                let parsed = serde_json::from_str::<[u32; 2]>(&res.value_json)
+                    .ok()
+                    .or_else(|| {
+                        serde_json::from_str::<String>(&res.value_json)
+                            .ok()
+                            .and_then(|inner| serde_json::from_str::<[u32; 2]>(&inner).ok())
+                    });
                 if let Some([cur, total]) = parsed {
                     let _ = proxy.send_event(Ev::FindResult(cur, total));
                 }
@@ -710,11 +719,7 @@ impl App {
     }
 
     fn start_lite_download(&mut self, url: &str, filename: &str) {
-        let Some(fetcher) = self
-            .feather
-            .as_ref()
-            .map(|f| f.profile.fetcher().clone())
-        else {
+        let Some(fetcher) = self.feather.as_ref().map(|f| f.profile.fetcher().clone()) else {
             return;
         };
         let Some(dest) = single_instance::prompt_save_file(&self.window, filename) else {
@@ -2104,7 +2109,8 @@ impl App {
                 let idx = self.new_tab(Some(url.clone()));
                 self.select(idx);
                 let id = self.tabs.get(idx).map_or(0, |t| t.id);
-                let _ = reply.send(json!({ "ok": true, "index": idx, "id": id, "url": url }).to_string());
+                let _ = reply
+                    .send(json!({ "ok": true, "index": idx, "id": id, "url": url }).to_string());
             }
             ControlRequest::Select { index, reply } => {
                 let ok = if index < self.tabs.len() {
@@ -3098,7 +3104,10 @@ mod tests {
             downloadable_filename("https://example.com/docs/manual.PDF#page=2"),
             Some("manual.PDF".to_owned())
         );
-        assert_eq!(downloadable_filename("https://example.com/index.html"), None);
+        assert_eq!(
+            downloadable_filename("https://example.com/index.html"),
+            None
+        );
         assert_eq!(downloadable_filename("https://example.com/logo.png"), None);
         assert_eq!(downloadable_filename("https://example.com/"), None);
     }

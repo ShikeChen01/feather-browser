@@ -28,9 +28,8 @@ use feather_viewer::{
     BrokerError, BrokerEventObserver, BrowserSession, CdpCallArgument, CdpEvalOptions,
     CdpEvalResult, CompactMemoryResult, ConsoleLogEntry, DEFAULT_MAX_FRAME_HEIGHT,
     DEFAULT_MAX_FRAME_WIDTH, DialogRecord, ExceptionRecord, FetchInterceptHub, GeolocationOverride,
-    JsEvalResult, PausedRequestInfo, PdfOptions,
-    Modifiers, NavigationHistory, NetworkLogEntry, PointerKind, SandboxedTab, SandboxedTabConfig,
-    TabCursor, TabFrameMeta, WorkerSecurityStatus,
+    JsEvalResult, Modifiers, NavigationHistory, NetworkLogEntry, PausedRequestInfo, PdfOptions,
+    PointerKind, SandboxedTab, SandboxedTabConfig, TabCursor, TabFrameMeta, WorkerSecurityStatus,
 };
 
 /// Default User-Agent advertised by Feather's Rust engine profile.
@@ -385,12 +384,7 @@ impl BrokerEventObserver for TabBrokerObserverBridge {
         }
     }
 
-    fn on_network_loading_finished(
-        &self,
-        id: u64,
-        encoded_data_length: usize,
-        timestamp_ms: u64,
-    ) {
+    fn on_network_loading_finished(&self, id: u64, encoded_data_length: usize, timestamp_ms: u64) {
         self.primary.on_network_loading_finished(
             self.tab_id,
             id,
@@ -402,13 +396,7 @@ impl BrokerEventObserver for TabBrokerObserverBridge {
         }
     }
 
-    fn on_network_loading_failed(
-        &self,
-        id: u64,
-        error: &str,
-        blocked: bool,
-        timestamp_ms: u64,
-    ) {
+    fn on_network_loading_failed(&self, id: u64, error: &str, blocked: bool, timestamp_ms: u64) {
         self.primary
             .on_network_loading_failed(self.tab_id, id, error, blocked, timestamp_ms);
         if let Some(sec) = self.secondary() {
@@ -904,7 +892,10 @@ impl FeatherTabHandle {
         rx.recv().map_err(|_| BrokerError::WorkerCrashed)
     }
 
-    pub fn set_extra_headers_sync(&self, headers: Vec<(String, String)>) -> Result<(), BrokerError> {
+    pub fn set_extra_headers_sync(
+        &self,
+        headers: Vec<(String, String)>,
+    ) -> Result<(), BrokerError> {
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx
             .send(TabCmd::SetExtraHeaders { headers, reply })
@@ -2201,9 +2192,7 @@ fn apply_optional_eval_meta(
     if let Some(meta) = meta_opt {
         *next_wakeup = wakeup_deadline(meta.next_wakeup_ms);
         let frame_changed = meta.generation != *last_generation;
-        if frame_changed
-            && let Ok((hdr, rgba)) = sandboxed.read_frame()
-        {
+        if frame_changed && let Ok((hdr, rgba)) = sandboxed.read_frame() {
             *last_generation = hdr.generation;
             store_latest_frame(shared, hdr.generation, hdr.width, hdr.height, rgba);
         }

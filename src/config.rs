@@ -341,8 +341,7 @@ fn default_visits() -> u32 {
 
 fn is_persistable_url(url: &str) -> bool {
     let trimmed = url.trim();
-    !trimmed.is_empty()
-        && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+    !trimmed.is_empty() && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
 }
 
 pub fn load_bookmarks(dir: &Path) -> Vec<Bookmark> {
