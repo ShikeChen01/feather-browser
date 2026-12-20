@@ -19,6 +19,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -359,9 +360,6 @@ int open_and_receive_headers(HINTERNET session, const FeatherNetRequest* req,
     return fail_with(out, FEATHER_NET_MEMORY, ERROR_NOT_ENOUGH_MEMORY);
   }
 
-  const wchar_t* req_headers =
-      req->headers_len > 0 ? req->headers : WINHTTP_NO_ADDITIONAL_HEADERS;
-  const DWORD req_headers_len = static_cast<DWORD>(req->headers_len);
   const DWORD total_len = static_cast<DWORD>(req->body_len);
   const bool send_inline = req->body_len > 0 && req->body_len <= kInlineBodyLimit;
   LPVOID optional_data =
@@ -370,6 +368,69 @@ int open_and_receive_headers(HINTERNET session, const FeatherNetRequest* req,
 
   HINTERNET req_handle = op.request_handle();
   if (!req_handle) return fail_canceled(out);
+
+  auto is_user_agent_header = [](std::wstring_view line) -> bool {
+    const size_t colon = line.find(L':');
+    if (colon != 10) return false;
+    constexpr wchar_t kUa[] = L"user-agent";
+    for (size_t i = 0; i < 10; ++i) {
+      wchar_t ch = line[i];
+      if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch + (L'a' - L'A'));
+      if (ch != kUa[i]) return false;
+    }
+    return true;
+  };
+
+  std::wstring filtered_headers;
+  const wchar_t* req_headers =
+      req->headers_len > 0 ? req->headers : WINHTTP_NO_ADDITIONAL_HEADERS;
+  DWORD req_headers_len = static_cast<DWORD>(req->headers_len);
+  if (req->headers_len > 0) {
+    std::wstring_view all(req->headers, req->headers_len);
+    bool has_ua = false;
+    size_t pos = 0;
+    while (pos < all.size()) {
+      size_t line_end = all.find(L"\r\n", pos);
+      const bool has_crlf = (line_end != std::wstring_view::npos);
+      if (!has_crlf) line_end = all.size();
+      if (is_user_agent_header(all.substr(pos, line_end - pos))) {
+        has_ua = true;
+        break;
+      }
+      pos = has_crlf ? (line_end + 2) : all.size();
+    }
+    if (has_ua) {
+      filtered_headers.reserve(all.size());
+      pos = 0;
+      while (pos < all.size()) {
+        size_t line_end = all.find(L"\r\n", pos);
+        const bool has_crlf = (line_end != std::wstring_view::npos);
+        if (!has_crlf) line_end = all.size();
+        std::wstring_view line = all.substr(pos, line_end - pos);
+        if (is_user_agent_header(line)) {
+          std::wstring ua_line(line);
+          if (!WinHttpAddRequestHeaders(
+                  req_handle, ua_line.c_str(), static_cast<DWORD>(ua_line.size()),
+                  WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)) {
+            if (op.is_aborted()) return fail_canceled(out);
+            return fail(out, FEATHER_NET_SEND);
+          }
+        } else if (!line.empty()) {
+          filtered_headers.append(line);
+          filtered_headers.append(L"\r\n");
+        }
+        pos = has_crlf ? (line_end + 2) : all.size();
+      }
+      if (filtered_headers.empty()) {
+        req_headers = WINHTTP_NO_ADDITIONAL_HEADERS;
+        req_headers_len = 0;
+      } else {
+        req_headers = filtered_headers.c_str();
+        req_headers_len = static_cast<DWORD>(filtered_headers.size());
+      }
+    }
+  }
+
   if (!WinHttpSendRequest(req_handle, req_headers, req_headers_len, optional_data,
                           optional_len, total_len, 0)) {
     if (op.is_aborted()) return fail_canceled(out);

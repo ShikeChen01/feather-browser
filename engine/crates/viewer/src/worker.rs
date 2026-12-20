@@ -688,6 +688,9 @@ struct ContentWorker {
     dialog_log: VecDeque<DialogRecord>,
     next_dialog_id: u64,
     dialog_policy: feather_runtime::DialogPolicy,
+    user_agent: String,
+    accept_language: Option<String>,
+    platform_override: Option<String>,
 }
 
 impl ContentWorker {
@@ -735,6 +738,9 @@ impl ContentWorker {
             dialog_log: VecDeque::new(),
             next_dialog_id: 1,
             dialog_policy: feather_runtime::DialogPolicy::default(),
+            user_agent: WORKER_USER_AGENT.to_owned(),
+            accept_language: None,
+            platform_override: None,
         }
     }
 
@@ -754,10 +760,12 @@ impl ContentWorker {
 
     fn scripting(&self) -> Scripting {
         Scripting {
-            user_agent: WORKER_USER_AGENT.to_owned(),
+            user_agent: self.user_agent.clone(),
             viewport: (self.options.width, self.options.height),
             settle: crate::SETTLE_TIME,
             dialog_policy: self.dialog_policy.clone(),
+            accept_language: self.accept_language.clone(),
+            platform: self.platform_override.clone(),
         }
     }
 
@@ -879,6 +887,29 @@ impl ContentWorker {
             url
         };
         ingest_response_cookies(fetcher, target_url, &[], document_cookies);
+    }
+
+    fn handle_set_user_agent_override(
+        &mut self,
+        user_agent: String,
+        accept_language: Option<String>,
+        platform: Option<String>,
+    ) {
+        let effective_ua = if user_agent.is_empty() {
+            WORKER_USER_AGENT.to_owned()
+        } else {
+            user_agent
+        };
+        self.user_agent = effective_ua.clone();
+        self.accept_language = accept_language.filter(|s| !s.is_empty());
+        self.platform_override = platform.filter(|s| !s.is_empty());
+        if let Some(script) = self.page.as_mut().and_then(|p| p.script.as_mut()) {
+            script.set_user_agent_override(
+                effective_ua,
+                self.accept_language.clone(),
+                self.platform_override.clone(),
+            );
+        }
     }
 
     fn can_go_back(&self) -> bool {
@@ -2144,6 +2175,14 @@ pub fn run_content_worker() -> Result<(), String> {
                 document_cookies,
             } => {
                 worker.handle_sync_cookies(&url, &document_cookies);
+                WorkerMessage::Ack
+            }
+            BrokerMessage::SetUserAgentOverride {
+                user_agent,
+                accept_language,
+                platform,
+            } => {
+                worker.handle_set_user_agent_override(user_agent, accept_language, platform);
                 WorkerMessage::Ack
             }
             BrokerMessage::Tick { animations } => wrap_frame(worker.handle_tick(animations)),

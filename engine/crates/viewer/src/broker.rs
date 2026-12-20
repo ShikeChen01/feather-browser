@@ -519,6 +519,11 @@ pub(crate) enum BrokerMessage {
         url: String,
         document_cookies: Vec<String>,
     },
+    SetUserAgentOverride {
+        user_agent: String,
+        accept_language: Option<String>,
+        platform: Option<String>,
+    },
     Tick {
         animations: bool,
     },
@@ -920,6 +925,23 @@ impl BrokerMessage {
                 ("url", JsonValue::from(url.as_str())),
                 ("document_cookies", string_list_to_json(document_cookies)),
             ]),
+            BrokerMessage::SetUserAgentOverride {
+                user_agent,
+                accept_language,
+                platform,
+            } => {
+                let mut obj = JsonValue::obj([
+                    ("type", JsonValue::from("SetUserAgentOverride")),
+                    ("user_agent", JsonValue::from(user_agent.as_str())),
+                ]);
+                if let Some(lang) = accept_language {
+                    obj.set("accept_language", JsonValue::from(lang.as_str()));
+                }
+                if let Some(plat) = platform {
+                    obj.set("platform", JsonValue::from(plat.as_str()));
+                }
+                obj
+            }
             BrokerMessage::Tick { animations } => JsonValue::obj([
                 ("type", JsonValue::from("Tick")),
                 ("animations", JsonValue::Bool(*animations)),
@@ -1036,6 +1058,21 @@ impl BrokerMessage {
                     .unwrap_or("")
                     .to_owned(),
                 document_cookies: string_list_from_json(obj.get("document_cookies")),
+            }),
+            "SetUserAgentOverride" => Ok(BrokerMessage::SetUserAgentOverride {
+                user_agent: obj
+                    .get("user_agent")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                accept_language: obj
+                    .get("accept_language")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned),
+                platform: obj
+                    .get("platform")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned),
             }),
             "Tick" => Ok(BrokerMessage::Tick {
                 animations: obj
@@ -1564,6 +1601,8 @@ pub struct SandboxedTab {
     response_bodies: ResponseBodyStore,
     next_network_id: u64,
     extra_headers: Vec<(String, String)>,
+    user_agent_override: Option<String>,
+    accept_language_override: Option<String>,
     cache_disabled: bool,
     observer: Option<Arc<dyn BrokerEventObserver>>,
     crashed: bool,
@@ -1632,6 +1671,8 @@ impl SandboxedTab {
             ),
             next_network_id: 1,
             extra_headers: Vec::new(),
+            user_agent_override: None,
+            accept_language_override: None,
             cache_disabled: false,
             observer: None,
             crashed: false,
@@ -1926,6 +1967,34 @@ impl SandboxedTab {
             .collect();
     }
 
+    /// Overrides the outgoing `User-Agent` and `Accept-Language` HTTP headers
+    /// for broker-proxied fetches and propagates `navigator.userAgent`,
+    /// `navigator.language`/`languages`, and `navigator.platform` to the worker.
+    pub fn set_user_agent_override(
+        &mut self,
+        user_agent: String,
+        accept_language: Option<String>,
+        platform: Option<String>,
+    ) -> Result<(), BrokerError> {
+        let valid_header = |s: &str| !s.is_empty() && !s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0);
+        self.user_agent_override = valid_header(&user_agent).then(|| user_agent.clone());
+        self.accept_language_override = accept_language
+            .as_deref()
+            .filter(|s| valid_header(s))
+            .map(str::to_owned);
+        match self.send_and_pump(&BrokerMessage::SetUserAgentOverride {
+            user_agent,
+            accept_language,
+            platform,
+        })? {
+            WorkerMessage::Ack => Ok(()),
+            WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
+            other => Err(BrokerError::Protocol(format!(
+                "expected Ack from worker, got {other:?}"
+            ))),
+        }
+    }
+
     /// Disables or re-enables HTTP caching for broker-proxied fetches on this tab
     /// (forcing `CacheMode::NoStore` when `disabled` is true).
     pub fn set_cache_disabled(&mut self, disabled: bool) {
@@ -2095,6 +2164,17 @@ impl SandboxedTab {
             {
                 effective_headers.push((ek.clone(), ev.clone()));
             }
+        }
+        if let Some(ref ua) = self.user_agent_override {
+            effective_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("user-agent"));
+            effective_headers.push(("User-Agent".to_owned(), ua.clone()));
+        }
+        if let Some(ref lang) = self.accept_language_override
+            && !effective_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("accept-language"))
+        {
+            effective_headers.push(("Accept-Language".to_owned(), lang.clone()));
         }
         let req_bytes = (req.body_b64.len() / 4) * 3;
         let id = self.next_network_id;

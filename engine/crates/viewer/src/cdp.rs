@@ -2530,8 +2530,41 @@ impl EngineWorker {
                 }
                 Ok(JsonValue::empty_object())
             }
+            "Network.setUserAgentOverride" | "Emulation.setUserAgentOverride" => {
+                let user_agent = params
+                    .get("userAgent")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing string 'userAgent' parameter")
+                    })?
+                    .to_owned();
+                let accept_language = params
+                    .get("acceptLanguage")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                let platform = params
+                    .get("platform")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                let tab = self.find_tab_mut(target_id)?;
+                tab.session.set_user_agent_override(
+                    user_agent.clone(),
+                    accept_language.clone(),
+                    platform.clone(),
+                );
+                let effective_ua = if user_agent.is_empty() {
+                    DEFAULT_USER_AGENT.to_owned()
+                } else {
+                    user_agent
+                };
+                if let Some(page) = tab.page.as_mut()
+                    && let Some(script) = page.script.as_mut()
+                {
+                    script.set_user_agent_override(effective_ua, accept_language, platform);
+                }
+                Ok(JsonValue::empty_object())
+            }
             "Network.setExtraHTTPHeaders"
-            | "Network.setUserAgentOverride"
             | "Network.setBypassServiceWorker"
             | "Network.emulateNetworkConditions"
             | "DOM.disable"
@@ -2551,7 +2584,6 @@ impl EngineWorker {
             | "Emulation.setLocaleOverride"
             | "Emulation.setTimezoneOverride"
             | "Emulation.setGeolocationOverride"
-            | "Emulation.setUserAgentOverride"
             | "Emulation.setScriptExecutionDisabled"
             | "Overlay.setInspectMode"
             | "CSS.enable"

@@ -515,6 +515,12 @@ enum TabCmd {
     SyncCookies {
         reply: mpsc::SyncSender<Result<(), BrokerError>>,
     },
+    SetUserAgentOverride {
+        user_agent: String,
+        accept_language: Option<String>,
+        platform: Option<String>,
+        reply: mpsc::SyncSender<Result<(), BrokerError>>,
+    },
     Tick,
     ScriptTick,
     CapturePng {
@@ -839,6 +845,24 @@ impl FeatherTabHandle {
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx
             .send(TabCmd::SyncCookies { reply })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn set_user_agent_override_sync(
+        &self,
+        user_agent: String,
+        accept_language: Option<String>,
+        platform: Option<String>,
+    ) -> Result<(), BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::SetUserAgentOverride {
+                user_agent,
+                accept_language,
+                platform,
+                reply,
+            })
             .map_err(|_| BrokerError::WorkerCrashed)?;
         rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
     }
@@ -1722,6 +1746,18 @@ fn run_tab_actor(
                     .url
                     .clone();
                 let res = sandboxed.sync_cookies(&current_url);
+                if matches!(res, Err(BrokerError::WorkerCrashed)) {
+                    crashed = true;
+                }
+                let _ = reply.send(res);
+            }
+            TabCmd::SetUserAgentOverride {
+                user_agent,
+                accept_language,
+                platform,
+                reply,
+            } => {
+                let res = sandboxed.set_user_agent_override(user_agent, accept_language, platform);
                 if matches!(res, Err(BrokerError::WorkerCrashed)) {
                     crashed = true;
                 }

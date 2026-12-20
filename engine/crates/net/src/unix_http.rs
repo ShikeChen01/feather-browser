@@ -837,6 +837,7 @@ impl TransferHandle {
         let mut has_accept = false;
         let mut has_expect = false;
         let mut has_content_type = false;
+        let mut has_user_agent = false;
         for &(name, value) in &request.headers {
             if !is_valid_http_token(name) || !is_valid_header_value(value) {
                 return Err(Error::InvalidRequest);
@@ -847,6 +848,8 @@ impl TransferHandle {
                 has_expect = true;
             } else if name.eq_ignore_ascii_case("content-type") {
                 has_content_type = true;
+            } else if name.eq_ignore_ascii_case("user-agent") {
+                has_user_agent = true;
             }
         }
 
@@ -976,7 +979,9 @@ impl TransferHandle {
             };
 
             check(setopt(easy, CURLOPT_URL, url_cstr.as_ptr()))?;
-            check(setopt(easy, CURLOPT_USERAGENT, ua_cstr.as_ptr()))?;
+            if !has_user_agent {
+                check(setopt(easy, CURLOPT_USERAGENT, ua_cstr.as_ptr()))?;
+            }
             check(setopt(easy, CURLOPT_NOSIGNAL, 1 as c_long))?;
             check(setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, CONNECT_TIMEOUT_MS))?;
             check(setopt(easy, CURLOPT_SSL_VERIFYPEER, 1 as c_long))?;

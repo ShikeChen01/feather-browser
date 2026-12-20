@@ -204,6 +204,8 @@ pub(crate) struct HostState {
     /// Attribute objects by (element, attribute index key).
     pub attr_wrappers: HashMap<(u32, String), ObjRef>,
     pub user_agent: String,
+    pub platform_override: Option<String>,
+    pub accept_language: Option<String>,
     /// The document is an XML document (its wrapper is an `XMLDocument`).
     pub xml_document: bool,
     /// An `error` event is being fired (an error in `onerror` is not
@@ -404,6 +406,8 @@ impl HostState {
             gc_groups: None,
             attr_wrappers: HashMap::new(),
             user_agent,
+            platform_override: None,
+            accept_language: None,
             xml_document: false,
             reporting_error: false,
             compiled_handlers: HashSet::new(),
@@ -488,6 +492,26 @@ impl HostState {
             pending_messages: Vec::new(),
             message_free: Vec::new(),
         }
+    }
+
+    pub(crate) fn effective_languages(&self) -> Vec<String> {
+        if let Some(ref accept) = self.accept_language {
+            let parsed: Vec<String> = accept
+                .split(',')
+                .filter_map(|part| {
+                    let tag = part.split(';').next()?.trim();
+                    if tag.is_empty() || tag == "*" {
+                        None
+                    } else {
+                        Some(tag.to_owned())
+                    }
+                })
+                .collect();
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+        vec!["en-US".to_owned()]
     }
 
     pub(crate) fn now_ms(&self) -> f64 {

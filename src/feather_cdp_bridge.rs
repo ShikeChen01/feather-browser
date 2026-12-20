@@ -1294,8 +1294,30 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     ("base64Encoded", JsonValue::Bool(base64_encoded)),
                 ]))
             }
-            "Network.setUserAgentOverride"
-            | "Network.setBypassServiceWorker"
+            "Network.setUserAgentOverride" | "Emulation.setUserAgentOverride" => {
+                let user_agent = params
+                    .get("userAgent")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing string 'userAgent' parameter")
+                    })?
+                    .to_owned();
+                let accept_language = params
+                    .get("acceptLanguage")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                let platform = params
+                    .get("platform")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                let tid = target_id
+                    .ok_or_else(|| CdpError::invalid_params("missing target context"))?;
+                let tab = self.store.resolve_tab(tid)?;
+                tab.set_user_agent_override_sync(user_agent, accept_language, platform)
+                    .map_err(|e| CdpError::server_error(format!("setUserAgentOverride failed: {e}")))?;
+                Ok(JsonValue::empty_object())
+            }
+            "Network.setBypassServiceWorker"
             | "Network.emulateNetworkConditions"
             | "Accessibility.enable"
             | "Accessibility.disable"
@@ -1313,7 +1335,6 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
             | "Emulation.setLocaleOverride"
             | "Emulation.setTimezoneOverride"
             | "Emulation.setGeolocationOverride"
-            | "Emulation.setUserAgentOverride"
             | "Emulation.setScriptExecutionDisabled"
             | "Overlay.setInspectMode"
             | "CSS.enable"
@@ -4347,6 +4368,152 @@ mod tests {
             3,
             "clearBrowserCache must evict cached entry"
         );
+
+        backend.shutdown_store();
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let _ = server_thread.join();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cdp_set_user_agent_override_updates_http_headers_and_navigator() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        let Ok(worker_exe) = crate::feather_tab::discover_worker_exe(None) else {
+            return;
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let last_ua = Arc::new(Mutex::new(String::new()));
+        let last_ua_srv = Arc::clone(&last_ua);
+        let last_lang = Arc::new(Mutex::new(String::new()));
+        let last_lang_srv = Arc::clone(&last_lang);
+
+        let server_thread = std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = incoming else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut ua = String::new();
+                let mut al = String::new();
+                for line in req.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("user-agent") {
+                            ua = v.trim().to_owned();
+                        } else if k.eq_ignore_ascii_case("accept-language") {
+                            al = v.trim().to_owned();
+                        }
+                    }
+                }
+                *last_ua_srv.lock().unwrap() = ua;
+                *last_lang_srv.lock().unwrap() = al;
+                let body = "<!doctype html><html><body><p id=x>ua</p><script>window.__ok = 1;</script></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "feather-cdp-ua-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let profile = FeatherProfile::open(tmp_dir.clone(), worker_exe, false, "", None).unwrap();
+        let event_sink_cell = Arc::new(OnceLock::new());
+        let protocol_states = Arc::new(Mutex::new(HashMap::new()));
+        let started_at = Instant::now();
+        let backend = FeatherCdpBackend::new(
+            HeadlessTargetStore::new(
+                Arc::clone(&profile),
+                Arc::clone(&protocol_states),
+                Arc::clone(&event_sink_cell),
+                started_at,
+            ),
+            Arc::clone(&profile),
+            protocol_states,
+            event_sink_cell,
+            started_at,
+        );
+        let target = backend.create_target("about:blank").unwrap();
+        let tid = target.target_id.as_str();
+
+        let eval_str = |expr: &str| -> String {
+            let res = backend
+                .dispatch_command(
+                    Some(tid),
+                    "Runtime.evaluate",
+                    &JsonValue::obj([("expression", JsonValue::from(expr))]),
+                )
+                .unwrap();
+            res.get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+
+        // 1. Network.setUserAgentOverride overrides HTTP headers and JS navigator.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Network.setUserAgentOverride",
+                &JsonValue::obj([
+                    ("userAgent", JsonValue::from("FeatherTestBot/2.0")),
+                    ("acceptLanguage", JsonValue::from("fr-FR,fr;q=0.9,en;q=0.8")),
+                    ("platform", JsonValue::from("Linux x86_64")),
+                ]),
+            )
+            .unwrap();
+        let page_url = format!("http://{addr}/page");
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Page.navigate",
+                &JsonValue::obj([("url", JsonValue::from(page_url.as_str()))]),
+            )
+            .unwrap();
+        assert_eq!(last_ua.lock().unwrap().as_str(), "FeatherTestBot/2.0");
+        assert_eq!(
+            last_lang.lock().unwrap().as_str(),
+            "fr-FR,fr;q=0.9,en;q=0.8"
+        );
+        assert_eq!(eval_str("navigator.userAgent"), "FeatherTestBot/2.0");
+        assert_eq!(eval_str("navigator.platform"), "Linux x86_64");
+        assert_eq!(eval_str("navigator.language"), "fr-FR");
+        assert_eq!(
+            eval_str("navigator.languages.join(',')"),
+            "fr-FR,fr,en"
+        );
+
+        // 2. Emulation.setUserAgentOverride dynamically updates the live page without reload.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Emulation.setUserAgentOverride",
+                &JsonValue::obj([
+                    ("userAgent", JsonValue::from("MobileFeather/3.0")),
+                    ("acceptLanguage", JsonValue::from("ja-JP")),
+                    ("platform", JsonValue::from("iPhone")),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(eval_str("navigator.userAgent"), "MobileFeather/3.0");
+        assert_eq!(eval_str("navigator.platform"), "iPhone");
+        assert_eq!(eval_str("navigator.language"), "ja-JP");
 
         backend.shutdown_store();
         stop.store(true, Ordering::Release);

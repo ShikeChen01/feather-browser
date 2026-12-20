@@ -704,11 +704,30 @@ fn const_string(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     Ok(args.captured(cx, 0))
 }
 
+fn nav_platform(cx: &mut Cx<'_>, _this: Value, _: Args) -> JsResult<Value> {
+    let platform = host!(cx)
+        .platform_override
+        .clone()
+        .unwrap_or_else(|| "Win32".to_owned());
+    Ok(cx.string(&platform))
+}
+
+fn nav_language(cx: &mut Cx<'_>, _this: Value, _: Args) -> JsResult<Value> {
+    let langs = host!(cx).effective_languages();
+    let first = langs.first().map_or("en-US", String::as_str);
+    Ok(cx.string(first))
+}
+
 fn nav_languages(cx: &mut Cx<'_>, _this: Value, _: Args) -> JsResult<Value> {
-    let v = cx.string("en-US");
+    let langs = host!(cx).effective_languages();
     let mark = cx.roots_mark();
-    cx.root(v);
-    let a = cx.array_from(&[v]);
+    let mut vals = Vec::with_capacity(langs.len());
+    for lang in &langs {
+        let v = cx.string(lang);
+        cx.root(v);
+        vals.push(v);
+    }
+    let a = cx.array_from(&vals);
     cx.reset_roots(mark);
     Ok(Value::object(a))
 }
@@ -737,6 +756,8 @@ pub(crate) static NAVIGATOR: Interface = Interface {
     attrs: &[
         ro("userAgent", nav_user_agent),
         ro("appVersion", nav_app_version),
+        ro("platform", nav_platform),
+        ro("language", nav_language),
         ro("languages", nav_languages),
         ro("onLine", nav_true),
         ro("cookieEnabled", nav_true),
@@ -1373,12 +1394,10 @@ pub(crate) fn install(cx: &mut Cx<'_>) {
         for (name, value) in [
             ("appCodeName", "Mozilla"),
             ("appName", "Netscape"),
-            ("platform", "Win32"),
             ("product", "Gecko"),
             ("productSub", "20030107"),
             ("vendor", ""),
             ("vendorSub", ""),
-            ("language", "en-US"),
             ("oscpu", "Windows NT 10.0"),
         ] {
             let v = cx.string(value);

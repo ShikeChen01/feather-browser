@@ -151,6 +151,8 @@ pub(crate) struct FetcherTransport<'a> {
     /// Session-scoped `localStorage` shared across pages in the same
     /// [`crate::BrowserSession`].
     pub local_storage: Option<&'a feather_runtime::SharedStorage>,
+    /// Optional per-session override headers (e.g. `User-Agent`, `Accept-Language`).
+    pub extra_headers: &'a [(String, String)],
 }
 
 impl ResourceFetcher for FetcherTransport<'_> {
@@ -176,10 +178,13 @@ impl ResourceFetcher for FetcherTransport<'_> {
                         .body(body.to_vec()),
                     None => FetchRequest::get(url.href_without_fragment()),
                 };
-                let request = request
+                let mut request = request
                     .mode(RequestMode::Navigate)
                     .credentials(CredentialsMode::SameOrigin)
                     .cache_mode(self.cache_mode);
+                for (name, value) in self.extra_headers {
+                    request = request.header(name.as_str(), value.as_str());
+                }
                 let response = self.fetcher.fetch(&request).map_err(|err| match err {
                     FetchError::Network(net) => LoadError::Network(net),
                     other => LoadError::Address(other.to_string()),
@@ -238,6 +243,9 @@ impl ResourceFetcher for FetcherTransport<'_> {
                     .cache_mode(self.cache_mode);
                 if let Some(referer) = referer {
                     request = request.header("Referer", referer);
+                }
+                for (name, value) in self.extra_headers {
+                    request = request.header(name.as_str(), value.as_str());
                 }
                 let response = self
                     .fetcher

@@ -1445,4 +1445,65 @@ mod tests {
             assert_eq!(decode_wide(std::ptr::null(), 5), "");
         }
     }
+
+    #[test]
+    fn user_agent_header_replaces_session_user_agent() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).expect("read");
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                captured.push(text);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                stream.write_all(resp.as_bytes()).expect("write");
+            }
+            captured
+        });
+
+        let client = Client::new("DefaultSessionUA/1.0").expect("client");
+        let url = format!("http://{addr}/ua");
+        let r1 = client
+            .send(
+                &Request::get(&url)
+                    .header("User-Agent", "OverriddenUA/9.9")
+                    .header("X-Test", "yes"),
+            )
+            .expect("send with override");
+        assert_eq!(r1.status, 200);
+
+        let r2 = client.get(&url).expect("send default");
+        assert_eq!(r2.status, 200);
+
+        let captured = server.join().expect("server join");
+        let ua_lines_1: Vec<&str> = captured[0]
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("user-agent:"))
+            .collect();
+        assert_eq!(ua_lines_1.len(), 1, "expected single User-Agent header, got: {ua_lines_1:?}");
+        assert!(
+            ua_lines_1[0].contains("OverriddenUA/9.9"),
+            "expected overridden UA, got: {}",
+            ua_lines_1[0]
+        );
+        assert!(
+            !ua_lines_1[0].contains("DefaultSessionUA/1.0"),
+            "session UA leaked into overridden request: {}",
+            ua_lines_1[0]
+        );
+        assert!(captured[0].contains("X-Test: yes"));
+
+        let ua_lines_2: Vec<&str> = captured[1]
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("user-agent:"))
+            .collect();
+        assert_eq!(ua_lines_2.len(), 1);
+        assert!(ua_lines_2[0].contains("DefaultSessionUA/1.0"));
+    }
 }

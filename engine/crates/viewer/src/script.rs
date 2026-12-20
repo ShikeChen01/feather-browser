@@ -127,48 +127,34 @@ impl PageScript {
     pub(crate) fn parse(
         html: &str,
         url: &Url,
-        user_agent: &str,
-        viewport: (u32, u32),
-        settle: Duration,
-        dialog_policy: DialogPolicy,
+        scripting: &crate::Scripting,
         network: feather_runtime::Network,
     ) -> Option<(Document, PageScript)> {
         let loader = PageScriptLoader {
-            user_agent: user_agent.to_string(),
+            user_agent: scripting.user_agent.clone(),
             page: url.clone(),
             client: None,
         };
-        Self::parse_with_loader(
-            html,
-            url,
-            user_agent,
-            viewport,
-            settle,
-            dialog_policy,
-            network,
-            Box::new(loader),
-        )
+        Self::parse_with_loader(html, url, scripting, network, Box::new(loader))
     }
 
     /// Like [`parse`](Self::parse), using a caller-supplied [`ScriptLoader`]
     /// (for example the sandboxed worker's broker IPC script loader).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn parse_with_loader(
         html: &str,
         url: &Url,
-        user_agent: &str,
-        viewport: (u32, u32),
-        settle: Duration,
-        dialog_policy: DialogPolicy,
+        scripting: &crate::Scripting,
         network: feather_runtime::Network,
         loader: Box<dyn ScriptLoader>,
     ) -> Option<(Document, PageScript)> {
         let options = RuntimeOptions {
             url: url.href().to_string(),
-            user_agent: user_agent.to_string(),
-            viewport,
+            user_agent: scripting.user_agent.clone(),
+            viewport: scripting.viewport,
             task_time: SCRIPT_TIME,
-            dialog_policy,
+            dialog_policy: scripting.dialog_policy.clone(),
+            accept_language: scripting.accept_language.clone(),
+            platform: scripting.platform.clone(),
             ..RuntimeOptions::default()
         };
         let layout_assets = Rc::new(RefCell::new(ScriptLayoutAssets::default()));
@@ -184,7 +170,7 @@ impl PageScript {
             drawn: (0, 0, 0),
             layout_assets,
         };
-        script.settle(&mut document, settle);
+        script.settle(&mut document, scripting.settle);
         Some((document, script))
     }
 
@@ -221,6 +207,8 @@ impl PageScript {
             viewport: scripting.viewport,
             task_time: SCRIPT_TIME,
             dialog_policy: scripting.dialog_policy.clone(),
+            accept_language: scripting.accept_language.clone(),
+            platform: scripting.platform.clone(),
             ..RuntimeOptions::default()
         };
         let layout_assets = Rc::new(RefCell::new(ScriptLayoutAssets::default()));
@@ -344,6 +332,18 @@ impl PageScript {
 
     pub fn mark_drawn(&mut self, document: &Document) {
         self.drawn = self.now(document);
+    }
+
+    /// Updates `navigator.userAgent`, `navigator.language`/`languages`, and
+    /// `navigator.platform` dynamically on the live runtime.
+    pub fn set_user_agent_override(
+        &mut self,
+        user_agent: String,
+        accept_language: Option<String>,
+        platform: Option<String>,
+    ) {
+        self.runtime
+            .set_user_agent_override(user_agent, accept_language, platform);
     }
 
     /// Runs `source` as a script of the page.

@@ -545,7 +545,11 @@ pub fn protocol_descriptor_json() -> JsonValue {
                 ),
                 domain(
                     "Emulation",
-                    &["setDeviceMetricsOverride", "clearDeviceMetricsOverride"],
+                    &[
+                        "setDeviceMetricsOverride",
+                        "clearDeviceMetricsOverride",
+                        "setUserAgentOverride",
+                    ],
                     &[],
                 ),
                 domain(
@@ -559,6 +563,7 @@ pub fn protocol_descriptor_json() -> JsonValue {
                         "deleteCookies",
                         "clearBrowserCookies",
                         "setExtraHTTPHeaders",
+                        "setUserAgentOverride",
                         "getResponseBody",
                         "setCacheDisabled",
                         "clearBrowserCache",

@@ -253,6 +253,10 @@ pub struct RuntimeOptions {
     pub automation: bool,
     /// Policy controlling `window.confirm()` and `window.prompt()` responses.
     pub dialog_policy: DialogPolicy,
+    /// Optional `Accept-Language` override reflected in `navigator.language` / `languages`.
+    pub accept_language: Option<String>,
+    /// Optional `navigator.platform` override.
+    pub platform: Option<String>,
 }
 
 impl Default for RuntimeOptions {
@@ -265,6 +269,8 @@ impl Default for RuntimeOptions {
             heap_bytes: 512 << 20,
             automation: false,
             dialog_policy: DialogPolicy::default(),
+            accept_language: None,
+            platform: None,
         }
     }
 }
@@ -545,6 +551,8 @@ impl Runtime {
         host.loader = loader;
         host.viewport = options.viewport;
         host.dialog_policy = options.dialog_policy;
+        host.accept_language = options.accept_language.filter(|s| !s.is_empty());
+        host.platform_override = options.platform.filter(|s| !s.is_empty());
         let mut runtime = Runtime {
             agent,
             host,
@@ -584,6 +592,21 @@ impl Runtime {
         runtime.host.load_fired = true;
         runtime.host.forms = forms;
         Ok(runtime)
+    }
+
+    /// Overrides `navigator.userAgent`, `navigator.language`/`languages`, and
+    /// `navigator.platform` dynamically on the live runtime.
+    pub fn set_user_agent_override(
+        &mut self,
+        user_agent: String,
+        accept_language: Option<String>,
+        platform: Option<String>,
+    ) {
+        if !user_agent.is_empty() {
+            self.host.user_agent = user_agent;
+        }
+        self.host.accept_language = accept_language.filter(|s| !s.is_empty());
+        self.host.platform_override = platform.filter(|s| !s.is_empty());
     }
 
     /// Gives the page its network (the session's fetcher, sockets) and

@@ -343,6 +343,10 @@ pub struct Scripting {
     pub settle: Duration,
     /// Policy controlling `window.alert`/`confirm`/`prompt` responses.
     pub dialog_policy: feather_runtime::DialogPolicy,
+    /// Optional `Accept-Language` override reflected in `navigator.language`/`languages`.
+    pub accept_language: Option<String>,
+    /// Optional `navigator.platform` override.
+    pub platform: Option<String>,
 }
 
 impl Default for Scripting {
@@ -352,6 +356,8 @@ impl Default for Scripting {
             viewport: (1024, 768),
             settle: SETTLE_TIME,
             dialog_policy: feather_runtime::DialogPolicy::default(),
+            accept_language: None,
+            platform: None,
         }
     }
 }
@@ -425,25 +431,10 @@ pub(crate) fn load_with_fetcher(
                         &response_headers,
                     );
                     let parsed_script = match fetcher.script_loader(&url, &scripting.user_agent) {
-                        Some(loader) => PageScript::parse_with_loader(
-                            &text,
-                            &url,
-                            &scripting.user_agent,
-                            scripting.viewport,
-                            scripting.settle,
-                            scripting.dialog_policy.clone(),
-                            network,
-                            loader,
-                        ),
-                        None => PageScript::parse(
-                            &text,
-                            &url,
-                            &scripting.user_agent,
-                            scripting.viewport,
-                            scripting.settle,
-                            scripting.dialog_policy.clone(),
-                            network,
-                        ),
+                        Some(loader) => {
+                            PageScript::parse_with_loader(&text, &url, scripting, network, loader)
+                        }
+                        None => PageScript::parse(&text, &url, scripting, network),
                     };
                     match parsed_script {
                         Some((document, page_script)) => {
@@ -644,6 +635,7 @@ pub struct BrowserSession {
     /// Pages run their scripts (on unless turned off).
     scripting: Option<Scripting>,
     cache_disabled: bool,
+    extra_headers: Vec<(String, String)>,
 }
 
 impl BrowserSession {
@@ -673,12 +665,49 @@ impl BrowserSession {
             cursor: None,
             scripting: Some(Scripting::default()),
             cache_disabled: false,
+            extra_headers: Vec::new(),
         }
     }
 
     /// Disables or re-enables HTTP caching for fetches made by this session.
     pub fn set_cache_disabled(&mut self, disabled: bool) {
         self.cache_disabled = disabled;
+    }
+
+    /// Overrides the `User-Agent`, optional `Accept-Language`, and optional
+    /// `navigator.platform` for subsequent fetches and script runtimes created
+    /// by this session.
+    pub fn set_user_agent_override(
+        &mut self,
+        user_agent: String,
+        accept_language: Option<String>,
+        platform: Option<String>,
+    ) {
+        self.extra_headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("user-agent") && !k.eq_ignore_ascii_case("accept-language")
+        });
+        if !user_agent.is_empty()
+            && !user_agent
+                .bytes()
+                .any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            self.extra_headers
+                .push(("User-Agent".to_owned(), user_agent.clone()));
+        }
+        if let Some(ref lang) = accept_language
+            && !lang.is_empty()
+            && !lang.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            self.extra_headers
+                .push(("Accept-Language".to_owned(), lang.clone()));
+        }
+        if let Some(scripting) = self.scripting.as_mut() {
+            if !user_agent.is_empty() {
+                scripting.user_agent = user_agent;
+            }
+            scripting.accept_language = accept_language.filter(|s| !s.is_empty());
+            scripting.platform = platform.filter(|s| !s.is_empty());
+        }
     }
 
     /// Turns the scripts of the pages this session loads on (with these
@@ -845,6 +874,7 @@ impl BrowserSession {
             cache_mode: effective_mode,
             post: None,
             local_storage: Some(&self.local_storage),
+            extra_headers: &self.extra_headers,
         };
         load_with_fetcher(&mut transport, address, self.scripting.as_ref())
     }
@@ -865,6 +895,7 @@ impl BrowserSession {
             cache_mode: CacheMode::NoStore,
             post: Some((body, content_type)),
             local_storage: Some(&self.local_storage),
+            extra_headers: &self.extra_headers,
         };
         let page = load_with_fetcher(&mut transport, url.href(), self.scripting.as_ref())?;
         self.push_history(page.url.href());
@@ -969,6 +1000,7 @@ impl BrowserSession {
             cache_mode: effective_mode,
             post: None,
             local_storage: Some(&self.local_storage),
+            extra_headers: &self.extra_headers,
         };
         render_with_fetcher(page, &mut transport, options, cache)
     }
@@ -996,6 +1028,7 @@ impl BrowserSession {
             cache_mode: effective_mode,
             post: None,
             local_storage: Some(&self.local_storage),
+            extra_headers: &self.extra_headers,
         };
         render_state(page, &mut transport, options, cache, Some(state), styles)
     }
@@ -1014,6 +1047,7 @@ impl BrowserSession {
             cache_mode: effective_mode,
             post: None,
             local_storage: Some(&self.local_storage),
+            extra_headers: &self.extra_headers,
         };
         refresh_sheets_with_fetcher(&mut transport, page)
     }
