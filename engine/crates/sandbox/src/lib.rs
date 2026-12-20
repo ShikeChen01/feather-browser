@@ -33,13 +33,22 @@
 
 #![deny(unsafe_code)]
 
+#[cfg(windows)]
+mod ffi;
+#[cfg(unix)]
+#[path = "unix.rs"]
 mod ffi;
 pub mod ipc;
 pub mod policy;
 pub mod shm;
 
+#[cfg(unix)]
+use std::ffi::CString;
 use std::ffi::OsStr;
 use std::fmt;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::time::Duration;
@@ -54,15 +63,26 @@ pub use shm::{
     SharedFrameSlot, SharedMemory, ShmError,
 };
 
-/// Win32 error code returned when Kernel ACG blocks RWX or RX code creation.
+/// OS error code returned when dynamic RWX/RX code creation is blocked
+/// (`ERROR_DYNAMIC_CODE_BLOCKED` = 1655 on Windows, `EPERM` = 1 on Unix).
+#[cfg(windows)]
 pub const ERROR_DYNAMIC_CODE_BLOCKED: u32 = 1655;
+#[cfg(unix)]
+pub const ERROR_DYNAMIC_CODE_BLOCKED: u32 = 1;
 
-/// Win32 error code returned when `PROCESS_CREATION_CHILD_PROCESS_RESTRICTED`
-/// blocks creating a child process (`ERROR_CHILD_PROCESS_BLOCKED`).
+/// OS error code returned when child process creation is blocked
+/// (`ERROR_CHILD_PROCESS_BLOCKED` = 367 on Windows, `EPERM` = 1 on Unix).
+#[cfg(windows)]
 pub const ERROR_CHILD_PROCESS_BLOCKED: u32 = 367;
+#[cfg(unix)]
+pub const ERROR_CHILD_PROCESS_BLOCKED: u32 = 1;
 
-/// Win32 `ERROR_ACCESS_DENIED`.
+/// OS error code for access denied (`ERROR_ACCESS_DENIED` = 5 on Windows,
+/// `EACCES` = 13 on Unix).
+#[cfg(windows)]
 pub const ERROR_ACCESS_DENIED: u32 = 5;
+#[cfg(unix)]
+pub const ERROR_ACCESS_DENIED: u32 = 13;
 
 /// Winsock `WSAEACCES`: the socket operation was refused by policy.
 pub const WSAEACCES: u32 = 10013;
@@ -463,92 +483,170 @@ impl SandboxedProcess {
             ));
         }
 
-        struct EncodedShmEnv {
-            handle_env: Option<Vec<u16>>,
-            size_env: Option<Vec<u16>>,
+        if let AppContainer::Named(name) = policy.app_container
+            && (name.is_empty() || name.chars().count() > 64)
+        {
+            return Err(Error::InvalidArgument(
+                "AppContainer name must be 1 to 64 characters",
+            ));
         }
 
         let mut seen_env_keys: Vec<String> = Vec::new();
-        let mut encoded_shm_envs: Vec<EncodedShmEnv> =
-            Vec::with_capacity(options.shared_memories.len());
         for spec in &options.shared_memories {
             if matches!(spec.access, ShmAccess::ReadWrite) && spec.shm.is_read_only() {
                 return Err(Error::InvalidArgument(
                     "cannot share a read-only SharedMemory as ReadWrite",
                 ));
             }
-            let handle_env = match &spec.handle_env {
-                Some(key) => {
-                    validate_extra_env_key(key, &mut seen_env_keys)?;
-                    Some(encode_wide_os(OsStr::new(key))?)
-                }
-                None => None,
-            };
-            let size_env = match &spec.size_env {
-                Some(key) => {
-                    validate_extra_env_key(key, &mut seen_env_keys)?;
-                    Some(encode_wide_os(OsStr::new(key))?)
-                }
-                None => None,
-            };
-            encoded_shm_envs.push(EncodedShmEnv {
-                handle_env,
-                size_env,
-            });
-        }
-
-        let mut encoded_extra_env: Vec<(Vec<u16>, Vec<u16>)> =
-            Vec::with_capacity(options.env_vars.len());
-        for (key, value) in &options.env_vars {
-            validate_extra_env_key(key, &mut seen_env_keys)?;
-            encoded_extra_env.push((
-                encode_wide_os(OsStr::new(key))?,
-                encode_wide_os(OsStr::new(value))?,
-            ));
-        }
-
-        let exe_wide = encode_wide_os(exe_os)?;
-        let cmd_wide = build_command_line(exe_os, args)?;
-        let name_wide = match policy.app_container {
-            AppContainer::Named(name) => {
-                if name.is_empty() || name.chars().count() > 64 {
-                    return Err(Error::InvalidArgument(
-                        "AppContainer name must be 1 to 64 characters",
-                    ));
-                }
-                Some(encode_wide_os(OsStr::new(name))?)
+            if let Some(key) = &spec.handle_env {
+                validate_extra_env_key(key, &mut seen_env_keys)?;
             }
-            _ => None,
-        };
-        let mut raw_policy = policy.to_raw();
-        if let Some(name) = &name_wide {
-            raw_policy.app_container_name = name.as_ptr();
+            if let Some(key) = &spec.size_env {
+                validate_extra_env_key(key, &mut seen_env_keys)?;
+            }
+        }
+        for (key, _) in &options.env_vars {
+            validate_extra_env_key(key, &mut seen_env_keys)?;
         }
 
-        let extra_handles: Vec<ffi::SpawnExtraHandle<'_>> = options
-            .shared_memories
-            .iter()
-            .zip(encoded_shm_envs.iter())
-            .map(|(spec, env)| ffi::SpawnExtraHandle {
-                shm: spec.shm.native(),
-                read_only: matches!(spec.access, ShmAccess::ReadOnly),
-                handle_env: env.handle_env.as_deref(),
-                size_env: env.size_env.as_deref(),
-            })
-            .collect();
-        let extra_env_slices: Vec<(&[u16], &[u16])> = encoded_extra_env
-            .iter()
-            .map(|(k, v)| (k.as_slice(), v.as_slice()))
-            .collect();
+        #[cfg(windows)]
+        let spawned = {
+            struct EncodedShmEnv {
+                handle_env: Option<Vec<u16>>,
+                size_env: Option<Vec<u16>>,
+            }
 
-        let spawned = ffi::spawn_ex(
-            &exe_wide,
-            &cmd_wide,
-            &raw_policy,
-            &extra_handles,
-            &extra_env_slices,
-        )
-        .map_err(|(stage, code)| match stage {
+            let mut encoded_shm_envs: Vec<EncodedShmEnv> =
+                Vec::with_capacity(options.shared_memories.len());
+            for spec in &options.shared_memories {
+                let handle_env = match &spec.handle_env {
+                    Some(key) => Some(encode_wide_os(OsStr::new(key))?),
+                    None => None,
+                };
+                let size_env = match &spec.size_env {
+                    Some(key) => Some(encode_wide_os(OsStr::new(key))?),
+                    None => None,
+                };
+                encoded_shm_envs.push(EncodedShmEnv {
+                    handle_env,
+                    size_env,
+                });
+            }
+
+            let mut encoded_extra_env: Vec<(Vec<u16>, Vec<u16>)> =
+                Vec::with_capacity(options.env_vars.len());
+            for (key, value) in &options.env_vars {
+                encoded_extra_env.push((
+                    encode_wide_os(OsStr::new(key))?,
+                    encode_wide_os(OsStr::new(value))?,
+                ));
+            }
+
+            let exe_wide = encode_wide_os(exe_os)?;
+            let cmd_wide = build_command_line(exe_os, args)?;
+            let name_wide = match policy.app_container {
+                AppContainer::Named(name) => Some(encode_wide_os(OsStr::new(name))?),
+                _ => None,
+            };
+            let mut raw_policy = policy.to_raw();
+            if let Some(name) = &name_wide {
+                raw_policy.app_container_name = name.as_ptr();
+            }
+
+            let extra_handles: Vec<ffi::SpawnExtraHandle<'_>> = options
+                .shared_memories
+                .iter()
+                .zip(encoded_shm_envs.iter())
+                .map(|(spec, env)| ffi::SpawnExtraHandle {
+                    shm: spec.shm.native(),
+                    read_only: matches!(spec.access, ShmAccess::ReadOnly),
+                    handle_env: env.handle_env.as_deref(),
+                    size_env: env.size_env.as_deref(),
+                })
+                .collect();
+            let extra_env_slices: Vec<(&[u16], &[u16])> = encoded_extra_env
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+
+            let result = ffi::spawn_ex(
+                &exe_wide,
+                &cmd_wide,
+                &raw_policy,
+                &extra_handles,
+                &extra_env_slices,
+            );
+            // `name_wide` had to outlive the native call above.
+            drop(name_wide);
+            result
+        };
+
+        #[cfg(unix)]
+        let spawned = {
+            struct EncodedShmEnv {
+                handle_env: Option<CString>,
+                size_env: Option<CString>,
+            }
+
+            let mut encoded_shm_envs: Vec<EncodedShmEnv> =
+                Vec::with_capacity(options.shared_memories.len());
+            for spec in &options.shared_memories {
+                let handle_env = match &spec.handle_env {
+                    Some(key) => Some(encode_cstr_os(OsStr::new(key))?),
+                    None => None,
+                };
+                let size_env = match &spec.size_env {
+                    Some(key) => Some(encode_cstr_os(OsStr::new(key))?),
+                    None => None,
+                };
+                encoded_shm_envs.push(EncodedShmEnv {
+                    handle_env,
+                    size_env,
+                });
+            }
+
+            let mut encoded_extra_env: Vec<(CString, CString)> =
+                Vec::with_capacity(options.env_vars.len());
+            for (key, value) in &options.env_vars {
+                encoded_extra_env.push((
+                    encode_cstr_os(OsStr::new(key))?,
+                    encode_cstr_os(OsStr::new(value))?,
+                ));
+            }
+
+            let exe_c = encode_cstr_os(exe_os)?;
+            let mut args_c = Vec::with_capacity(args.len());
+            for arg in args {
+                args_c.push(encode_cstr_os(OsStr::new(arg))?);
+            }
+            let raw_policy = policy.to_raw();
+
+            let extra_handles: Vec<ffi::SpawnExtraHandle<'_>> = options
+                .shared_memories
+                .iter()
+                .zip(encoded_shm_envs.iter())
+                .map(|(spec, env)| ffi::SpawnExtraHandle {
+                    shm: spec.shm.native(),
+                    read_only: matches!(spec.access, ShmAccess::ReadOnly),
+                    handle_env: env.handle_env.as_deref(),
+                    size_env: env.size_env.as_deref(),
+                })
+                .collect();
+            let extra_env_slices: Vec<(&std::ffi::CStr, &std::ffi::CStr)> = encoded_extra_env
+                .iter()
+                .map(|(k, v)| (k.as_c_str(), v.as_c_str()))
+                .collect();
+
+            ffi::spawn_ex(
+                &exe_c,
+                &args_c,
+                &raw_policy,
+                &extra_handles,
+                &extra_env_slices,
+            )
+        };
+
+        let spawned = spawned.map_err(|(stage, code)| match stage {
             FEATHER_SANDBOX_INVALID_ARG => {
                 Error::InvalidArgument("native layer rejected parameters")
             }
@@ -564,8 +662,6 @@ impl SandboxedProcess {
             FEATHER_SANDBOX_SHM => Error::SharedMemory { code },
             _ => Error::Memory { code },
         })?;
-        // `name_wide` had to outlive the native call above.
-        drop(name_wide);
 
         let non_empty = |s: String| if s.is_empty() { None } else { Some(s) };
         Ok(Self {
@@ -642,9 +738,10 @@ impl SandboxedProcess {
     }
 }
 
-/// Inspects the calling process's active Windows security mitigations,
-/// token, desktop, and Job Object membership, including a live
-/// `VirtualAlloc(..., PAGE_EXECUTE_READWRITE)` probe.
+/// Inspects the calling process's active security mitigations,
+/// token/sandbox state, desktop, and Job/parent-death membership, including a
+/// live RWX memory probe.
+#[cfg(windows)]
 pub fn probe_current_process() -> ProcessSecurityProbe {
     let raw = ffi::probe_current();
     let acg_policy_enabled = raw.acg_policy_enabled != 0;
@@ -677,6 +774,42 @@ pub fn probe_current_process() -> ProcessSecurityProbe {
     }
 }
 
+/// Inspects the calling process's active Unix sandbox posture (seccomp-bpf /
+/// Seatbelt, `PR_SET_NO_NEW_PRIVS`, `PR_SET_PDEATHSIG`, and a live RWX `mmap`
+/// probe).
+#[cfg(unix)]
+pub fn probe_current_process() -> ProcessSecurityProbe {
+    let raw = ffi::probe_current();
+    let acg_policy_enabled = raw.acg_policy_enabled != 0;
+    let acg_rwx_blocked = raw.acg_rwx_blocked != 0;
+    ProcessSecurityProbe {
+        acg_enforced: acg_policy_enabled && acg_rwx_blocked,
+        acg_policy_enabled,
+        acg_error_code: raw.acg_error_code,
+        integrity_rid: raw.integrity_rid,
+        in_job: raw.in_job != 0,
+        child_process_restricted: raw.child_process_restricted != 0,
+        strict_handle_checks: raw.strict_handle_checks != 0,
+        extension_points_disabled: raw.extension_points_disabled != 0,
+        microsoft_signed_only: false,
+        is_app_container: raw.is_app_container != 0,
+        app_container_sid: String::new(),
+        win32k_disabled: raw.win32k_disabled != 0,
+        image_load_no_remote: false,
+        image_load_no_low_label: false,
+        image_load_prefer_system32: false,
+        non_system_fonts_disabled: false,
+        control_flow_guard: false,
+        cet_shadow_stacks: false,
+        bottom_up_aslr: false,
+        high_entropy_aslr: false,
+        force_relocate_images: false,
+        enabled_group_count: raw.enabled_group_count,
+        privilege_count: raw.privilege_count,
+        desktop: String::new(),
+    }
+}
+
 /// Attempts `VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)`.
 ///
 /// Returns `Ok(())` if the allocation succeeded (and immediately frees the page),
@@ -695,55 +828,104 @@ pub fn attempt_virtual_protect_rx() -> Result<(), u32> {
     ffi::try_virtual_protect_rx()
 }
 
-/// Attempts to spawn a suspended child process (`exe`) via `CreateProcessW`.
+/// Attempts to spawn a child process (`exe`) via the native OS API.
 ///
 /// If creation unexpectedly succeeds, the child is immediately terminated before
-/// returning `Ok(())`. If blocked by `PROCESS_CREATION_CHILD_PROCESS_RESTRICTED`
-/// or Job `ActiveProcessLimit`, returns `Err(win32_error)`.
+/// returning `Ok(())`. If blocked by kernel policy, returns `Err(os_error)`.
 pub fn attempt_spawn_child<P: AsRef<Path>>(exe: P, args: &[&str]) -> Result<(), u32> {
-    let exe_os = exe.as_ref().as_os_str();
-    let Ok(exe_wide) = encode_wide_os(exe_os) else {
-        return Err(87); // ERROR_INVALID_PARAMETER
-    };
-    let Ok(cmd_wide) = build_command_line(exe_os, args) else {
-        return Err(87);
-    };
-    ffi::try_spawn_child(&exe_wide, &cmd_wide)
+    #[cfg(windows)]
+    {
+        let exe_os = exe.as_ref().as_os_str();
+        let Ok(exe_wide) = encode_wide_os(exe_os) else {
+            return Err(87); // ERROR_INVALID_PARAMETER
+        };
+        let Ok(cmd_wide) = build_command_line(exe_os, args) else {
+            return Err(87);
+        };
+        ffi::try_spawn_child(&exe_wide, &cmd_wide)
+    }
+    #[cfg(unix)]
+    {
+        let Ok(exe_c) = encode_cstr_os(exe.as_ref().as_os_str()) else {
+            return Err(22); // EINVAL
+        };
+        let mut args_c = Vec::with_capacity(args.len());
+        for arg in args {
+            let Ok(c) = encode_cstr_os(OsStr::new(arg)) else {
+                return Err(22);
+            };
+            args_c.push(c);
+        }
+        ffi::try_spawn_child(&exe_c, &args_c)
+    }
 }
 
-/// Attempts `OpenProcess(access, FALSE, pid)`; the handle is closed at once.
+/// Attempts to inspect/open another process (`OpenProcess` on Windows,
+/// `process_vm_readv` / `kill(pid, 0)` on Unix).
 pub fn attempt_open_process(pid: u32, access: u32) -> Result<(), u32> {
-    ffi::try_open_process(pid, access)
+    #[cfg(windows)]
+    {
+        ffi::try_open_process(pid, access)
+    }
+    #[cfg(unix)]
+    {
+        let _ = access;
+        ffi::try_open_process(pid)
+    }
 }
 
 /// Loads user32 at run time and attempts `OpenWindowStationW(name)` (for
 /// example `"WinSta0"`, the user's interactive window station).
 pub fn attempt_open_window_station(name: &str) -> UserCall {
-    let Ok(wide) = encode_wide_os(OsStr::new(name)) else {
-        return UserCall::Failed(87);
-    };
-    user_call(ffi::try_open_window_station(&wide))
+    #[cfg(windows)]
+    {
+        let Ok(wide) = encode_wide_os(OsStr::new(name)) else {
+            return UserCall::Failed(87);
+        };
+        user_call(ffi::try_open_window_station(&wide))
+    }
+    #[cfg(unix)]
+    {
+        let _ = name;
+        UserCall::User32Unavailable(38) // ENOSYS
+    }
 }
 
 /// Loads user32 at run time and calls `FindWindowW(class_name, NULL)`, which
 /// only sees top-level windows on the caller's own desktop.
 pub fn attempt_find_window(class_name: &str) -> UserCall {
-    let Ok(wide) = encode_wide_os(OsStr::new(class_name)) else {
-        return UserCall::Failed(87);
-    };
-    user_call(ffi::try_find_window(&wide))
+    #[cfg(windows)]
+    {
+        let Ok(wide) = encode_wide_os(OsStr::new(class_name)) else {
+            return UserCall::Failed(87);
+        };
+        user_call(ffi::try_find_window(&wide))
+    }
+    #[cfg(unix)]
+    {
+        let _ = class_name;
+        UserCall::User32Unavailable(38) // ENOSYS
+    }
 }
 
 /// Loads user32 at run time and returns the name of the desktop the calling
 /// thread is connected to (which connects it, if it was not yet).
 pub fn attempt_thread_desktop_name() -> Result<String, UserCall> {
-    match ffi::thread_desktop_name() {
-        (1, name, _) => Ok(name),
-        (0, _, err) => Err(UserCall::Failed(err)),
-        (_, _, err) => Err(UserCall::User32Unavailable(err)),
+    #[cfg(windows)]
+    {
+        match ffi::thread_desktop_name() {
+            (1, name, _) => Ok(name),
+            (0, _, err) => Err(UserCall::Failed(err)),
+            (_, _, err) => Err(UserCall::User32Unavailable(err)),
+        }
+    }
+    #[cfg(unix)]
+    {
+        Err(UserCall::User32Unavailable(38)) // ENOSYS
     }
 }
 
+#[cfg(windows)]
 fn user_call((rc, err): (i32, u32)) -> UserCall {
     match rc {
         1 => UserCall::Succeeded,
@@ -757,16 +939,32 @@ fn user_call((rc, err): (i32, u32)) -> UserCall {
 /// directory at `path`. This is how a broker hands one specific object to an
 /// AppContainer child.
 pub fn grant_read<P: AsRef<Path>>(path: P, sid: &str) -> Result<(), u32> {
-    let path_wide = encode_wide_os(path.as_ref().as_os_str()).map_err(|_| 87u32)?;
-    let sid_wide = encode_wide_os(OsStr::new(sid)).map_err(|_| 87u32)?;
-    ffi::grant_read(&path_wide, &sid_wide)
+    #[cfg(windows)]
+    {
+        let path_wide = encode_wide_os(path.as_ref().as_os_str()).map_err(|_| 87u32)?;
+        let sid_wide = encode_wide_os(OsStr::new(sid)).map_err(|_| 87u32)?;
+        ffi::grant_read(&path_wide, &sid_wide)
+    }
+    #[cfg(unix)]
+    {
+        let _ = (path, sid);
+        Err(38) // ENOSYS
+    }
 }
 
 /// Returns the package SID that `DeriveAppContainerSidFromAppContainerName`
 /// gives `name`, which is what [`AppContainer::Named`] runs the child as.
 pub fn app_container_sid_for_name(name: &str) -> Result<String, u32> {
-    let wide = encode_wide_os(OsStr::new(name)).map_err(|_| 87u32)?;
-    ffi::app_container_sid(&wide)
+    #[cfg(windows)]
+    {
+        let wide = encode_wide_os(OsStr::new(name)).map_err(|_| 87u32)?;
+        ffi::app_container_sid(&wide)
+    }
+    #[cfg(unix)]
+    {
+        let _ = name;
+        Err(38) // ENOSYS
+    }
 }
 
 /// A registered AppContainer profile (`CreateAppContainerProfile`, with no
@@ -788,19 +986,27 @@ impl AppContainerProfile {
     /// Creates (or adopts an existing) profile named `name` (at most 64
     /// characters). Returns the Win32 error or HRESULT on failure.
     pub fn create(name: &str, display_name: &str, description: &str) -> Result<Self, u32> {
-        if name.is_empty() || name.chars().count() > 64 {
-            return Err(87);
+        #[cfg(windows)]
+        {
+            if name.is_empty() || name.chars().count() > 64 {
+                return Err(87);
+            }
+            let name_w = encode_wide_os(OsStr::new(name)).map_err(|_| 87u32)?;
+            let display_w = encode_wide_os(OsStr::new(display_name)).map_err(|_| 87u32)?;
+            let desc_w = encode_wide_os(OsStr::new(description)).map_err(|_| 87u32)?;
+            let (status, sid) = ffi::app_container_profile_create(&name_w, &display_w, &desc_w)?;
+            Ok(Self {
+                name: name.to_string(),
+                sid,
+                already_existed: status == 2,
+                deleted: false,
+            })
         }
-        let name_w = encode_wide_os(OsStr::new(name)).map_err(|_| 87u32)?;
-        let display_w = encode_wide_os(OsStr::new(display_name)).map_err(|_| 87u32)?;
-        let desc_w = encode_wide_os(OsStr::new(description)).map_err(|_| 87u32)?;
-        let (status, sid) = ffi::app_container_profile_create(&name_w, &display_w, &desc_w)?;
-        Ok(Self {
-            name: name.to_string(),
-            sid,
-            already_existed: status == 2,
-            deleted: false,
-        })
+        #[cfg(unix)]
+        {
+            let _ = (name, display_name, description);
+            Err(38) // ENOSYS
+        }
     }
 
     /// The profile's name.
@@ -836,8 +1042,16 @@ impl Drop for AppContainerProfile {
 
 /// Deletes the AppContainer profile named `name`; succeeds if none exists.
 pub fn delete_app_container_profile(name: &str) -> Result<(), u32> {
-    let wide = encode_wide_os(OsStr::new(name)).map_err(|_| 87u32)?;
-    ffi::app_container_profile_delete(&wide)
+    #[cfg(windows)]
+    {
+        let wide = encode_wide_os(OsStr::new(name)).map_err(|_| 87u32)?;
+        ffi::app_container_profile_delete(&wide)
+    }
+    #[cfg(unix)]
+    {
+        let _ = name;
+        Err(38) // ENOSYS
+    }
 }
 
 /// Returns `true` if a Windows process with `pid` currently exists and has not
@@ -869,6 +1083,13 @@ fn validate_extra_env_key(key: &str, seen: &mut Vec<String>) -> Result<(), Error
     Ok(())
 }
 
+#[cfg(unix)]
+fn encode_cstr_os(text: &OsStr) -> Result<CString, Error> {
+    CString::new(text.as_bytes())
+        .map_err(|_| Error::InvalidArgument("string contains embedded NUL"))
+}
+
+#[cfg(windows)]
 fn encode_wide_os(text: &OsStr) -> Result<Vec<u16>, Error> {
     let mut out = Vec::new();
     for unit in text.encode_wide() {
@@ -883,6 +1104,7 @@ fn encode_wide_os(text: &OsStr) -> Result<Vec<u16>, Error> {
 
 /// Formats a Windows `CreateProcessW` command line following MSVC
 /// `CommandLineToArgvW` quoting and backslash-escaping rules.
+#[cfg(windows)]
 fn build_command_line(exe: &OsStr, args: &[&str]) -> Result<Vec<u16>, Error> {
     let mut cmd = Vec::new();
     append_quoted_wide(&mut cmd, exe.encode_wide())?;
@@ -894,6 +1116,7 @@ fn build_command_line(exe: &OsStr, args: &[&str]) -> Result<Vec<u16>, Error> {
     Ok(cmd)
 }
 
+#[cfg(windows)]
 fn append_quoted_wide<I>(out: &mut Vec<u16>, iter: I) -> Result<(), Error>
 where
     I: IntoIterator<Item = u16>,
@@ -942,11 +1165,13 @@ where
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     fn decode(units: &[u16]) -> String {
         let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
         String::from_utf16_lossy(&units[..end])
     }
 
+    #[cfg(windows)]
     #[test]
     fn command_line_quoting_handles_spaces_quotes_and_backslashes() {
         let cmd = build_command_line(
@@ -960,6 +1185,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn command_line_rejects_embedded_nul() {
         assert!(matches!(
@@ -1008,6 +1234,7 @@ mod tests {
         assert!(is_process_alive(std::process::id()));
     }
 
+    #[cfg(windows)]
     #[test]
     fn app_container_sid_derivation_is_stable_and_distinct() {
         let a = app_container_sid_for_name("Feather.SandboxTest.Derive.A").expect("derive A");
@@ -1021,13 +1248,13 @@ mod tests {
     #[test]
     fn spawn_nonexistent_executable_returns_spawn_error_cleanly() {
         let policy = SandboxPolicy::content_process(64 * 1024 * 1024);
-        let err = SandboxedProcess::spawn(
-            r"C:\nonexistent_feather_sandbox_dir\missing_binary_99999.exe",
-            &[],
-            &policy,
-        )
-        .err()
-        .expect("missing binary must fail");
+        #[cfg(windows)]
+        let missing = r"C:\nonexistent_feather_sandbox_dir\missing_binary_99999.exe";
+        #[cfg(unix)]
+        let missing = "/nonexistent_feather_sandbox_dir/missing_binary_99999";
+        let err = SandboxedProcess::spawn(missing, &[], &policy)
+            .err()
+            .expect("missing binary must fail");
         assert!(matches!(err, Error::Spawn { code } if code != 0), "{err:?}");
     }
 

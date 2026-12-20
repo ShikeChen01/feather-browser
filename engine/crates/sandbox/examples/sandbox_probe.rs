@@ -25,7 +25,7 @@ fn fill_deterministic_rgba(pixels: &mut [u8], width: u32, height: u32, generatio
         }
         let y_byte = (y & 0xFF) as u8;
         let b_val = y_byte.wrapping_mul(7).wrapping_add(gen_lo);
-        for (x, px) in row.chunks_exact_mut(4).enumerate() {
+        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let x_byte = (x & 0xFF) as u8;
             px[0] = (x_byte ^ y_byte).wrapping_add(gen_lo);
             px[1] = x_byte.wrapping_mul(3).wrapping_add(y_byte);
@@ -302,12 +302,27 @@ fn main() {
         }
 
         if msg == b"TRY_SPAWN_CMD" {
-            let system_root =
-                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-            let cmd_exe = format!(r"{system_root}\System32\cmd.exe");
-            let reply = match attempt_spawn_child(&cmd_exe, &["/C", "exit", "0"]) {
-                Ok(()) => "OK".to_string(),
-                Err(code) => format!("ERR:{code}"),
+            #[cfg(windows)]
+            let reply = {
+                let system_root =
+                    std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+                let cmd_exe = format!(r"{system_root}\System32\cmd.exe");
+                match attempt_spawn_child(&cmd_exe, &["/C", "exit", "0"]) {
+                    Ok(()) => "OK".to_string(),
+                    Err(code) => format!("ERR:{code}"),
+                }
+            };
+            #[cfg(unix)]
+            let reply = {
+                let true_bin = if std::path::Path::new("/usr/bin/true").exists() {
+                    "/usr/bin/true"
+                } else {
+                    "/bin/true"
+                };
+                match attempt_spawn_child(true_bin, &[]) {
+                    Ok(()) => "OK".to_string(),
+                    Err(code) => format!("ERR:{code}"),
+                }
             };
             if ipc.send(reply.as_bytes()).is_err() {
                 break;
@@ -461,9 +476,11 @@ fn main() {
                                 Ok(_) => "UNEXPECTED_DOUBLE",
                                 Err(_) => "OTHER_DOUBLE_ERR",
                             };
-                            let prefix_len = ro.as_slice().iter().position(|&b| b == 0).unwrap_or(
-                                ro.as_slice().len().min(64),
-                            );
+                            let prefix_len = ro
+                                .as_slice()
+                                .iter()
+                                .position(|&b| b == 0)
+                                .unwrap_or(ro.as_slice().len().min(64));
                             let text = String::from_utf8_lossy(&ro.as_slice()[..prefix_len]);
                             format!("OK:{escalate}:{ro_write}:{double_take}:{text}")
                         }
@@ -508,12 +525,16 @@ fn main() {
             let spec = String::from_utf8_lossy(spec_bytes);
             let reply = match spec.trim().split_once(':') {
                 Some((h_s, sz_s)) => match (h_s.parse::<u64>(), sz_s.parse::<usize>()) {
-                    (Ok(raw_h), Ok(size)) => match SharedMemory::from_inherited(raw_h, size, true) {
-                        Err(ShmError::InvalidHandle { code }) => format!("INVALID_HANDLE:{code}"),
-                        Err(ShmError::MapFailed { code }) => format!("MAP_FAILED:{code}"),
-                        Err(err) => format!("ERR:{err}"),
-                        Ok(_) => "UNEXPECTED_OK".to_string(),
-                    },
+                    (Ok(raw_h), Ok(size)) => {
+                        match SharedMemory::from_inherited(raw_h, size, true) {
+                            Err(ShmError::InvalidHandle { code }) => {
+                                format!("INVALID_HANDLE:{code}")
+                            }
+                            Err(ShmError::MapFailed { code }) => format!("MAP_FAILED:{code}"),
+                            Err(err) => format!("ERR:{err}"),
+                            Ok(_) => "UNEXPECTED_OK".to_string(),
+                        }
+                    }
                     _ => "ERR:BAD_SPEC".to_string(),
                 },
                 None => "ERR:BAD_SPEC".to_string(),
@@ -529,14 +550,15 @@ fn main() {
             let parts: Vec<&str> = spec.trim().split(':').collect();
             let reply = if parts.len() == 3 {
                 match parts[2].parse::<usize>() {
-                    Ok(read_len) => match SharedMemory::from_child_env_named(parts[0], parts[1], true)
-                    {
-                        Ok(shm) => {
-                            let n = read_len.min(shm.len());
-                            format!("OK:{}", String::from_utf8_lossy(&shm.as_slice()[..n]))
+                    Ok(read_len) => {
+                        match SharedMemory::from_child_env_named(parts[0], parts[1], true) {
+                            Ok(shm) => {
+                                let n = read_len.min(shm.len());
+                                format!("OK:{}", String::from_utf8_lossy(&shm.as_slice()[..n]))
+                            }
+                            Err(err) => format!("ERR:{err}"),
                         }
-                        Err(err) => format!("ERR:{err}"),
-                    },
+                    }
                     Err(_) => "ERR:BAD_LEN".to_string(),
                 }
             } else {

@@ -8,28 +8,38 @@
 //! is removed by a drop guard, even when the test fails.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use feather_sandbox::{
-    ALL_APPLICATION_PACKAGES_SID, AppContainer, AppContainerProfile, ERROR_ACCESS_DENIED,
-    ERROR_CHILD_PROCESS_BLOCKED, ERROR_DYNAMIC_CODE_BLOCKED, FRAME_READY_NOTICE_BYTES,
-    FrameReadyNotice, IpcError, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ, PROCESS_VM_WRITE,
-    SECURITY_MANDATORY_LOW_RID, SandboxPolicy, SandboxedProcess, SharedFrameSlot, SharedMemory,
-    ShmAccess, SpawnOptions, UserCall, attempt_find_window, delete_app_container_profile,
-    grant_read, is_process_alive,
+    ALL_APPLICATION_PACKAGES_SID, AppContainerProfile, UserCall, attempt_find_window,
+    delete_app_container_profile, grant_read,
+};
+use feather_sandbox::{
+    AppContainer, ERROR_ACCESS_DENIED, ERROR_CHILD_PROCESS_BLOCKED, ERROR_DYNAMIC_CODE_BLOCKED,
+    FRAME_READY_NOTICE_BYTES, FrameReadyNotice, IpcError, PROCESS_DUP_HANDLE,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    PROCESS_VM_READ, PROCESS_VM_WRITE, SECURITY_MANDATORY_LOW_RID, SandboxPolicy, SandboxedProcess,
+    SharedFrameSlot, SharedMemory, ShmAccess, SpawnOptions, is_process_alive,
 };
 
 /// The only AppContainer profile these tests register; always deleted.
+#[cfg(windows)]
 const TEST_PROFILE_NAME: &str = "Feather.SandboxTest";
 
+#[cfg(windows)]
 static FILE_SERIAL: AtomicU32 = AtomicU32::new(0);
 
 /// A file the parent creates for a test, deleted on drop.
+#[cfg(windows)]
 struct TempFile(PathBuf);
 
+#[cfg(windows)]
 impl TempFile {
     fn create(dir: &Path, contents: &str) -> Self {
         let serial = FILE_SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -46,12 +56,14 @@ impl TempFile {
     }
 }
 
+#[cfg(windows)]
 impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
 }
 
+#[cfg(windows)]
 fn user_profile_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("USERPROFILE").expect("USERPROFILE is set"))
 }
@@ -62,16 +74,15 @@ fn reply_str(child: &mut SandboxedProcess, cmd: &str) -> String {
 
 fn probe_exe_path() -> PathBuf {
     let current = std::env::current_exe().expect("locate current test executable");
-    // Integration test binaries live in `<target_dir>/<profile>/deps/sandbox-*.exe`;
-    // examples live in `<target_dir>/<profile>/examples/sandbox_probe.exe`.
+    let exe_name = format!("sandbox_probe{}", std::env::consts::EXE_SUFFIX);
+    // Integration test binaries live in `<target_dir>/<profile>/deps/sandbox-*`;
+    // examples live in `<target_dir>/<profile>/examples/sandbox_probe[.exe]`.
     let candidates = [
         current
             .parent()
             .and_then(|p| p.parent())
-            .map(|p| p.join("examples").join("sandbox_probe.exe")),
-        current
-            .parent()
-            .map(|p| p.join("examples").join("sandbox_probe.exe")),
+            .map(|p| p.join("examples").join(&exe_name)),
+        current.parent().map(|p| p.join("examples").join(&exe_name)),
     ];
     for candidate in candidates.into_iter().flatten() {
         if candidate.is_file() {
@@ -79,8 +90,8 @@ fn probe_exe_path() -> PathBuf {
         }
     }
     panic!(
-        "sandbox_probe.exe not found next to {}; build it first with:\n\
-         cargo build -p feather-sandbox --example sandbox_probe --target-dir target/sandbox -j 1",
+        "{exe_name} not found next to {}; build it first with:\n\
+         cargo build -p feather-sandbox --example sandbox_probe",
         current.display()
     );
 }
@@ -125,6 +136,7 @@ fn shutdown_cleanly(mut child: SandboxedProcess) {
     assert_eq!(exit_code, 0);
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn kernel_acg_blocks_rwx_alloc_and_rx_protect() {
     let exe = probe_exe_path();
@@ -354,6 +366,7 @@ fn job_object_ipc_roundtrip_and_kill_on_close_leave_zero_orphans() {
     );
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn job_memory_limit_blocks_over_budget_allocation_cleanly() {
     let exe = probe_exe_path();
@@ -417,6 +430,7 @@ fn explicit_kill_terminates_sleeping_child_and_closes_ipc() {
     assert_eq!(child.ipc().recv(), Err(IpcError::Closed));
 }
 
+#[cfg(windows)]
 #[test]
 fn app_container_blocks_reading_a_file_in_the_user_profile() {
     let exe = probe_exe_path();
@@ -505,18 +519,24 @@ fn sandboxed_child_cannot_open_the_parent_process() {
     }
     shutdown_cleanly(child);
 
-    // Control: an unsandboxed child opens the parent for every right.
-    let mut open = SandboxedProcess::spawn(&exe, &[], &SandboxPolicy::minimal()).expect("spawn");
-    for (name, access) in accesses {
-        assert_eq!(
-            reply_str(&mut open, &format!("TRY_OPEN_PROCESS:{parent}:{access}")),
-            "OK",
-            "control child should open its parent for {name}"
-        );
+    // Control: an unsandboxed child opens the parent for every right (on Linux,
+    // Yama ptrace_scope=1 blocks child->parent process_vm_readv even without seccomp).
+    #[cfg(windows)]
+    {
+        let mut open =
+            SandboxedProcess::spawn(&exe, &[], &SandboxPolicy::minimal()).expect("spawn");
+        for (name, access) in accesses {
+            assert_eq!(
+                reply_str(&mut open, &format!("TRY_OPEN_PROCESS:{parent}:{access}")),
+                "OK",
+                "control child should open its parent for {name}"
+            );
+        }
+        shutdown_cleanly(open);
     }
-    shutdown_cleanly(open);
 }
 
+#[cfg(windows)]
 #[test]
 fn win32k_lockdown_and_private_desktop_keep_the_child_off_the_users_desktop() {
     let exe = probe_exe_path();
@@ -588,6 +608,7 @@ fn win32k_lockdown_and_private_desktop_keep_the_child_off_the_users_desktop() {
     shutdown_cleanly(on_user_desktop);
 }
 
+#[cfg(windows)]
 #[test]
 fn content_process_reports_every_exploit_mitigation() {
     let exe = probe_exe_path();
@@ -649,6 +670,7 @@ fn content_process_reports_every_exploit_mitigation() {
     shutdown_cleanly(plain);
 }
 
+#[cfg(windows)]
 #[test]
 fn named_app_container_profile_and_lpac_then_profile_is_deleted() {
     let exe = probe_exe_path();
@@ -720,7 +742,7 @@ fn verify_deterministic_rgba(pixels: &[u8], width: u32, height: u32, generation:
     for (y, row) in pixels.chunks_exact(row_bytes).enumerate() {
         let y_byte = (y & 0xFF) as u8;
         let b_val = y_byte.wrapping_mul(7).wrapping_add(gen_lo);
-        for (x, px) in row.chunks_exact(4).enumerate() {
+        for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
             let x_byte = (x & 0xFF) as u8;
             let expected = [
                 (x_byte ^ y_byte).wrapping_add(gen_lo),
@@ -729,7 +751,7 @@ fn verify_deterministic_rgba(pixels: &[u8], width: u32, height: u32, generation:
                 0xFF,
             ];
             assert_eq!(
-                px, expected,
+                *px, expected,
                 "pixel mismatch at ({x}, {y}) gen={generation}"
             );
         }
@@ -865,16 +887,18 @@ fn sandboxed_child_cannot_escalate_readonly_shm_or_open_unlisted_handles() {
     //    blocks double-adoption, and reads the parent's bytes.
     assert_eq!(
         reply_str(&mut child, "SHM_TRY_WRITE_RO"),
-        format!(
-            "OK:MAP_ERR_{ERROR_ACCESS_DENIED}:RO_DENIED:DOUBLE_TAKEN_BLOCKED:broker-config-ro"
-        )
+        format!("OK:MAP_ERR_{ERROR_ACCESS_DENIED}:RO_DENIED:DOUBLE_TAKEN_BLOCKED:broker-config-ro")
     );
 
     // 3. The parent's unlisted SharedMemory handle was NOT inherited by the
-    //    AppContainer child: referencing it either terminates the child with
-    //    STATUS_INVALID_HANDLE (0xC0000008, kernel strict handle check) or
-    //    fails with ERROR_INVALID_HANDLE (6) if an unrelated kernel object
-    //    happens to occupy that numeric slot in the child.
+    //    sandboxed child: referencing it either terminates the child with
+    //    STATUS_INVALID_HANDLE (0xC0000008, Windows strict handle check) or
+    //    fails with INVALID_HANDLE (`ERROR_INVALID_HANDLE` = 6 on Windows,
+    //    `EBADF` = 9 on Unix).
+    #[cfg(windows)]
+    let expected_invalid_handle = "INVALID_HANDLE:6";
+    #[cfg(unix)]
+    let expected_invalid_handle = "INVALID_HANDLE:9";
     let unlisted_cmd = format!("SHM_TRY_UNINHERITED:{}:4096", unshared_secret.raw_handle());
     child
         .ipc()
@@ -884,7 +908,7 @@ fn sandboxed_child_cannot_escalate_readonly_shm_or_open_unlisted_handles() {
         Ok(reply) => {
             assert_eq!(
                 String::from_utf8_lossy(&reply),
-                "INVALID_HANDLE:6",
+                expected_invalid_handle,
                 "child must NOT map an unlisted handle"
             );
             shutdown_cleanly(child);
@@ -906,15 +930,14 @@ fn sandboxed_child_cannot_escalate_readonly_shm_or_open_unlisted_handles() {
     }
 
     // 4. Control without AppContainer / strict handle checks: confirms
-    //    PROC_THREAD_ATTRIBUTE_HANDLE_LIST alone withholds `unshared_secret`
-    //    cleanly with ERROR_INVALID_HANDLE (6).
+    //    explicit handle inheritance alone withholds `unshared_secret`.
     let minimal = SandboxPolicy::minimal();
     let mut ctrl = SandboxedProcess::spawn_with_options(&exe, &[], &minimal, &options)
         .expect("spawn minimal control child");
     assert_eq!(
         reply_str(&mut ctrl, &unlisted_cmd),
-        "INVALID_HANDLE:6",
-        "PROC_THREAD_ATTRIBUTE_HANDLE_LIST must withhold unlisted handles"
+        expected_invalid_handle,
+        "explicit handle inheritance must withhold unlisted handles"
     );
     shutdown_cleanly(ctrl);
 }
@@ -959,15 +982,24 @@ fn sandboxed_child_inherits_multiple_named_shm_handles_and_custom_env() {
     assert_ne!(handles[0], handles[2]);
 
     assert_eq!(
-        reply_str(&mut child, "SHM_READ_NAMED:FEATHER_SHM_A:FEATHER_SHM_A_SIZE:10"),
+        reply_str(
+            &mut child,
+            "SHM_READ_NAMED:FEATHER_SHM_A:FEATHER_SHM_A_SIZE:10"
+        ),
         "OK:slot-alpha"
     );
     assert_eq!(
-        reply_str(&mut child, "SHM_READ_NAMED:FEATHER_SHM_B:FEATHER_SHM_B_SIZE:10"),
+        reply_str(
+            &mut child,
+            "SHM_READ_NAMED:FEATHER_SHM_B:FEATHER_SHM_B_SIZE:10"
+        ),
         "OK:slot-bravo"
     );
     assert_eq!(
-        reply_str(&mut child, &format!("SHM_OPEN_HANDLE:{}:4096:10", handles[2])),
+        reply_str(
+            &mut child,
+            &format!("SHM_OPEN_HANDLE:{}:4096:10", handles[2])
+        ),
         "OK:slot-ipc!!"
     );
     assert_eq!(
