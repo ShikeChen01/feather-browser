@@ -22,7 +22,7 @@ use feather_cdp::{
 use feather_fetch::{CdpCookieParams, Cookie, SameSite, Url};
 use feather_viewer::{
     BrokerError, ConsoleLogEntry, DialogRecord, ExceptionRecord, Modifiers,
-    NetworkLogEntry, PointerKind, key,
+    NetworkLogEntry, PausedRequestInfo, PointerKind, key,
 };
 use tao::event_loop::EventLoopProxy;
 
@@ -500,6 +500,7 @@ struct TargetProtocolState {
     lifecycle_events_enabled: bool,
     runtime_events_enabled: bool,
     network_events_enabled: bool,
+    fetch_interception_enabled: bool,
     execution_context_id: i64,
     loader_seq: u64,
     scripts_on_new_document: Vec<(String, String)>,
@@ -514,6 +515,7 @@ impl TargetProtocolState {
             lifecycle_events_enabled: false,
             runtime_events_enabled: false,
             network_events_enabled: false,
+            fetch_interception_enabled: false,
             execution_context_id: 1,
             loader_seq: 1,
             scripts_on_new_document: Vec::new(),
@@ -810,6 +812,17 @@ impl FeatherTabObserver for CdpTabObserver {
             params.set("blockedReason", JsonValue::from("other"));
         }
         sink.emit_event(Some(&self.target_id), "Network.loadingFailed", params);
+    }
+
+    fn on_fetch_request_paused(&self, _tab_id: u32, info: &PausedRequestInfo) {
+        let Some(sink) = self.event_sink.get() else {
+            return;
+        };
+        sink.emit_event(
+            Some(&self.target_id),
+            "Fetch.requestPaused",
+            feather_viewer::paused_request_to_cdp_json(info, &self.target_id),
+        );
     }
 }
 
@@ -2717,8 +2730,69 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     .map_err(map_broker_err)?;
                 Ok(JsonValue::empty_object())
             }
+            "Fetch.enable" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let patterns = feather_viewer::parse_fetch_patterns(params);
+                tab.intercept_hub().enable(patterns);
+                let snap = tab.snapshot();
+                self.with_state(tid, &snap.url, &snap.title, |st| {
+                    st.fetch_interception_enabled = true;
+                });
+                Ok(JsonValue::empty_object())
+            }
+            "Fetch.disable" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                tab.intercept_hub().disable();
+                let snap = tab.snapshot();
+                self.with_state(tid, &snap.url, &snap.title, |st| {
+                    st.fetch_interception_enabled = false;
+                });
+                Ok(JsonValue::empty_object())
+            }
+            "Fetch.continueRequest" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let (request_id, decision) =
+                    feather_viewer::parse_fetch_continue_decision(params)
+                        .map_err(CdpError::invalid_params)?;
+                tab.intercept_hub()
+                    .resolve(&request_id, decision)
+                    .map_err(CdpError::invalid_params)?;
+                Ok(JsonValue::empty_object())
+            }
+            "Fetch.fulfillRequest" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let (request_id, decision) =
+                    feather_viewer::parse_fetch_fulfill_decision(params)
+                        .map_err(CdpError::invalid_params)?;
+                tab.intercept_hub()
+                    .resolve(&request_id, decision)
+                    .map_err(CdpError::invalid_params)?;
+                Ok(JsonValue::empty_object())
+            }
+            "Fetch.failRequest" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let (request_id, decision) =
+                    feather_viewer::parse_fetch_fail_decision(params)
+                        .map_err(CdpError::invalid_params)?;
+                tab.intercept_hub()
+                    .resolve(&request_id, decision)
+                    .map_err(CdpError::invalid_params)?;
+                Ok(JsonValue::empty_object())
+            }
             _ => Err(CdpError::method_not_found(method)),
         }
+    }
+
+    fn has_active_interception(&self) -> bool {
+        self.store
+            .all_handles()
+            .iter()
+            .any(|h| h.intercept_hub().is_enabled())
     }
 
     fn on_browser_close(&self) {
@@ -5846,6 +5920,421 @@ mod tests {
         assert_eq!(eval_str("window.__injected"), "yes");
 
         backend.shutdown_store();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cdp_fetch_interception_fulfill_fail_continue_and_disable_unblock() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+        use std::time::Duration;
+
+        use feather_cdp::ws::{
+            DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_MESSAGE_BYTES, Opcode, WsMessage, read_message,
+            write_frame,
+        };
+
+        struct AsyncWsClient {
+            reader: BufReader<TcpStream>,
+            writer: TcpStream,
+            next_id: i64,
+            replies: HashMap<i64, JsonValue>,
+            events: Vec<JsonValue>,
+        }
+
+        impl AsyncWsClient {
+            fn connect(addr: SocketAddr, path: &str) -> Self {
+                let mut stream = TcpStream::connect(addr).expect("connect CDP ws");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let req = format!(
+                    "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n\
+                     Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                     Sec-WebSocket-Version: 13\r\n\r\n"
+                );
+                stream.write_all(req.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                let writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut status = String::new();
+                reader.read_line(&mut status).unwrap();
+                assert!(status.contains("101"), "expected 101, got {status}");
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                Self {
+                    reader,
+                    writer,
+                    next_id: 1,
+                    replies: HashMap::new(),
+                    events: Vec::new(),
+                }
+            }
+
+            fn send_async(&mut self, method: &str, params: JsonValue) -> i64 {
+                let id = self.next_id;
+                self.next_id += 1;
+                let msg = JsonValue::obj([
+                    ("id", JsonValue::from(id)),
+                    ("method", JsonValue::from(method)),
+                    ("params", params),
+                ])
+                .to_json_string();
+                write_frame(
+                    &mut self.writer,
+                    Opcode::Text,
+                    true,
+                    msg.as_bytes(),
+                    Some([0x11, 0x22, 0x33, 0x44]),
+                )
+                .unwrap();
+                self.writer.flush().unwrap();
+                id
+            }
+
+            fn pump_one(&mut self) {
+                loop {
+                    let frame = read_message(
+                        &mut self.reader,
+                        false,
+                        DEFAULT_MAX_FRAME_BYTES,
+                        DEFAULT_MAX_MESSAGE_BYTES,
+                        None,
+                        |_| Ok(()),
+                    )
+                    .expect("read ws frame");
+                    if let WsMessage::Text(txt) = frame {
+                        let parsed = JsonValue::parse(&txt).expect("parse cdp json");
+                        if let Some(id) = parsed.get("id").and_then(JsonValue::as_i64) {
+                            self.replies.insert(id, parsed);
+                        } else {
+                            self.events.push(parsed);
+                        }
+                        return;
+                    }
+                }
+            }
+
+            fn wait_reply(&mut self, id: i64) -> JsonValue {
+                loop {
+                    if let Some(reply) = self.replies.remove(&id) {
+                        return reply;
+                    }
+                    self.pump_one();
+                }
+            }
+
+            fn send_cmd(&mut self, method: &str, params: JsonValue) -> JsonValue {
+                let id = self.send_async(method, params);
+                self.wait_reply(id)
+            }
+
+            fn take_paused_event(&mut self) -> JsonValue {
+                loop {
+                    if let Some(idx) = self.events.iter().position(|e| {
+                        e.get("method").and_then(JsonValue::as_str) == Some("Fetch.requestPaused")
+                    }) {
+                        return self.events.remove(idx);
+                    }
+                    self.pump_one();
+                }
+            }
+        }
+
+        let Ok(worker_exe) = crate::feather_tab::discover_worker_exe(None) else {
+            return;
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test HTTP server");
+        let http_addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let server_thread = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let intercepted_hdr = req
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("x-intercepted") {
+                            Some(v.trim().to_owned())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
+                let (status, ct, body) = match path {
+                    "/rewritten" => (
+                        "200 OK",
+                        "text/plain",
+                        format!("rewritten:{intercepted_hdr}"),
+                    ),
+                    "/unblock-me" => ("200 OK", "text/plain", "unblocked-ok".to_owned()),
+                    "/" => (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        "<!doctype html><html><head><title>Host</title></head><body>ok</body></html>"
+                            .to_owned(),
+                    ),
+                    _ => ("404 Not Found", "text/plain", format!("miss:{path}")),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "feather-cdp-fetch-intercept-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let profile = FeatherProfile::open(tmp_dir.clone(), worker_exe, false, "", None).unwrap();
+        let cdp_server =
+            FeatherCdpServer::start_headless(profile, CdpServerConfig::with_port(0), &[])
+                .expect("start headless cdp");
+
+        let mut http = TcpStream::connect(cdp_server.addr()).unwrap();
+        http.write_all(
+            format!(
+                "GET /json/list HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                cdp_server.addr()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut raw_list = String::new();
+        http.read_to_string(&mut raw_list).unwrap();
+        let body_json = raw_list.split("\r\n\r\n").nth(1).unwrap();
+        let targets = JsonValue::parse(body_json).unwrap();
+        let tid = targets.as_array().unwrap()[0]
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+
+        let mut ws = AsyncWsClient::connect(cdp_server.addr(), &format!("/devtools/page/{tid}"));
+
+        let enable_resp = ws.send_cmd(
+            "Fetch.enable",
+            JsonValue::obj([(
+                "patterns",
+                JsonValue::Array(vec![JsonValue::obj([(
+                    "urlPattern",
+                    JsonValue::from(format!("http://{http_addr}/*")),
+                )])]),
+            )]),
+        );
+        assert!(
+            enable_resp.get("error").is_none(),
+            "Fetch.enable failed: {enable_resp:?}"
+        );
+
+        // 1. Synthetic fulfill on Page.navigate.
+        let synth_html = "<!doctype html><html><head><title>Synthetic</title></head><body><p id='msg'>From Fetch.fulfillRequest</p></body></html>";
+        let nav_id = ws.send_async(
+            "Page.navigate",
+            JsonValue::obj([(
+                "url",
+                JsonValue::from(format!("http://{http_addr}/synthetic")),
+            )]),
+        );
+        let paused = ws.take_paused_event();
+        let paused_params = paused.get("params").unwrap();
+        let req_id = paused_params
+            .get("requestId")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+        let fulfill_resp = ws.send_cmd(
+            "Fetch.fulfillRequest",
+            JsonValue::obj([
+                ("requestId", JsonValue::from(req_id)),
+                ("responseCode", JsonValue::from(200_i64)),
+                ("responsePhrase", JsonValue::from("OK")),
+                (
+                    "responseHeaders",
+                    JsonValue::Array(vec![JsonValue::obj([
+                        ("name", JsonValue::from("Content-Type")),
+                        ("value", JsonValue::from("text/html; charset=utf-8")),
+                    ])]),
+                ),
+                ("body", JsonValue::from(base64_encode(synth_html.as_bytes()))),
+            ]),
+        );
+        assert!(
+            fulfill_resp.get("error").is_none(),
+            "fulfill failed: {fulfill_resp:?}"
+        );
+        let nav_resp = ws.wait_reply(nav_id);
+        assert!(
+            nav_resp.get("error").is_none(),
+            "navigate failed: {nav_resp:?}"
+        );
+
+        let title_resp = ws.send_cmd(
+            "Runtime.evaluate",
+            JsonValue::obj([(
+                "expression",
+                JsonValue::from(
+                    "document.title + ':' + document.getElementById('msg').textContent",
+                ),
+            )]),
+        );
+        assert_eq!(
+            title_resp
+                .get("result")
+                .and_then(|r| r.get("result"))
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str),
+            Some("Synthetic:From Fetch.fulfillRequest")
+        );
+
+        // 2. Continue with URL + header rewrite.
+        let rewrite_eval_id = ws.send_async(
+            "Runtime.evaluate",
+            JsonValue::obj([
+                (
+                    "expression",
+                    JsonValue::from(format!(
+                        "fetch('http://{http_addr}/orig').then(r => r.text())"
+                    )),
+                ),
+                ("awaitPromise", JsonValue::Bool(true)),
+            ]),
+        );
+        let paused2 = ws.take_paused_event();
+        let req_id2 = paused2
+            .get("params")
+            .and_then(|p| p.get("requestId"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+        let cont_resp = ws.send_cmd(
+            "Fetch.continueRequest",
+            JsonValue::obj([
+                ("requestId", JsonValue::from(req_id2)),
+                ("url", JsonValue::from(format!("http://{http_addr}/rewritten"))),
+                (
+                    "headers",
+                    JsonValue::Array(vec![JsonValue::obj([
+                        ("name", JsonValue::from("X-Intercepted")),
+                        ("value", JsonValue::from("feather-ok")),
+                    ])]),
+                ),
+            ]),
+        );
+        assert!(
+            cont_resp.get("error").is_none(),
+            "continueRequest failed: {cont_resp:?}"
+        );
+        let rewrite_resp = ws.wait_reply(rewrite_eval_id);
+        assert_eq!(
+            rewrite_resp
+                .get("result")
+                .and_then(|r| r.get("result"))
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str),
+            Some("rewritten:feather-ok")
+        );
+
+        // 3. Fail/abort a fetch via Fetch.failRequest.
+        let fail_eval_id = ws.send_async(
+            "Runtime.evaluate",
+            JsonValue::obj([
+                (
+                    "expression",
+                    JsonValue::from(format!(
+                        "fetch('http://{http_addr}/abort-me').then(() => 'ok', () => 'failed')"
+                    )),
+                ),
+                ("awaitPromise", JsonValue::Bool(true)),
+            ]),
+        );
+        let paused3 = ws.take_paused_event();
+        let req_id3 = paused3
+            .get("params")
+            .and_then(|p| p.get("requestId"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+        let fail_cmd = ws.send_cmd(
+            "Fetch.failRequest",
+            JsonValue::obj([
+                ("requestId", JsonValue::from(req_id3)),
+                ("errorReason", JsonValue::from("BlockedByClient")),
+            ]),
+        );
+        assert!(
+            fail_cmd.get("error").is_none(),
+            "failRequest failed: {fail_cmd:?}"
+        );
+        let fail_resp = ws.wait_reply(fail_eval_id);
+        assert_eq!(
+            fail_resp
+                .get("result")
+                .and_then(|r| r.get("result"))
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str),
+            Some("failed")
+        );
+
+        // 4. Pause a request and call Fetch.disable — must unblock cleanly.
+        let unblock_eval_id = ws.send_async(
+            "Runtime.evaluate",
+            JsonValue::obj([
+                (
+                    "expression",
+                    JsonValue::from(format!(
+                        "fetch('http://{http_addr}/unblock-me').then(r => r.text())"
+                    )),
+                ),
+                ("awaitPromise", JsonValue::Bool(true)),
+            ]),
+        );
+        let _paused4 = ws.take_paused_event();
+        let disable_resp = ws.send_cmd("Fetch.disable", JsonValue::empty_object());
+        assert!(
+            disable_resp.get("error").is_none(),
+            "Fetch.disable failed: {disable_resp:?}"
+        );
+        let unblock_resp = ws.wait_reply(unblock_eval_id);
+        assert_eq!(
+            unblock_resp
+                .get("result")
+                .and_then(|r| r.get("result"))
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str),
+            Some("unblocked-ok")
+        );
+
+        drop(ws);
+        cdp_server.shutdown();
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(http_addr);
+        let _ = server_thread.join();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 

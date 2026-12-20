@@ -27,7 +27,8 @@ use feather_fetch::{DomainBlocklist, Fetcher};
 use feather_viewer::{
     BrokerError, BrokerEventObserver, BrowserSession, CdpCallArgument, CdpEvalOptions,
     CdpEvalResult, CompactMemoryResult, ConsoleLogEntry, DEFAULT_MAX_FRAME_HEIGHT,
-    DEFAULT_MAX_FRAME_WIDTH, DialogRecord, ExceptionRecord, GeolocationOverride, JsEvalResult,
+    DEFAULT_MAX_FRAME_WIDTH, DialogRecord, ExceptionRecord, FetchInterceptHub, GeolocationOverride,
+    JsEvalResult, PausedRequestInfo,
     Modifiers, NavigationHistory, NetworkLogEntry, PointerKind, SandboxedTab, SandboxedTabConfig,
     TabCursor, TabFrameMeta, WorkerSecurityStatus,
 };
@@ -289,6 +290,7 @@ pub trait FeatherTabObserver: Send + Sync + 'static {
         _timestamp_ms: u64,
     ) {
     }
+    fn on_fetch_request_paused(&self, _tab_id: u32, _paused: &PausedRequestInfo) {}
 }
 
 /// No-op observer used by headless CDP tabs and standalone unit tests.
@@ -303,6 +305,7 @@ struct SharedTabState {
     snapshot: Mutex<FeatherTabSnapshot>,
     latest_frame: Mutex<Option<Arc<FramePixels>>>,
     cdp_observer: Mutex<Option<Arc<dyn FeatherTabObserver>>>,
+    intercept_hub: Arc<FetchInterceptHub>,
 }
 
 struct TabBrokerObserverBridge {
@@ -410,6 +413,13 @@ impl BrokerEventObserver for TabBrokerObserverBridge {
             .on_network_loading_failed(self.tab_id, id, error, blocked, timestamp_ms);
         if let Some(sec) = self.secondary() {
             sec.on_network_loading_failed(self.tab_id, id, error, blocked, timestamp_ms);
+        }
+    }
+
+    fn on_fetch_request_paused(&self, paused: &PausedRequestInfo) {
+        self.primary.on_fetch_request_paused(self.tab_id, paused);
+        if let Some(sec) = self.secondary() {
+            sec.on_fetch_request_paused(self.tab_id, paused);
         }
     }
 }
@@ -646,6 +656,11 @@ impl FeatherTabHandle {
             .cdp_observer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = observer;
+    }
+
+    /// Returns this tab's shared deadlock-free [`FetchInterceptHub`].
+    pub fn intercept_hub(&self) -> Arc<FetchInterceptHub> {
+        Arc::clone(&self.shared.intercept_hub)
     }
 
     /// Immediately clears and shrinks any broker-side cached RGBA framebuffer
@@ -1263,6 +1278,7 @@ impl FeatherTab {
             }),
             latest_frame: Mutex::new(None),
             cdp_observer: Mutex::new(None),
+            intercept_hub: FetchInterceptHub::new(),
         });
 
         let profile_clone = Arc::clone(profile);
@@ -1285,6 +1301,7 @@ impl FeatherTab {
                     primary: Arc::clone(&observer),
                     shared: Arc::clone(&shared_worker),
                 })));
+                sandboxed.set_intercept_hub(Arc::clone(&shared_worker.intercept_hub));
                 let pid = sandboxed.child_pid();
                 let security = sandboxed.security_status().clone();
                 shared_worker.pid.store(pid, Ordering::Release);
@@ -1427,6 +1444,7 @@ impl FeatherTab {
     }
 
     fn shutdown_inner(&mut self) {
+        self.handle.shared.intercept_hub.disable();
         if let Some(tx) = self.tx_shutdown.take() {
             let _ = tx.send(TabCmd::Shutdown);
         }

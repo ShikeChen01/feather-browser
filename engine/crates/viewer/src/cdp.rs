@@ -107,9 +107,19 @@ enum EngineRequest {
 pub struct ViewerCdpBackend {
     tx: Mutex<Option<mpsc::Sender<EngineRequest>>>,
     closed: AtomicBool,
+    fetch_hubs: Arc<Mutex<HashMap<String, Arc<crate::FetchInterceptHub>>>>,
 }
 
 impl ViewerCdpBackend {
+    fn hub_for(&self, target_id: Option<&str>) -> Arc<crate::FetchInterceptHub> {
+        let key = target_id.unwrap_or("__default__").to_owned();
+        let mut map = self
+            .fetch_hubs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(map.entry(key).or_default())
+    }
+
     fn send(&self, req: EngineRequest) -> Result<(), CdpError> {
         let guard = self
             .tx
@@ -201,6 +211,42 @@ impl CdpBackend for ViewerCdpBackend {
         method: &str,
         params: &JsonValue,
     ) -> Result<JsonValue, CdpError> {
+        match method {
+            "Fetch.enable" => {
+                let patterns = crate::parse_fetch_patterns(params);
+                self.hub_for(target_id).enable(patterns);
+                return Ok(JsonValue::empty_object());
+            }
+            "Fetch.disable" => {
+                self.hub_for(target_id).disable();
+                return Ok(JsonValue::empty_object());
+            }
+            "Fetch.continueRequest" => {
+                let (req_id, dec) = crate::parse_fetch_continue_decision(params)
+                    .map_err(CdpError::invalid_params)?;
+                self.hub_for(target_id)
+                    .resolve(&req_id, dec)
+                    .map_err(CdpError::invalid_params)?;
+                return Ok(JsonValue::empty_object());
+            }
+            "Fetch.fulfillRequest" => {
+                let (req_id, dec) = crate::parse_fetch_fulfill_decision(params)
+                    .map_err(CdpError::invalid_params)?;
+                self.hub_for(target_id)
+                    .resolve(&req_id, dec)
+                    .map_err(CdpError::invalid_params)?;
+                return Ok(JsonValue::empty_object());
+            }
+            "Fetch.failRequest" => {
+                let (req_id, dec) = crate::parse_fetch_fail_decision(params)
+                    .map_err(CdpError::invalid_params)?;
+                self.hub_for(target_id)
+                    .resolve(&req_id, dec)
+                    .map_err(CdpError::invalid_params)?;
+                return Ok(JsonValue::empty_object());
+            }
+            _ => {}
+        }
         let (reply, rx) = mpsc::sync_channel(1);
         self.send(EngineRequest::DispatchCommand {
             target_id: target_id.map(str::to_owned),
@@ -210,6 +256,14 @@ impl CdpBackend for ViewerCdpBackend {
         })?;
         rx.recv()
             .map_err(|_| CdpError::internal_error("viewer CDP engine worker dropped reply"))?
+    }
+
+    fn has_active_interception(&self) -> bool {
+        let map = self
+            .fetch_hubs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.values().any(|h| h.is_enabled())
     }
 
     fn on_browser_close(&self) {
@@ -338,6 +392,7 @@ pub fn start_cdp_server_with_options(
     let backend = Arc::new(ViewerCdpBackend {
         tx: Mutex::new(Some(tx)),
         closed: AtomicBool::new(false),
+        fetch_hubs: Arc::new(Mutex::new(HashMap::new())),
     });
 
     // Create and load the initial page target before accepting TCP clients.

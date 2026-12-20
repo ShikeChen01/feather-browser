@@ -302,6 +302,15 @@ pub trait CdpBackend: Send + Sync + 'static {
         params: &JsonValue,
     ) -> Result<JsonValue, CdpError>;
 
+    /// Returns `true` when at least one target has active `Fetch.*` request
+    /// interception enabled so blocking commands (`Page.navigate`,
+    /// `Runtime.evaluate`, etc.) can run on a helper thread while the
+    /// WebSocket read loop stays responsive to `Fetch.continueRequest` /
+    /// `Fetch.fulfillRequest` / `Fetch.failRequest` / `Fetch.disable`.
+    fn has_active_interception(&self) -> bool {
+        false
+    }
+
     /// Invoked when a client calls `Browser.close`.
     fn on_browser_close(&self) {}
 }
@@ -571,6 +580,17 @@ pub fn protocol_descriptor_json() -> JsonValue {
                         "clearGeolocationOverride",
                     ],
                     &[],
+                ),
+                domain(
+                    "Fetch",
+                    &[
+                        "enable",
+                        "disable",
+                        "continueRequest",
+                        "fulfillRequest",
+                        "failRequest",
+                    ],
+                    &["requestPaused"],
                 ),
                 domain(
                     "Network",

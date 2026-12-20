@@ -1016,6 +1016,7 @@ fn handle_connection(conn_id: u64, stream: TcpStream, shared: Arc<SharedState>) 
     }
 }
 
+#[derive(Clone)]
 enum WsEndpoint {
     Browser,
     Page(String),
@@ -1026,7 +1027,7 @@ fn run_ws_loop(
     reader: &mut BufReader<TcpStream>,
     writer: &Arc<Mutex<TcpStream>>,
     endpoint: WsEndpoint,
-    shared: &SharedState,
+    shared: &Arc<SharedState>,
 ) {
     loop {
         if shared.shutdown.load(Ordering::Acquire) {
@@ -1052,14 +1053,52 @@ fn run_ws_loop(
 
         match msg {
             Ok(WsMessage::Text(text)) => {
-                let reply = match &endpoint {
-                    WsEndpoint::Browser => handle_browser_rpc(conn_id, &text, shared),
-                    WsEndpoint::Page(tid) => handle_page_rpc(tid, &text, shared),
-                };
-                if let Ok(mut w) = writer.lock()
-                    && write_text_frame(&mut *w, &reply).is_err()
-                {
-                    break;
+                let should_spawn = shared.backend.has_active_interception()
+                    && JsonValue::parse(&text)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("method")
+                                .and_then(JsonValue::as_str)
+                                .map(str::to_owned)
+                        })
+                        .is_some_and(|m| {
+                            matches!(
+                                m.as_str(),
+                                "Page.navigate"
+                                    | "Page.reload"
+                                    | "Page.navigateToHistoryEntry"
+                                    | "Page.setDocumentContent"
+                                    | "Runtime.evaluate"
+                                    | "Runtime.callFunctionOn"
+                            )
+                        });
+                if should_spawn {
+                    let shared_bg = Arc::clone(shared);
+                    let writer_bg = Arc::clone(writer);
+                    let endpoint_bg = endpoint.clone();
+                    let _ = thread::Builder::new()
+                        .name("feather-cdp-rpc".into())
+                        .spawn(move || {
+                            let reply = match &endpoint_bg {
+                                WsEndpoint::Browser => {
+                                    handle_browser_rpc(conn_id, &text, &shared_bg)
+                                }
+                                WsEndpoint::Page(tid) => handle_page_rpc(tid, &text, &shared_bg),
+                            };
+                            if let Ok(mut w) = writer_bg.lock() {
+                                let _ = write_text_frame(&mut *w, &reply);
+                            }
+                        });
+                } else {
+                    let reply = match &endpoint {
+                        WsEndpoint::Browser => handle_browser_rpc(conn_id, &text, shared),
+                        WsEndpoint::Page(tid) => handle_page_rpc(tid, &text, shared),
+                    };
+                    if let Ok(mut w) = writer.lock()
+                        && write_text_frame(&mut *w, &reply).is_err()
+                    {
+                        break;
+                    }
                 }
             }
             Ok(WsMessage::Binary(_)) => {

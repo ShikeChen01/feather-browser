@@ -9,10 +9,11 @@
 //! transport, and proxies every HTTP/HTTPS fetch through the broker's
 //! [`BrowserSession`] (`CookieJar`, `HttpCache`, `DomainBlocklist`).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use feather_cdp::JsonValue;
@@ -130,6 +131,501 @@ pub trait BrokerEventObserver: Send + Sync + 'static {
         _timestamp_ms: u64,
     ) {
     }
+    fn on_fetch_request_paused(&self, _paused: &PausedRequestInfo) {}
+}
+
+// =========================================================================
+// CDP Fetch.* Request Interception Hub (Deadlock-Free Broker Bridge)
+// =========================================================================
+
+/// Maximum time a paused intercepted fetch waits for a CDP client to respond
+/// with `Fetch.continueRequest` / `fulfillRequest` / `failRequest` before
+/// cleanly falling through as `Continue`.
+const FETCH_INTERCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// URL/resource pattern registered via `Fetch.enable`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchPattern {
+    pub url_pattern: String,
+    pub resource_type: Option<String>,
+}
+
+impl FetchPattern {
+    pub fn matches(&self, url: &str, resource_type: &str) -> bool {
+        if let Some(rt) = &self.resource_type
+            && !rt.is_empty()
+            && !rt.eq_ignore_ascii_case(resource_type)
+        {
+            return false;
+        }
+        wildcard_match(&self.url_pattern, url)
+    }
+}
+
+/// Iterative O(n*m) glob matcher supporting `*`, `?`, and `\*` / `\?` escapes.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_empty() || pattern == "*" {
+        return true;
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() {
+            if p[pi] == '\\' && pi + 1 < p.len() {
+                if p[pi + 1] == t[ti] {
+                    pi += 2;
+                    ti += 1;
+                    continue;
+                }
+            } else if p[pi] == '*' {
+                star_pi = Some(pi);
+                star_ti = ti;
+                pi += 1;
+                continue;
+            } else if p[pi] == '?' || p[pi] == t[ti] {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Metadata emitted to CDP clients in `Fetch.requestPaused`.
+#[derive(Debug, Clone)]
+pub struct PausedRequestInfo {
+    pub request_id: String,
+    pub network_id: String,
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub post_data: Option<String>,
+    pub resource_type: String,
+}
+
+/// Resolution supplied by a CDP client for a paused intercepted request.
+#[derive(Debug, Clone)]
+pub enum FetchDecision {
+    Continue {
+        url: Option<String>,
+        method: Option<String>,
+        headers: Option<Vec<(String, String)>>,
+        post_data: Option<Vec<u8>>,
+    },
+    Fulfill {
+        status: u16,
+        status_text: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
+    Fail {
+        error_reason: String,
+    },
+}
+
+#[derive(Default)]
+struct FetchHubInner {
+    patterns: Vec<FetchPattern>,
+    pending: HashMap<String, mpsc::SyncSender<FetchDecision>>,
+}
+
+/// Deadlock-free request interception hub shared between a brokered
+/// [`SandboxedTab`] and its CDP WebSocket handler.
+///
+/// Resolving paused requests (`Fetch.continueRequest` / `fulfillRequest` /
+/// `failRequest`) and disabling interception (`Fetch.disable`) operate
+/// directly on this hub without ever queuing onto the tab's command loop.
+pub struct FetchInterceptHub {
+    enabled: AtomicBool,
+    next_id: AtomicU64,
+    inner: Mutex<FetchHubInner>,
+}
+
+impl FetchInterceptHub {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            enabled: AtomicBool::new(false),
+            next_id: AtomicU64::new(1),
+            inner: Mutex::new(FetchHubInner::default()),
+        })
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub fn enable(&self, patterns: Vec<FetchPattern>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.patterns = if patterns.is_empty() {
+            vec![FetchPattern {
+                url_pattern: "*".to_owned(),
+                resource_type: None,
+            }]
+        } else {
+            patterns
+        };
+        self.enabled.store(true, Ordering::Release);
+    }
+
+    /// Disables interception and immediately releases every paused request
+    /// with [`FetchDecision::Continue`] so no tab thread can remain blocked.
+    pub fn disable(&self) {
+        self.enabled.store(false, Ordering::Release);
+        let drained: Vec<mpsc::SyncSender<FetchDecision>> = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.patterns.clear();
+            guard.pending.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in drained {
+            let _ = tx.try_send(FetchDecision::Continue {
+                url: None,
+                method: None,
+                headers: None,
+                post_data: None,
+            });
+        }
+    }
+
+    pub fn resolve(&self, request_id: &str, decision: FetchDecision) -> Result<(), String> {
+        let tx = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.pending.remove(request_id)
+        };
+        let Some(tx) = tx else {
+            return Err(format!("unknown or already resolved requestId '{request_id}'"));
+        };
+        let _ = tx.try_send(decision);
+        Ok(())
+    }
+
+    /// If interception is enabled and a registered pattern matches `(url, resource_type)`,
+    /// registers a one-shot waiter, invokes `emit_paused` with the [`PausedRequestInfo`],
+    /// and blocks up to 30s until a CDP client resolves or disables interception.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pause_if_matched<F>(
+        &self,
+        network_id: u64,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        post_data: Option<String>,
+        resource_type: &str,
+        emit_paused: F,
+    ) -> Option<FetchDecision>
+    where
+        F: FnOnce(&PausedRequestInfo),
+    {
+        if !self.is_enabled() {
+            return None;
+        }
+        let (request_id, rx) = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.enabled.load(Ordering::Acquire) {
+                return None;
+            }
+            if !guard
+                .patterns
+                .iter()
+                .any(|p| p.matches(url, resource_type))
+            {
+                return None;
+            }
+            let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let request_id = format!("interception-job-{seq}");
+            let (tx, rx) = mpsc::sync_channel(1);
+            guard.pending.insert(request_id.clone(), tx);
+            (request_id, rx)
+        };
+
+        let info = PausedRequestInfo {
+            request_id: request_id.clone(),
+            network_id: network_id.to_string(),
+            method: method.to_owned(),
+            url: url.to_owned(),
+            headers: headers.to_vec(),
+            post_data,
+            resource_type: resource_type.to_owned(),
+        };
+        emit_paused(&info);
+
+        match rx.recv_timeout(FETCH_INTERCEPT_TIMEOUT) {
+            Ok(decision) => Some(decision),
+            Err(_) => {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.pending.remove(&request_id);
+                Some(FetchDecision::Continue {
+                    url: None,
+                    method: None,
+                    headers: None,
+                    post_data: None,
+                })
+            }
+        }
+    }
+}
+
+impl Default for FetchInterceptHub {
+    fn default() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            next_id: AtomicU64::new(1),
+            inner: Mutex::new(FetchHubInner::default()),
+        }
+    }
+}
+
+impl Drop for FetchInterceptHub {
+    fn drop(&mut self) {
+        self.disable();
+    }
+}
+
+/// Parses optional `patterns` array from CDP `Fetch.enable` params.
+pub fn parse_fetch_patterns(params: &JsonValue) -> Vec<FetchPattern> {
+    let Some(arr) = params.get("patterns").and_then(JsonValue::as_array) else {
+        return vec![FetchPattern {
+            url_pattern: "*".to_owned(),
+            resource_type: None,
+        }];
+    };
+    if arr.is_empty() {
+        return vec![FetchPattern {
+            url_pattern: "*".to_owned(),
+            resource_type: None,
+        }];
+    }
+    arr.iter()
+        .take(256)
+        .map(|item| FetchPattern {
+            url_pattern: item
+                .get("urlPattern")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("*")
+                .to_owned(),
+            resource_type: item
+                .get("resourceType")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        })
+        .collect()
+}
+
+fn parse_cdp_header_entries(val: &JsonValue) -> Result<Vec<(String, String)>, String> {
+    let Some(arr) = val.as_array() else {
+        return Err("headers must be an array of {name, value} objects".to_owned());
+    };
+    let mut out = Vec::with_capacity(arr.len().min(256));
+    for item in arr.iter().take(256) {
+        let Some(name) = item.get("name").and_then(JsonValue::as_str) else {
+            return Err("header entry missing string 'name'".to_owned());
+        };
+        let Some(value) = item.get("value").and_then(JsonValue::as_str) else {
+            return Err("header entry missing string 'value'".to_owned());
+        };
+        if name.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+            || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err("header names and values must not contain CR, LF, or NUL".to_owned());
+        }
+        out.push((name.to_owned(), value.to_owned()));
+    }
+    Ok(out)
+}
+
+/// Parses CDP `Fetch.continueRequest` params into `(requestId, FetchDecision::Continue)`.
+pub fn parse_fetch_continue_decision(
+    params: &JsonValue,
+) -> Result<(String, FetchDecision), String> {
+    let request_id = params
+        .get("requestId")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing string 'requestId' parameter".to_owned())?
+        .to_owned();
+    let url = params
+        .get("url")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let method = params
+        .get("method")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let headers = match params.get("headers") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => Some(parse_cdp_header_entries(v)?),
+    };
+    let post_data = match params.get("postData") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => {
+            let b64 = v
+                .as_str()
+                .ok_or_else(|| "'postData' must be a base64 string".to_owned())?;
+            let decoded = base64_decode(b64)
+                .ok_or_else(|| "'postData' is not valid base64".to_owned())?;
+            if decoded.len() > MAX_BROKER_FETCH_BODY_BYTES {
+                return Err("postData exceeds maximum broker body limit".to_owned());
+            }
+            Some(decoded)
+        }
+    };
+    Ok((
+        request_id,
+        FetchDecision::Continue {
+            url,
+            method,
+            headers,
+            post_data,
+        },
+    ))
+}
+
+/// Parses CDP `Fetch.fulfillRequest` params into `(requestId, FetchDecision::Fulfill)`.
+pub fn parse_fetch_fulfill_decision(
+    params: &JsonValue,
+) -> Result<(String, FetchDecision), String> {
+    let request_id = params
+        .get("requestId")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing string 'requestId' parameter".to_owned())?
+        .to_owned();
+    let raw_code = params
+        .get("responseCode")
+        .and_then(JsonValue::as_i64)
+        .ok_or_else(|| "missing integer 'responseCode' parameter".to_owned())?;
+    let status = u16::try_from(raw_code)
+        .ok()
+        .filter(|&c| (100..=599).contains(&c))
+        .ok_or_else(|| "'responseCode' must be in 100..=599".to_owned())?;
+    let status_text = params
+        .get("responsePhrase")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(match status {
+            200 => "OK",
+            201 => "Created",
+            204 => "No Content",
+            301 => "Moved Permanently",
+            302 => "Found",
+            304 => "Not Modified",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            500 => "Internal Server Error",
+            _ => "",
+        })
+        .to_owned();
+    let headers = match params.get("responseHeaders") {
+        None | Some(JsonValue::Null) => Vec::new(),
+        Some(v) => parse_cdp_header_entries(v)?,
+    };
+    let body = match params.get("body") {
+        None | Some(JsonValue::Null) => Vec::new(),
+        Some(v) => {
+            let b64 = v
+                .as_str()
+                .ok_or_else(|| "'body' must be a base64 string".to_owned())?;
+            let decoded = base64_decode(b64)
+                .ok_or_else(|| "'body' is not valid base64".to_owned())?;
+            if decoded.len() > MAX_BROKER_FETCH_BODY_BYTES {
+                return Err("fulfill body exceeds maximum broker body limit".to_owned());
+            }
+            decoded
+        }
+    };
+    Ok((
+        request_id,
+        FetchDecision::Fulfill {
+            status,
+            status_text,
+            headers,
+            body,
+        },
+    ))
+}
+
+/// Parses CDP `Fetch.failRequest` params into `(requestId, FetchDecision::Fail)`.
+pub fn parse_fetch_fail_decision(
+    params: &JsonValue,
+) -> Result<(String, FetchDecision), String> {
+    let request_id = params
+        .get("requestId")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing string 'requestId' parameter".to_owned())?
+        .to_owned();
+    let error_reason = params
+        .get("errorReason")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Failed")
+        .to_owned();
+    Ok((request_id, FetchDecision::Fail { error_reason }))
+}
+
+/// Formats a [`PausedRequestInfo`] as CDP `Fetch.requestPaused` event parameters.
+pub fn paused_request_to_cdp_json(paused: &PausedRequestInfo, frame_id: &str) -> JsonValue {
+    let hdr_obj = JsonValue::Object(
+        paused
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), JsonValue::from(v.as_str())))
+            .collect(),
+    );
+    let mut req_obj = JsonValue::obj([
+        ("url", JsonValue::from(paused.url.as_str())),
+        ("method", JsonValue::from(paused.method.as_str())),
+        ("headers", hdr_obj),
+        ("initialPriority", JsonValue::from("High")),
+        (
+            "referrerPolicy",
+            JsonValue::from("strict-origin-when-cross-origin"),
+        ),
+    ]);
+    if let Some(pd) = &paused.post_data {
+        req_obj.set("hasPostData", JsonValue::Bool(true));
+        req_obj.set("postData", JsonValue::from(pd.as_str()));
+    }
+    JsonValue::obj([
+        ("requestId", JsonValue::from(paused.request_id.as_str())),
+        ("request", req_obj),
+        ("frameId", JsonValue::from(frame_id)),
+        ("resourceType", JsonValue::from(paused.resource_type.as_str())),
+        ("networkId", JsonValue::from(paused.network_id.as_str())),
+    ])
 }
 
 #[derive(Debug, Clone)]
@@ -2214,6 +2710,7 @@ pub struct SandboxedTab {
     accept_language_override: Option<String>,
     cache_disabled: bool,
     observer: Option<Arc<dyn BrokerEventObserver>>,
+    intercept_hub: Arc<FetchInterceptHub>,
     crashed: bool,
     shut_down: bool,
 }
@@ -2284,6 +2781,7 @@ impl SandboxedTab {
             accept_language_override: None,
             cache_disabled: false,
             observer: None,
+            intercept_hub: FetchInterceptHub::new(),
             crashed: false,
             shut_down: false,
         })
@@ -2292,6 +2790,18 @@ impl SandboxedTab {
     /// Attaches or clears an optional broker-side event observer.
     pub fn set_observer(&mut self, observer: Option<Arc<dyn BrokerEventObserver>>) {
         self.observer = observer;
+    }
+
+    /// Replaces the tab's shared [`FetchInterceptHub`] (used by CDP bridges so
+    /// `Fetch.*` commands can resolve paused requests directly from the
+    /// WebSocket thread without deadlocking on the tab command loop).
+    pub fn set_intercept_hub(&mut self, hub: Arc<FetchInterceptHub>) {
+        self.intercept_hub = hub;
+    }
+
+    /// Returns a handle to this tab's [`FetchInterceptHub`].
+    pub fn intercept_hub(&self) -> Arc<FetchInterceptHub> {
+        Arc::clone(&self.intercept_hub)
     }
 
     /// Returns the OS process identifier (PID) of the sandboxed content worker.
@@ -2932,8 +3442,92 @@ impl SandboxedTab {
             );
         }
 
-        let (resp, blocked, raw_body_len, body_preview, raw_body) =
-            self.execute_broker_fetch_inner(req, &effective_headers);
+        let mut req_cow = req.clone();
+        let mut synthetic = None;
+        let is_http = req.url.starts_with("http://") || req.url.starts_with("https://");
+        if is_http && self.intercept_hub.is_enabled() {
+            let resource_type = if req.is_subresource { "Fetch" } else { "Document" };
+            let post_data = (!req.body_b64.is_empty())
+                .then(|| base64_decode(&req.body_b64))
+                .flatten()
+                .map(|b| String::from_utf8_lossy(&b).into_owned());
+            let observer = self.observer.as_ref();
+            if let Some(decision) = self.intercept_hub.pause_if_matched(
+                id,
+                &req.method,
+                &req.url,
+                &effective_headers,
+                post_data,
+                resource_type,
+                |paused| {
+                    if let Some(obs) = observer {
+                        obs.on_fetch_request_paused(paused);
+                    }
+                },
+            ) {
+                match decision {
+                    FetchDecision::Continue {
+                        url,
+                        method,
+                        headers,
+                        post_data,
+                    } => {
+                        if let Some(u) = url {
+                            req_cow.url = u;
+                        }
+                        if let Some(m) = method {
+                            req_cow.method = m;
+                        }
+                        if let Some(hdrs) = headers {
+                            effective_headers = hdrs;
+                        }
+                        if let Some(pd) = post_data {
+                            req_cow.body_b64 = base64_encode(&pd);
+                        }
+                    }
+                    FetchDecision::Fulfill {
+                        status,
+                        status_text,
+                        headers,
+                        body,
+                    } => {
+                        let raw_len = body.len();
+                        let preview = extract_text_body_preview(&headers, &body);
+                        let resp = BrokerFetchResponse {
+                            id: req.id,
+                            ok: true,
+                            status,
+                            status_text,
+                            final_url: req.url.clone(),
+                            headers,
+                            body_b64: base64_encode(&body),
+                            error: None,
+                            document_cookies: Vec::new(),
+                        };
+                        synthetic = Some((resp, false, raw_len, preview, Some(body)));
+                    }
+                    FetchDecision::Fail { error_reason } => {
+                        let resp = BrokerFetchResponse {
+                            id: req.id,
+                            ok: false,
+                            status: 0,
+                            status_text: String::new(),
+                            final_url: req.url.clone(),
+                            headers: Vec::new(),
+                            body_b64: String::new(),
+                            error: Some(format!("net::ERR_{}", error_reason.to_uppercase())),
+                            document_cookies: Vec::new(),
+                        };
+                        synthetic = Some((resp, true, 0, None, None));
+                    }
+                }
+            }
+        }
+
+        let (resp, blocked, raw_body_len, body_preview, raw_body) = match synthetic {
+            Some(s) => s,
+            None => self.execute_broker_fetch_inner(&req_cow, &effective_headers),
+        };
 
         let duration_ms = started.elapsed().as_millis() as u64;
         let finish_ts = SystemTime::now()
