@@ -78,7 +78,11 @@ pub(crate) trait ResourceFetcher {
     /// Optional custom script loader (used by the sandboxed content worker so
     /// external `<script src>` fetches proxy over broker IPC without needing a
     /// direct network client).
-    fn script_loader(&self, _page: &Url, _user_agent: &str) -> Option<Box<dyn feather_runtime::ScriptLoader>> {
+    fn script_loader(
+        &self,
+        _page: &Url,
+        _user_agent: &str,
+    ) -> Option<Box<dyn feather_runtime::ScriptLoader>> {
         None
     }
 
@@ -277,8 +281,10 @@ fn fetch_from_with_referer(
 /// [`fetch_from`] for a list of `(from, url)`, several at a time. The
 /// answers are in the order of the list.
 pub fn fetch_all_from(client: &Client, wanted: &[(&Url, &Url)]) -> Vec<Result<Resource, String>> {
-    let with_referer: Vec<(&Url, &Url, Option<&str>)> =
-        wanted.iter().map(|&(from, url)| (from, url, None)).collect();
+    let with_referer: Vec<(&Url, &Url, Option<&str>)> = wanted
+        .iter()
+        .map(|&(from, url)| (from, url, None))
+        .collect();
     fetch_all_from_with_referer(client, &with_referer)
 }
 
@@ -369,8 +375,10 @@ fn fetch_with_referer(
 }
 
 /// The path a `file:` address names on this machine: `file:///C:/a/b.html`
-/// is `C:\a\b.html`. Files on other machines (`file://server/share/...`)
-/// are refused: asking another machine for a file signs in to it.
+/// is `C:\a\b.html` on Windows, and `file:///a/b.html` is `/a/b.html` on Unix.
+/// Files on other machines (`file://server/share/...`) are refused: asking
+/// another machine for a file signs in to it.
+#[cfg(windows)]
 fn file_path(url: &Url) -> Result<PathBuf, String> {
     if !matches!(url.hostname(), "" | "localhost") {
         return Err("files on other machines are not read".into());
@@ -388,6 +396,24 @@ fn file_path(url: &Url) -> Result<PathBuf, String> {
         return Err("not a valid file address".into());
     }
     Ok(PathBuf::from(path[1..].replace('/', "\\")))
+}
+
+/// The path a `file:` address names on this Unix machine: `file:///a/b.html`
+/// is `/a/b.html`. Non-local hosts, NUL bytes, and smuggled backslashes are
+/// refused.
+#[cfg(unix)]
+fn file_path(url: &Url) -> Result<PathBuf, String> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    if !matches!(url.hostname(), "" | "localhost") {
+        return Err("files on other machines are not read".into());
+    }
+    let decoded = percent_decode(url.pathname());
+    if !decoded.starts_with(b"/") || decoded.contains(&0) || decoded.contains(&b'\\') {
+        return Err("not a valid file address".into());
+    }
+    Ok(PathBuf::from(OsString::from_vec(decoded)))
 }
 
 /// What kind of file a name says it is. A file has no server to say.
@@ -436,6 +462,7 @@ fn file(url: &Url) -> Result<Resource, String> {
 
 /// The `file:` address of a file of this machine, for a path the user
 /// typed. `None` if there is no such file or it is on another machine.
+#[cfg(windows)]
 pub fn address_of_file(path: &Path) -> Option<String> {
     let full = std::fs::canonicalize(path).ok()?;
     if !full.is_file() {
@@ -453,6 +480,32 @@ pub fn address_of_file(path: &Path) -> Option<String> {
         match byte {
             b'\\' => address.push('/'),
             b':' if index == 1 => address.push(':'),
+            byte if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) => {
+                address.push(byte as char);
+            }
+            byte => address.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    Some(address)
+}
+
+/// The `file:` address of a file on this Unix machine.
+#[cfg(unix)]
+pub fn address_of_file(path: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let full = std::fs::canonicalize(path).ok()?;
+    if !full.is_file() {
+        return None;
+    }
+    let bytes = full.as_os_str().as_bytes();
+    if !bytes.starts_with(b"/") || bytes.contains(&0) {
+        return None;
+    }
+    let mut address = String::from("file://");
+    for &byte in bytes {
+        match byte {
+            b'/' => address.push('/'),
             byte if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) => {
                 address.push(byte as char);
             }

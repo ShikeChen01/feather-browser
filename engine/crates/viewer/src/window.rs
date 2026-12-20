@@ -6,6 +6,7 @@
 //! the safe wrapper and the loop that shows a page in it.
 
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ use crate::{BrowserSession, Page, RenderCache, RenderOptions, Rendered, find_lin
 
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Feather/0.1";
 
+#[cfg(windows)]
 mod ffi {
     use std::ffi::c_void;
 
@@ -116,11 +118,21 @@ pub enum Event {
 
 /// A top-level window that shows one picture. It belongs to the thread
 /// that opened it.
+#[cfg(windows)]
 pub struct Window {
     raw: NonNull<ffi::FvWindow>,
 }
 
+/// Top-level window handle stub on non-Windows targets (interactive `--window`
+/// mode is currently supported on Windows; headless `--remote-debugging-port`
+/// and `--png` run natively on Unix).
+#[cfg(not(windows))]
+pub struct Window {
+    _private: (),
+}
+
 /// A modifier mask from the native side (`FV_MOD_*`).
+#[cfg(windows)]
 fn modifiers(bits: i32) -> Modifiers {
     Modifiers {
         shift: bits & ffi::FV_MOD_SHIFT != 0,
@@ -130,6 +142,7 @@ fn modifiers(bits: i32) -> Modifiers {
     }
 }
 
+#[cfg(windows)]
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16()
         .filter(|&unit| unit != 0)
@@ -137,6 +150,7 @@ fn wide(text: &str) -> Vec<u16> {
         .collect()
 }
 
+#[cfg(windows)]
 impl Window {
     /// Opens a window whose content area is `width` by `height` CSS pixels
     /// (more device pixels on a scaled display), at `position` on the
@@ -290,10 +304,50 @@ impl Window {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Window {
     fn drop(&mut self) {
         // SAFETY: `raw` came from `fv_window_open` and is closed exactly once.
         unsafe { ffi::fv_window_close(self.raw.as_ptr()) };
+    }
+}
+
+#[cfg(not(windows))]
+impl Window {
+    /// Opens a top-level window. Returns `None` on Unix where interactive
+    /// `--window` mode is not available.
+    pub fn open(
+        _title: &str,
+        _position: Option<(i32, i32)>,
+        _width: u32,
+        _height: u32,
+        _visible: bool,
+    ) -> Option<Window> {
+        None
+    }
+
+    pub fn hwnd(&self) -> isize {
+        0
+    }
+
+    pub fn client_size(&self) -> (u32, u32) {
+        (0, 0)
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        true
+    }
+
+    pub fn scale(&self) -> f32 {
+        1.0
+    }
+
+    pub fn set_title(&self, _title: &str) {}
+
+    pub fn set_hand_cursor(&self, _hand: bool) {}
+
+    pub fn next_event(&self, _wait: Option<Duration>) -> Option<Event> {
+        None
     }
 }
 
@@ -441,20 +495,13 @@ impl View {
                     .get(node)
                     .copied()
                     .unwrap_or((0.0, 0.0));
-                script.set_scroll_silent(
-                    Some(*node),
-                    (f64::from(clamped.0), f64::from(clamped.1)),
-                );
+                script.set_scroll_silent(Some(*node), (f64::from(clamped.0), f64::from(clamped.1)));
             }
         }
         (self.scroll - prev_scroll).abs() > 0.001 || self.container_scrolls != prev_containers
     }
 
-    fn handle_history_delta(
-        &self,
-        delta: i32,
-        session: &mut BrowserSession,
-    ) -> Option<Page> {
+    fn handle_history_delta(&self, delta: i32, session: &mut BrowserSession) -> Option<Page> {
         if delta == 0 {
             return session.reload().and_then(Result::ok);
         }
@@ -587,7 +634,8 @@ impl View {
         let wanted = wanted.clamp(0.0, furthest);
         if wanted != self.scroll {
             self.scroll = wanted;
-            self.interaction.scrolled(&mut self.page, None, (0.0, wanted));
+            self.interaction
+                .scrolled(&mut self.page, None, (0.0, wanted));
             return self.repaint(window);
         }
         self.present(window)
@@ -608,7 +656,9 @@ impl View {
         // A script may cancel the wheel (`wheel` listeners that are not
         // passive): then nothing scrolls.
         let pointer = self.pointer(x, y, 0, Modifiers::default());
-        let (outcome, prevented) = self.interaction.wheel(&mut self.page, &pointer, (0.0, delta_y));
+        let (outcome, prevented) = self
+            .interaction
+            .wheel(&mut self.page, &pointer, (0.0, delta_y));
         if let Some(next) = self.apply(outcome, session, window)? {
             return Ok(Some(next));
         }
@@ -619,7 +669,13 @@ impl View {
     }
 
     /// Scrolls for a wheel turn of `delta_y` CSS pixels at `(x, y)`.
-    fn scroll_by_wheel(&mut self, delta_y: f32, x: i32, y: i32, window: &Window) -> Result<(), String> {
+    fn scroll_by_wheel(
+        &mut self,
+        delta_y: f32,
+        x: i32,
+        y: i32,
+        window: &Window,
+    ) -> Result<(), String> {
         let (css_x, css_y) = self.css_coords(x, y);
         let scrolls = self.container_scroll_pairs();
         if let Some(sc_node) =
@@ -642,7 +698,8 @@ impl View {
             let next_y = (cur_y + delta_y).clamp(0.0, max_y);
             if (next_y - cur_y).abs() > 0.001 {
                 self.container_scrolls.insert(sc_node, (cur_x, next_y));
-                self.interaction.scrolled(&mut self.page, Some(sc_node), (cur_x, next_y));
+                self.interaction
+                    .scrolled(&mut self.page, Some(sc_node), (cur_x, next_y));
                 return self.repaint(window);
             }
         }
@@ -751,8 +808,15 @@ impl View {
     }
 
     /// Draws the page again if its CSS animations moved on.
-    fn run_animations(&mut self, session: &mut BrowserSession, window: &Window) -> Result<(), String> {
-        if self.cache.animation_wakeup().is_none_or(|wait| wait > Duration::from_millis(16))
+    fn run_animations(
+        &mut self,
+        session: &mut BrowserSession,
+        window: &Window,
+    ) -> Result<(), String> {
+        if self
+            .cache
+            .animation_wakeup()
+            .is_none_or(|wait| wait > Duration::from_millis(16))
             || !self.cache.tick_animations()
         {
             return Ok(());
@@ -762,7 +826,13 @@ impl View {
         }
         let options = window_options(window);
         self.drawn = session
-            .render_interactive(&self.page, &options, &mut self.cache, &self.interaction, None)
+            .render_interactive(
+                &self.page,
+                &options,
+                &mut self.cache,
+                &self.interaction,
+                None,
+            )
             .map_err(|error| error.to_string())?;
         self.repaint(window)
     }
@@ -863,9 +933,7 @@ fn mem_release_report(view: View, session: &BrowserSession) {
     let glyphs = feather_gfx::Context::acquire()
         .and_then(|context| context.glyph_stats())
         .unwrap_or_default();
-    eprintln!(
-        "[mem] fonts: {fonts:?}; glyph cache: {glyphs:?}"
-    );
+    eprintln!("[mem] fonts: {fonts:?}; glyph cache: {glyphs:?}");
     if let Some(script) = page.script.as_ref() {
         let stats = script.stats();
         eprintln!(
@@ -966,6 +1034,11 @@ fn show_page(page: Page, session: &mut BrowserSession, window: &Window) -> Resul
 /// `Alt+Left`/`Alt+Right` Back/Forward history, `F5` reload, keyboard/wheel
 /// scrolling, and `Escape` to close.
 pub fn show(_client: &Client, address: &str, options: &WindowOptions) -> Result<(), String> {
+    if cfg!(not(windows)) {
+        return Err(
+            "interactive --window mode is currently supported on Windows; use --remote-debugging-port or --png on Unix".into(),
+        );
+    }
     let mut session = BrowserSession::new(DEFAULT_USER_AGENT).map_err(|e| e.to_string())?;
     session.set_scripting(options.scripting.then(|| crate::Scripting {
         user_agent: DEFAULT_USER_AGENT.into(),
@@ -982,6 +1055,11 @@ pub fn show_session(
     address: &str,
     options: &WindowOptions,
 ) -> Result<(), String> {
+    if cfg!(not(windows)) {
+        return Err(
+            "interactive --window mode is currently supported on Windows; use --remote-debugging-port or --png on Unix".into(),
+        );
+    }
     mem_step("session");
     let window = Window::open(
         "Feather engine",
@@ -1054,7 +1132,10 @@ pub fn show_session(
         // so does the time to trim memory.
         let idle = (!trimmed).then(|| IDLE_TRIM_AFTER.saturating_sub(active.elapsed()));
         let animation = view.cache.animation_wakeup();
-        let wait = [wait, view.script_wakeup(), idle, animation].into_iter().flatten().min();
+        let wait = [wait, view.script_wakeup(), idle, animation]
+            .into_iter()
+            .flatten()
+            .min();
         let Some(event) = window.next_event(wait) else {
             continue;
         };
@@ -1099,7 +1180,9 @@ pub fn show_session(
                 last_cursor = (x, y);
                 view.update_hover_cursor(x, y, &window);
                 let pointer = view.pointer(x, y, 0, Modifiers::default());
-                let outcome = view.interaction.pointer(&mut view.page, PointerKind::Move, &pointer);
+                let outcome = view
+                    .interaction
+                    .pointer(&mut view.page, PointerKind::Move, &pointer);
                 if let Some(next) = view.apply(outcome, session, &window)? {
                     view = show_page(next, session, &window)?;
                 }
@@ -1112,7 +1195,9 @@ pub fn show_session(
             } => {
                 last_cursor = (x, y);
                 let pointer = view.pointer(x, y, button, modifiers);
-                let outcome = view.interaction.pointer(&mut view.page, PointerKind::Down, &pointer);
+                let outcome = view
+                    .interaction
+                    .pointer(&mut view.page, PointerKind::Down, &pointer);
                 if let Some(next) = view.apply(outcome, session, &window)? {
                     view = show_page(next, session, &window)?;
                 }
@@ -1125,7 +1210,9 @@ pub fn show_session(
             } => {
                 last_cursor = (x, y);
                 let pointer = view.pointer(x, y, button, modifiers);
-                let outcome = view.interaction.pointer(&mut view.page, PointerKind::Up, &pointer);
+                let outcome = view
+                    .interaction
+                    .pointer(&mut view.page, PointerKind::Up, &pointer);
                 if let Some(next) = view.apply(outcome, session, &window)? {
                     view = show_page(next, session, &window)?;
                 }
@@ -1133,7 +1220,9 @@ pub fn show_session(
             Event::Char(ch) => {
                 let mut buffer = [0u8; 4];
                 let text = ch.encode_utf8(&mut buffer);
-                let outcome = view.interaction.typed(&mut view.page, text, Modifiers::default());
+                let outcome = view
+                    .interaction
+                    .typed(&mut view.page, text, Modifiers::default());
                 if let Some(next) = view.apply(outcome, session, &window)? {
                     view = show_page(next, session, &window)?;
                 }
@@ -1150,7 +1239,9 @@ pub fn show_session(
                 }
             }
             Event::Wheel(turned) => {
-                if let Some(next) = view.wheel_at(turned, last_cursor.0, last_cursor.1, session, &window)? {
+                if let Some(next) =
+                    view.wheel_at(turned, last_cursor.0, last_cursor.1, session, &window)?
+                {
                     view = show_page(next, session, &window)?;
                     continue;
                 }

@@ -532,13 +532,24 @@ fn sandboxed_worker_crash_isolation() {
     assert!(pid > 0);
 
     // Externally terminate the worker process (simulating an unexpected crash / OOM kill).
+    #[cfg(windows)]
     let status = std::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/F"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .expect("taskkill invocation");
-    assert!(status.success(), "taskkill should terminate worker PID {pid}");
+    #[cfg(unix)]
+    let status = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("kill invocation");
+    assert!(
+        status.success(),
+        "external kill should terminate worker PID {pid}"
+    );
 
     // Give the OS a brief moment to close the worker's pipe handle, then confirm
     // SandboxedTab reports BrokerError::WorkerCrashed cleanly without panicking.
