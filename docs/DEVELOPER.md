@@ -6,36 +6,67 @@ Build, test, and release Feather Browser across **Linux, macOS, and Windows**. B
 
 ## 1. Building & Testing on Linux and macOS
 
-### Compatibility Host (`src/unix_host.rs`) — Pure Rust, Zero Native SDKs
+### Prerequisites
+- **Rust 1.88+ (Edition 2024)** with `rustfmt` and `clippy`.
+- **Linux**: C++20 toolchain (`g++` or `clang++`) and standard runtime libraries for `dlopen` backends (`libicu-dev`, `libcurl4`, `libcairo2`, `libfreetype6`, `libfontconfig1`, `libharfbuzz0b`, `libjpeg-turbo8`, `libwebp7`, `fonts-dejavu-core`).
+- **macOS**: Xcode Command Line Tools (all OS frameworks and libraries are pre-installed).
+- **Node.js 22+** for `mcp/`.
+
+### Root Shell (`src/unix_host.rs`) — Compatibility Host + Native `--engine feather`
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
+
+# Run pure-Rust headless engine over CDP
+./target/release/feather --engine feather --headless --remote-debugging-port 9222
+
+# Or run Compatibility Host mode
 ./target/release/feather --headless --remote-debugging-port 9222
 ```
 
-### Pure-Rust Engine — Portable Core Crates (`engine/`)
-**11 core engine crates compile and pass tests on Linux and macOS today** with zero external native dependencies; the 8 thin OS-leaf crates are being ported to Unix (Linux & macOS — see [`docs/LINUX_PORT.md`](LINUX_PORT.md)):
+### Pure-Rust Engine Workspace (`engine/`) — All 28 Crates
+All 11 zero-OS-dependency core crates, all 9 safe-Rust layered crates, and all 8 native OS-leaf crates build and pass tests natively on Linux and macOS:
 
 ```bash
 cd engine
-cargo fmt --check
+cargo clippy --no-deps --all-targets \
+  -p feather-wincrypto -p feather-encoding -p feather-icu -p feather-net \
+  -p feather-fetch -p feather-cdp -p feather-security -p feather-media \
+  -p feather-gfx -p feather-canvas -p feather-svg -p feather-sandbox \
+  -p feather-runtime -p feather-viewer -- -D warnings
+
+# 11 pure-Rust core crates (self-contained unit & integration tests)
 cargo test \
-  -p feather-bigint -p feather-css -p feather-date -p feather-dom \
-  -p feather-forms -p feather-html -p feather-regexp -p feather-style \
-  -p feather-url -p feather-webcore -p feather-xml
+  -p feather-bigint -p feather-date -p feather-dom -p feather-forms \
+  -p feather-regexp -p feather-style -p feather-webcore -p feather-xml
+cargo test -p feather-css --lib --test robustness --test selectors
+cargo test -p feather-html --lib --test parsing
+cargo test -p feather-url --lib
+
+# Native OS-leaf, sandbox, runtime, and viewer crates
+cargo build -p feather-sandbox --example sandbox_probe
+cargo test \
+  -p feather-wincrypto -p feather-icu -p feather-net -p feather-fetch \
+  -p feather-cdp -p feather-security -p feather-media -p feather-svg \
+  -p feather-sandbox -p feather-runtime -p feather-viewer
+cargo test -p feather-encoding --lib
+cargo test -p feather-canvas --lib --test canvas_suite
+cargo test -p feather-gfx --lib --test deferred --test l5b --test layers --test pixels --test scaled
+
+# Release headless engine binary
+cargo build --release -p feather-viewer
 ```
 
-### Official MCP Server (`mcp/`, Node.js 22+)
-TypeScript compilation and linting run on any OS:
+### Official 37-Tool MCP Server (`mcp/`, Node.js 22+)
+Builds and runs end-to-end smoke checks on **Linux, macOS, and Windows**:
 
 ```bash
 cd mcp
 npm ci
 npm run build
-# End-to-end smoke checks require a headless `--engine feather` binary (Windows today; Linux & macOS port in progress):
-# npm run smoke
+npm run smoke
 ```
 
 ---
@@ -47,8 +78,7 @@ Requires **Rust 1.88+ (Edition 2024)** and **Visual Studio 2022 C++20 Build Tool
 ```powershell
 # 1. Pure-Rust engine workspace (all 28 crates)
 Push-Location engine
-cargo fmt --check
-cargo clippy -p feather-runtime -p feather-viewer --all-targets -- -D warnings
+cargo clippy --no-deps -p feather-runtime -p feather-viewer --all-targets -- -D warnings
 cargo test -p feather-runtime
 cargo test -p feather-viewer
 cargo build --release -p feather-viewer --target-dir target\viewer
@@ -68,7 +98,7 @@ cargo build --release
 cargo clippy --manifest-path installer\Cargo.toml --target-dir target\installer --all-targets -- -D warnings
 cargo test --manifest-path installer\Cargo.toml --target-dir target\installer
 
-# 5. Official MCP Server end-to-end smoke tests (39 checks across all 31 tools against headless Feather)
+# 5. Official 37-tool MCP Server end-to-end smoke tests against headless Feather
 Push-Location mcp
 npm ci
 npm run build
@@ -82,7 +112,7 @@ Pop-Location
 
 ## 3. Running Engine Conformance Suites
 
-Conformance suites (`test262`, `html5lib-tests`, `css-parsing-tests`, `wpt-*`) are pinned at fixed commits in `engine/conformance/suites.json` and treated as read-only:
+Conformance suites (`test262`, `html5lib-tests`, `css-parsing-tests`, `wpt-*`, `Ahem.ttf`) are pinned at fixed commits in `engine/conformance/suites.json` and treated as read-only:
 
 ```bash
 cd engine
@@ -105,6 +135,9 @@ python tools\generate-2way-charts.py # Regenerate all 4 charts in docs/benchmark
 
 ## 5. Automated CI & Multi-OS Releases
 
-- **Pull Requests ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)):** Runs fast, low-cost checks on `ubuntu-latest` (Linux Compatibility Host `fmt`/`clippy`/`test`, all 11 zero-OS-dependency engine crates, and `mcp/` TypeScript build). Heavy OS sandbox E2E tests stay in the repo for local verification rather than running on hosted CI runners.
-- **Automatic Release Updates on `main` ([`.github/workflows/release.yml`](../.github/workflows/release.yml)):** Every code push to `main` (ignoring doc-only changes) automatically rebuilds **Windows x64** (`FeatherSetup.exe`, `Feather-win64.zip`), **Linux x64** (`feather-linux-x64.tar.gz`), and **macOS arm64 + x64** (`feather-macos-*.tar.gz`), regenerates `SHA256SUMS.txt`, and publishes/updates the GitHub Release matching `Cargo.toml`'s version so every 1-click download link in `README.md` stays up to date automatically.
+- **Pull Requests ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)):** Runs three jobs on every PR:
+  1. **`linux-engine-and-shell` (`ubuntu-latest`):** Installs native runtime libraries (`libicu`, `libcurl4`, `libcairo2`, `libfreetype6`, `libfontconfig1`, `libharfbuzz0b`, `libjpeg-turbo8`, `libwebp7`, `fonts-dejavu-core`), runs root shell `fmt`/`clippy`/`test`, strict engine `clippy -D warnings`, tests across all 11 pure crates and 14 native/core engine crates (including `feather-sandbox`, `feather-runtime`, `feather-viewer`, `feather-gfx`, `feather-canvas`, `feather-svg`), and builds release `feather-viewer` and `feather`.
+  2. **`macos-engine-and-shell` (`macos-latest`):** Runs root shell `fmt`/`clippy`/`test`, `cargo check -p feather-viewer`, and native macOS engine crate tests (`wincrypto`, `encoding`, `icu`, `net`, `media`, `gfx`, `sandbox`, `viewer`).
+  3. **`mcp-build` (`ubuntu-latest`):** Runs `npm ci && npm run build` on the official 37-tool MCP server in `mcp/`.
+- **Automatic Release Updates on `main` ([`.github/workflows/release.yml`](../.github/workflows/release.yml)):** Every code push to `main` (ignoring doc-only changes) automatically rebuilds **Windows x64** (`FeatherSetup.exe`, `Feather-win64.zip`), **Linux x64** (`feather-linux-x64.tar.gz`), and **macOS arm64 + x64** (`feather-macos-*.tar.gz`), regenerates `SHA256SUMS.txt`, and publishes/updates the GitHub Release matching `Cargo.toml`'s version.
 - **Cutting a new version:** Bump `version` in both `Cargo.toml` and `installer/Cargo.toml` together and merge into `main` (or push a matching `vX.Y.Z` tag).

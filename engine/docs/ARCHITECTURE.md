@@ -1,25 +1,25 @@
 # Feather Engine Architecture
 
-Feather's browser engine is a compact, clean-room web engine written in Rust (~309k LOC across **28 crates** in `engine/crates/`), engineered specifically for **low-RAM, OS-sandboxed AI agent workloads** with Chrome-compatible CDP and web-standard semantics.
+Feather's browser engine is a compact, clean-room web engine written in Rust across **28 crates** in `engine/crates/`, engineered specifically for **low-RAM, OS-sandboxed AI agent workloads** with Chromium-aligned CDP and web-standard semantics across **Windows, Linux, and macOS**.
 
 - **20 of the 28 crates are `#![forbid(unsafe_code)]`.**
 - **Only 1 external runtime crate (`unicode-id-start`)** is used across the entire workspace.
-- **Only 8 thin platform-leaf crates** bind to OS services (Windows backends shipped; Linux & macOS headless backends in active development — see [`../../docs/LINUX_PORT.md`](../../docs/LINUX_PORT.md)).
+- **All 8 thin platform-leaf crates** ship native Windows, Linux (`dlopen` + `seccomp-bpf` + `memfd_create`), and macOS (CommonCrypto + `libicucore` + `libcurl` + CoreGraphics/CoreText/ImageIO + Seatbelt) backends — see [`../../docs/LINUX_PORT.md`](../../docs/LINUX_PORT.md).
 - Trees, styles, boxes, and JS heaps live in compact `u32`-indexed arenas instead of per-node reference-counted allocations.
 
 ---
 
 ## Process & Sandbox Topology (Rule of 2)
 
-Feather enforces Chromium's **Rule of 2**: untrusted web bytes are parsed, laid out, painted, and executed inside a locked-down content worker process (`feather-viewer --content-worker`) that has **no direct network or filesystem capabilities**. All network fetches, cookies, storage, and CDP requests pass through a trusted broker process.
+Feather enforces Chromium's **Rule of 2**: untrusted web bytes are parsed, laid out, painted, and executed inside a locked-down content worker process (`feather-viewer --content-worker`) that has **no direct network or filesystem capabilities**. All network fetches, cookies, storage, file uploads, request interception, and CDP requests pass through a trusted broker process.
 
 ```mermaid
 flowchart LR
-    AGENT["AI Agent / MCP Server<br/>(CDP over 127.0.0.1)"] --> BRK
+    AGENT["AI Agent / 37-Tool MCP Server<br/>(CDP over 127.0.0.1)"] --> BRK
 
     subgraph BRK["Trusted Broker Process (feather-viewer)"]
-        CDP["CDP Server<br/>crates/cdp"]
-        FETCH["Fetch · Cookies · Cache · CORS<br/>crates/fetch + crates/net + crates/security"]
+        CDP["Chromium-Aligned CDP Server + Fetch.* Interception + PDF 1.4<br/>crates/cdp + crates/viewer"]
+        FETCH["Fetch · Cookies · Cache · CORS · Upload Validation<br/>crates/fetch + crates/net + crates/security"]
     end
 
     BRK <-->|"Framed IPC + Zero-Copy RGBA SharedFrameSlot<br/>(crates/sandbox)"| WKR
@@ -27,14 +27,17 @@ flowchart LR
     subgraph WKR["OS-Sandboxed Content Worker (--content-worker)"]
         PARSE["Decode · HTML5 / XML · DOM<br/>encoding · html · xml · dom"]
         STYLE["CSS · Cascade · Layout · SVG · Canvas<br/>css · style · layout · svg · canvas · gfx"]
-        SCRIPT["DOM Runtime & JS VM (No JIT / Strict ACG)<br/>webcore · forms · runtime · js · regexp · bigint · date · icu"]
+        SCRIPT["DOM Runtime & JS VM (No JIT / Strict W^X)<br/>webcore · forms · runtime · js · regexp · bigint · date · icu"]
         PARSE --> STYLE
         PARSE <--> SCRIPT
         SCRIPT <--> STYLE
     end
 ```
 
-On **Windows**, `crates/sandbox` isolates the worker inside a zero-capability **AppContainer** + **Low-integrity restricted token** + **private desktop** + **Win32k lockdown** + **Arbitrary Code Guard (ACG)** + **no-child-process Job Object** with a memory cap and explicit handle allow-list. On **Linux** (planned in [`../../docs/LINUX_PORT.md`](../../docs/LINUX_PORT.md)), the equivalent backend maps to `seccomp-bpf` + user/net/mount namespaces + Landlock LSM + `PR_SET_PDEATHSIG` + `memfd_create` shared framebuffers.
+`crates/sandbox` isolates the content worker with native kernel enforcement on every OS:
+- **Windows:** Zero-capability **AppContainer** + **Low-integrity restricted token** + **private desktop** + **Win32k lockdown** + **Arbitrary Code Guard (ACG)** + **no-child-process Job Object** with a memory cap and explicit handle allow-list.
+- **Linux:** **`seccomp-bpf`** syscall filter (blocking `PROT_EXEC` RWX allocations, child process creation, and direct sockets) + namespaces + **`PR_SET_NO_NEW_PRIVS`** + **`PR_SET_PDEATHSIG(SIGKILL)`** + `RLIMIT_AS` + explicit FD allow-list + **`memfd_create`** zero-copy RGBA shared framebuffers.
+- **macOS:** **Seatbelt (`sandbox_init`)** + `RLIMIT_AS` + explicit FD allow-list + POSIX shared memory framebuffers.
 
 ---
 
@@ -42,24 +45,24 @@ On **Windows**, `crates/sandbox` isolates the worker inside a zero-capability **
 
 ```mermaid
 flowchart TD
-    fetch["Resolve URL, check CSP/CORS/blocklist & fetch bytes<br/>url · security · fetch · net"] --> decode["Sniff encoding & decode text<br/>encoding"]
+    fetch["Resolve URL, check Fetch.* interception & CSP/CORS/blocklist & fetch bytes<br/>url · security · fetch · net"] --> decode["Sniff encoding & decode text<br/>encoding"]
     decode --> parse["Parse HTML5 or XML into Document arena<br/>html · xml · dom"]
-    parse <--> runtime["Execute page scripts, timers, events, Shadow DOM & fetch()<br/>runtime · webcore · forms · js"]
+    parse <--> runtime["Execute page scripts, timers, events, Shadow DOM, RemoteObjects & fetch()<br/>runtime · webcore · forms · js"]
     parse --> css["Parse stylesheets & @import graph<br/>css"]
-    parse --> cascade["Match selectors & compute styles<br/>style"]
+    parse --> cascade["Match selectors, emulated media & compute styles<br/>style"]
     css --> cascade
     cascade --> layout["Box tree, Flex/Grid/CSS2 layout & Appendix E display list<br/>layout · svg · canvas"]
     layout --> paint["Measure text & rasterise off-screen RGBA surface<br/>gfx"]
-    paint --> out["SharedFrameSlot / PNG screenshot / CDP / Window<br/>viewer · cdp · sandbox"]
+    paint --> out["SharedFrameSlot / PNG screenshot / PDF 1.4 / CDP / Window<br/>viewer · cdp · sandbox"]
 ```
 
 Walking through a page load in `crates/viewer`:
 
-1. **Resolve, enforce policy, and fetch (`url`, `security`, `fetch`, `net`, `viewer`).** `feather_url::Url::parse` normalizes the URL; `feather_fetch` applies the domain blocklist, RFC 6265 cookies, RFC 9111 memory-bounded cache, CORS, and CSP/SRI checks (`crates/security`), delegating TLS/HTTP/2/proxies to `crates/net` (WinHTTP on Windows; Unix backend planned).
-2. **Decode text (`encoding`, `xml`).** Media type chooses HTML or XML strictly (no content sniffing). `feather_encoding` runs BOM, HTTP `charset`, and `<meta>` prescanning before decoding into UTF-8.
-3. **Build DOM & run scripts (`html`, `xml`, `dom`, `webcore`, `forms`, `runtime`, `js`).** Both HTML5 and XML parsers populate a flat `feather_dom::Document` (32-byte nodes, 32-bit `NodeId`s, interned `Atom` names). `crates/runtime` wires 135+ Web IDL interfaces (DOM, events, Shadow DOM, Custom Elements, `MutationObserver`, `Range`, forms, `fetch`/`XHR`, `WebStorage`, `Canvas`, `CSSOM`, timers, `requestAnimationFrame`, History API) into `crates/js`, driving parser-ordered `<script>`, `defer`, `async`, and headless event-loop wakes automatically.
-4. **Stylesheets, fonts, images & cascade (`css`, `style`, `gfx`).** Inline, linked, and `@import` stylesheets are parsed into compact arenas; needed `@font-face` rules and DOM/CSS images are fetched and decoded; `feather_style` computes deduplicated `ComputedStyle` records with `StyleCache` preservation across CSS animations.
-5. **Layout & paint (`layout`, `canvas`, `svg`, `gfx`, `viewer`).** `feather_layout` builds the formatting box tree (CSS 2.1 block/inline/float/table/positioned + Flexbox + Grid + writing modes + bidi), incorporates probed image metrics and loaded font metrics so `getBoundingClientRect` / `DOM.getBoxModel` match painted pixels, emits an Appendix E display list, and paints into an off-screen RGBA `Surface` for CDP screenshots, `SharedFrameSlot` transfer, PNG output, or (on Windows `--window`) Win32 presentation.
+1. **Resolve, intercept, enforce policy, and fetch (`url`, `security`, `fetch`, `net`, `viewer`).** `feather_url::Url::parse` normalizes the URL; active CDP `Fetch.*` patterns can pause, continue, fulfill, or fail requests via the deadlock-free `FetchInterceptHub`; `feather_fetch` applies the domain blocklist, RFC 6265 cookies (with CDP cookie CRUD), RFC 9111 memory-bounded cache, CORS, and CSP/SRI checks (`crates/security`), delegating TLS/HTTP/2/proxies to `crates/net` (WinHTTP on Windows; `dlopen` `libcurl` on Linux & macOS).
+2. **Decode text (`encoding`, `xml`).** Media type chooses HTML or XML strictly (no content sniffing). `feather_encoding` runs BOM, HTTP `charset`, and `<meta>` prescanning before decoding into UTF-8 (using `MultiByteToWideChar` on Windows and POSIX `iconv` on Unix for CJK code pages).
+3. **Build DOM & run scripts (`html`, `xml`, `dom`, `webcore`, `forms`, `runtime`, `js`).** Both HTML5 and XML parsers populate a flat `feather_dom::Document` (32-byte nodes, 32-bit `NodeId`s, interned `Atom` names). `crates/runtime` wires 135+ Web IDL interfaces (DOM, events, Shadow DOM, Custom Elements, `MutationObserver`, `Range`, forms, `fetch`/`XHR`, `WebStorage`, `Canvas`, `CSSOM`, timers, `requestAnimationFrame`, History API, CDP RemoteObject registry, geolocation/media/timezone/locale overrides) into `crates/js`, driving parser-ordered `<script>`, `defer`, `async`, and headless event-loop wakes automatically.
+4. **Stylesheets, fonts, images & cascade (`css`, `style`, `gfx`).** Inline, linked, and `@import` stylesheets are parsed into compact arenas; needed `@font-face` rules and DOM/CSS images are fetched and decoded; `feather_style` computes deduplicated `ComputedStyle` records honoring emulated media features (`prefers-color-scheme`, `print`, `prefers-reduced-motion`) with `StyleCache` preservation across CSS animations.
+5. **Layout, paint & export (`layout`, `canvas`, `svg`, `gfx`, `viewer`).** `feather_layout` builds the formatting box tree (CSS 2.1 block/inline/float/table/positioned + Flexbox + Grid + writing modes + bidi), incorporates probed image metrics and loaded font metrics so `getBoundingClientRect` / `DOM.getBoxModel` match painted pixels, emits an Appendix E display list, and paints into an off-screen RGBA `Surface` for CDP PNG/JPEG screenshots, paginated zero-dependency PDF 1.4 export (`Page.printToPDF`), `SharedFrameSlot` transfer, PNG output, or (on Windows `--window`) Win32 presentation.
 
 ---
 
@@ -80,46 +83,46 @@ flowchart TD
 
 `crates/js`, `crates/regexp`, `crates/bigint`, and `crates/date` are all `#![forbid(unsafe_code)]`.
 
-- **Intentionally JIT-free:** Values are 8-byte NaN-boxed `u64`s, heap handles use `(u32 index, u16 generation)`, and the VM executes 32-bit register bytecode with per-site inline caches and lazy function compilation (keeping 3.2 MB of real page scripts down to ~5 MB compiled instead of 16+ MB). Avoiding JIT eliminates RWX memory pages so the OS sandbox can enforce **Arbitrary Code Guard (ACG)** / W^X unconditionally.
+- **Intentionally JIT-free:** Values are 8-byte NaN-boxed `u64`s, heap handles use `(u32 index, u16 generation)`, and the VM executes 32-bit register bytecode with per-site inline caches and lazy function compilation (keeping 3.2 MB of real page scripts down to ~5 MB compiled instead of 16+ MB). Avoiding JIT eliminates RWX memory pages so the OS sandbox enforces **Arbitrary Code Guard (ACG)** / W^X unconditionally.
 - **Bounded & memory-reclaiming:** Explicit call frames prevent Rust stack overflow; configurable frame, register, string, heap, and instruction budgets bound hostile scripts; empty object/string arena pages are returned to the OS after GC (shrinking retained heaps from 12.5 MB down to ~87 KB in retained-memory tests); heaps >= 4 MiB mark incrementally in ~1 ms slices.
-- **Spec coverage:** Implements ES stages 1–3, 5, 7 (`Temporal`), and 8 (`Intl`) — including classes, generators, `Proxy`/`Reflect`, `Promise`/`async`/`await`, ES modules + top-level `await`, `ArrayBuffer`/`TypedArray`/`Float16Array`, `WeakRef`, `Temporal`, and `Intl` — passing **52,860 / 53,801 (`98.25%`)** of `test262` with **0 crashes** (`intl402`: **99.26%**).
+- **Spec coverage & CDP overrides:** Implements ES stages 1–3, 5, 7 (`Temporal`), and 8 (`Intl`) — including classes, generators, `Proxy`/`Reflect`, `Promise`/`async`/`await`, ES modules + top-level `await`, `ArrayBuffer`/`TypedArray`/`Float16Array`, `WeakRef`, `Temporal`, `Intl`, and per-realm timezone/locale overrides (`Emulation.setTimezoneOverride` / `setLocaleOverride`) — passing **52,860 / 53,801 (`98.25%`)** of `test262` with **0 crashes** (`intl402`: **99.26%**).
 
 ---
 
-## Complete 28-Crate Dependency & Portability Map
+## Complete 28-Crate Dependency & Platform Map
 
 Extracted directly from `cargo metadata --no-deps --manifest-path engine/Cargo.toml`:
 
-| Crate | Safety | Platform Status | Workspace `[dependencies]` | External / Build Deps |
+| Crate | Safety | Platforms | Workspace `[dependencies]` | External / Build Deps |
 | --- | --- | --- | --- | --- |
-| `feather-bigint` | `#![forbid(unsafe_code)]` | **Portable now** | none | none |
-| `feather-css` | `#![forbid(unsafe_code)]` | **Portable now** | none | none |
-| `feather-date` | `#![forbid(unsafe_code)]` | **Portable now** | none | none |
-| `feather-dom` | `#![forbid(unsafe_code)]` | **Portable now** | none | none |
-| `feather-forms` | `#![forbid(unsafe_code)]` | **Portable now** | `dom`, `regexp`, `url` | none |
-| `feather-html` | `#![forbid(unsafe_code)]` | **Portable now** | `dom` | none |
-| `feather-regexp` | `#![forbid(unsafe_code)]` | **Portable now** | none | none |
-| `feather-style` | `#![forbid(unsafe_code)]` | **Portable now** | `css`, `dom`, `url` | none |
-| `feather-url` | `#![forbid(unsafe_code)]` | **Portable now** | none | none |
-| `feather-webcore` | `#![forbid(unsafe_code)]` | **Portable now** | `dom`, `url` | none |
-| `feather-xml` | `#![forbid(unsafe_code)]` | **Portable now** | `dom`, `html` | none |
-| `feather-cdp` | `#![forbid(unsafe_code)]` | Blocked by `wincrypto` | `wincrypto` | none |
-| `feather-security` | `#![forbid(unsafe_code)]` | Blocked by `wincrypto` | `url`, `wincrypto` | none |
-| `feather-js` | `#![forbid(unsafe_code)]` | Blocked by `icu` | `bigint`, `date`, `icu`, `regexp` | `unicode-id-start` |
-| `feather-fetch` | `#![forbid(unsafe_code)]` | Blocked by `net`, `security` | `net`, `security`, `url` | none |
-| `feather-canvas` | `#![forbid(unsafe_code)]` | Blocked by `gfx` | `css`, `gfx` | none |
-| `feather-layout` | `#![forbid(unsafe_code)]` | Blocked by `gfx` | `dom`, `forms`, `gfx`, `style` | none |
-| `feather-svg` | `#![forbid(unsafe_code)]` | Blocked by `gfx` | `canvas`, `css`, `dom`, `gfx`, `style`, `xml` | none |
-| `feather-runtime` | `#![forbid(unsafe_code)]` | Blocked by leaf crates | `canvas`, `css`, `dom`, `encoding`, `fetch`, `forms`, `gfx`, `html`, `js`, `media`, `security`, `style`, `url`, `webcore`, `wincrypto`, `xml` | none |
-| `feather-reftest` | `#![forbid(unsafe_code)]` | Blocked by `viewer`, `gfx`, `net` | `dom`, `gfx`, `net`, `viewer` | none |
-| `feather-wincrypto` | OS FFI (`unsafe`) | **Unix/Linux port leaf #1** | none | `cc` (build) |
-| `feather-encoding` | `os.rs` FFI (`unsafe`) | **Unix/Linux port leaf #2** | none | none |
-| `feather-icu` | OS FFI (`unsafe`) | **Unix/Linux port leaf #3** | none | `cc` (build) |
-| `feather-net` | OS FFI (`unsafe`) | **Unix/Linux port leaf #4** | none | `cc` (build) |
-| `feather-media` | OS FFI (`unsafe`) | **Unix/Linux port leaf #5** | none | `cc` (build) |
-| `feather-gfx` | OS FFI (`unsafe`) | **Unix/Linux port leaf #6** | none | `cc` (build) |
-| `feather-sandbox` | OS FFI (`unsafe`) | **Linux/macOS port leaf #7** | none | `cc` (build) |
-| `feather-viewer` | OS FFI (`unsafe`) | **Linux/macOS port leaf #8** | `cdp`, `css`, `dom`, `encoding`, `fetch`, `forms`, `gfx`, `html`, `layout`, `net`, `runtime`, `sandbox`, `security`, `style`, `svg`, `url`, `webcore`, `xml` | `cc` (build) |
+| `feather-bigint` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | none | none |
+| `feather-css` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | none | none |
+| `feather-date` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | none | none |
+| `feather-dom` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | none | none |
+| `feather-forms` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | `dom`, `regexp`, `url` | none |
+| `feather-html` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | `dom` | none |
+| `feather-regexp` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | none | none |
+| `feather-style` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | `css`, `dom`, `url` | none |
+| `feather-url` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | none | none |
+| `feather-webcore` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | `dom`, `url` | none |
+| `feather-xml` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | `dom`, `html` | none |
+| `feather-cdp` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | `wincrypto` | none |
+| `feather-security` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | `url`, `wincrypto` | none |
+| `feather-js` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | `bigint`, `date`, `icu`, `regexp` | `unicode-id-start` |
+| `feather-fetch` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | `net`, `security`, `url` | none |
+| `feather-canvas` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | `css`, `gfx` | none |
+| `feather-layout` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | `dom`, `forms`, `gfx`, `style` | none |
+| `feather-svg` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | `canvas`, `css`, `dom`, `gfx`, `style`, `xml` | none |
+| `feather-runtime` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | `canvas`, `css`, `dom`, `encoding`, `fetch`, `forms`, `gfx`, `html`, `js`, `media`, `security`, `style`, `url`, `webcore`, `wincrypto`, `xml` | none |
+| `feather-reftest` | `#![forbid(unsafe_code)]` | Win / Linux / macOS | `dom`, `gfx`, `net`, `viewer` | none |
+| `feather-wincrypto` | OS FFI (`unsafe`) | Win / Linux / macOS | none | `cc` (build) |
+| `feather-encoding` | `os.rs` FFI (`unsafe`) | Win / Linux / macOS | none | none |
+| `feather-icu` | OS FFI (`unsafe`) | Win / Linux / macOS | none | `cc` (build) |
+| `feather-net` | OS FFI (`unsafe`) | Win / Linux / macOS | none | `cc` (build) |
+| `feather-media` | OS FFI (`unsafe`) | Win / Linux / macOS | none | `cc` (build) |
+| `feather-gfx` | OS FFI (`unsafe`) | Win / Linux / macOS | none | `cc` (build) |
+| `feather-sandbox` | OS FFI (`unsafe`) | Win / Linux / macOS | none | `cc` (build) |
+| `feather-viewer` | OS FFI (`unsafe`) | Win / Linux / macOS | `canvas`, `cdp`, `css`, `dom`, `encoding`, `fetch`, `forms`, `gfx`, `html`, `layout`, `net`, `runtime`, `sandbox`, `security`, `style`, `svg`, `url`, `webcore`, `xml` | `cc` (build) |
 
 ---
 
@@ -141,8 +144,8 @@ Conformance suites are pinned in `engine/conformance/suites.json`, fetched with 
 | `crates/style` | WPT/Selectors 4; CSS 2.1 Appendix F; WPT CSS2 census | 632 / 632 selectors; 95 / 95 CSS 2.1 properties; 76,263 / 76,466 (99.73%) CSS2 declarations |
 | `crates/layout` & `reftest` | WPT CSS2 / Flexbox / Grid / Writing Modes / SVG reftests; Chrome box oracle | **5,635 / 5,828** CSS2 reftests; 814 flexbox, 678 grid, 974 / 1,130 writing-modes, 312 / 554 SVG; 7,518 / 7,768 pages' boxes within 1 px of Chrome 159 |
 | `crates/runtime` | WPT testharness (`dom`, `cssom`, `fetch`, `xhr`, `canvas`, `media`, `animations`) | 57,974+ DOM subtests, 2,167 fetch, 2,275 transitions, 1,499 canvas, 0 crashes |
-| `crates/sandbox` | Kernel enforcement probe (`tests/sandbox.rs`) | Verified AppContainer file/loopback block, Low-IL write block, ACG RWX block, Win32k lockdown, child-process block, Job Object cap & kill-on-close, zero-copy 1080p RGBA shared framebuffer |
-| End-to-end headless + `mcp/` | Headless CDP & 31-tool MCP smoke suite | **14.9 MB** (1 tab) → **58.9 MB** (10 tabs), 17 / 17 local CDP checks, 39 / 39 MCP checks |
+| `crates/sandbox` | Kernel enforcement probe (`tests/sandbox.rs`) | Verified AppContainer/Low-IL/ACG/Win32k/Job Object on Windows and `seccomp-bpf`/namespaces/`memfd_create` on Linux + Seatbelt on macOS, zero-copy 1080p RGBA shared framebuffer |
+| End-to-end headless + `mcp/` | Cross-platform CDP & 37-tool MCP verification | **14.9 MB** (1 tab) → **58.9 MB** (10 tabs), live Windows & Linux `--engine feather --headless` CDP checks (`Fetch.*`, `Emulation.*`, `Runtime.callFunctionOn`/`awaitPromise`, cookie CRUD, `setDocumentContent`, `printToPDF`, `captureScreenshot`), 37 cross-platform MCP tools |
 
 ---
 

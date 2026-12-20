@@ -10,16 +10,16 @@ All contributors and maintainers are expected to uphold our [Code of Conduct](CO
 
 ## Start Here: Make Your First PR in 15 Minutes
 
-Jump right in from **Linux, macOS, or Windows** — many of the highest-impact contributions need only Rust or Node.js:
+Build and test the full browser engine and MCP server directly on **Linux, macOS, or Windows**:
 
 1. **Core pure-Rust engine crates (`engine/`):**
-   11 engine crates (`dom`, `html`, `xml`, `css`, `url`, `style`, `forms`, `webcore`, `regexp`, `bigint`, `date`) are `#![forbid(unsafe_code)]` with **zero OS dependencies** — run `cargo test` inside `engine/` immediately to work on web-standard edge cases, conformance tests, or memory optimizations.
-2. **Official MCP server (`mcp/`):**
-   Node.js 22+ TypeScript MCP server (`npm ci && npm run build`) — add agent tools, improve text-outline snapshots, or sharpen error recovery with zero Rust or C++ required.
-3. **Linux & macOS Compatibility Host (`src/unix_host.rs`):**
-   Pure `#![forbid(unsafe_code)]` Rust with zero native SDK dependencies (`cargo test` finishes in seconds) — improve CLI flags, Docker ergonomics, or fleet control endpoints.
-4. **Linux & macOS native engine testing & feedback:**
-   The native Unix/Linux port of the 8 OS-leaf crates in **[`docs/LINUX_PORT.md`](docs/LINUX_PORT.md)** is under active maintainer development (Linux/Docker and macOS); testing on Linux distros and macOS, bug reports, and design feedback are always welcome.
+   20 of the 28 engine crates are `#![forbid(unsafe_code)]`, and all 8 OS-leaf crates now ship native backends on Windows, Linux, and macOS — run `cargo test` inside `engine/` on any platform to work on HTML5, DOM, CSS, layout, JS (`feather-js`), CDP, or memory optimizations.
+2. **Official 37-tool MCP server (`mcp/`):**
+   Cross-platform Node.js 22+ TypeScript MCP server (`npm ci && npm run build && npm run smoke`) driving `--engine feather --headless` on Linux, macOS, and Windows.
+3. **Browser shell & CLI (`src/unix_host.rs`, `src/win_main.rs`, `src/feather_cdp_bridge.rs`):**
+   Improve CLI ergonomics, Docker workflows, CDP endpoints, or fleet control APIs across platforms.
+4. **OS-leaf platform backends (`engine/crates/{wincrypto,encoding,icu,net,media,gfx,sandbox,viewer}`):**
+   See [`docs/LINUX_PORT.md`](docs/LINUX_PORT.md) for the exact Windows, Linux (`dlopen` + `seccomp-bpf`), and macOS (CommonCrypto/CoreGraphics/Seatbelt) backend design.
 
 ---
 
@@ -42,38 +42,48 @@ Jump right in from **Linux, macOS, or Windows** — many of the highest-impact c
 | --- | --- |
 | `src/` | Browser shell, CLI, loopback control API, CDP bridge, tab actor, and OS hosts (`unix_host.rs` for Linux/macOS, `win_main.rs` for Windows) |
 | `native/` | Windows C++20 native helpers (process-tree memory accounting, Win32 helpers) |
-| `engine/crates/*` | 28-crate pure-Rust browser engine (`dom`, `html`, `css`, `style`, `layout`, `js`, `runtime`, `canvas`, `svg`, `fetch`, `cdp`, `security`, plus 8 thin OS-leaf crates — see [`docs/LINUX_PORT.md`](docs/LINUX_PORT.md)) |
-| `mcp/` | Official Model Context Protocol server (`feather-mcp-server`) for AI agents |
+| `engine/crates/*` | 28-crate clean-room Rust browser engine (`dom`, `html`, `css`, `style`, `layout`, `js`, `runtime`, `canvas`, `svg`, `fetch`, `cdp`, `security`, plus 8 thin OS-leaf crates with native Windows, Linux, and macOS backends — see [`docs/LINUX_PORT.md`](docs/LINUX_PORT.md)) |
+| `mcp/` | Official 37-tool cross-platform Model Context Protocol server (`feather-mcp-server`) for AI agents |
 | `installer/` | Windows native installer (`FeatherSetup.exe`) and uninstaller |
 | `ui/` | Isolated browser chrome UI assets |
 | `tools/` | Release packaging (`pack-release.ps1`) and benchmark scripts |
-| `docs/` | Architecture, Linux engine port roadmap, user/developer guides, and benchmark data |
+| `docs/` | Architecture, native Linux/macOS engine guide, user/developer guides, and benchmark data |
 
 ---
 
 ## Prerequisites & Local Verification
 
 - **Rust**: 1.88+ (Edition 2024) with `rustfmt` and `clippy` components (`rustup component add rustfmt clippy`).
-- **Linux / macOS**: No native SDKs needed for the Compatibility Host (`src/unix_host.rs`) or the 11 portable core crates in `engine/`.
-- **Windows x64** (for the full dual-engine build, installer, and current `--engine feather` worker): Visual Studio 2022 C++20 Build Tools.
-- **Node.js 22+** (for the official MCP server in `mcp/`).
+- **Linux**: C++20 compiler (`g++` or `clang++`) plus standard runtime shared libraries for `dlopen` backends (`libicu`, `libcurl4`, `libcairo2`, `libfreetype6`, `libfontconfig1`, `libharfbuzz0b`, `libjpeg-turbo8`, `libwebp7`, `fonts-dejavu-core` — no `-dev` headers needed for graphics/HTTP/ICU).
+- **macOS**: Xcode Command Line Tools (links system CommonCrypto, `libicucore`, `libcurl`, CoreGraphics, CoreText, ImageIO, and Seatbelt).
+- **Windows x64**: Visual Studio 2022 C++20 Build Tools.
+- **Node.js 22+**: For the official 37-tool MCP server in `mcp/`.
 
 ### Linux & macOS
 
 ```bash
-# 1. Compatibility Host (src/unix_host.rs)
+# 1. Root shell (Compatibility Host + native --engine feather headless host)
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
 
-# 2. Portable pure-Rust engine crates (11 crates with zero OS dependencies)
+# 2. Native pure-Rust engine workspace
 cd engine
-cargo fmt --check
+cargo clippy --no-deps --all-targets \
+  -p feather-wincrypto -p feather-encoding -p feather-icu -p feather-net \
+  -p feather-fetch -p feather-cdp -p feather-security -p feather-media \
+  -p feather-gfx -p feather-canvas -p feather-svg -p feather-sandbox \
+  -p feather-runtime -p feather-viewer -- -D warnings
+cargo build -p feather-sandbox --example sandbox_probe
 cargo test \
-  -p feather-bigint -p feather-css -p feather-date -p feather-dom \
-  -p feather-forms -p feather-html -p feather-regexp -p feather-style \
-  -p feather-url -p feather-webcore -p feather-xml
+  -p feather-wincrypto -p feather-icu -p feather-net -p feather-fetch \
+  -p feather-cdp -p feather-security -p feather-media -p feather-svg \
+  -p feather-sandbox -p feather-runtime -p feather-viewer
+cargo test -p feather-encoding --lib
+cargo test -p feather-canvas --lib --test canvas_suite
+cargo test -p feather-gfx --lib --test deferred --test l5b --test layers --test pixels --test scaled
+cargo build --release -p feather-viewer
 ```
 
 ### Windows PowerShell (Full Engine, Shell & Installer)
@@ -81,8 +91,7 @@ cargo test \
 ```powershell
 # 1. Pure-Rust engine workspace
 Push-Location engine
-cargo fmt --check
-cargo clippy -p feather-runtime -p feather-viewer --all-targets -- -D warnings
+cargo clippy --no-deps -p feather-runtime -p feather-viewer --all-targets -- -D warnings
 cargo test -p feather-runtime
 cargo test -p feather-viewer
 cargo build --release -p feather-viewer --target-dir target\viewer
@@ -102,13 +111,13 @@ cargo test --manifest-path installer\Cargo.toml --target-dir target\installer
 
 > **Note:** On Windows, `discover_worker_exe` prefers `engine/target/viewer/release/feather-viewer.exe` over debug builds. Whenever you modify `engine/`, rebuild the release `feather-viewer` binary before running root integration tests or `mcp` smoke tests.
 
-### Official MCP Server (`mcp/`)
+### Official 37-Tool MCP Server (`mcp/`)
 
 ```bash
 cd mcp
 npm ci
 npm run build
-# Full end-to-end suite (39 checks across all 31 tools against headless --engine feather; Windows today, Linux & macOS in progress):
+# Full end-to-end suite against headless --engine feather (Windows, Linux & macOS):
 npm run smoke
 ```
 
@@ -174,9 +183,9 @@ Test: cargo test -p feather-runtime --test runtime inner_text
 - **No panics on untrusted web/IPC input.** Never `.unwrap()` or `.expect()` on network bytes, HTML/CSS/JS inputs, CDP JSON parameters, or worker IPC messages in production paths — return typed errors instead.
 - Prefer explicit, small functions and cohesive data types over sprawling monoliths.
 
-### C++20 (`native/` & OS-leaf bindings)
+### C++20 / Objective-C++ (`native/` & OS-leaf bindings)
 
-- Use RAII wrappers for OS handles, COM interfaces, and memory allocations.
+- Use RAII wrappers for OS handles, COM/CoreFoundation interfaces, and memory allocations.
 - Compile cleanly without warnings (`/W4` under MSVC; `-Wall -Wextra` under GCC/Clang).
 - Validate all buffer lengths and integer conversions across FFI boundaries.
 
@@ -193,14 +202,17 @@ Test: cargo test -p feather-runtime --test runtime inner_text
 
 Feather adopts Chromium's **[Rule of 2](https://chromium.googlesource.com/chromium/src/+/main/docs/security/rule-of-2.md)**: no component may simultaneously handle **(1) untrustworthy inputs**, **(2) unsafe code or privileged OS APIs**, and **(3) no sandbox**.
 
-When modifying the engine, broker, Linux port backends, or CDP layer, preserve these invariants:
+When modifying the engine, broker, platform backends, or CDP layer, preserve these invariants:
 
 1. **Content worker isolation (`feather-viewer --content-worker`)**:
-   - Runs inside an OS sandbox (**Windows:** AppContainer + Low Integrity Level + Arbitrary Code Guard + Job Object with child-process restriction; **Linux target:** `seccomp-bpf` + user/net/mount namespaces + Landlock LSM + `PR_SET_NO_NEW_PRIVS` + `PR_SET_PDEATHSIG`).
+   - Runs inside an OS sandbox:
+     - **Windows:** AppContainer + Low Integrity Level + Arbitrary Code Guard (ACG) + Win32k lockdown + Job Object with child-process restriction.
+     - **Linux:** `seccomp-bpf` syscall filter + user/net/mount namespaces + `PR_SET_NO_NEW_PRIVS` + `PR_SET_PDEATHSIG(SIGKILL)` + `RLIMIT_AS` + `memfd_create` shared framebuffer + explicit FD allow-list.
+     - **macOS:** Seatbelt (`sandbox_init`) + `RLIMIT_AS` + POSIX shared memory + explicit FD allow-list.
    - Must **never** open direct network sockets or access arbitrary host filesystem paths.
 2. **Broker validation (`engine/crates/viewer/src/broker.rs`)**:
    - Treat every IPC message coming from a content worker as potentially compromised.
-   - Enforce scheme, size, redirect, and cookie-isolation checks in the trusted broker process.
+   - Enforce scheme, size, redirect, file-upload, and cookie-isolation checks in the trusted broker process.
 3. **CDP & Control API loopback isolation**:
    - Bind debugging and control endpoints exclusively to `127.0.0.1`.
    - Never weaken isolated agent profiles or attach MCP sessions to a user's interactive browser window.
@@ -235,13 +247,13 @@ Feather follows [Google/Chromium Code Review Guidelines](https://google.github.i
 - Focus on correctness, security boundaries, memory efficiency, maintainability, and test coverage — not personal style preferences when multiple valid approaches exist.
 - Prefix optional polish suggestions with `Nit:` so authors know they are non-blocking.
 - Be respectful, specific, and explain the *why* behind requested changes.
-- Approve a PR once it clearly improves the overall health of the codebase, even if it isn't "perfect".
+- Approve a PR once it clearly improves the overall health of the codebase.
 
 ---
 
 ## Design Docs for Larger Changes
 
-Before implementing a major architectural change (for example, a new Linux OS-leaf backend in `engine/`, IPC/sandbox boundary change, or new MCP tool group), open a GitHub issue proposing the design first. A short, 1-page note covering:
+Before implementing a major architectural change (for example, a new OS-leaf backend in `engine/`, IPC/sandbox boundary change, or new MCP tool group), open a GitHub issue proposing the design first. A short, 1-page note covering:
 
 - **Problem & Goals** (and explicit **Non-goals**)
 - **Proposed Architecture / API**

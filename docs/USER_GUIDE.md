@@ -1,26 +1,35 @@
 # Feather Browser — AI Agent & CLI User Guide
 
-Feather is a **low-RAM browser runtime built for AI agents** — giving Playwright, Puppeteer, Browser-Use, Claude Code, Antigravity, and custom MCP agents a fast, memory-capped browser over Chrome DevTools Protocol (CDP) and stdio MCP.
+Feather is a **low-RAM browser runtime built for AI agents** — giving Playwright, Puppeteer, Browser-Use, Claude Code, Antigravity, and custom MCP agents a fast, memory-capped browser over Chrome DevTools Protocol (CDP) and stdio MCP across **Linux, macOS, and Windows**.
 
-Feather runs in two modes:
-- **Compatibility Host** *(Linux, macOS, Windows — default)*: wraps system Chromium or WebView2 with memory tuning, a 4,805-domain blocker, idle tab reaping, and an HTTP fleet control API for full Chromium site compatibility at 2x–20x less RAM.
-- **Pure-Rust Headless Engine** *(`--engine feather` + `mcp/` — Windows today; [Linux & macOS port in progress](LINUX_PORT.md))*: Feather's own 28-crate sandboxed Rust engine at ~15 MB/tab with zero Chromium or WebView2.
+Feather runs in two modes on every platform:
+- **Pure-Rust Headless Engine (`--engine feather --headless` + 37-tool `mcp/`):** Feather's own 28-crate clean-room Rust engine running natively on **Windows, Linux, and macOS** at ~15 MB/tab with zero Chromium or WebView2.
+- **Compatibility Host (`feather` default mode — Linux, macOS, Windows):** Wraps system Chromium or WebView2 with memory tuning, a 4,805-domain blocker, idle tab reaping, and an HTTP fleet control API for full Chromium site compatibility at 2x–20x less RAM.
 
 ---
 
 ## 1. Install
 
 ### Linux (x64) — Servers, CI & Docker
-Download the native binary archive (Compatibility Host mode uses system Chromium, Chrome, or Playwright's bundled Chromium; native `--engine feather` support is tracked in [docs/LINUX_PORT.md](LINUX_PORT.md)):
+Download the native binary archive (ships both `--engine feather --headless` and the Chromium Compatibility Host):
 
 ```bash
 curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-linux-x64.tar.gz | tar -xz
 ./feather-linux-x64/feather --version
 ```
 
-**Docker / Container tip:** Inside unprivileged Linux containers where Chromium's user-namespace sandbox is unavailable, pass `--no-sandbox`:
+For `--engine feather --headless` on minimal Linux images, ensure standard runtime shared libraries are installed (`libicu`, `libcurl4`, `libcairo2`, `libfreetype6`, `libfontconfig1`, `libharfbuzz0b`, `libjpeg-turbo8`, `libwebp7`, `fonts-dejavu-core` — see [`docs/LINUX_PORT.md`](LINUX_PORT.md)).
+
+**Docker / Container tip:** Inside unprivileged Linux containers where Chromium's user-namespace sandbox is unavailable, pass `--no-sandbox` when running Compatibility Host mode, or run `--engine feather --headless` directly with zero Chromium dependency:
 
 ```bash
+# Pure-Rust headless engine (~15 MB / tab, zero Chromium)
+./feather-linux-x64/feather \
+  --engine feather \
+  --headless \
+  --remote-debugging-port 9222
+
+# Compatibility Host (system Chromium + 4,805-domain blocker + fleet control API)
 ./feather-linux-x64/feather \
   --headless \
   --no-sandbox \
@@ -30,6 +39,8 @@ curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/downlo
 ```
 
 ### macOS (Apple Silicon / Intel)
+All required OS libraries (`CommonCrypto`, `libicucore`, `libcurl`, CoreGraphics, CoreText, ImageIO, Seatbelt) ship built into macOS:
+
 ```bash
 # Apple Silicon (use feather-macos-x64.tar.gz on Intel Macs)
 curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-macos-arm64.tar.gz | tar -xz
@@ -48,14 +59,17 @@ curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/downlo
 Launch Feather with `--remote-debugging-port`:
 
 ```bash
-# Linux & macOS (headless server/swarm mode — Compatibility Host)
+# Linux & macOS — Pure-Rust headless engine (~15 MB/tab, zero Chromium)
+feather --engine feather --headless --remote-debugging-port 9222
+
+# Linux & macOS — Compatibility Host (system Chromium)
 feather --headless --remote-debugging-port 9222 --memory-budget-mb 800
 
-# Windows (Compatibility Host via tuned WebView2)
-feather.exe --remote-debugging-port 9222
-
-# Windows (Pure-Rust sandboxed headless engine, zero Chromium/WebView2, ~15 MB/tab)
+# Windows — Pure-Rust sandboxed headless engine (~15 MB/tab)
 feather.exe --engine feather --headless --remote-debugging-port 9222
+
+# Windows — Compatibility Host (tuned WebView2)
+feather.exe --remote-debugging-port 9222
 ```
 
 Connect from your agent framework over CDP:
@@ -78,13 +92,20 @@ const page = await browser.newPage();
 await page.goto('https://example.com');
 ```
 
+### Chromium CDP Capabilities (`--engine feather --headless`)
+
+Feather's built-in CDP server supports:
+- **Runtime & Evaluation:** `Runtime.enable`, `Runtime.consoleAPICalled`, `Runtime.exceptionThrown`, `Runtime.evaluate` (`awaitPromise`, `returnByValue`), RemoteObject registry (`Runtime.callFunctionOn`, `Runtime.getProperties`, `Runtime.releaseObject`).
+- **Page & Export:** `Page.navigate`, `Page.reload`, `Page.setDocumentContent`, `Page.captureScreenshot` (PNG/JPEG), zero-dependency `Page.printToPDF` (PDF 1.4), `Page.handleJavaScriptDialog` + dialog events, navigation history, `Page.addScriptToEvaluateOnNewDocument`.
+- **Network & Interception:** `Network.enable`, request/response lifecycle events, `Network.getResponseBody`, `Network.setCookie` / `setCookies` / `getCookies` / `deleteCookies`, `Network.setCacheDisabled`, `Network.clearBrowserCache`, `Network.setExtraHTTPHeaders`, `Network.setUserAgentOverride`, plus `Fetch.enable` / `disable` / `requestPaused` / `continueRequest` / `fulfillRequest` / `failRequest`.
+- **Emulation:** `Emulation.setDeviceMetricsOverride`, `Emulation.setUserAgentOverride`, `Emulation.setEmulatedMedia` (e.g., `prefers-color-scheme: dark`, `print`, `prefers-reduced-motion`), `Emulation.setScriptExecutionDisabled`, `Emulation.setTimezoneOverride`, `Emulation.setLocaleOverride`, `Emulation.setGeolocationOverride`.
+- **DOM, Accessibility & Input:** `DOM.getDocument`, `DOM.querySelector`/`All`, `DOM.describeNode`, `DOM.focus`, `DOM.resolveNode`, `DOM.requestNode`, broker-validated `DOM.setFileInputFiles`, `Accessibility.getFullAXTree`, `Input.dispatchMouseEvent` / `dispatchKeyEvent` / `insertText`.
+
 ---
 
-## 3. Official MCP Server (`mcp/`)
+## 3. Official 37-Tool MCP Server (`mcp/`)
 
-Feather ships an official stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server in [`mcp/`](../mcp/) that drives Feather's pure-Rust headless engine (`--engine feather`) with **31 structured browsing & debugging tools** — full Chrome/Playwright MCP parity (`feather_navigate`, `feather_snapshot`, `feather_click`, `feather_hover`, `feather_drag`, `feather_type`, `feather_fill_form`, `feather_upload_file`, `feather_resize`, `feather_handle_dialog`, `feather_console_messages`, `feather_network_requests`, `feather_get_network_request`, `feather_set_headers`, `feather_screenshot`, plus multi-tab and cookie tools).
-
-> **Platform note:** `mcp/` requires Node.js 22+ and currently runs on **Windows** alongside `--engine feather`. Native Linux (Docker) and macOS engine support is in active development — see [`docs/LINUX_PORT.md`](LINUX_PORT.md).
+Feather ships an official cross-platform stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server in [`mcp/`](../mcp/) (Node.js 22+) that drives Feather's pure-Rust headless engine (`--engine feather --headless`) on **Windows, Linux, and macOS** with **37 structured browsing & debugging tools** — covering navigation, text-outline snapshots, clicking, hovering, dragging, typing, batch form fill, file upload, viewport resize, JS dialogs, console/exception logs, network inspection + response bodies, cookie CRUD, request interception/mocking, media/locale/timezone/geolocation/UA emulation, `setDocumentContent`, PDF export (`printToPDF`), PNG screenshots, and multi-tab management.
 
 ```bash
 cd mcp
@@ -98,7 +119,7 @@ claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/i
 agy mcp add feather node <path-to-feather-browser>/mcp/dist/index.js
 ```
 
-Each MCP server lazily spawns a private headless Feather process with an isolated temporary profile (or a persistent profile via `FEATHER_MCP_PROFILE_DIR`) and shuts it down cleanly on disconnect. See [`mcp/README.md`](../mcp/README.md) for the full tool catalog, environment variables, and troubleshooting.
+Each MCP server lazily spawns a private headless Feather process with an isolated temporary profile (or a persistent profile via `FEATHER_MCP_PROFILE_DIR`) and shuts it down cleanly on disconnect. See [`mcp/README.md`](../mcp/README.md) for the complete 37-tool catalog, environment variables, and smoke test instructions (`npm run smoke`).
 
 ---
 
@@ -106,9 +127,11 @@ Each MCP server lazily spawns a private headless Feather process with an isolate
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
-| `--engine <feather\|webview2>` | `webview2` (Win) | Select pure-Rust headless engine (`feather`) or Compatibility Host (`webview2`). *(Linux & macOS native `--engine feather` in progress.)* |
+| `--engine <feather\|chromium\|webview2>` | `chromium` (Unix) / `webview2` (Win) | Select the pure-Rust headless engine (`feather`) or Compatibility Host (`chromium` on Linux/macOS, `webview2` on Windows). |
 | `--remote-debugging-port <PORT>` | `9222` (Unix) / `0` (Win) | Expose CDP on `127.0.0.1:<PORT>` (`0` picks an ephemeral port). |
+| `--remote-allow-origins <LIST>` | loopback only | Comma-separated allowed WebSocket `Origin` values (e.g. `*` or `http://localhost:3000`). |
 | `--headless` | off | Run headless for Linux servers, Docker containers, CI, and background agent swarms. |
+| `--worker-exe <PATH>` | auto | Override the `feather-viewer` content worker path (or set `FEATHER_VIEWER_EXE`). |
 | `--no-sandbox` | off | Pass `--no-sandbox` to Chromium on Linux containers where user namespaces are restricted. |
 | `--control-port <PORT>` | off | Enable loopback HTTP JSON fleet control API (`127.0.0.1:<PORT>`). |
 | `--memory-budget-mb <MB>` | `1200` | Automatically unload/reap oldest idle background tabs above budget. |
