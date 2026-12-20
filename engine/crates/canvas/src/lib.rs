@@ -43,7 +43,7 @@ pub use state::{
     TextAlign, TextBaseline, TextRendering, Transform2D,
 };
 pub use text::{MAX_TEXT_CHARS, TextMetrics};
-pub use png::encode_png;
+pub use png::{encode_png, zlib_compress};
 pub use svgpath::parse_svg_path;
 
 use filter::FilterChain;

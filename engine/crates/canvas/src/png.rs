@@ -181,6 +181,13 @@ const WINDOW: usize = 32 * 1024;
 const HASH_BITS: u32 = 15;
 const MAX_CHAIN: usize = 32;
 
+/// Compresses `data` into a standard RFC 1950 zlib stream (DEFLATE with fixed
+/// Huffman codes and Adler-32 trailer), suitable for PNG `IDAT` chunks and PDF
+/// `/Filter /FlateDecode` streams.
+pub fn zlib_compress(data: &[u8]) -> Result<Vec<u8>, CanvasError> {
+    zlib(data)
+}
+
 /// A zlib stream of `data`: one final DEFLATE block with the fixed codes.
 fn zlib(data: &[u8]) -> Result<Vec<u8>, CanvasError> {
     let mut bits = Bits {

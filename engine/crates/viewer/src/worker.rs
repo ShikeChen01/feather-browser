@@ -975,6 +975,29 @@ impl ContentWorker {
         }
     }
 
+    fn handle_print_to_pdf(&mut self, pdf_options: crate::PdfOptions) -> Result<String, String> {
+        let saved_options = self.options;
+        let saved_scroll = self.scroll;
+        let mut fetcher = self.make_fetcher(CacheMode::Default, None);
+        let Some(page) = self.page.as_mut() else {
+            return Err("no page loaded to print".into());
+        };
+        let pdf_res = crate::pdf::render_page_to_pdf_bytes(
+            page,
+            &mut fetcher,
+            &mut self.cache,
+            &self.interaction,
+            &saved_options,
+            &pdf_options,
+        );
+        // Always restore original options, scroll, and screen framebuffer.
+        self.options = saved_options;
+        self.scroll = saved_scroll;
+        let _ = self.rerender_and_publish();
+        let pdf_bytes = pdf_res?;
+        Ok(base64_encode(&pdf_bytes))
+    }
+
     fn can_go_back(&self) -> bool {
         self.history_index.is_some_and(|i| i > 0)
     }
@@ -2593,6 +2616,10 @@ pub fn run_content_worker() -> Result<(), String> {
                 WorkerMessage::Ack
             }
             BrokerMessage::Tick { animations } => wrap_frame(worker.handle_tick(animations)),
+            BrokerMessage::PrintToPdf(opts) => match worker.handle_print_to_pdf(opts) {
+                Ok(data_b64) => WorkerMessage::PdfData { data_b64 },
+                Err(message) => WorkerMessage::Error { message },
+            },
             BrokerMessage::Shutdown => {
                 let _ = ipc.send_reply(&WorkerMessage::ShutdownAck);
                 break;

@@ -1861,6 +1861,14 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                 let data = base64_encode(&png_bytes);
                 Ok(JsonValue::obj([("data", JsonValue::from(data))]))
             }
+            "Page.printToPDF" => {
+                let tid = self.require_target(target_id)?;
+                let pdf_opts = feather_viewer::PdfOptions::parse_from_cdp(params)
+                    .map_err(CdpError::invalid_params)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let data = tab.print_to_pdf_sync(pdf_opts).map_err(map_broker_err)?;
+                Ok(JsonValue::obj([("data", JsonValue::from(data))]))
+            }
             "Runtime.enable" => {
                 let tid = self.require_target(target_id)?;
                 let tab = self.store.resolve_tab(tid)?;
@@ -6335,6 +6343,185 @@ mod tests {
         stop.store(true, Ordering::Release);
         let _ = TcpStream::connect(http_addr);
         let _ = server_thread.join();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cdp_page_print_to_pdf_multipage_media_print_and_restore() {
+        let Ok(worker_exe) = crate::feather_tab::discover_worker_exe(None) else {
+            return;
+        };
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "feather-cdp-print-pdf-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let profile = FeatherProfile::open(tmp_dir.clone(), worker_exe, false, "", None).unwrap();
+        let event_sink_cell = Arc::new(OnceLock::new());
+        let protocol_states = Arc::new(Mutex::new(HashMap::new()));
+        let started_at = Instant::now();
+        let backend = FeatherCdpBackend::new(
+            HeadlessTargetStore::new(
+                Arc::clone(&profile),
+                Arc::clone(&protocol_states),
+                Arc::clone(&event_sink_cell),
+                started_at,
+            ),
+            Arc::clone(&profile),
+            protocol_states,
+            event_sink_cell,
+            started_at,
+        );
+        let target = backend.create_target("about:blank").unwrap();
+        let tid = target.target_id.as_str();
+
+        // Set a distinctive screen viewport to verify restoration after printToPDF.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Emulation.setDeviceMetricsOverride",
+                &JsonValue::obj([
+                    ("width", JsonValue::from(640_i64)),
+                    ("height", JsonValue::from(480_i64)),
+                    ("deviceScaleFactor", JsonValue::from(1.0)),
+                ]),
+            )
+            .unwrap();
+
+        // Document has a tall block ONLY visible under `@media print` so we prove:
+        // 1) `@media print` activates during PDF generation (producing 3 pages at 5x4 in),
+        // 2) screen media and 640x480 viewport are restored immediately afterward.
+        let html = concat!(
+            "<!doctype html><html><head><style>",
+            "body { margin: 0; }",
+            ".print-tall { display: none; }",
+            "@media print { .print-tall { display: block; height: 900px; background: #1155aa; } }",
+            "</style></head><body>",
+            "<div class='print-tall'>Print content</div>",
+            "</body></html>"
+        );
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Page.setDocumentContent",
+                &JsonValue::obj([
+                    ("frameId", JsonValue::from(tid)),
+                    ("html", JsonValue::from(html)),
+                ]),
+            )
+            .unwrap();
+
+        let eval_str = |expr: &str| -> String {
+            backend
+                .dispatch_command(
+                    Some(tid),
+                    "Runtime.evaluate",
+                    &JsonValue::obj([("expression", JsonValue::from(expr))]),
+                )
+                .unwrap()
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        assert_eq!(
+            eval_str("window.innerWidth + 'x' + window.innerHeight + ':' + matchMedia('screen').matches + ':' + matchMedia('print').matches"),
+            "640x480:true:false"
+        );
+
+        // Paper 5x4 in with 0.25 in margins -> printable 4.5x3.5 in = 432x336 CSS px.
+        // 900px tall print-only block -> ceil(900 / 336) = 3 pages!
+        let pdf_resp = backend
+            .dispatch_command(
+                Some(tid),
+                "Page.printToPDF",
+                &JsonValue::obj([
+                    ("paperWidth", JsonValue::from(5.0)),
+                    ("paperHeight", JsonValue::from(4.0)),
+                    ("marginTop", JsonValue::from(0.25)),
+                    ("marginBottom", JsonValue::from(0.25)),
+                    ("marginLeft", JsonValue::from(0.25)),
+                    ("marginRight", JsonValue::from(0.25)),
+                    ("printBackground", JsonValue::Bool(true)),
+                ]),
+            )
+            .unwrap();
+        let data_b64 = pdf_resp
+            .get("data")
+            .and_then(JsonValue::as_str)
+            .expect("PDF base64 data");
+        let decode_b64 = |s: &str| -> Vec<u8> {
+            let val = |c: u8| -> Option<u8> {
+                match c {
+                    b'A'..=b'Z' => Some(c - b'A'),
+                    b'a'..=b'z' => Some(c - b'a' + 26),
+                    b'0'..=b'9' => Some(c - b'0' + 52),
+                    b'+' => Some(62),
+                    b'/' => Some(63),
+                    _ => None,
+                }
+            };
+            let mut out = Vec::with_capacity(s.len() * 3 / 4);
+            let mut buf = 0u32;
+            let mut bits = 0u32;
+            for b in s.bytes() {
+                if b == b'=' {
+                    break;
+                }
+                if let Some(v) = val(b) {
+                    buf = (buf << 6) | u32::from(v);
+                    bits += 6;
+                    if bits >= 8 {
+                        bits -= 8;
+                        out.push((buf >> bits) as u8);
+                    }
+                }
+            }
+            out
+        };
+
+        let pdf_bytes = decode_b64(data_b64);
+        assert!(pdf_bytes.starts_with(b"%PDF-1.4\n"));
+        assert!(pdf_bytes.ends_with(b"%%EOF\n"));
+        let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+        assert!(
+            pdf_text.contains("/Type /Pages /Count 3 "),
+            "expected 3-page PDF under @media print, got header: {}",
+            &pdf_text[..pdf_text.len().min(300)]
+        );
+
+        // pageRanges subset: "1, 3" -> /Count 2
+        let subset_resp = backend
+            .dispatch_command(
+                Some(tid),
+                "Page.printToPDF",
+                &JsonValue::obj([
+                    ("paperWidth", JsonValue::from(5.0)),
+                    ("paperHeight", JsonValue::from(4.0)),
+                    ("marginTop", JsonValue::from(0.25)),
+                    ("marginBottom", JsonValue::from(0.25)),
+                    ("marginLeft", JsonValue::from(0.25)),
+                    ("marginRight", JsonValue::from(0.25)),
+                    ("pageRanges", JsonValue::from("1, 3")),
+                ]),
+            )
+            .unwrap();
+        let subset_bytes = decode_b64(
+            subset_resp.get("data").and_then(JsonValue::as_str).unwrap(),
+        );
+        let subset_text = String::from_utf8_lossy(&subset_bytes);
+        assert!(subset_text.contains("/Type /Pages /Count 2 "));
+
+        // Verify viewport and screen media were restored cleanly!
+        assert_eq!(
+            eval_str("window.innerWidth + 'x' + window.innerHeight + ':' + matchMedia('screen').matches + ':' + matchMedia('print').matches"),
+            "640x480:true:false"
+        );
+
+        backend.shutdown_store();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 

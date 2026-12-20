@@ -224,6 +224,7 @@ name = "feather-viewer"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "feather-canvas",
  "feather-cdp",
  "feather-css",
  "feather-dom",

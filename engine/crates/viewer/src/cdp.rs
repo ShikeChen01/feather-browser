@@ -1778,6 +1778,27 @@ impl EngineWorker {
                 let data = feather_security::base64_encode(&png_bytes);
                 Ok(JsonValue::obj([("data", JsonValue::from(data))]))
             }
+            "Page.printToPDF" => {
+                let pdf_opts = crate::PdfOptions::parse_from_cdp(params)
+                    .map_err(CdpError::invalid_params)?;
+                let tab = self.find_tab_mut(target_id)?;
+                let saved_options = tab.options;
+                let Some(page) = tab.page.as_mut() else {
+                    return Err(CdpError::server_error("no loaded page to print"));
+                };
+                let pdf_bytes = tab
+                    .session
+                    .print_to_pdf(
+                        page,
+                        &mut tab.cache,
+                        &tab.interaction,
+                        &saved_options,
+                        &pdf_opts,
+                    )
+                    .map_err(CdpError::server_error)?;
+                let data = feather_security::base64_encode(&pdf_bytes);
+                Ok(JsonValue::obj([("data", JsonValue::from(data))]))
+            }
             "Emulation.setDeviceMetricsOverride" => {
                 let tab = self.find_tab_mut(target_id)?;
                 let raw_width = params

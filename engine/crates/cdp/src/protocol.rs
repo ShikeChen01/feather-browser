@@ -506,6 +506,7 @@ pub fn protocol_descriptor_json() -> JsonValue {
                         "setDocumentContent",
                         "reload",
                         "captureScreenshot",
+                        "printToPDF",
                         "getFrameTree",
                         "getNavigationHistory",
                         "navigateToHistoryEntry",

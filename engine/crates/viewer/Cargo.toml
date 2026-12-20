@@ -6,6 +6,7 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
+feather-canvas = { path = "../canvas" }
 feather-cdp = { path = "../cdp" }
 feather-css = { path = "../css" }
 feather-dom = { path = "../dom" }

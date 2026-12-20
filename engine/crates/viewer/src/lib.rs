@@ -34,6 +34,7 @@ mod fonts;
 mod images;
 mod interact;
 mod memory;
+mod pdf;
 mod render;
 mod resource;
 mod script;
@@ -66,6 +67,9 @@ pub use interact::{
     needs_restyle,
 };
 pub use memory::{ProcessMemory, process_memory};
+pub use pdf::{
+    MAX_PDF_COMPRESSED_BYTES, MAX_PDF_PAGES, PdfOptions, PdfWriter, parse_page_ranges,
+};
 pub use render::{RenderCache, RenderOptions, RenderTiming, Rendered, render, render_with_cache};
 pub use resource::{
     FETCHES_AT_ONCE, MAX_FILE_BYTES, Resource, address_of_file, fetch, fetch_all_from, fetch_from,
@@ -1053,6 +1057,39 @@ impl BrowserSession {
             extra_headers: &self.extra_headers,
         };
         render_state(page, &mut transport, options, cache, Some(state), styles)
+    }
+
+    /// Renders `page` temporarily under `@media print` into a paginated
+    /// zero-dependency PDF 1.4 byte stream, restoring script viewport and
+    /// emulated media before returning.
+    pub fn print_to_pdf(
+        &mut self,
+        page: &mut Page,
+        cache: &mut RenderCache,
+        state: &Interaction,
+        saved_options: &RenderOptions,
+        pdf_options: &PdfOptions,
+    ) -> Result<Vec<u8>, String> {
+        let effective_mode = if self.cache_disabled {
+            CacheMode::NoStore
+        } else {
+            CacheMode::Default
+        };
+        let mut transport = FetcherTransport {
+            fetcher: &mut self.fetcher,
+            cache_mode: effective_mode,
+            post: None,
+            local_storage: Some(&self.local_storage),
+            extra_headers: &self.extra_headers,
+        };
+        crate::pdf::render_page_to_pdf_bytes(
+            page,
+            &mut transport,
+            cache,
+            state,
+            saved_options,
+            pdf_options,
+        )
     }
 
     /// Fetches and parses `page`'s stylesheets again if script added,

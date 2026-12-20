@@ -28,7 +28,7 @@ use feather_viewer::{
     BrokerError, BrokerEventObserver, BrowserSession, CdpCallArgument, CdpEvalOptions,
     CdpEvalResult, CompactMemoryResult, ConsoleLogEntry, DEFAULT_MAX_FRAME_HEIGHT,
     DEFAULT_MAX_FRAME_WIDTH, DialogRecord, ExceptionRecord, FetchInterceptHub, GeolocationOverride,
-    JsEvalResult, PausedRequestInfo,
+    JsEvalResult, PausedRequestInfo, PdfOptions,
     Modifiers, NavigationHistory, NetworkLogEntry, PointerKind, SandboxedTab, SandboxedTabConfig,
     TabCursor, TabFrameMeta, WorkerSecurityStatus,
 };
@@ -581,6 +581,10 @@ enum TabCmd {
     ScriptTick,
     CapturePng {
         reply: mpsc::SyncSender<Result<Vec<u8>, String>>,
+    },
+    PrintToPdf {
+        options: PdfOptions,
+        reply: mpsc::SyncSender<Result<String, BrokerError>>,
     },
     #[allow(dead_code)]
     ReadFrame {
@@ -1187,6 +1191,14 @@ impl FeatherTabHandle {
             .map_err(|_| "sandboxed tab worker exited".to_owned())?;
         rx.recv()
             .unwrap_or_else(|_| Err("sandboxed tab worker exited".to_owned()))
+    }
+
+    pub fn print_to_pdf_sync(&self, options: PdfOptions) -> Result<String, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::PrintToPdf { options, reply })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
     }
 
     #[allow(dead_code)]
@@ -2115,6 +2127,13 @@ fn run_tab_actor(
                     }
                 };
                 let _ = reply.send(encoded);
+            }
+            TabCmd::PrintToPdf { options, reply } => {
+                let res = sandboxed.print_to_pdf(options);
+                if matches!(res, Err(BrokerError::WorkerCrashed)) {
+                    crashed = true;
+                }
+                let _ = reply.send(res);
             }
             TabCmd::ReadFrame { reply } => {
                 let frame = match sandboxed.read_frame() {

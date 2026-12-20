@@ -1066,6 +1066,7 @@ pub(crate) enum BrokerMessage {
     Tick {
         animations: bool,
     },
+    PrintToPdf(crate::PdfOptions),
     Shutdown,
     FetchResponse(BrokerFetchResponse),
 }
@@ -1075,6 +1076,9 @@ pub(crate) enum WorkerMessage {
     Ready(WorkerSecurityStatus),
     FetchRequest(BrokerFetchRequest),
     FrameResult(TabFrameMeta),
+    PdfData {
+        data_b64: String,
+    },
     NavigationHistory(NavigationHistory),
     EvalResult {
         eval: JsEvalResult,
@@ -1582,6 +1586,11 @@ impl BrokerMessage {
                 ("type", JsonValue::from("Tick")),
                 ("animations", JsonValue::Bool(*animations)),
             ]),
+            BrokerMessage::PrintToPdf(opts) => {
+                let mut obj = opts.to_ipc_json();
+                obj.set("type", JsonValue::from("PrintToPdf"));
+                obj
+            }
             BrokerMessage::Shutdown => JsonValue::obj([("type", JsonValue::from("Shutdown"))]),
             BrokerMessage::FetchResponse(resp) => {
                 let mut obj = JsonValue::obj([
@@ -1619,6 +1628,9 @@ impl BrokerMessage {
             "SetDocumentContent" => Ok(BrokerMessage::SetDocumentContent {
                 html: req_str(&obj, "html")?.to_owned(),
             }),
+            "PrintToPdf" => Ok(BrokerMessage::PrintToPdf(
+                crate::PdfOptions::from_ipc_json(&obj)?,
+            )),
             "Reload" => Ok(BrokerMessage::Reload),
             "GoBack" => Ok(BrokerMessage::GoBack),
             "GoForward" => Ok(BrokerMessage::GoForward),
@@ -2011,6 +2023,10 @@ impl WorkerMessage {
                 ("type", JsonValue::from("Error")),
                 ("message", JsonValue::from(message.as_str())),
             ]),
+            WorkerMessage::PdfData { data_b64 } => JsonValue::obj([
+                ("type", JsonValue::from("PdfData")),
+                ("data_b64", JsonValue::from(data_b64.as_str())),
+            ]),
         };
         val.to_json_string().into_bytes()
     }
@@ -2063,6 +2079,9 @@ impl WorkerMessage {
                 document_cookies: string_list_from_json(obj.get("document_cookies")),
             })),
             "FrameResult" => Ok(WorkerMessage::FrameResult(frame_meta_from_json(&obj)?)),
+            "PdfData" => Ok(WorkerMessage::PdfData {
+                data_b64: req_str(&obj, "data_b64")?.to_owned(),
+            }),
             "NavigationHistory" => {
                 let current_index = obj
                     .get("current_index")
@@ -2863,6 +2882,18 @@ impl SandboxedTab {
         self.send_expect_frame(&BrokerMessage::SetDocumentContent {
             html: html.to_owned(),
         })
+    }
+
+    /// Renders the current document under `@media print` into a zero-dependency
+    /// paginated PDF 1.4 byte stream, returning the base64-encoded PDF data.
+    pub fn print_to_pdf(&mut self, options: crate::PdfOptions) -> Result<String, BrokerError> {
+        match self.send_and_pump(&BrokerMessage::PrintToPdf(options))? {
+            WorkerMessage::PdfData { data_b64 } => Ok(data_b64),
+            WorkerMessage::Error { message } => Err(BrokerError::WorkerError(message)),
+            other => Err(BrokerError::Protocol(format!(
+                "expected PdfData from worker, got {other:?}"
+            ))),
+        }
     }
 
     /// Reloads the current page (bypassing HTTP cache lookup).
