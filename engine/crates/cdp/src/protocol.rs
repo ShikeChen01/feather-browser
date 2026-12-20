@@ -435,15 +435,23 @@ pub fn format_event(method: &str, params: &JsonValue, session_id: Option<&str>) 
 
 /// Returns a minimal valid CDP protocol descriptor JSON for `GET /json/protocol`.
 pub fn protocol_descriptor_json() -> JsonValue {
-    let domain = |name: &str, commands: &[&str]| {
+    let domain = |name: &str, commands: &[&str], events: &[&str]| {
         let cmd_list: Vec<JsonValue> = commands
             .iter()
             .map(|c| JsonValue::obj([("name", JsonValue::from(*c))]))
             .collect();
-        JsonValue::obj([
+        let mut obj = JsonValue::obj([
             ("domain", JsonValue::from(name)),
             ("commands", JsonValue::Array(cmd_list)),
-        ])
+        ]);
+        if !events.is_empty() {
+            let ev_list: Vec<JsonValue> = events
+                .iter()
+                .map(|e| JsonValue::obj([("name", JsonValue::from(*e))]))
+                .collect();
+            obj.set("events", JsonValue::Array(ev_list));
+        }
+        obj
     };
 
     JsonValue::obj([
@@ -457,7 +465,7 @@ pub fn protocol_descriptor_json() -> JsonValue {
         (
             "domains",
             JsonValue::Array(vec![
-                domain("Browser", &["getVersion", "close", "setDownloadBehavior"]),
+                domain("Browser", &["getVersion", "close", "setDownloadBehavior"], &[]),
                 domain(
                     "Target",
                     &[
@@ -472,13 +480,91 @@ pub fn protocol_descriptor_json() -> JsonValue {
                         "attachToTarget",
                         "detachFromTarget",
                     ],
+                    &[
+                        "targetCreated",
+                        "targetInfoChanged",
+                        "targetDestroyed",
+                        "attachedToTarget",
+                        "detachedFromTarget",
+                    ],
                 ),
-                domain("Page", &["enable", "navigate", "reload", "captureScreenshot"]),
-                domain("Runtime", &["enable", "evaluate"]),
-                domain("DOM", &["getDocument"]),
-                domain("Input", &["dispatchMouseEvent", "insertText"]),
-                domain("Emulation", &["setDeviceMetricsOverride"]),
-                domain("Network", &["enable", "getCookies"]),
+                domain(
+                    "Page",
+                    &[
+                        "enable",
+                        "disable",
+                        "navigate",
+                        "reload",
+                        "captureScreenshot",
+                        "getFrameTree",
+                        "getNavigationHistory",
+                        "navigateToHistoryEntry",
+                        "handleJavaScriptDialog",
+                        "addScriptToEvaluateOnNewDocument",
+                        "removeScriptToEvaluateOnNewDocument",
+                        "setLifecycleEventsEnabled",
+                        "createIsolatedWorld",
+                        "bringToFront",
+                    ],
+                    &[
+                        "frameNavigated",
+                        "domContentEventFired",
+                        "loadEventFired",
+                        "lifecycleEvent",
+                        "javascriptDialogOpening",
+                        "javascriptDialogClosed",
+                    ],
+                ),
+                domain(
+                    "Runtime",
+                    &["enable", "disable", "evaluate", "addBinding"],
+                    &[
+                        "executionContextCreated",
+                        "executionContextDestroyed",
+                        "consoleAPICalled",
+                        "exceptionThrown",
+                    ],
+                ),
+                domain(
+                    "DOM",
+                    &[
+                        "enable",
+                        "disable",
+                        "getDocument",
+                        "querySelector",
+                        "querySelectorAll",
+                        "getOuterHTML",
+                        "getBoxModel",
+                    ],
+                    &[],
+                ),
+                domain(
+                    "Input",
+                    &["dispatchMouseEvent", "dispatchKeyEvent", "insertText"],
+                    &[],
+                ),
+                domain(
+                    "Emulation",
+                    &["setDeviceMetricsOverride", "clearDeviceMetricsOverride"],
+                    &[],
+                ),
+                domain(
+                    "Network",
+                    &[
+                        "enable",
+                        "disable",
+                        "getCookies",
+                        "clearBrowserCookies",
+                        "setExtraHTTPHeaders",
+                        "getResponseBody",
+                    ],
+                    &[
+                        "requestWillBeSent",
+                        "responseReceived",
+                        "loadingFinished",
+                        "loadingFailed",
+                    ],
+                ),
             ]),
         ),
     ])

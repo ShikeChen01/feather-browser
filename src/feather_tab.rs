@@ -25,10 +25,10 @@ use std::time::{Duration, Instant};
 
 use feather_fetch::{DomainBlocklist, Fetcher};
 use feather_viewer::{
-    BrokerError, BrowserSession, CompactMemoryResult, ConsoleLogEntry, DEFAULT_MAX_FRAME_HEIGHT,
-    DEFAULT_MAX_FRAME_WIDTH, DialogRecord, JsEvalResult, Modifiers, NavigationHistory,
-    NetworkLogEntry, PointerKind, SandboxedTab, SandboxedTabConfig, TabCursor, TabFrameMeta,
-    WorkerSecurityStatus,
+    BrokerError, BrokerEventObserver, BrowserSession, CompactMemoryResult, ConsoleLogEntry,
+    DEFAULT_MAX_FRAME_HEIGHT, DEFAULT_MAX_FRAME_WIDTH, DialogRecord, ExceptionRecord, JsEvalResult,
+    Modifiers, NavigationHistory, NetworkLogEntry, PointerKind, SandboxedTab, SandboxedTabConfig,
+    TabCursor, TabFrameMeta, WorkerSecurityStatus,
 };
 
 /// Default User-Agent advertised by Feather's Rust engine profile.
@@ -251,6 +251,39 @@ pub trait FeatherTabObserver: Send + Sync + 'static {
     fn on_loading(&self, _tab_id: u32, _loading: bool) {}
     fn on_frame(&self, _tab_id: u32, _meta: &TabFrameMeta) {}
     fn on_crashed(&self, _tab_id: u32) {}
+    fn on_console(&self, _tab_id: u32, _entry: &ConsoleLogEntry) {}
+    fn on_exception(&self, _tab_id: u32, _record: &ExceptionRecord) {}
+    fn on_dialog(&self, _tab_id: u32, _record: &DialogRecord) {}
+    #[allow(clippy::too_many_arguments)]
+    fn on_network_request_will_be_sent(
+        &self,
+        _tab_id: u32,
+        _id: u64,
+        _method: &str,
+        _url: &str,
+        _headers: &[(String, String)],
+        _is_subresource: bool,
+        _timestamp_ms: u64,
+    ) {
+    }
+    fn on_network_response_received(&self, _tab_id: u32, _entry: &NetworkLogEntry) {}
+    fn on_network_loading_finished(
+        &self,
+        _tab_id: u32,
+        _id: u64,
+        _encoded_data_length: usize,
+        _timestamp_ms: u64,
+    ) {
+    }
+    fn on_network_loading_failed(
+        &self,
+        _tab_id: u32,
+        _id: u64,
+        _error: &str,
+        _blocked: bool,
+        _timestamp_ms: u64,
+    ) {
+    }
 }
 
 /// No-op observer used by headless CDP tabs and standalone unit tests.
@@ -264,6 +297,116 @@ struct SharedTabState {
     backgrounded: AtomicBool,
     snapshot: Mutex<FeatherTabSnapshot>,
     latest_frame: Mutex<Option<Arc<FramePixels>>>,
+    cdp_observer: Mutex<Option<Arc<dyn FeatherTabObserver>>>,
+}
+
+struct TabBrokerObserverBridge {
+    tab_id: u32,
+    primary: Arc<dyn FeatherTabObserver>,
+    shared: Arc<SharedTabState>,
+}
+
+impl TabBrokerObserverBridge {
+    fn secondary(&self) -> Option<Arc<dyn FeatherTabObserver>> {
+        self.shared
+            .cdp_observer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl BrokerEventObserver for TabBrokerObserverBridge {
+    fn on_console(&self, entry: &ConsoleLogEntry) {
+        self.primary.on_console(self.tab_id, entry);
+        if let Some(sec) = self.secondary() {
+            sec.on_console(self.tab_id, entry);
+        }
+    }
+
+    fn on_exception(&self, record: &ExceptionRecord) {
+        self.primary.on_exception(self.tab_id, record);
+        if let Some(sec) = self.secondary() {
+            sec.on_exception(self.tab_id, record);
+        }
+    }
+
+    fn on_dialog(&self, record: &DialogRecord) {
+        self.primary.on_dialog(self.tab_id, record);
+        if let Some(sec) = self.secondary() {
+            sec.on_dialog(self.tab_id, record);
+        }
+    }
+
+    fn on_network_request_will_be_sent(
+        &self,
+        id: u64,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        is_subresource: bool,
+        timestamp_ms: u64,
+    ) {
+        self.primary.on_network_request_will_be_sent(
+            self.tab_id,
+            id,
+            method,
+            url,
+            headers,
+            is_subresource,
+            timestamp_ms,
+        );
+        if let Some(sec) = self.secondary() {
+            sec.on_network_request_will_be_sent(
+                self.tab_id,
+                id,
+                method,
+                url,
+                headers,
+                is_subresource,
+                timestamp_ms,
+            );
+        }
+    }
+
+    fn on_network_response_received(&self, entry: &NetworkLogEntry) {
+        self.primary
+            .on_network_response_received(self.tab_id, entry);
+        if let Some(sec) = self.secondary() {
+            sec.on_network_response_received(self.tab_id, entry);
+        }
+    }
+
+    fn on_network_loading_finished(
+        &self,
+        id: u64,
+        encoded_data_length: usize,
+        timestamp_ms: u64,
+    ) {
+        self.primary.on_network_loading_finished(
+            self.tab_id,
+            id,
+            encoded_data_length,
+            timestamp_ms,
+        );
+        if let Some(sec) = self.secondary() {
+            sec.on_network_loading_finished(self.tab_id, id, encoded_data_length, timestamp_ms);
+        }
+    }
+
+    fn on_network_loading_failed(
+        &self,
+        id: u64,
+        error: &str,
+        blocked: bool,
+        timestamp_ms: u64,
+    ) {
+        self.primary
+            .on_network_loading_failed(self.tab_id, id, error, blocked, timestamp_ms);
+        if let Some(sec) = self.secondary() {
+            sec.on_network_loading_failed(self.tab_id, id, error, blocked, timestamp_ms);
+        }
+    }
 }
 
 enum TabCmd {
@@ -353,6 +496,10 @@ enum TabCmd {
         id: u64,
         reply: mpsc::SyncSender<Option<NetworkLogEntry>>,
     },
+    GetResponseBody {
+        id: u64,
+        reply: mpsc::SyncSender<Option<(String, bool)>>,
+    },
     SetExtraHeaders {
         headers: Vec<(String, String)>,
         reply: mpsc::SyncSender<()>,
@@ -426,6 +573,16 @@ impl FeatherTabHandle {
         self.shared
             .backgrounded
             .store(backgrounded, Ordering::Release);
+    }
+
+    /// Attaches or clears an auxiliary observer (used by CDP bridges on
+    /// pre-existing windowed tabs to receive broker telemetry events).
+    pub fn set_cdp_observer(&self, observer: Option<Arc<dyn FeatherTabObserver>>) {
+        *self
+            .shared
+            .cdp_observer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = observer;
     }
 
     /// Immediately clears and shrinks any broker-side cached RGBA framebuffer
@@ -636,6 +793,17 @@ impl FeatherTabHandle {
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx
             .send(TabCmd::GetNetworkRequest { id, reply })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().map_err(|_| BrokerError::WorkerCrashed)
+    }
+
+    pub fn network_response_body_sync(
+        &self,
+        id: u64,
+    ) -> Result<Option<(String, bool)>, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::GetResponseBody { id, reply })
             .map_err(|_| BrokerError::WorkerCrashed)?;
         rx.recv().map_err(|_| BrokerError::WorkerCrashed)
     }
@@ -865,6 +1033,7 @@ impl FeatherTab {
                 },
             }),
             latest_frame: Mutex::new(None),
+            cdp_observer: Mutex::new(None),
         });
 
         let profile_clone = Arc::clone(profile);
@@ -874,7 +1043,7 @@ impl FeatherTab {
             .name(thread_name)
             .spawn(move || {
                 let session = profile_clone.new_tab_session();
-                let sandboxed =
+                let mut sandboxed =
                     match SandboxedTab::spawn(profile_clone.worker_exe(), config, session) {
                         Ok(tab) => tab,
                         Err(err) => {
@@ -882,6 +1051,11 @@ impl FeatherTab {
                             return;
                         }
                     };
+                sandboxed.set_observer(Some(Arc::new(TabBrokerObserverBridge {
+                    tab_id,
+                    primary: Arc::clone(&observer),
+                    shared: Arc::clone(&shared_worker),
+                })));
                 let pid = sandboxed.child_pid();
                 let security = sandboxed.security_status().clone();
                 shared_worker.pid.store(pid, Ordering::Release);
@@ -1501,6 +1675,9 @@ fn run_tab_actor(
             }
             TabCmd::GetNetworkRequest { id, reply } => {
                 let _ = reply.send(sandboxed.network_request_by_id(id));
+            }
+            TabCmd::GetResponseBody { id, reply } => {
+                let _ = reply.send(sandboxed.network_response_body(id));
             }
             TabCmd::SetExtraHeaders { headers, reply } => {
                 sandboxed.set_extra_headers(headers);

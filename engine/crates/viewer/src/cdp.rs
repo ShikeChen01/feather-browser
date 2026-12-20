@@ -7,13 +7,13 @@
 //! HTTP/WebSocket handlers in [`feather_cdp`] forward commands to the worker
 //! over a channel and wait synchronously for the JSON-RPC response.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use feather_cdp::{
     BrowserVersion, CdpBackend, CdpError, CdpServer, CdpServerConfig, EventSink, JsonValue,
@@ -401,7 +401,14 @@ struct TabState {
     page_events_enabled: bool,
     lifecycle_events_enabled: bool,
     runtime_events_enabled: bool,
+    network_events_enabled: bool,
     execution_context_id: i64,
+    next_request_id: u64,
+    next_exception_id: u64,
+    response_bodies: VecDeque<(u64, String, bool)>,
+    response_body_bytes: usize,
+    event_sink: Arc<OnceLock<EventSink>>,
+    started_at: Instant,
     scripts_on_new_document: Vec<(String, String)>,
     next_new_doc_script_id: u64,
     scroll: (f32, f32),
@@ -415,7 +422,12 @@ struct TabState {
 }
 
 impl TabState {
-    fn new(id: String, session: BrowserSession) -> Self {
+    fn new(
+        id: String,
+        session: BrowserSession,
+        event_sink: Arc<OnceLock<EventSink>>,
+        started_at: Instant,
+    ) -> Self {
         Self {
             id,
             url: "about:blank".to_owned(),
@@ -429,7 +441,14 @@ impl TabState {
             page_events_enabled: false,
             lifecycle_events_enabled: false,
             runtime_events_enabled: false,
+            network_events_enabled: false,
             execution_context_id: 1,
+            next_request_id: 1,
+            next_exception_id: 1,
+            response_bodies: VecDeque::new(),
+            response_body_bytes: 0,
+            event_sink,
+            started_at,
             scripts_on_new_document: Vec::new(),
             next_new_doc_script_id: 1,
             scroll: (0.0, 0.0),
@@ -497,34 +516,285 @@ impl TabState {
         )])
     }
 
+    fn store_response_body(&mut self, id: u64, body: String, is_base64: bool) {
+        let len = body.len();
+        if len > crate::MAX_RESPONSE_BODY_ENTRY_BYTES || len > crate::MAX_RESPONSE_BODY_TOTAL_BYTES
+        {
+            return;
+        }
+        while self.response_body_bytes.saturating_add(len) > crate::MAX_RESPONSE_BODY_TOTAL_BYTES {
+            let Some((_, old, _)) = self.response_bodies.pop_front() else {
+                self.response_body_bytes = 0;
+                break;
+            };
+            self.response_body_bytes = self.response_body_bytes.saturating_sub(old.len());
+        }
+        self.response_body_bytes = self.response_body_bytes.saturating_add(len);
+        self.response_bodies.push_back((id, body, is_base64));
+    }
+
+    fn emit_script_events(&mut self) {
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        let Some(script) = page.script.as_mut() else {
+            return;
+        };
+        let console = script.take_console();
+        let exceptions = script.take_exceptions();
+        let dialogs = script.take_dialogs();
+        let Some(sink) = self.event_sink.get() else {
+            return;
+        };
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+        if self.runtime_events_enabled {
+            for msg in console {
+                sink.emit_event(
+                    Some(&self.id),
+                    "Runtime.consoleAPICalled",
+                    JsonValue::obj([
+                        ("type", JsonValue::from(msg.level.as_str())),
+                        (
+                            "args",
+                            JsonValue::Array(vec![JsonValue::obj([
+                                ("type", JsonValue::from("string")),
+                                ("value", JsonValue::from(msg.text.as_str())),
+                            ])]),
+                        ),
+                        (
+                            "executionContextId",
+                            JsonValue::from(self.execution_context_id),
+                        ),
+                        ("timestamp", JsonValue::from(ts_ms)),
+                    ]),
+                );
+            }
+            for exc in exceptions {
+                let exc_id = self.next_exception_id;
+                self.next_exception_id = self.next_exception_id.saturating_add(1);
+                let exc_url = if exc.url.is_empty() {
+                    self.url.as_str()
+                } else {
+                    exc.url.as_str()
+                };
+                let exc_obj = if exc.name.is_empty() {
+                    JsonValue::obj([
+                        ("type", JsonValue::from("string")),
+                        ("value", JsonValue::from(exc.message.as_str())),
+                        ("description", JsonValue::from(exc.message.as_str())),
+                    ])
+                } else {
+                    let desc = if exc.message.is_empty() {
+                        exc.name.clone()
+                    } else {
+                        format!("{}: {}", exc.name, exc.message)
+                    };
+                    JsonValue::obj([
+                        ("type", JsonValue::from("object")),
+                        ("subtype", JsonValue::from("error")),
+                        ("className", JsonValue::from(exc.name.as_str())),
+                        ("description", JsonValue::from(desc)),
+                    ])
+                };
+                sink.emit_event(
+                    Some(&self.id),
+                    "Runtime.exceptionThrown",
+                    JsonValue::obj([
+                        ("timestamp", JsonValue::from(ts_ms)),
+                        (
+                            "exceptionDetails",
+                            JsonValue::obj([
+                                ("exceptionId", JsonValue::from(exc_id)),
+                                ("text", JsonValue::from(exc.text.as_str())),
+                                ("lineNumber", JsonValue::from(u64::from(exc.line))),
+                                ("columnNumber", JsonValue::from(u64::from(exc.column))),
+                                ("url", JsonValue::from(exc_url)),
+                                (
+                                    "executionContextId",
+                                    JsonValue::from(self.execution_context_id),
+                                ),
+                                ("exception", exc_obj),
+                            ]),
+                        ),
+                    ]),
+                );
+            }
+        }
+        if self.page_events_enabled {
+            for dlg in dialogs {
+                sink.emit_event(
+                    Some(&self.id),
+                    "Page.javascriptDialogOpening",
+                    JsonValue::obj([
+                        ("url", JsonValue::from(self.url.as_str())),
+                        ("message", JsonValue::from(dlg.message.as_str())),
+                        ("type", JsonValue::from(dlg.kind.as_str())),
+                        ("hasBrowserHandler", JsonValue::Bool(true)),
+                        (
+                            "defaultPrompt",
+                            JsonValue::from(dlg.default_value.as_deref().unwrap_or("")),
+                        ),
+                    ]),
+                );
+                sink.emit_event(
+                    Some(&self.id),
+                    "Page.javascriptDialogClosed",
+                    JsonValue::obj([
+                        ("result", JsonValue::Bool(dlg.accepted)),
+                        (
+                            "userInput",
+                            JsonValue::from(dlg.response.as_deref().unwrap_or("")),
+                        ),
+                    ]),
+                );
+            }
+        }
+    }
+
     fn load_and_render(&mut self, raw_url: &str, is_reload: bool) -> Result<(), CdpError> {
         let trimmed = raw_url.trim();
         let is_blank = trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank");
+        let req_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        let loader_id = format!("loader-{}", self.loader_seq.saturating_add(1));
 
-        let page = if is_blank {
-            let mut blank = self
-                .session
+        if !is_blank && self.network_events_enabled
+            && let Some(sink) = self.event_sink.get()
+        {
+            let ts = self.started_at.elapsed().as_secs_f64();
+            let wall = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64());
+            sink.emit_event(
+                Some(&self.id),
+                "Network.requestWillBeSent",
+                JsonValue::obj([
+                    ("requestId", JsonValue::from(req_id.to_string())),
+                    ("loaderId", JsonValue::from(loader_id.as_str())),
+                    ("documentURL", JsonValue::from(trimmed)),
+                    (
+                        "request",
+                        JsonValue::obj([
+                            ("url", JsonValue::from(trimmed)),
+                            ("method", JsonValue::from("GET")),
+                            ("headers", JsonValue::empty_object()),
+                            ("initialPriority", JsonValue::from("VeryHigh")),
+                            (
+                                "referrerPolicy",
+                                JsonValue::from("strict-origin-when-cross-origin"),
+                            ),
+                        ]),
+                    ),
+                    ("timestamp", JsonValue::from(ts)),
+                    ("wallTime", JsonValue::from(wall)),
+                    (
+                        "initiator",
+                        JsonValue::obj([("type", JsonValue::from("other"))]),
+                    ),
+                    ("type", JsonValue::from("Document")),
+                ]),
+            );
+        }
+
+        let page_res = if is_blank {
+            self.session
                 .load(ABOUT_BLANK_DATA_URL)
-                .map_err(|e| CdpError::internal_error(format!("about:blank load failed: {e}")))?;
-            if let Ok(about_url) = Url::parse("about:blank", None) {
-                blank.url = about_url.clone();
-                blank.base = about_url;
-            }
-            blank
+                .map(|mut blank| {
+                    if let Ok(about_url) = Url::parse("about:blank", None) {
+                        blank.url = about_url.clone();
+                        blank.base = about_url;
+                    }
+                    blank
+                })
+                .map_err(|e| CdpError::internal_error(format!("about:blank load failed: {e}")))
         } else if is_reload {
             match self.session.reload() {
-                Some(res) => res
-                    .map_err(|e| CdpError::server_error(format!("reload failed: {e}")))?,
+                Some(res) => {
+                    res.map_err(|e| CdpError::server_error(format!("reload failed: {e}")))
+                }
                 None => self
                     .session
                     .navigate(trimmed)
-                    .map_err(|e| CdpError::server_error(format!("navigation failed: {e}")))?,
+                    .map_err(|e| CdpError::server_error(format!("navigation failed: {e}"))),
             }
         } else {
             self.session
                 .navigate(trimmed)
-                .map_err(|e| CdpError::server_error(format!("navigation failed: {e}")))?
+                .map_err(|e| CdpError::server_error(format!("navigation failed: {e}")))
         };
+
+        let page = match page_res {
+            Ok(p) => p,
+            Err(err) => {
+                if !is_blank && self.network_events_enabled
+                    && let Some(sink) = self.event_sink.get()
+                {
+                    let ts = self.started_at.elapsed().as_secs_f64();
+                    sink.emit_event(
+                        Some(&self.id),
+                        "Network.loadingFailed",
+                        JsonValue::obj([
+                            ("requestId", JsonValue::from(req_id.to_string())),
+                            ("timestamp", JsonValue::from(ts)),
+                            ("type", JsonValue::from("Document")),
+                            ("errorText", JsonValue::from(err.message.as_str())),
+                            ("canceled", JsonValue::Bool(false)),
+                        ]),
+                    );
+                }
+                return Err(err);
+            }
+        };
+
+        if !is_blank {
+            let body_html = page.document.outer_html(page.document.root());
+            let body_len = body_html.len();
+            let final_url = page.url.href().to_owned();
+            let mime = match page.syntax {
+                crate::Syntax::Xml => "application/xhtml+xml",
+                crate::Syntax::Html => "text/html",
+            };
+            self.store_response_body(req_id, body_html, false);
+            if self.network_events_enabled
+                && let Some(sink) = self.event_sink.get()
+            {
+                let ts = self.started_at.elapsed().as_secs_f64();
+                sink.emit_event(
+                    Some(&self.id),
+                    "Network.responseReceived",
+                    JsonValue::obj([
+                        ("requestId", JsonValue::from(req_id.to_string())),
+                        ("loaderId", JsonValue::from(loader_id.as_str())),
+                        ("timestamp", JsonValue::from(ts)),
+                        ("type", JsonValue::from("Document")),
+                        (
+                            "response",
+                            JsonValue::obj([
+                                ("url", JsonValue::from(final_url.as_str())),
+                                ("status", JsonValue::from(200_u64)),
+                                ("statusText", JsonValue::from("OK")),
+                                ("headers", JsonValue::empty_object()),
+                                ("mimeType", JsonValue::from(mime)),
+                                ("encodedDataLength", JsonValue::from(body_len as u64)),
+                            ]),
+                        ),
+                        ("frameId", JsonValue::from(self.id.as_str())),
+                    ]),
+                );
+                sink.emit_event(
+                    Some(&self.id),
+                    "Network.loadingFinished",
+                    JsonValue::obj([
+                        ("requestId", JsonValue::from(req_id.to_string())),
+                        ("timestamp", JsonValue::from(ts)),
+                        ("encodedDataLength", JsonValue::from(body_len as u64)),
+                    ]),
+                );
+            }
+        }
+
         let mode = if is_reload {
             InstallHistory::Reload
         } else {
@@ -725,6 +995,7 @@ impl TabState {
         if scrolled {
             self.repaint()?;
         }
+        self.emit_script_events();
         Ok(())
     }
 
@@ -1019,6 +1290,7 @@ impl TabState {
         if !redrawn && self.sync_script_scrolls() {
             self.repaint()?;
         }
+        self.emit_script_events();
         Ok(false)
     }
 
@@ -1139,7 +1411,7 @@ impl EngineWorker {
             }
         };
         let session = self.new_tab_session()?;
-        let mut tab = TabState::new(id, session);
+        let mut tab = TabState::new(id, session, Arc::clone(&self.event_sink), self.started_at);
         tab.load_and_render(url, false)?;
         let info = tab.target_info();
         self.active_target_id = Some(tab.id.clone());
@@ -2110,9 +2382,70 @@ impl EngineWorker {
                     JsonValue::Array(cookies_json),
                 )]))
             }
-            "Network.enable"
-            | "Network.disable"
-            | "Network.setExtraHTTPHeaders"
+            "Network.enable" => {
+                if target_id.is_some() {
+                    let tab = self.find_tab_mut(target_id)?;
+                    tab.network_events_enabled = true;
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Network.disable" => {
+                if target_id.is_some() {
+                    let tab = self.find_tab_mut(target_id)?;
+                    tab.network_events_enabled = false;
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Network.getResponseBody" => {
+                let req_id = params
+                    .get("requestId")
+                    .and_then(|v| {
+                        v.as_str()
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .or_else(|| v.as_u64())
+                    })
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing or invalid 'requestId' parameter")
+                    })?;
+                let tab = self.find_tab_mut(target_id)?;
+                let Some((_, body, is_b64)) = tab.response_bodies.iter().find(|(id, _, _)| *id == req_id)
+                else {
+                    return Err(CdpError::server_error(
+                        "No resource with given identifier found",
+                    ));
+                };
+                Ok(JsonValue::obj([
+                    ("body", JsonValue::from(body.as_str())),
+                    ("base64Encoded", JsonValue::Bool(*is_b64)),
+                ]))
+            }
+            "Page.handleJavaScriptDialog" => {
+                let accept = params
+                    .get("accept")
+                    .and_then(JsonValue::as_bool)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing boolean 'accept' parameter")
+                    })?;
+                let prompt_text = params
+                    .get("promptText")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                let policy = feather_runtime::DialogPolicy {
+                    accept,
+                    prompt_text,
+                };
+                let tab = self.find_tab_mut(target_id)?;
+                if let Some(scripting) = tab.session.scripting.as_mut() {
+                    scripting.dialog_policy = policy.clone();
+                }
+                if let Some(page) = tab.page.as_mut()
+                    && let Some(script) = page.script.as_mut()
+                {
+                    script.set_dialog_policy(policy);
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Network.setExtraHTTPHeaders"
             | "Network.setCacheDisabled"
             | "Network.setUserAgentOverride"
             | "Network.setBypassServiceWorker"
@@ -2272,6 +2605,7 @@ impl EngineWorker {
                     )) = eval_out
                     {
                         info_dirty |= tab.sync_script_url_and_history();
+                        tab.emit_script_events();
                         let submission_target = submission.filter(|sub| {
                             tab.page
                                 .as_ref()
@@ -2434,6 +2768,7 @@ impl EngineWorker {
                 continue;
             };
             info_dirty |= tab.sync_script_url_and_history();
+            tab.emit_script_events();
 
             let submission_target = submission.filter(|sub| {
                 tab.page

@@ -19,12 +19,15 @@ use feather_cdp::{
     BrowserVersion, CdpBackend, CdpError, CdpServer, CdpServerConfig, EventSink, JsonValue,
     ServerHandle, TargetInfo, base64_encode, random_target_id,
 };
-use feather_viewer::{BrokerError, JsEvalResult, Modifiers, PointerKind, key};
+use feather_viewer::{
+    BrokerError, ConsoleLogEntry, DialogRecord, ExceptionRecord, JsEvalResult, Modifiers,
+    NetworkLogEntry, PointerKind, key,
+};
 use tao::event_loop::EventLoopProxy;
 
 use crate::Ev;
 use crate::feather_tab::{
-    FEATHER_USER_AGENT, FeatherProfile, FeatherTab, FeatherTabHandle, NoopObserver,
+    FEATHER_USER_AGENT, FeatherProfile, FeatherTab, FeatherTabHandle, FeatherTabObserver,
 };
 
 const MAX_CDP_TABS: usize = 64;
@@ -130,6 +133,21 @@ trait TargetStore: Send + Sync + 'static {
 struct WindowedTargetStore {
     proxy: EventLoopProxy<Ev>,
     registry: Arc<WindowedTargetRegistry>,
+    protocol_states: Arc<Mutex<HashMap<String, TargetProtocolState>>>,
+    event_sink: Arc<OnceLock<EventSink>>,
+    started_at: Instant,
+}
+
+impl WindowedTargetStore {
+    fn attach_observer(&self, target_id: &str, handle: &FeatherTabHandle) {
+        let obs = Arc::new(CdpTabObserver {
+            target_id: target_id.to_owned(),
+            protocol_states: Arc::clone(&self.protocol_states),
+            event_sink: Arc::clone(&self.event_sink),
+            started_at: self.started_at,
+        });
+        handle.set_cdp_observer(Some(obs));
+    }
 }
 
 impl TargetStore for WindowedTargetStore {
@@ -153,6 +171,7 @@ impl TargetStore for WindowedTargetStore {
         let (mut info, handle) = rx
             .recv()
             .map_err(|_| CdpError::internal_error("browser window dropped CreateTarget reply"))??;
+        self.attach_observer(&info.target_id, &handle);
         let snap = handle.snapshot();
         let meta = handle
             .navigate_sync(
@@ -195,6 +214,7 @@ impl TargetStore for WindowedTargetStore {
         if let Some(entry) = self.registry.find(target_id)
             && let Some(handle) = entry.handle
         {
+            self.attach_observer(target_id, &handle);
             return Ok(handle);
         }
         let (reply, rx) = mpsc::sync_channel(1);
@@ -204,8 +224,11 @@ impl TargetStore for WindowedTargetStore {
                 reply,
             }))
             .map_err(|_| CdpError::server_error("browser window event loop closed"))?;
-        rx.recv()
-            .map_err(|_| CdpError::internal_error("browser window dropped EnsureLoaded reply"))?
+        let handle = rx
+            .recv()
+            .map_err(|_| CdpError::internal_error("browser window dropped EnsureLoaded reply"))??;
+        self.attach_observer(target_id, &handle);
+        Ok(handle)
     }
 
     fn target_info(&self, target_id: &str) -> Option<TargetInfo> {
@@ -241,13 +264,24 @@ struct HeadlessState {
 
 struct HeadlessTargetStore {
     profile: Arc<FeatherProfile>,
+    protocol_states: Arc<Mutex<HashMap<String, TargetProtocolState>>>,
+    event_sink: Arc<OnceLock<EventSink>>,
+    started_at: Instant,
     state: Mutex<HeadlessState>,
 }
 
 impl HeadlessTargetStore {
-    fn new(profile: Arc<FeatherProfile>) -> Self {
+    fn new(
+        profile: Arc<FeatherProfile>,
+        protocol_states: Arc<Mutex<HashMap<String, TargetProtocolState>>>,
+        event_sink: Arc<OnceLock<EventSink>>,
+        started_at: Instant,
+    ) -> Self {
         Self {
             profile,
+            protocol_states,
+            event_sink,
+            started_at,
             state: Mutex::new(HeadlessState {
                 tabs: Vec::new(),
                 active_id: None,
@@ -298,11 +332,17 @@ impl TargetStore for HeadlessTargetStore {
             (num, id)
         };
 
+        let observer = Arc::new(CdpTabObserver {
+            target_id: target_id.clone(),
+            protocol_states: Arc::clone(&self.protocol_states),
+            event_sink: Arc::clone(&self.event_sink),
+            started_at: self.started_at,
+        });
         let tab = FeatherTab::spawn(
             tab_num,
             &self.profile,
             (DEFAULT_VIEWPORT_WIDTH, DEFAULT_VIEWPORT_HEIGHT, 1.0),
-            Arc::new(NoopObserver),
+            observer,
         )
         .map_err(|err| CdpError::internal_error(format!("failed to spawn sandboxed tab: {err}")))?;
 
@@ -439,6 +479,7 @@ struct TargetProtocolState {
     page_events_enabled: bool,
     lifecycle_events_enabled: bool,
     runtime_events_enabled: bool,
+    network_events_enabled: bool,
     execution_context_id: i64,
     loader_seq: u64,
     scripts_on_new_document: Vec<(String, String)>,
@@ -452,6 +493,7 @@ impl TargetProtocolState {
             page_events_enabled: false,
             lifecycle_events_enabled: false,
             runtime_events_enabled: false,
+            network_events_enabled: false,
             execution_context_id: 1,
             loader_seq: 1,
             scripts_on_new_document: Vec::new(),
@@ -466,24 +508,315 @@ impl TargetProtocolState {
     }
 }
 
+struct CdpTabObserver {
+    target_id: String,
+    protocol_states: Arc<Mutex<HashMap<String, TargetProtocolState>>>,
+    event_sink: Arc<OnceLock<EventSink>>,
+    started_at: Instant,
+}
+
+impl CdpTabObserver {
+    fn state_snapshot(&self) -> (bool, bool, bool, i64, u64) {
+        let map = self
+            .protocol_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match map.get(&self.target_id) {
+            Some(st) => (
+                st.runtime_events_enabled,
+                st.page_events_enabled,
+                st.network_events_enabled,
+                st.execution_context_id,
+                st.loader_seq,
+            ),
+            None => (false, false, false, 1, 1),
+        }
+    }
+}
+
+impl FeatherTabObserver for CdpTabObserver {
+    fn on_console(&self, _tab_id: u32, entry: &ConsoleLogEntry) {
+        let (runtime_enabled, _, _, ctx_id, _) = self.state_snapshot();
+        if !runtime_enabled {
+            return;
+        }
+        let Some(sink) = self.event_sink.get() else {
+            return;
+        };
+        sink.emit_event(
+            Some(&self.target_id),
+            "Runtime.consoleAPICalled",
+            JsonValue::obj([
+                ("type", JsonValue::from(entry.level.as_str())),
+                (
+                    "args",
+                    JsonValue::Array(vec![JsonValue::obj([
+                        ("type", JsonValue::from("string")),
+                        ("value", JsonValue::from(entry.text.as_str())),
+                    ])]),
+                ),
+                ("executionContextId", JsonValue::from(ctx_id)),
+                ("timestamp", JsonValue::from(entry.timestamp_ms as f64)),
+            ]),
+        );
+    }
+
+    fn on_exception(&self, _tab_id: u32, record: &ExceptionRecord) {
+        let (runtime_enabled, _, _, ctx_id, _) = self.state_snapshot();
+        if !runtime_enabled {
+            return;
+        }
+        let Some(sink) = self.event_sink.get() else {
+            return;
+        };
+        let exc_obj = if record.name.is_empty() {
+            JsonValue::obj([
+                ("type", JsonValue::from("string")),
+                ("value", JsonValue::from(record.message.as_str())),
+                ("description", JsonValue::from(record.message.as_str())),
+            ])
+        } else {
+            let desc = if record.message.is_empty() {
+                record.name.clone()
+            } else {
+                format!("{}: {}", record.name, record.message)
+            };
+            JsonValue::obj([
+                ("type", JsonValue::from("object")),
+                ("subtype", JsonValue::from("error")),
+                ("className", JsonValue::from(record.name.as_str())),
+                ("description", JsonValue::from(desc)),
+            ])
+        };
+        sink.emit_event(
+            Some(&self.target_id),
+            "Runtime.exceptionThrown",
+            JsonValue::obj([
+                ("timestamp", JsonValue::from(record.timestamp_ms as f64)),
+                (
+                    "exceptionDetails",
+                    JsonValue::obj([
+                        ("exceptionId", JsonValue::from(record.id)),
+                        ("text", JsonValue::from(record.text.as_str())),
+                        ("lineNumber", JsonValue::from(u64::from(record.line))),
+                        ("columnNumber", JsonValue::from(u64::from(record.column))),
+                        ("url", JsonValue::from(record.url.as_str())),
+                        ("executionContextId", JsonValue::from(ctx_id)),
+                        ("exception", exc_obj),
+                    ]),
+                ),
+            ]),
+        );
+    }
+
+    fn on_dialog(&self, _tab_id: u32, record: &DialogRecord) {
+        let (_, page_enabled, _, _, _) = self.state_snapshot();
+        if !page_enabled {
+            return;
+        }
+        let Some(sink) = self.event_sink.get() else {
+            return;
+        };
+        sink.emit_event(
+            Some(&self.target_id),
+            "Page.javascriptDialogOpening",
+            JsonValue::obj([
+                ("url", JsonValue::from(record.url.as_str())),
+                ("message", JsonValue::from(record.message.as_str())),
+                ("type", JsonValue::from(record.kind.as_str())),
+                ("hasBrowserHandler", JsonValue::Bool(true)),
+                (
+                    "defaultPrompt",
+                    JsonValue::from(record.default_value.as_deref().unwrap_or("")),
+                ),
+            ]),
+        );
+        sink.emit_event(
+            Some(&self.target_id),
+            "Page.javascriptDialogClosed",
+            JsonValue::obj([
+                ("result", JsonValue::Bool(record.accepted)),
+                (
+                    "userInput",
+                    JsonValue::from(record.response.as_deref().unwrap_or("")),
+                ),
+            ]),
+        );
+    }
+
+    fn on_network_request_will_be_sent(
+        &self,
+        _tab_id: u32,
+        id: u64,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        is_subresource: bool,
+        timestamp_ms: u64,
+    ) {
+        let (_, _, network_enabled, _, loader_seq) = self.state_snapshot();
+        if !network_enabled {
+            return;
+        }
+        let Some(sink) = self.event_sink.get() else {
+            return;
+        };
+        let ts = self.started_at.elapsed().as_secs_f64();
+        let wall_time = (timestamp_ms as f64) / 1000.0;
+        let resource_type = if is_subresource { "Other" } else { "Document" };
+        let priority = if is_subresource { "Medium" } else { "VeryHigh" };
+        sink.emit_event(
+            Some(&self.target_id),
+            "Network.requestWillBeSent",
+            JsonValue::obj([
+                ("requestId", JsonValue::from(id.to_string())),
+                ("loaderId", JsonValue::from(format!("loader-{loader_seq}"))),
+                ("documentURL", JsonValue::from(url)),
+                (
+                    "request",
+                    JsonValue::obj([
+                        ("url", JsonValue::from(url)),
+                        ("method", JsonValue::from(method)),
+                        ("headers", cdp_headers_object(headers)),
+                        ("initialPriority", JsonValue::from(priority)),
+                        (
+                            "referrerPolicy",
+                            JsonValue::from("strict-origin-when-cross-origin"),
+                        ),
+                    ]),
+                ),
+                ("timestamp", JsonValue::from(ts)),
+                ("wallTime", JsonValue::from(wall_time)),
+                (
+                    "initiator",
+                    JsonValue::obj([("type", JsonValue::from("other"))]),
+                ),
+                ("type", JsonValue::from(resource_type)),
+            ]),
+        );
+    }
+
+    fn on_network_response_received(&self, _tab_id: u32, entry: &NetworkLogEntry) {
+        let (_, _, network_enabled, _, loader_seq) = self.state_snapshot();
+        if !network_enabled {
+            return;
+        }
+        let Some(sink) = self.event_sink.get() else {
+            return;
+        };
+        let ts = self.started_at.elapsed().as_secs_f64();
+        let mime_type = mime_type_from_content_type(entry.content_type.as_deref());
+        let resource_type = cdp_resource_type(entry.is_subresource, &mime_type);
+        sink.emit_event(
+            Some(&self.target_id),
+            "Network.responseReceived",
+            JsonValue::obj([
+                ("requestId", JsonValue::from(entry.id.to_string())),
+                ("loaderId", JsonValue::from(format!("loader-{loader_seq}"))),
+                ("timestamp", JsonValue::from(ts)),
+                ("type", JsonValue::from(resource_type)),
+                (
+                    "response",
+                    JsonValue::obj([
+                        ("url", JsonValue::from(entry.final_url.as_str())),
+                        ("status", JsonValue::from(u64::from(entry.status))),
+                        ("statusText", JsonValue::from(entry.status_text.as_str())),
+                        ("headers", cdp_headers_object(&entry.response_headers)),
+                        ("mimeType", JsonValue::from(mime_type)),
+                        (
+                            "encodedDataLength",
+                            JsonValue::from(entry.response_bytes as u64),
+                        ),
+                    ]),
+                ),
+                ("frameId", JsonValue::from(self.target_id.as_str())),
+            ]),
+        );
+    }
+
+    fn on_network_loading_finished(
+        &self,
+        _tab_id: u32,
+        id: u64,
+        encoded_data_length: usize,
+        _timestamp_ms: u64,
+    ) {
+        let (_, _, network_enabled, _, _) = self.state_snapshot();
+        if !network_enabled {
+            return;
+        }
+        let Some(sink) = self.event_sink.get() else {
+            return;
+        };
+        let ts = self.started_at.elapsed().as_secs_f64();
+        sink.emit_event(
+            Some(&self.target_id),
+            "Network.loadingFinished",
+            JsonValue::obj([
+                ("requestId", JsonValue::from(id.to_string())),
+                ("timestamp", JsonValue::from(ts)),
+                (
+                    "encodedDataLength",
+                    JsonValue::from(encoded_data_length as u64),
+                ),
+            ]),
+        );
+    }
+
+    fn on_network_loading_failed(
+        &self,
+        _tab_id: u32,
+        id: u64,
+        error: &str,
+        blocked: bool,
+        _timestamp_ms: u64,
+    ) {
+        let (_, _, network_enabled, _, _) = self.state_snapshot();
+        if !network_enabled {
+            return;
+        }
+        let Some(sink) = self.event_sink.get() else {
+            return;
+        };
+        let ts = self.started_at.elapsed().as_secs_f64();
+        let mut params = JsonValue::obj([
+            ("requestId", JsonValue::from(id.to_string())),
+            ("timestamp", JsonValue::from(ts)),
+            ("type", JsonValue::from("Other")),
+            ("errorText", JsonValue::from(error)),
+            ("canceled", JsonValue::Bool(false)),
+        ]);
+        if blocked {
+            params.set("blockedReason", JsonValue::from("other"));
+        }
+        sink.emit_event(Some(&self.target_id), "Network.loadingFailed", params);
+    }
+}
+
 struct FeatherCdpBackend<S: TargetStore> {
     store: S,
     profile: Arc<FeatherProfile>,
-    protocol_states: Mutex<HashMap<String, TargetProtocolState>>,
+    protocol_states: Arc<Mutex<HashMap<String, TargetProtocolState>>>,
     event_sink: Arc<OnceLock<EventSink>>,
     closed: AtomicBool,
     started_at: Instant,
 }
 
 impl<S: TargetStore> FeatherCdpBackend<S> {
-    fn new(store: S, profile: Arc<FeatherProfile>, event_sink: Arc<OnceLock<EventSink>>) -> Self {
+    fn new(
+        store: S,
+        profile: Arc<FeatherProfile>,
+        protocol_states: Arc<Mutex<HashMap<String, TargetProtocolState>>>,
+        event_sink: Arc<OnceLock<EventSink>>,
+        started_at: Instant,
+    ) -> Self {
         Self {
             store,
             profile,
-            protocol_states: Mutex::new(HashMap::new()),
+            protocol_states,
             event_sink,
             closed: AtomicBool::new(false),
-            started_at: Instant::now(),
+            started_at,
         }
     }
 
@@ -791,9 +1124,53 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     JsonValue::Array(cookies_json),
                 )]))
             }
-            "Network.enable"
-            | "Network.disable"
-            | "Network.setCacheDisabled"
+            "Network.enable" => {
+                if let Some(tid) = target_id {
+                    let tab = self.store.resolve_tab(tid)?;
+                    let snap = tab.snapshot();
+                    self.with_state(tid, &snap.url, &snap.title, |st| {
+                        st.network_events_enabled = true;
+                    });
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Network.disable" => {
+                if let Some(tid) = target_id {
+                    let tab = self.store.resolve_tab(tid)?;
+                    let snap = tab.snapshot();
+                    self.with_state(tid, &snap.url, &snap.title, |st| {
+                        st.network_events_enabled = false;
+                    });
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "Network.getResponseBody" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let req_id = params
+                    .get("requestId")
+                    .and_then(|v| {
+                        v.as_str()
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .or_else(|| v.as_u64())
+                    })
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing or invalid 'requestId' parameter")
+                    })?;
+                let Some((body, base64_encoded)) = tab
+                    .network_response_body_sync(req_id)
+                    .map_err(map_broker_err)?
+                else {
+                    return Err(CdpError::server_error(
+                        "No resource with given identifier found",
+                    ));
+                };
+                Ok(JsonValue::obj([
+                    ("body", JsonValue::from(body)),
+                    ("base64Encoded", JsonValue::Bool(base64_encoded)),
+                ]))
+            }
+            "Network.setCacheDisabled"
             | "Network.setUserAgentOverride"
             | "Network.setBypassServiceWorker"
             | "Network.emulateNetworkConditions"
@@ -1758,10 +2135,20 @@ impl FeatherCdpServer {
         registry: Arc<WindowedTargetRegistry>,
     ) -> Result<Self, String> {
         let event_sink_cell = Arc::new(OnceLock::new());
+        let protocol_states = Arc::new(Mutex::new(HashMap::new()));
+        let started_at = Instant::now();
         let backend = Arc::new(FeatherCdpBackend::new(
-            WindowedTargetStore { proxy, registry },
+            WindowedTargetStore {
+                proxy,
+                registry,
+                protocol_states: Arc::clone(&protocol_states),
+                event_sink: Arc::clone(&event_sink_cell),
+                started_at,
+            },
             profile,
+            protocol_states,
             Arc::clone(&event_sink_cell),
+            started_at,
         ));
         Self::start_with_backend(backend, event_sink_cell, config)
     }
@@ -1774,10 +2161,19 @@ impl FeatherCdpServer {
         initial_urls: &[String],
     ) -> Result<Self, String> {
         let event_sink_cell = Arc::new(OnceLock::new());
+        let protocol_states = Arc::new(Mutex::new(HashMap::new()));
+        let started_at = Instant::now();
         let backend = Arc::new(FeatherCdpBackend::new(
-            HeadlessTargetStore::new(Arc::clone(&profile)),
+            HeadlessTargetStore::new(
+                Arc::clone(&profile),
+                Arc::clone(&protocol_states),
+                Arc::clone(&event_sink_cell),
+                started_at,
+            ),
             profile,
+            protocol_states,
             Arc::clone(&event_sink_cell),
+            started_at,
         ));
 
         if initial_urls.is_empty() {
@@ -1872,6 +2268,53 @@ fn map_broker_err(err: BrokerError) -> CdpError {
         BrokerError::WorkerCrashed => CdpError::server_error("target content worker crashed"),
         BrokerError::InvalidArgument(msg) => CdpError::invalid_params(msg),
         other => CdpError::server_error(other.to_string()),
+    }
+}
+
+fn cdp_headers_object(headers: &[(String, String)]) -> JsonValue {
+    let mut map: Vec<(String, String)> = Vec::new();
+    for (k, v) in headers {
+        if let Some((_, existing)) = map.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+            existing.push('\n');
+            existing.push_str(v);
+        } else {
+            map.push((k.clone(), v.clone()));
+        }
+    }
+    let mut obj = JsonValue::empty_object();
+    for (k, v) in map {
+        obj.set(k, JsonValue::from(v));
+    }
+    obj
+}
+
+fn mime_type_from_content_type(content_type: Option<&str>) -> String {
+    content_type
+        .and_then(|ct| ct.split(';').next())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "application/octet-stream".to_owned())
+}
+
+fn cdp_resource_type(is_subresource: bool, mime_type: &str) -> &'static str {
+    if !is_subresource {
+        return "Document";
+    }
+    if mime_type.contains("javascript") || mime_type.contains("ecmascript") {
+        "Script"
+    } else if mime_type == "text/css" {
+        "Stylesheet"
+    } else if mime_type.starts_with("image/") {
+        "Image"
+    } else if mime_type.starts_with("font/") || mime_type.contains("woff") {
+        "Font"
+    } else if mime_type.starts_with("audio/") || mime_type.starts_with("video/") {
+        "Media"
+    } else if mime_type.contains("json") || mime_type.contains("xml") || mime_type == "text/plain"
+    {
+        "Fetch"
+    } else {
+        "Other"
     }
 }
 
@@ -2542,10 +2985,20 @@ mod tests {
         )
         .expect("open FeatherProfile");
 
+        let event_sink_cell = Arc::new(OnceLock::new());
+        let protocol_states = Arc::new(Mutex::new(HashMap::new()));
+        let started_at = Instant::now();
         let backend = FeatherCdpBackend::new(
-            HeadlessTargetStore::new(Arc::clone(&profile)),
+            HeadlessTargetStore::new(
+                Arc::clone(&profile),
+                Arc::clone(&protocol_states),
+                Arc::clone(&event_sink_cell),
+                started_at,
+            ),
             Arc::clone(&profile),
-            Arc::new(OnceLock::new()),
+            protocol_states,
+            event_sink_cell,
+            started_at,
         );
         let page1_url = format!("http://{addr}/page1");
         let page2_url = format!("http://{addr}/page2");
@@ -2800,6 +3253,441 @@ mod tests {
         backend.shutdown_store();
         stop.store(true, Ordering::Release);
         let _ = std::net::TcpStream::connect(addr);
+        let _ = server_thread.join();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cdp_websocket_delivers_standard_events_and_response_bodies() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::AtomicUsize;
+        use std::thread;
+        use std::time::Duration;
+
+        use feather_cdp::ws::{
+            DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_MESSAGE_BYTES, Opcode, WsMessage, read_message,
+            write_frame,
+        };
+
+        struct WsClient {
+            reader: BufReader<TcpStream>,
+            writer: TcpStream,
+            next_id: i64,
+            events: Vec<JsonValue>,
+        }
+
+        impl WsClient {
+            fn connect(addr: SocketAddr, path: &str) -> Self {
+                let mut stream = TcpStream::connect(addr).expect("connect CDP ws");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let req = format!(
+                    "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n\
+                     Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                     Sec-WebSocket-Version: 13\r\n\r\n"
+                );
+                stream.write_all(req.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                let writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut status = String::new();
+                reader.read_line(&mut status).unwrap();
+                assert!(status.contains("101"), "expected 101, got {status}");
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                Self {
+                    reader,
+                    writer,
+                    next_id: 1,
+                    events: Vec::new(),
+                }
+            }
+
+            fn send_cmd(&mut self, method: &str, params: JsonValue) -> JsonValue {
+                let id = self.next_id;
+                self.next_id += 1;
+                let msg = JsonValue::obj([
+                    ("id", JsonValue::from(id)),
+                    ("method", JsonValue::from(method)),
+                    ("params", params),
+                ])
+                .to_json_string();
+                write_frame(
+                    &mut self.writer,
+                    Opcode::Text,
+                    true,
+                    msg.as_bytes(),
+                    Some([0x12, 0x34, 0x56, 0x78]),
+                )
+                .unwrap();
+                self.writer.flush().unwrap();
+                loop {
+                    let frame = read_message(
+                        &mut self.reader,
+                        false,
+                        DEFAULT_MAX_FRAME_BYTES,
+                        DEFAULT_MAX_MESSAGE_BYTES,
+                        None,
+                        |_| Ok(()),
+                    )
+                    .expect("read ws reply");
+                    if let WsMessage::Text(txt) = frame {
+                        let parsed = JsonValue::parse(&txt).expect("parse cdp json");
+                        if parsed.get("id").and_then(JsonValue::as_i64) == Some(id) {
+                            return parsed;
+                        }
+                        self.events.push(parsed);
+                    }
+                }
+            }
+
+            fn drain_events_for(&mut self, duration: Duration) {
+                let _ = self
+                    .reader
+                    .get_ref()
+                    .set_read_timeout(Some(Duration::from_millis(80)));
+                let deadline = Instant::now() + duration;
+                while Instant::now() < deadline {
+                    match read_message(
+                        &mut self.reader,
+                        false,
+                        DEFAULT_MAX_FRAME_BYTES,
+                        DEFAULT_MAX_MESSAGE_BYTES,
+                        None,
+                        |_| Ok(()),
+                    ) {
+                        Ok(WsMessage::Text(txt)) => {
+                            if let Ok(parsed) = JsonValue::parse(&txt) {
+                                self.events.push(parsed);
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                let _ = self
+                    .reader
+                    .get_ref()
+                    .set_read_timeout(Some(Duration::from_secs(5)));
+            }
+        }
+
+        let worker_exe = crate::feather_tab::discover_worker_exe(None)
+            .expect("locate built feather-viewer.exe");
+
+        let pixels = vec![0x77u8; 4 * 4 * 4];
+        let png_bytes = feather_canvas::encode_png(4, 4, &pixels).expect("encode png");
+        let png_srv = png_bytes.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test HTTP server");
+        let http_addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let server_thread = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, ct, body): (&str, &str, Vec<u8>) = match path {
+                    "/" => (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        concat!(
+                            "<!doctype html><html><head><title>CDP Events</title></head><body>",
+                            "<img src=\"/dot.png\" width=\"4\" height=\"4\">",
+                            "<script>",
+                            "console.warn('cdp-warn-1');",
+                            "window.prompt('Enter token', 'abc');",
+                            "fetch('/payload.json').then(r => r.text()).then(t => { window.__json = t; });",
+                            "throw new RangeError('cdp-boom');",
+                            "</script></body></html>",
+                        )
+                        .as_bytes()
+                        .to_vec(),
+                    ),
+                    "/payload.json" => (
+                        "200 OK",
+                        "application/json",
+                        br#"{"hello":"cdp"}"#.to_vec(),
+                    ),
+                    "/dot.png" => ("200 OK", "image/png", png_srv.clone()),
+                    _ => ("404 Not Found", "text/plain", b"nope".to_vec()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "feather-cdp-events-ws-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let profile = FeatherProfile::open(
+            tmp_dir.clone(),
+            worker_exe,
+            true,
+            crate::BUILTIN_BLOCKLIST,
+            Some("blocked-cdp.invalid\n"),
+        )
+        .expect("open profile");
+
+        let cdp_server =
+            FeatherCdpServer::start_headless(profile, CdpServerConfig::with_port(0), &[])
+                .expect("start headless cdp");
+
+        // Discover the initial target ID from /json/list.
+        let mut http = TcpStream::connect(cdp_server.addr()).unwrap();
+        http.write_all(
+            format!(
+                "GET /json/list HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                cdp_server.addr()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut raw_list = String::new();
+        http.read_to_string(&mut raw_list).unwrap();
+        let body_json = raw_list.split("\r\n\r\n").nth(1).unwrap();
+        let targets = JsonValue::parse(body_json).unwrap();
+        let tid = targets.as_array().unwrap()[0]
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+
+        let mut ws = WsClient::connect(cdp_server.addr(), &format!("/devtools/page/{tid}"));
+        assert!(ws.send_cmd("Runtime.enable", JsonValue::empty_object()).get("error").is_none());
+        assert!(ws.send_cmd("Page.enable", JsonValue::empty_object()).get("error").is_none());
+        assert!(ws.send_cmd("Network.enable", JsonValue::empty_object()).get("error").is_none());
+        assert!(
+            ws.send_cmd(
+                "Page.handleJavaScriptDialog",
+                JsonValue::obj([
+                    ("accept", JsonValue::Bool(true)),
+                    ("promptText", JsonValue::from("secret-val")),
+                ]),
+            )
+            .get("error")
+            .is_none()
+        );
+
+        let nav = ws.send_cmd(
+            "Page.navigate",
+            JsonValue::obj([("url", JsonValue::from(format!("http://{http_addr}/")))]),
+        );
+        assert!(nav.get("error").is_none(), "navigate failed: {nav:?}");
+
+        // Wait for async fetch('/payload.json') to complete and events to arrive.
+        for _ in 0..15 {
+            let check = ws.send_cmd(
+                "Runtime.evaluate",
+                JsonValue::obj([("expression", JsonValue::from("window.__json || ''"))]),
+            );
+            if check
+                .get("result")
+                .and_then(|r| r.get("result"))
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str)
+                .is_some_and(|s| s.contains("cdp"))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+
+        // Trigger a blocked subresource fetch to verify Network.loadingFailed.
+        let _ = ws.send_cmd(
+            "Runtime.evaluate",
+            JsonValue::obj([(
+                "expression",
+                JsonValue::from("fetch('http://blocked-cdp.invalid/t.js').catch(() => {})"),
+            )]),
+        );
+        for _ in 0..10 {
+            ws.drain_events_for(Duration::from_millis(60));
+            if ws
+                .events
+                .iter()
+                .any(|e| e.get("method").and_then(JsonValue::as_str) == Some("Network.loadingFailed"))
+            {
+                break;
+            }
+        }
+
+        let has_event = |method: &str| {
+            ws.events
+                .iter()
+                .any(|e| e.get("method").and_then(JsonValue::as_str) == Some(method))
+        };
+
+        assert!(
+            ws.events.iter().any(|e| {
+                e.get("method").and_then(JsonValue::as_str) == Some("Runtime.consoleAPICalled")
+                    && e.get("params")
+                        .and_then(|p| p.get("type"))
+                        .and_then(JsonValue::as_str)
+                        == Some("warning")
+                    && e.get("params")
+                        .and_then(|p| p.get("args"))
+                        .and_then(JsonValue::as_array)
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.get("value"))
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|s| s.contains("cdp-warn-1"))
+            }),
+            "expected Runtime.consoleAPICalled warning event in {:?}",
+            ws.events
+        );
+        assert!(
+            ws.events.iter().any(|e| {
+                e.get("method").and_then(JsonValue::as_str) == Some("Runtime.exceptionThrown")
+                    && e.get("params")
+                        .and_then(|p| p.get("exceptionDetails"))
+                        .and_then(|d| d.get("text"))
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|s| s.contains("RangeError") && s.contains("cdp-boom"))
+            }),
+            "expected Runtime.exceptionThrown event in {:?}",
+            ws.events
+        );
+        assert!(
+            ws.events.iter().any(|e| {
+                e.get("method").and_then(JsonValue::as_str)
+                    == Some("Page.javascriptDialogOpening")
+                    && e.get("params")
+                        .and_then(|p| p.get("type"))
+                        .and_then(JsonValue::as_str)
+                        == Some("prompt")
+                    && e.get("params")
+                        .and_then(|p| p.get("defaultPrompt"))
+                        .and_then(JsonValue::as_str)
+                        == Some("abc")
+            }),
+            "expected Page.javascriptDialogOpening event in {:?}",
+            ws.events
+        );
+        assert!(
+            ws.events.iter().any(|e| {
+                e.get("method").and_then(JsonValue::as_str) == Some("Page.javascriptDialogClosed")
+                    && e.get("params")
+                        .and_then(|p| p.get("result"))
+                        .and_then(JsonValue::as_bool)
+                        == Some(true)
+                    && e.get("params")
+                        .and_then(|p| p.get("userInput"))
+                        .and_then(JsonValue::as_str)
+                        == Some("secret-val")
+            }),
+            "expected Page.javascriptDialogClosed event in {:?}",
+            ws.events
+        );
+        assert!(has_event("Network.requestWillBeSent"));
+        assert!(has_event("Network.responseReceived"));
+        assert!(has_event("Network.loadingFinished"));
+        assert!(has_event("Network.loadingFailed"));
+
+        // Find requestIds from Network.responseReceived events for /payload.json and /dot.png.
+        let find_req_id = |suffix: &str| -> String {
+            ws.events
+                .iter()
+                .find_map(|e| {
+                    if e.get("method").and_then(JsonValue::as_str)
+                        != Some("Network.responseReceived")
+                    {
+                        return None;
+                    }
+                    let url = e
+                        .get("params")
+                        .and_then(|p| p.get("response"))
+                        .and_then(|r| r.get("url"))
+                        .and_then(JsonValue::as_str)?;
+                    if url.ends_with(suffix) {
+                        e.get("params")
+                            .and_then(|p| p.get("requestId"))
+                            .and_then(JsonValue::as_str)
+                            .map(str::to_owned)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| panic!("missing responseReceived for {suffix}"))
+        };
+
+        let json_req_id = find_req_id("/payload.json");
+        let png_req_id = find_req_id("/dot.png");
+
+        let json_body_resp = ws.send_cmd(
+            "Network.getResponseBody",
+            JsonValue::obj([("requestId", JsonValue::from(json_req_id.as_str()))]),
+        );
+        assert_eq!(
+            json_body_resp
+                .get("result")
+                .and_then(|r| r.get("body"))
+                .and_then(JsonValue::as_str),
+            Some(r#"{"hello":"cdp"}"#)
+        );
+        assert_eq!(
+            json_body_resp
+                .get("result")
+                .and_then(|r| r.get("base64Encoded"))
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+
+        let png_body_resp = ws.send_cmd(
+            "Network.getResponseBody",
+            JsonValue::obj([("requestId", JsonValue::from(png_req_id.as_str()))]),
+        );
+        assert_eq!(
+            png_body_resp
+                .get("result")
+                .and_then(|r| r.get("base64Encoded"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            png_body_resp
+                .get("result")
+                .and_then(|r| r.get("body"))
+                .and_then(JsonValue::as_str),
+            Some(base64_encode(&png_bytes).as_str())
+        );
+
+        let missing_body = ws.send_cmd(
+            "Network.getResponseBody",
+            JsonValue::obj([("requestId", JsonValue::from("999999"))]),
+        );
+        assert!(missing_body.get("error").is_some());
+
+        cdp_server.shutdown();
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(http_addr);
         let _ = server_thread.join();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
