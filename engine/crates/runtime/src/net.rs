@@ -983,8 +983,10 @@ fn n_decode(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
     if lower == "utf-16le" || lower == "utf-16be" {
         let le = lower == "utf-16le";
         let mut units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|p| if le { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) })
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&p| if le { u16::from_le_bytes(p) } else { u16::from_be_bytes(p) })
             .collect();
         let odd = bytes.len() % 2 == 1;
         // Lone surrogates become U+FFFD (or fail).

@@ -466,7 +466,7 @@ impl Canvas2D {
         if self.attributes.alpha {
             return;
         }
-        for px in self.pixels.chunks_exact_mut(4) {
+        for px in self.pixels.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
     }
@@ -515,7 +515,7 @@ impl Canvas2D {
                 .map_err(|_| CanvasError::OutOfMemory)?;
             out.resize(len, 0);
             if !self.attributes.alpha {
-                for px in out.chunks_exact_mut(4) {
+                for px in out.as_chunks_mut::<4>().0 {
                     px[3] = 255;
                 }
             }
@@ -523,8 +523,8 @@ impl Canvas2D {
         }
         out.try_reserve_exact(self.pixels.len())
             .map_err(|_| CanvasError::OutOfMemory)?;
-        for px in self.pixels.chunks_exact(4) {
-            let c = Rgba::from_premul_u8([px[0], px[1], px[2], px[3]]);
+        for &px in self.pixels.as_chunks::<4>().0 {
+            let c = Rgba::from_premul_u8(px);
             out.push(c.r);
             out.push(c.g);
             out.push(c.b);

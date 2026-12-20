@@ -838,10 +838,9 @@ pub fn meta(text: &str, key: &str) -> Vec<String> {
 pub fn generated_page(root: &Path, rel: &str) -> Option<String> {
     let js = if let Some(base) = rel.strip_suffix(".any.html") {
         format!("{base}.any.js")
-    } else if let Some(base) = rel.strip_suffix(".window.html") {
-        format!("{base}.window.js")
     } else {
-        return None;
+        let base = rel.strip_suffix(".window.html")?;
+        format!("{base}.window.js")
     };
     let text = std::fs::read_to_string(root.join(&js)).ok()?;
     let mut page = String::from("<!doctype html>\n<meta charset=utf-8>\n");

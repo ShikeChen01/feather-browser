@@ -649,7 +649,7 @@ fn main() {
     );
     let slow: Vec<&FileResult> = {
         let mut v: Vec<&FileResult> = results.iter().collect();
-        v.sort_by(|a, b| b.elapsed.cmp(&a.elapsed));
+        v.sort_by_key(|a| std::cmp::Reverse(a.elapsed));
         v.into_iter().take(5).collect()
     };
     for r in slow {

@@ -136,9 +136,9 @@ impl Encoding {
 }
 
 fn utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> String {
-    let pairs = bytes.chunks_exact(2);
-    let odd_byte = !pairs.remainder().is_empty();
-    let units = pairs.map(|pair| unit([pair[0], pair[1]]));
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    let odd_byte = !remainder.is_empty();
+    let units = pairs.iter().map(|&pair| unit(pair));
     let mut text: String = char::decode_utf16(units)
         .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
         .collect();

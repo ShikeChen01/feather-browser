@@ -348,7 +348,7 @@ impl PdfWriter {
         let mut rgb = Vec::new();
         rgb.try_reserve_exact(rgb_len)
             .map_err(|_| "out of memory allocating PDF RGB buffer".to_owned())?;
-        for px in rgba.chunks_exact(4) {
+        for px in rgba.as_chunks::<4>().0 {
             let a = u16::from(px[3]);
             if a == 255 {
                 rgb.push(px[0]);
@@ -592,11 +592,11 @@ mod tests {
         let mut writer = PdfWriter::new(&opts).unwrap();
         // Page 1: 4x4 opaque red, Page 2: 4x4 semi-transparent blue.
         let mut p1 = vec![0u8; 4 * 4 * 4];
-        for px in p1.chunks_exact_mut(4) {
+        for px in p1.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[255, 0, 0, 255]);
         }
         let mut p2 = vec![0u8; 4 * 4 * 4];
-        for px in p2.chunks_exact_mut(4) {
+        for px in p2.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[0, 0, 255, 128]);
         }
         writer.add_rgba_page(4, 4, &p1).unwrap();

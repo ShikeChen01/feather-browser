@@ -4674,13 +4674,11 @@ fn build_full_ax_tree(document: &Document, page_title: &str, max_depth: usize) -
                     entries[p].child_indices.push(idx);
                 }
             }
-            NodeKind::DocumentFragment => {
-                if depth < max_depth {
-                    let mut child = document.last_child(node);
-                    while let Some(c) = child {
-                        stack.push((c, parent_idx, depth + 1));
-                        child = document.prev_sibling(c);
-                    }
+            NodeKind::DocumentFragment if depth < max_depth => {
+                let mut child = document.last_child(node);
+                while let Some(c) = child {
+                    stack.push((c, parent_idx, depth + 1));
+                    child = document.prev_sibling(c);
                 }
             }
             _ => {}

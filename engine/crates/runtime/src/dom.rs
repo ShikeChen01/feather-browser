@@ -887,10 +887,10 @@ fn equal_nodes(h: &HostState, a: NodeId, b: NodeId) -> bool {
                     _ => return false,
                 }
             }
-            NodeKind::Text | NodeKind::Comment => {
-                if character_data(doc, x) != character_data(doc, y) {
-                    return false;
-                }
+            NodeKind::Text | NodeKind::Comment
+                if character_data(doc, x) != character_data(doc, y) =>
+            {
+                return false;
             }
             _ => {}
         }

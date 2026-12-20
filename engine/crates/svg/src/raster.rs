@@ -562,7 +562,7 @@ pub(crate) fn render_document_par(
 }
 
 fn unpremultiply(data: &mut [u8]) {
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a == 0 {
             px[..3].fill(0);
@@ -576,7 +576,7 @@ fn unpremultiply(data: &mut [u8]) {
 }
 
 fn premultiply(data: &mut [u8]) {
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         let a = u16::from(px[3]);
         if a < 255 {
             for c in &mut px[..3] {

@@ -334,16 +334,13 @@ fn encode_with_alphabet(input: &[u8], alphabet: &[u8; 64], pad: bool) -> String 
         return String::new();
     }
 
-    let chunks = input.chunks_exact(3);
-    let rem = chunks.remainder();
-    for chunk in chunks {
-        if let [b0, b1, b2] = *chunk {
-            let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-            out.push(alphabet[((n >> 18) & 0x3f) as usize] as char);
-            out.push(alphabet[((n >> 12) & 0x3f) as usize] as char);
-            out.push(alphabet[((n >> 6) & 0x3f) as usize] as char);
-            out.push(alphabet[(n & 0x3f) as usize] as char);
-        }
+    let (chunks, rem) = input.as_chunks::<3>();
+    for &[b0, b1, b2] in chunks {
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(alphabet[((n >> 18) & 0x3f) as usize] as char);
+        out.push(alphabet[((n >> 12) & 0x3f) as usize] as char);
+        out.push(alphabet[((n >> 6) & 0x3f) as usize] as char);
+        out.push(alphabet[(n & 0x3f) as usize] as char);
     }
 
     match *rem {
@@ -455,23 +452,20 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     out.try_reserve_exact(out_len).ok()?;
 
-    let chunks = data.chunks_exact(4);
-    let rem = chunks.remainder();
+    let (chunks, rem) = data.as_chunks::<4>();
 
-    for chunk in chunks {
-        if let [c0, c1, c2, c3] = *chunk {
-            let v0 = decode_b64_byte(c0)?;
-            let v1 = decode_b64_byte(c1)?;
-            let v2 = decode_b64_byte(c2)?;
-            let v3 = decode_b64_byte(c3)?;
-            let n = (u32::from(v0) << 18)
-                | (u32::from(v1) << 12)
-                | (u32::from(v2) << 6)
-                | u32::from(v3);
-            out.push((n >> 16) as u8);
-            out.push((n >> 8) as u8);
-            out.push(n as u8);
-        }
+    for &[c0, c1, c2, c3] in chunks {
+        let v0 = decode_b64_byte(c0)?;
+        let v1 = decode_b64_byte(c1)?;
+        let v2 = decode_b64_byte(c2)?;
+        let v3 = decode_b64_byte(c3)?;
+        let n = (u32::from(v0) << 18)
+            | (u32::from(v1) << 12)
+            | (u32::from(v2) << 6)
+            | u32::from(v3);
+        out.push((n >> 16) as u8);
+        out.push((n >> 8) as u8);
+        out.push(n as u8);
     }
 
     match *rem {

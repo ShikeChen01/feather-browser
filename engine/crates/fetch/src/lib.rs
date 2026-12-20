@@ -409,7 +409,7 @@ impl FetchResponse {
 }
 
 enum StreamBody {
-    Live(feather_net::StreamingResponse),
+    Live(Box<feather_net::StreamingResponse>),
     Buffered(io::Cursor<Vec<u8>>),
 }
 
@@ -1879,7 +1879,7 @@ impl Fetcher {
             status,
             status_text,
             headers,
-            body: StreamBody::Live(stream),
+            body: StreamBody::Live(Box::new(stream)),
             from_cache: false,
             revalidated: false,
             cache_tee,

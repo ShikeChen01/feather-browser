@@ -765,10 +765,11 @@ fn trap_delete(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
                         return Ok(Value::TRUE);
                     }
                 }
-                k if has_named(&k) => {
-                    if named_value(cx, slot, &name)?.is_some() && !shadowed(cx, t, key)? {
-                        return Ok(Value::FALSE);
-                    }
+                k if has_named(&k)
+                    && named_value(cx, slot, &name)?.is_some()
+                    && !shadowed(cx, t, key)? =>
+                {
+                    return Ok(Value::FALSE);
                 }
                 _ => {}
             }
@@ -934,10 +935,11 @@ fn trap_define(cx: &mut Cx<'_>, _this: Value, args: Args) -> JsResult<Value> {
                     storage_set(cx, local, &name, &text)?;
                     return Ok(Value::TRUE);
                 }
-                k if k.is_html_collection() => {
-                    if named_value(cx, slot, &name)?.is_some() && !shadowed(cx, t, key)? {
-                        return Ok(Value::FALSE);
-                    }
+                k if k.is_html_collection()
+                    && named_value(cx, slot, &name)?.is_some()
+                    && !shadowed(cx, t, key)? =>
+                {
+                    return Ok(Value::FALSE);
                 }
                 _ => {}
             }

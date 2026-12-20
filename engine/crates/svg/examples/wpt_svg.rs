@@ -97,7 +97,14 @@ fn compare(a: &Pic, b: &Pic) -> Result<(), String> {
     let mut bad = 0usize;
     let mut worst = 0u8;
     let verbose = std::env::var_os("WPT_VERBOSE").is_some();
-    for (i, (p, q)) in a.px.chunks_exact(4).zip(b.px.chunks_exact(4)).enumerate() {
+    for (i, (p, q)) in a
+        .px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.px.as_chunks::<4>().0)
+        .enumerate()
+    {
         // Over white, as a page shows them.
         let on_white = |p: &[u8], c: usize| -> u8 {
             let a = u32::from(p[3]);

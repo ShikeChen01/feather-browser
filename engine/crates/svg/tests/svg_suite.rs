@@ -22,7 +22,7 @@ fn assert_pixel_near(actual: [u8; 4], expected: [u8; 4], tol: u8, label: &str) {
 }
 
 fn count_opaque_pixels(rgba: &[u8]) -> usize {
-    rgba.chunks_exact(4).filter(|px| px[3] >= 128).count()
+    rgba.as_chunks::<4>().0.iter().filter(|px| px[3] >= 128).count()
 }
 
 // ============================================================================

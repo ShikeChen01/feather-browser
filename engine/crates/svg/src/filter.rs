@@ -879,8 +879,10 @@ pub(crate) fn apply(
                 Src::Alpha => {
                     let mut data = run.alloc()?;
                     for (d, s) in data
-                        .chunks_exact_mut(4)
-                        .zip(graphic_img.data.chunks_exact(4))
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(graphic_img.data.as_chunks::<4>().0)
                     {
                         d[3] = s[3];
                     }
@@ -945,7 +947,7 @@ pub(crate) fn apply(
             .map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8),
     );
     // Keep premultiplied invariants after rounding.
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         let a = px[3];
         px[0] = px[0].min(a);
         px[1] = px[1].min(a);
@@ -1003,7 +1005,7 @@ fn to_space(img: &mut Img, linear: bool) {
     } else {
         linear_to_srgb
     };
-    for px in img.data.chunks_exact_mut(4) {
+    for px in img.data.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a <= 0.0 {
             px[..3].fill(0.0);
@@ -1097,7 +1099,12 @@ fn run_primitive(run: &mut Run<'_>, p: &Primitive, inputs: &mut [Img], sub: IRec
                     *v = srgb_to_linear(*v);
                 }
             }
-            for (d, s) in shadow.chunks_exact_mut(4).zip(src.data.chunks_exact(4)) {
+            for (d, s) in shadow
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.data.as_chunks::<4>().0)
+            {
                 d[3] = s[3];
             }
             let (dsx, dsy) = run.device_pair(sx.max(0.0), sy.max(0.0));
@@ -1105,7 +1112,7 @@ fn run_primitive(run: &mut Run<'_>, p: &Primitive, inputs: &mut [Img], sub: IRec
             let (ddx, ddy) = run.device_offset(*dx, *dy);
             let mut moved = run.alloc()?;
             offset(&shadow, &mut moved, w, h, ddx, ddy);
-            for px in moved.chunks_exact_mut(4) {
+            for px in moved.as_chunks_mut::<4>().0 {
                 let a = px[3] * color[3];
                 px[0] = c[0] * a;
                 px[1] = c[1] * a;
@@ -1113,7 +1120,12 @@ fn run_primitive(run: &mut Run<'_>, p: &Primitive, inputs: &mut [Img], sub: IRec
                 px[3] = a;
             }
             // The input over its shadow.
-            for (d, s) in moved.chunks_exact_mut(4).zip(src.data.chunks_exact(4)) {
+            for (d, s) in moved
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.data.as_chunks::<4>().0)
+            {
                 let inv = 1.0 - s[3];
                 for k in 0..4 {
                     d[k] = s[k] + d[k] * inv;
@@ -1131,8 +1143,10 @@ fn run_primitive(run: &mut Run<'_>, p: &Primitive, inputs: &mut [Img], sub: IRec
             let mut bottom = take(inputs, 1)?;
             for (d, s) in bottom
                 .data
-                .chunks_exact_mut(4)
-                .zip(top.data.chunks_exact(4))
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(top.data.as_chunks::<4>().0)
             {
                 let r = scan::blend([s[0], s[1], s[2], s[3]], [d[0], d[1], d[2], d[3]], *mode);
                 d.copy_from_slice(&r);
@@ -1142,7 +1156,7 @@ fn run_primitive(run: &mut Run<'_>, p: &Primitive, inputs: &mut [Img], sub: IRec
         }
         Kind::ColorMatrix { matrix: m, .. } => {
             let mut img = take(inputs, 0)?;
-            for px in img.data.chunks_exact_mut(4) {
+            for px in img.data.as_chunks_mut::<4>().0 {
                 let a = px[3];
                 let (r, g, b) = if a > 0.0 {
                     (px[0] / a, px[1] / a, px[2] / a)
@@ -1166,8 +1180,10 @@ fn run_primitive(run: &mut Run<'_>, p: &Primitive, inputs: &mut [Img], sub: IRec
             let mut bottom = take(inputs, 1)?;
             for (d, s) in bottom
                 .data
-                .chunks_exact_mut(4)
-                .zip(top.data.chunks_exact(4))
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(top.data.as_chunks::<4>().0)
             {
                 let (sa, da) = (s[3], d[3]);
                 let mut o = [0.0f32; 4];
@@ -1220,7 +1236,12 @@ fn run_primitive(run: &mut Run<'_>, p: &Primitive, inputs: &mut [Img], sub: IRec
         Kind::Merge { .. } => {
             let mut data = run.alloc()?;
             for img in inputs.iter() {
-                for (d, s) in data.chunks_exact_mut(4).zip(img.data.chunks_exact(4)) {
+                for (d, s) in data
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(img.data.as_chunks::<4>().0)
+                {
                     let inv = 1.0 - s[3];
                     for c in 0..4 {
                         d[c] = s[c] + d[c] * inv;
@@ -1235,7 +1256,7 @@ fn run_primitive(run: &mut Run<'_>, p: &Primitive, inputs: &mut [Img], sub: IRec
         }
         Kind::ComponentTransfer { funcs, .. } => {
             let mut img = take(inputs, 0)?;
-            for px in img.data.chunks_exact_mut(4) {
+            for px in img.data.as_chunks_mut::<4>().0 {
                 let a = px[3];
                 let mut c = if a > 0.0 {
                     [px[0] / a, px[1] / a, px[2] / a, a]

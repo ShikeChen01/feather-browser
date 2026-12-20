@@ -2481,10 +2481,7 @@ pub fn run_content_worker() -> Result<(), String> {
 
     let mut worker = ContentWorker::new(ipc.clone(), slot);
 
-    loop {
-        let Some(cmd) = ipc.recv_command()? else {
-            break;
-        };
+    while let Some(cmd) = ipc.recv_command()? {
         let reply = match cmd {
             BrokerMessage::Navigate {
                 url,
