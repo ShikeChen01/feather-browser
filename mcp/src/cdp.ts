@@ -44,10 +44,19 @@ interface Pending {
   timer: NodeJS.Timeout;
 }
 
-interface WireReply {
+interface WireMessage {
   id?: number;
+  method?: string;
+  params?: Record<string, unknown>;
+  sessionId?: string;
   result?: unknown;
   error?: { code?: number; message?: string };
+}
+
+export interface CdpEvent {
+  method: string;
+  params: Record<string, unknown>;
+  sessionId?: string;
 }
 
 export interface SendOptions {
@@ -60,6 +69,7 @@ export class CdpConnection {
   private readonly pending = new Map<number, Pending>();
   private closed = false;
   private readonly closeListeners: Array<() => void> = [];
+  private readonly eventListeners = new Set<(event: CdpEvent) => void>();
 
   private constructor(
     private readonly socket: WebSocket,
@@ -108,6 +118,15 @@ export class CdpConnection {
     else this.closeListeners.push(listener);
   }
 
+  /** Subscribes to incoming CDP event frames (messages without `id`). Returns an unsubscribe callback. */
+  onEvent(listener: (event: CdpEvent) => void): () => void {
+    if (this.closed) return () => undefined;
+    this.eventListeners.add(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
+  }
+
   send<T = Record<string, unknown>>(method: string, params: object = {}, options: SendOptions = {}): Promise<T> {
     if (this.closed) return Promise.reject(new CdpClosedError());
     const id = this.nextId++;
@@ -142,28 +161,44 @@ export class CdpConnection {
 
   private onMessage(data: unknown): void {
     if (typeof data !== "string") return;
-    let reply: WireReply;
+    let message: WireMessage;
     try {
-      reply = JSON.parse(data) as WireReply;
+      message = JSON.parse(data) as WireMessage;
     } catch {
       return;
     }
-    // Events (no id) are not needed: every command this server uses is answered when its work is done.
-    if (typeof reply.id !== "number") return;
-    const waiting = this.pending.get(reply.id);
+    if (typeof message.id !== "number") {
+      if (typeof message.method === "string" && this.eventListeners.size > 0) {
+        const event: CdpEvent = {
+          method: message.method,
+          params: message.params && typeof message.params === "object" ? message.params : {},
+          ...(typeof message.sessionId === "string" ? { sessionId: message.sessionId } : {})
+        };
+        for (const listener of [...this.eventListeners]) {
+          try {
+            listener(event);
+          } catch {
+            // One event listener failing must not disrupt other listeners or replies.
+          }
+        }
+      }
+      return;
+    }
+    const waiting = this.pending.get(message.id);
     if (!waiting) return;
-    this.pending.delete(reply.id);
+    this.pending.delete(message.id);
     clearTimeout(waiting.timer);
-    if (reply.error) {
-      waiting.reject(new CdpError(reply.error.message ?? "Unknown browser error", waiting.method, reply.error.code));
+    if (message.error) {
+      waiting.reject(new CdpError(message.error.message ?? "Unknown browser error", waiting.method, message.error.code));
     } else {
-      waiting.resolve(reply.result ?? {});
+      waiting.resolve(message.result ?? {});
     }
   }
 
   private onClosed(): void {
     if (this.closed) return;
     this.closed = true;
+    this.eventListeners.clear();
     for (const [, waiting] of this.pending) {
       clearTimeout(waiting.timer);
       waiting.reject(new CdpClosedError());

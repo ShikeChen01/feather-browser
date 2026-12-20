@@ -17,7 +17,7 @@ export const MAX_INLINE_IMAGE_BYTES = 3_500_000;
 export const RELEASES_URL = "https://github.com/ShikeChen01/feather-browser/releases/latest";
 
 export interface Config {
-  /** Explicit path to feather.exe (FEATHER_BIN), if set. */
+  /** Explicit path to the Feather executable (FEATHER_BIN), if set. */
   featherBin: string | undefined;
   /** Folder that holds per-run profiles: <root>/sessions/<id>. */
   dataRoot: string;
@@ -48,9 +48,17 @@ function nonEmpty(value: string | undefined): string | undefined {
 }
 
 export function defaultDataRoot(): string {
-  const local = nonEmpty(process.env.LOCALAPPDATA);
-  if (local) return path.join(local, "FeatherMCP");
-  return path.join(os.homedir(), ".feather-mcp");
+  if (process.platform === "win32") {
+    const local = nonEmpty(process.env.LOCALAPPDATA);
+    if (local) return path.join(local, "FeatherMCP");
+    return path.join(os.homedir(), ".feather-mcp");
+  }
+  if (process.platform === "darwin") {
+    return path.join(os.homedir(), "Library", "Application Support", "FeatherMCP");
+  }
+  const xdg = nonEmpty(process.env.XDG_DATA_HOME);
+  if (xdg) return path.join(xdg, "feather-mcp");
+  return path.join(os.homedir(), ".local", "share", "feather-mcp");
 }
 
 export function loadConfig(): Config {

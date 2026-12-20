@@ -1,6 +1,7 @@
 /**
- * Owns the Feather process: finds feather.exe, starts it headless with its
- * own engine, keeps the list of tabs, and makes sure nothing is left running.
+ * Owns the Feather process: finds the Feather executable, starts it headless
+ * with its own engine, keeps the list of tabs, and makes sure nothing is left
+ * running.
  *
  * Each server process gets a private Feather with a private profile folder,
  * so several agents can browse at once without sharing cookies or racing on
@@ -9,6 +10,7 @@
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -80,21 +82,16 @@ function isAlive(pid: number): boolean {
   }
 }
 
-/** Working-set size per process id, from `tasklist`. Empty off Windows or on failure. */
-function workingSets(): Promise<Map<number, number>> {
+function psWorkingSets(): Promise<Map<number, number>> {
   return new Promise(resolve => {
     const sizes = new Map<number, number>();
-    if (process.platform !== "win32") {
-      resolve(sizes);
-      return;
-    }
-    execFile("tasklist", ["/FO", "CSV", "/NH"], { windowsHide: true, timeout: 8000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
+    execFile("ps", ["-eo", "pid=,rss="], { timeout: 8000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
       if (!error) {
         for (const line of stdout.split(/\r?\n/)) {
-          // "feather.exe","15516","Console","1","26,088 K"
-          const cells = line.split('","');
-          const pid = Number(cells[1]);
-          const kilobytes = Number((cells[4] ?? "").replace(/\D/g, ""));
+          const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+          if (!match) continue;
+          const pid = Number(match[1]);
+          const kilobytes = Number(match[2]);
           if (Number.isInteger(pid) && Number.isFinite(kilobytes)) sizes.set(pid, kilobytes * 1024);
         }
       }
@@ -103,16 +100,78 @@ function workingSets(): Promise<Map<number, number>> {
   });
 }
 
+/** Resident / working-set size in bytes per process id. */
+function workingSets(): Promise<Map<number, number>> {
+  if (process.platform === "win32") {
+    return new Promise(resolve => {
+      const sizes = new Map<number, number>();
+      execFile("tasklist", ["/FO", "CSV", "/NH"], { windowsHide: true, timeout: 8000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
+        if (!error) {
+          for (const line of stdout.split(/\r?\n/)) {
+            // "feather.exe","15516","Console","1","26,088 K"
+            const cells = line.split('","');
+            const pid = Number(cells[1]);
+            const kilobytes = Number((cells[4] ?? "").replace(/\D/g, ""));
+            if (Number.isInteger(pid) && Number.isFinite(kilobytes)) sizes.set(pid, kilobytes * 1024);
+          }
+        }
+        resolve(sizes);
+      });
+    });
+  }
+  if (process.platform === "linux") {
+    const sizes = new Map<number, number>();
+    try {
+      for (const entry of readdirSync("/proc")) {
+        if (!/^\d+$/.test(entry)) continue;
+        const pid = Number(entry);
+        try {
+          const rollup = readFileSync(`/proc/${entry}/smaps_rollup`, "utf8");
+          const rss = /^Rss:\s+(\d+)\s+kB/m.exec(rollup);
+          if (rss?.[1]) {
+            const kb = Number(rss[1]);
+            if (Number.isFinite(kb)) sizes.set(pid, kb * 1024);
+          }
+        } catch {
+          // Process exited or belongs to another user.
+        }
+      }
+    } catch {
+      // /proc unavailable; fall through to ps.
+    }
+    if (sizes.size > 0) return Promise.resolve(sizes);
+  }
+  return psWorkingSets();
+}
+
 function isFeatherProcess(pid: number): boolean {
-  if (process.platform !== "win32") return false;
-  const listed = spawnSync("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true, timeout: 8000 });
-  return typeof listed.stdout === "string" && /^"feather\.exe"/im.test(listed.stdout);
+  if (process.platform === "win32") {
+    const listed = spawnSync("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true, timeout: 8000 });
+    return typeof listed.stdout === "string" && /^"feather\.exe"/im.test(listed.stdout);
+  }
+  if (process.platform === "linux") {
+    try {
+      const comm = readFileSync(`/proc/${pid}/comm`, "utf8").trim();
+      return comm === "feather";
+    } catch {
+      // Fall back to ps below.
+    }
+  }
+  const listed = spawnSync("ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf8", timeout: 5000 });
+  const comm = typeof listed.stdout === "string" ? listed.stdout.trim() : "";
+  return comm !== "" && path.basename(comm) === "feather";
 }
 
 function killTreeSync(pid: number): void {
   if (process.platform === "win32") {
     spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: 8000, stdio: "ignore" });
   } else {
+    // Feather is spawned detached on POSIX so `-pid` terminates its entire process group (broker + workers).
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // Group already gone or not a process group leader.
+    }
     try {
       process.kill(pid, "SIGKILL");
     } catch {
@@ -130,16 +189,13 @@ function removeDir(dir: string): boolean {
   }
 }
 
-/** Where feather.exe is, or a ToolError that says how to fix its absence. */
+/** Where the Feather executable is, or a ToolError that says how to fix its absence. */
 export function findFeather(cfg: Config): string {
-  if (process.platform !== "win32") {
-    throw new ToolError(
-      "Feather's own engine (--engine feather) ships only in Feather for Windows; on Linux and macOS Feather hosts Chromium instead. This server needs the Windows build."
-    );
-  }
+  const isWin = process.platform === "win32";
+  const binName = isWin ? "feather.exe" : "feather";
   if (cfg.featherBin) {
     if (existsSync(cfg.featherBin)) return cfg.featherBin;
-    throw new ToolError(`FEATHER_BIN is set to ${cfg.featherBin}, but no file is there. Point it at feather.exe, or unset it to use the installed Feather.`);
+    throw new ToolError(`FEATHER_BIN is set to ${cfg.featherBin}, but no file is there. Point it at ${binName}, or unset it to use the installed Feather.`);
   }
   const candidates: string[] = [];
   const add = (base: string | undefined, ...rest: string[]): void => {
@@ -148,16 +204,32 @@ export function findFeather(cfg: Config): string {
   // Prefer a locally built Feather binary when running from a feather-browser source checkout.
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
   if (existsSync(path.join(repoRoot, "Cargo.toml"))) {
-    add(repoRoot, "target", "release", "feather.exe");
-    add(repoRoot, "target", "debug", "feather.exe");
+    add(repoRoot, "target", "release", binName);
+    add(repoRoot, "target", "debug", binName);
   }
-  add(process.env.LOCALAPPDATA, "Programs", "Feather", "feather.exe");
-  add(process.env.ProgramFiles, "Feather", "feather.exe");
-  add(process.env["ProgramFiles(x86)"], "Feather", "feather.exe");
-  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) add(dir || undefined, "feather.exe");
+  const home = os.homedir();
+  if (isWin) {
+    add(process.env.LOCALAPPDATA, "Programs", "Feather", binName);
+    add(process.env.ProgramFiles, "Feather", binName);
+    add(process.env["ProgramFiles(x86)"], "Feather", binName);
+  } else if (process.platform === "darwin") {
+    candidates.push("/Applications/Feather.app/Contents/MacOS/feather");
+    add("/opt/homebrew/bin", binName);
+    add("/usr/local/bin", binName);
+    add(home, ".local", "bin", binName);
+  } else {
+    add("/usr/local/bin", binName);
+    add("/usr/bin", binName);
+    add(home, ".local", "bin", binName);
+    add(home, ".cargo", "bin", binName);
+  }
+  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) add(dir || undefined, binName);
   for (const candidate of candidates) if (existsSync(candidate)) return candidate;
+  const installHint = isWin
+    ? `Install it from ${RELEASES_URL} (FeatherSetup.exe installs per user, no admin rights needed)`
+    : `Install it from ${RELEASES_URL} or build from source`;
   throw new ToolError(
-    `Feather is not installed for this Windows account, so there is no browser to drive. Install it from ${RELEASES_URL} (FeatherSetup.exe installs per user, no admin rights needed), or set this server's FEATHER_BIN environment variable to the full path of feather.exe.`
+    `Feather is not installed or could not be found on this system, so there is no browser to drive. ${installHint}, or set FEATHER_BIN to the full path of ${binName}.`
   );
 }
 
@@ -270,13 +342,15 @@ export class Engine {
 
     this.stderrTail = "";
     this.stopping = false;
-    const proc = spawn(exe, ["--engine", "feather", "--headless", "--remote-debugging-port", "0"], {
+    const args = ["--engine", "feather", "--headless", "--remote-debugging-port", "0"];
+    if (process.platform !== "win32" && process.env.FEATHER_NO_SANDBOX === "1") {
+      args.push("--no-sandbox");
+    }
+    const proc = spawn(exe, args, {
       env: { ...process.env, FEATHER_DATA_DIR: dataDir },
       stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true
-    });
-    proc.stderr?.on("data", (chunk: Buffer) => {
-      this.stderrTail = (this.stderrTail + chunk.toString()).slice(-2000);
+      windowsHide: true,
+      ...(process.platform !== "win32" ? { detached: true } : {})
     });
 
     const discard = (): void => {
@@ -288,28 +362,43 @@ export class Engine {
     let wsUrl: string;
     try {
       wsUrl = await new Promise<string>((resolve, reject) => {
+        let settled = false;
         let output = "";
         const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
           reject(new ToolError(`Feather (${exe}) started but did not open its DevTools port within ${Math.round(this.cfg.launchTimeoutMs / 1000)} s.${this.diagnostics()}`));
         }, this.cfg.launchTimeoutMs);
-        proc.stdout?.on("data", (chunk: Buffer) => {
-          // Keep reading after the endpoint line so the pipe never fills.
-          if (output.length < 8192) output += chunk.toString();
+        const inspect = (chunk: Buffer): void => {
+          // Keep reading after the endpoint line so the pipes never fill.
+          if (settled) return;
+          if (output.length < 16_384) output += chunk.toString();
           const found = /DevTools listening on (ws:\/\/\S+)/.exec(output);
           if (found?.[1]) {
+            settled = true;
             clearTimeout(timer);
             resolve(found[1]);
           }
+        };
+        proc.stdout?.on("data", inspect);
+        proc.stderr?.on("data", (chunk: Buffer) => {
+          this.stderrTail = (this.stderrTail + chunk.toString()).slice(-2000);
+          inspect(chunk);
         });
         proc.once("error", error => {
+          if (settled) return;
+          settled = true;
           clearTimeout(timer);
           reject(new ToolError(`Could not start Feather at ${exe}: ${error.message}`));
         });
         proc.once("exit", code => {
+          if (settled) return;
+          settled = true;
           clearTimeout(timer);
+          const pair = process.platform === "win32" ? "feather.exe with feather-viewer.exe beside it" : "feather with feather-viewer beside it";
           reject(
             new ToolError(
-              `Feather (${exe}) exited while starting (code ${code ?? "unknown"}).${this.diagnostics()} This server needs a Feather build with its own engine: feather.exe with feather-viewer.exe beside it, version 1.0 or later.`
+              `Feather (${exe}) exited while starting (code ${code ?? "unknown"}).${this.diagnostics()} This server needs a Feather build with its own engine: ${pair}.`
             )
           );
         });
@@ -357,6 +446,7 @@ export class Engine {
   private onExit(run: Running, code: number | null): void {
     if (this.running !== run) return;
     this.running = undefined;
+    for (const tab of this.tabs.values()) tab.dispose();
     this.tabs.clear();
     this.activeId = undefined;
     run.conn.close();
@@ -425,6 +515,7 @@ export class Engine {
     for (const [id, tab] of this.tabs) {
       const page = live.get(tab.targetId);
       if (!page) {
+        tab.dispose();
         this.tabs.delete(id);
         if (this.activeId === id) this.activeId = undefined;
       } else {
@@ -472,6 +563,7 @@ export class Engine {
     const tab = this.tabs.get(id);
     if (!tab) throw new ToolError(`There is no tab ${id}. Open tabs: ${this.describeTabs()}.`);
     await run.conn.send("Target.closeTarget", { targetId: tab.targetId });
+    tab.dispose();
     this.tabs.delete(id);
     if (this.activeId === id) this.activeId = [...this.tabs.keys()].at(-1);
   }

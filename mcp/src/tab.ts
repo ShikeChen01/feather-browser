@@ -15,7 +15,7 @@
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
-import { CdpClosedError, CdpConnection, CdpError, CdpTimeoutError } from "./cdp.js";
+import { CdpClosedError, CdpConnection, CdpError, type CdpEvent, CdpTimeoutError } from "./cdp.js";
 import { type Config, MAX_FULL_PAGE_HEIGHT } from "./config.js";
 
 const AGENT_SOURCE = readFileSync(new URL("../page/agent.js", import.meta.url), "utf8");
@@ -403,12 +403,41 @@ export function parseKey(combo: string): { stroke: KeyStroke; modifiers: number;
   return { stroke, modifiers, display: [...parts, named ? named.key === " " ? "Space" : named.key : name].join("+") };
 }
 
+interface NetworkEventRecord extends NetworkEntryDetail {
+  cdpRequestId: string;
+  startTs: number;
+}
+
+const MAX_EVENT_LOG_ENTRIES = 2000;
+
+function isMethodNotFound(error: unknown): boolean {
+  return error instanceof CdpError && (error.code === -32601 || /not found|unknown method/i.test(error.message));
+}
+
+function headersObjectToList(raw: unknown): NetworkHeader[] {
+  if (!raw || typeof raw !== "object") return [];
+  const list: NetworkHeader[] = [];
+  for (const [name, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (value !== undefined && value !== null) list.push({ name, value: String(value) });
+  }
+  return list;
+}
+
 export class Tab {
   private sessionId: string | undefined;
+  private unsubEvents: (() => void) | undefined;
   private history: string[] = [];
   private historyIndex = -1;
   private cached: { selector: string; outline: Outline } | undefined;
   private customViewport: { width: number; height: number; deviceScaleFactor: number } | undefined;
+  private eventConsole: ConsoleEntry[] = [];
+  private nextConsoleId = 1;
+  private eventDialogs: DialogEntry[] = [];
+  private nextDialogId = 1;
+  private pendingDialog: { kind: string; message: string; defaultValue?: string; url: string; timestampMs: number } | undefined;
+  private eventNetwork = new Map<string, NetworkEventRecord>();
+  private eventNetworkOrder: string[] = [];
+  private nextNetworkId = 1;
   /** Last known address and title, for listings that must not touch the page. */
   url = "about:blank";
   title = "";
@@ -421,6 +450,16 @@ export class Tab {
     private readonly cfg: Config
   ) {}
 
+  dispose(): void {
+    this.unsubEvents?.();
+    this.unsubEvents = undefined;
+    this.eventConsole = [];
+    this.eventDialogs = [];
+    this.pendingDialog = undefined;
+    this.eventNetwork.clear();
+    this.eventNetworkOrder = [];
+  }
+
   // ---- Talking to the page ------------------------------------------------
 
   /** The tab's CDP session, attached on first use. */
@@ -431,8 +470,183 @@ export class Tab {
         flatten: true
       });
       this.sessionId = attached.sessionId;
+      this.unsubEvents = this.conn.onEvent(event => this.onCdpEvent(event));
+      await Promise.allSettled([
+        this.conn.send("Runtime.enable", {}, { sessionId: this.sessionId, timeoutMs: this.cfg.commandTimeoutMs }),
+        this.conn.send("Page.enable", {}, { sessionId: this.sessionId, timeoutMs: this.cfg.commandTimeoutMs }),
+        this.conn.send("Network.enable", {}, { sessionId: this.sessionId, timeoutMs: this.cfg.commandTimeoutMs })
+      ]);
     }
     return this.sessionId;
+  }
+
+  private onCdpEvent(event: CdpEvent): void {
+    if (event.sessionId !== this.sessionId) return;
+    const params = event.params;
+    switch (event.method) {
+      case "Runtime.consoleAPICalled": {
+        const level = typeof params.type === "string" ? params.type : "log";
+        const args = Array.isArray(params.args) ? params.args : [];
+        const parts: string[] = [];
+        for (const item of args) {
+          if (!item || typeof item !== "object") continue;
+          const obj = item as { value?: unknown; description?: unknown; type?: unknown };
+          if (typeof obj.value === "string") parts.push(obj.value);
+          else if (obj.value !== undefined) parts.push(String(obj.value));
+          else if (typeof obj.description === "string") parts.push(obj.description);
+          else if (typeof obj.type === "string") parts.push(obj.type);
+        }
+        const timestampMs = typeof params.timestamp === "number" ? Math.round(params.timestamp) : Date.now();
+        this.eventConsole.push({ id: this.nextConsoleId++, level, text: parts.join(" "), url: this.url, timestampMs });
+        if (this.eventConsole.length > MAX_EVENT_LOG_ENTRIES) this.eventConsole.shift();
+        break;
+      }
+      case "Runtime.exceptionThrown": {
+        const details = params.exceptionDetails as
+          | { text?: string; url?: string; exception?: { description?: string; value?: unknown } }
+          | undefined;
+        const text =
+          details?.exception?.description ??
+          (details?.exception?.value !== undefined ? String(details.exception.value) : undefined) ??
+          details?.text ??
+          "Uncaught exception";
+        const url = typeof details?.url === "string" && details.url ? details.url : this.url;
+        const timestampMs = typeof params.timestamp === "number" ? Math.round(params.timestamp) : Date.now();
+        this.eventConsole.push({ id: this.nextConsoleId++, level: "error", text, url, timestampMs });
+        if (this.eventConsole.length > MAX_EVENT_LOG_ENTRIES) this.eventConsole.shift();
+        break;
+      }
+      case "Page.javascriptDialogOpening": {
+        const defaultPrompt = typeof params.defaultPrompt === "string" && params.defaultPrompt !== "" ? params.defaultPrompt : undefined;
+        this.pendingDialog = {
+          kind: typeof params.type === "string" ? params.type : "alert",
+          message: typeof params.message === "string" ? params.message : "",
+          ...(defaultPrompt !== undefined ? { defaultValue: defaultPrompt } : {}),
+          url: typeof params.url === "string" ? params.url : this.url,
+          timestampMs: Date.now()
+        };
+        break;
+      }
+      case "Page.javascriptDialogClosed": {
+        if (!this.pendingDialog) break;
+        const open = this.pendingDialog;
+        this.pendingDialog = undefined;
+        const accepted = Boolean(params.result);
+        const userInput = typeof params.userInput === "string" ? params.userInput : undefined;
+        const entry: DialogEntry = {
+          id: this.nextDialogId++,
+          kind: open.kind,
+          message: open.message,
+          ...(open.defaultValue !== undefined ? { defaultValue: open.defaultValue } : {}),
+          accepted,
+          ...(open.kind === "prompt" && accepted && userInput !== undefined ? { response: userInput } : {}),
+          url: open.url,
+          timestampMs: open.timestampMs
+        };
+        this.eventDialogs.push(entry);
+        if (this.eventDialogs.length > MAX_EVENT_LOG_ENTRIES) this.eventDialogs.shift();
+        break;
+      }
+      case "Network.requestWillBeSent": {
+        const cdpRequestId = typeof params.requestId === "string" ? params.requestId : "";
+        if (!cdpRequestId) break;
+        const req = (params.request && typeof params.request === "object" ? params.request : {}) as {
+          url?: unknown;
+          method?: unknown;
+          headers?: unknown;
+          postData?: unknown;
+        };
+        const url = typeof req.url === "string" ? req.url : "";
+        const method = typeof req.method === "string" ? req.method : "GET";
+        const resourceType = typeof params.type === "string" ? params.type : "";
+        const startTs = typeof params.timestamp === "number" ? params.timestamp : 0;
+        const timestampMs = typeof params.wallTime === "number" ? Math.round(params.wallTime * 1000) : Date.now();
+        const requestBytes = typeof req.postData === "string" ? Buffer.byteLength(req.postData, "utf8") : 0;
+        const record: NetworkEventRecord = {
+          cdpRequestId,
+          startTs,
+          id: this.nextNetworkId++,
+          method,
+          url,
+          finalUrl: url,
+          status: 0,
+          statusText: "",
+          ok: false,
+          blocked: false,
+          isSubresource: resourceType !== "Document",
+          requestBytes,
+          responseBytes: 0,
+          durationMs: 0,
+          timestampMs,
+          requestHeaders: headersObjectToList(req.headers),
+          responseHeaders: []
+        };
+        if (!this.eventNetwork.has(cdpRequestId)) {
+          this.eventNetworkOrder.push(cdpRequestId);
+          while (this.eventNetworkOrder.length > MAX_EVENT_LOG_ENTRIES) {
+            const oldest = this.eventNetworkOrder.shift();
+            if (oldest !== undefined) this.eventNetwork.delete(oldest);
+          }
+        }
+        this.eventNetwork.set(cdpRequestId, record);
+        break;
+      }
+      case "Network.responseReceived": {
+        const cdpRequestId = typeof params.requestId === "string" ? params.requestId : "";
+        const record = this.eventNetwork.get(cdpRequestId);
+        if (!record) break;
+        const res = (params.response && typeof params.response === "object" ? params.response : {}) as {
+          url?: unknown;
+          status?: unknown;
+          statusText?: unknown;
+          headers?: unknown;
+          mimeType?: unknown;
+          encodedDataLength?: unknown;
+        };
+        if (typeof res.url === "string" && res.url) record.finalUrl = res.url;
+        if (typeof res.status === "number") {
+          record.status = res.status;
+          record.ok = res.status >= 200 && res.status < 400;
+        }
+        if (typeof res.statusText === "string") record.statusText = res.statusText;
+        record.responseHeaders = headersObjectToList(res.headers);
+        const headerCt = record.responseHeaders.find(h => h.name.toLowerCase() === "content-type")?.value;
+        const ct = headerCt ?? (typeof res.mimeType === "string" && res.mimeType ? res.mimeType : undefined);
+        if (ct !== undefined) record.contentType = ct;
+        if (typeof res.encodedDataLength === "number" && res.encodedDataLength >= 0) record.responseBytes = res.encodedDataLength;
+        if (typeof params.timestamp === "number" && record.startTs > 0) {
+          record.durationMs = Math.max(0, Math.round((params.timestamp - record.startTs) * 1000));
+        }
+        break;
+      }
+      case "Network.loadingFinished": {
+        const cdpRequestId = typeof params.requestId === "string" ? params.requestId : "";
+        const record = this.eventNetwork.get(cdpRequestId);
+        if (!record) break;
+        if (typeof params.encodedDataLength === "number" && params.encodedDataLength > 0) {
+          record.responseBytes = params.encodedDataLength;
+        }
+        if (typeof params.timestamp === "number" && record.startTs > 0) {
+          record.durationMs = Math.max(0, Math.round((params.timestamp - record.startTs) * 1000));
+        }
+        break;
+      }
+      case "Network.loadingFailed": {
+        const cdpRequestId = typeof params.requestId === "string" ? params.requestId : "";
+        const record = this.eventNetwork.get(cdpRequestId);
+        if (!record) break;
+        const errorText = typeof params.errorText === "string" && params.errorText ? params.errorText : "Request failed";
+        record.ok = false;
+        record.error = errorText;
+        record.blocked = typeof params.blockedReason === "string" || /blocked/i.test(errorText);
+        if (typeof params.timestamp === "number" && record.startTs > 0) {
+          record.durationMs = Math.max(0, Math.round((params.timestamp - record.startTs) * 1000));
+        }
+        break;
+      }
+      default:
+        break;
+    }
   }
 
   async send<T = Record<string, unknown>>(method: string, params: object = {}, timeoutMs?: number): Promise<T> {
@@ -591,14 +805,39 @@ export class Tab {
     return this.refresh();
   }
 
-  /** Feather has no history navigation over CDP, so the tab replays its own list of visited addresses. */
+  /** Navigates back or forward using standard CDP history, falling back to URL replay on older builds. */
   async travel(step: -1 | 1, timeoutMs?: number): Promise<PageInfo> {
+    const navTimeout = timeoutMs ?? this.cfg.navTimeoutMs;
+    try {
+      const nav = await this.send<{ currentIndex: number; entries: Array<{ id: number; url: string; title: string }> }>("Page.getNavigationHistory");
+      const entries = nav.entries ?? [];
+      const minIndex = entries[0]?.url === "about:blank" && entries.length > 1 ? 1 : 0;
+      const targetIndex = nav.currentIndex + step;
+      const target = targetIndex >= minIndex && targetIndex < entries.length ? entries[targetIndex] : undefined;
+      if (!target) {
+        throw new ToolError(step < 0 ? `Tab ${this.id} has no earlier page to go back to.` : `Tab ${this.id} has no later page to go forward to.`);
+      }
+      this.cached = undefined;
+      await this.send("Page.navigateToHistoryEntry", { entryId: target.id }, navTimeout);
+      await this.settle();
+      const info = await this.call<PageInfo>("info");
+      this.url = info.url;
+      this.title = info.title;
+      this.doc = info.doc;
+      this.history = entries.slice(minIndex).map(entry => entry.url);
+      this.historyIndex = targetIndex - minIndex;
+      if (this.historyIndex >= 0 && this.historyIndex < this.history.length) this.history[this.historyIndex] = info.url;
+      return info;
+    } catch (error) {
+      if (!isMethodNotFound(error)) throw error;
+    }
+
     const index = this.historyIndex + step;
     const url = this.history[index];
     if (url === undefined) {
       throw new ToolError(step < 0 ? `Tab ${this.id} has no earlier page to go back to.` : `Tab ${this.id} has no later page to go forward to.`);
     }
-    await this.load(url, timeoutMs ?? this.cfg.navTimeoutMs);
+    await this.load(url, navTimeout);
     this.historyIndex = index;
     const info = await this.call<PageInfo>("info");
     this.url = info.url;
@@ -976,30 +1215,91 @@ export class Tab {
   // ---- Console, network, dialogs, extra headers ---------------------------
 
   async consoleMessages(clear = false): Promise<ConsoleEntry[]> {
-    const reply = await this.sendFeather<{ messages: ConsoleEntry[] }>("Feather.getConsoleMessages", { clear });
-    return reply.messages ?? [];
+    try {
+      const reply = await this.send<{ messages: ConsoleEntry[] }>("Feather.getConsoleMessages", { clear });
+      if (clear) this.eventConsole = [];
+      return reply.messages ?? [];
+    } catch (error) {
+      if (!isMethodNotFound(error)) throw error;
+      const entries = [...this.eventConsole];
+      if (clear) this.eventConsole = [];
+      return entries;
+    }
   }
 
   async networkRequests(clear = false): Promise<NetworkEntry[]> {
-    const reply = await this.sendFeather<{ requests: NetworkEntry[] }>("Feather.getNetworkRequests", { clear });
-    return reply.requests ?? [];
+    try {
+      const reply = await this.send<{ requests: NetworkEntry[] }>("Feather.getNetworkRequests", { clear });
+      if (clear) {
+        this.eventNetwork.clear();
+        this.eventNetworkOrder = [];
+      }
+      return reply.requests ?? [];
+    } catch (error) {
+      if (!isMethodNotFound(error)) throw error;
+      const entries: NetworkEntry[] = [];
+      for (const reqId of this.eventNetworkOrder) {
+        const rec = this.eventNetwork.get(reqId);
+        if (!rec) continue;
+        const { cdpRequestId: _c, startTs: _s, requestHeaders: _rh, responseHeaders: _sh, bodyPreview: _bp, ...summary } = rec;
+        entries.push(summary);
+      }
+      if (clear) {
+        this.eventNetwork.clear();
+        this.eventNetworkOrder = [];
+      }
+      return entries;
+    }
   }
 
   async networkRequest(id: number): Promise<NetworkEntryDetail | undefined> {
-    const reply = await this.sendFeather<({ found: true } & NetworkEntryDetail) | { found: false }>("Feather.getNetworkRequest", { id });
-    if (!reply.found) return undefined;
-    return reply;
+    try {
+      const reply = await this.send<({ found: true } & NetworkEntryDetail) | { found: false }>("Feather.getNetworkRequest", { id });
+      if (!reply.found) return undefined;
+      return reply;
+    } catch (error) {
+      if (!isMethodNotFound(error)) throw error;
+      for (const rec of this.eventNetwork.values()) {
+        if (rec.id !== id) continue;
+        let bodyPreview = rec.bodyPreview;
+        if (bodyPreview === undefined) {
+          try {
+            const body = await this.send<{ body?: string; base64Encoded?: boolean }>("Network.getResponseBody", { requestId: rec.cdpRequestId });
+            if (typeof body.body === "string" && !body.base64Encoded) bodyPreview = body.body;
+          } catch {
+            // Response body unavailable for this request.
+          }
+        }
+        const { cdpRequestId: _c, startTs: _s, ...detail } = rec;
+        return { ...detail, ...(bodyPreview !== undefined ? { bodyPreview } : {}) };
+      }
+      return undefined;
+    }
   }
 
   async handleDialog(options: { accept?: boolean | undefined; promptText?: string | undefined; clear?: boolean | undefined }): Promise<DialogEntry[]> {
     if (options.accept !== undefined) {
-      await this.sendFeather("Feather.setDialogPolicy", {
+      const params = {
         accept: options.accept,
         ...(options.promptText !== undefined ? { promptText: options.promptText } : {})
-      });
+      };
+      try {
+        await this.send("Page.handleJavaScriptDialog", params);
+      } catch (error) {
+        if (!isMethodNotFound(error)) throw error;
+        await this.sendFeather("Feather.setDialogPolicy", params);
+      }
     }
-    const reply = await this.sendFeather<{ dialogs: DialogEntry[] }>("Feather.getDialogs", { clear: options.clear ?? false });
-    return reply.dialogs ?? [];
+    try {
+      const reply = await this.send<{ dialogs: DialogEntry[] }>("Feather.getDialogs", { clear: options.clear ?? false });
+      if (options.clear) this.eventDialogs = [];
+      return reply.dialogs ?? [];
+    } catch (error) {
+      if (!isMethodNotFound(error)) throw error;
+      const entries = [...this.eventDialogs];
+      if (options.clear) this.eventDialogs = [];
+      return entries;
+    }
   }
 
   async setExtraHeaders(headers: Record<string, string>): Promise<void> {

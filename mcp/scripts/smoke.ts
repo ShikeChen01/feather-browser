@@ -318,8 +318,36 @@ function passed(what: string): void {
 }
 
 function featherPids(): number[] {
-  const listed = execFileSync("tasklist", ["/FI", "IMAGENAME eq feather.exe", "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true });
-  return listed.split(/\r?\n/).map(line => Number(line.split('","')[1])).filter(Number.isInteger);
+  if (process.platform === "win32") {
+    const listed = execFileSync("tasklist", ["/FI", "IMAGENAME eq feather.exe", "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true });
+    return listed.split(/\r?\n/).map(line => Number(line.split('","')[1])).filter(Number.isInteger);
+  }
+  const listed = execFileSync("ps", ["-eo", "pid=,comm="], { encoding: "utf8" });
+  const pids: number[] = [];
+  for (const line of listed.split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(.+?)\s*$/.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const comm = match[2] ?? "";
+    if (Number.isInteger(pid) && path.basename(comm) === "feather") pids.push(pid);
+  }
+  return pids;
+}
+
+function forceKill(pid: number): void {
+  if (process.platform === "win32") {
+    execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+  } else {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  }
 }
 
 // Any Feather already running (the person's own browser) must come through this untouched.
@@ -775,7 +803,7 @@ try {
   passed("Feather restarts on demand after feather_stop");
 
   // Feather dying under the server: the next call starts a new one and says what was lost, once.
-  execFileSync("taskkill", ["/PID", String(restartedPid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+  forceKill(restartedPid);
   await new Promise(resolve => setTimeout(resolve, 800));
   const afterCrash = await ok("feather_navigate", { url: `${base}/page2`, include_snapshot: false });
   assert.match(afterCrash.text, /Feather exited unexpectedly .* started again, so the tabs that were open before are gone/);
