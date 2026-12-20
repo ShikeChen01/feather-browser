@@ -422,6 +422,10 @@ enum TabCmd {
         scale: f32,
         reply: Option<mpsc::SyncSender<Result<TabFrameMeta, BrokerError>>>,
     },
+    SetDocumentContent {
+        html: String,
+        reply: mpsc::SyncSender<Result<TabFrameMeta, BrokerError>>,
+    },
     Reload {
         reply: Option<mpsc::SyncSender<Result<TabFrameMeta, BrokerError>>>,
     },
@@ -758,6 +762,20 @@ impl FeatherTabHandle {
                 height,
                 scale,
                 reply: Some(reply),
+            })
+            .map_err(|_| BrokerError::WorkerCrashed)?;
+        rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
+    }
+
+    pub fn set_document_content_sync(
+        &self,
+        html: impl Into<String>,
+    ) -> Result<TabFrameMeta, BrokerError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(TabCmd::SetDocumentContent {
+                html: html.into(),
+                reply,
             })
             .map_err(|_| BrokerError::WorkerCrashed)?;
         rx.recv().unwrap_or(Err(BrokerError::WorkerCrashed))
@@ -1570,6 +1588,21 @@ fn run_tab_actor(
                     block_before,
                     res,
                     reply,
+                );
+            }
+            TabCmd::SetDocumentContent { html, reply } => {
+                let res = sandboxed.set_document_content(&html);
+                crashed = handle_frame_result(
+                    tab_id,
+                    &sandboxed,
+                    &shared,
+                    &profile,
+                    &observer,
+                    &mut last_generation,
+                    &mut next_wakeup,
+                    block_before,
+                    res,
+                    Some(reply),
                 );
             }
             TabCmd::Reload { reply } => {

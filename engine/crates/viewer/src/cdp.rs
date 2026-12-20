@@ -1604,6 +1604,42 @@ impl EngineWorker {
                     ("loaderId", JsonValue::from(loader_id)),
                 ]))
             }
+            "Page.setDocumentContent" => {
+                let html = params
+                    .get("html")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing or invalid 'html' parameter")
+                    })?;
+                let data_url = format!(
+                    "data:text/html;charset=utf-8;base64,{}",
+                    feather_security::base64_encode(html.as_bytes())
+                );
+                let (info, emit, runtime_transition) = {
+                    let tab = self.find_tab_mut(target_id)?;
+                    let preserved_url = if tab.url.is_empty() {
+                        "about:blank".to_owned()
+                    } else {
+                        tab.url.clone()
+                    };
+                    let old_ctx = tab.execution_context_id;
+                    tab.load_and_render(&data_url, false)?;
+                    tab.url = preserved_url.clone();
+                    if let Some(page) = tab.page.as_mut()
+                        && let Ok(parsed) = Url::parse(&preserved_url, None)
+                    {
+                        page.url = parsed.clone();
+                        page.base = parsed;
+                    }
+                    tab.execution_context_id = tab.execution_context_id.saturating_add(1);
+                    let transition = tab
+                        .runtime_events_enabled
+                        .then(|| (old_ctx, tab.execution_context_params()));
+                    (tab.target_info(), tab.page_events_enabled, transition)
+                };
+                self.emit_after_navigation(&info, emit, runtime_transition);
+                Ok(JsonValue::empty_object())
+            }
             "Page.reload" => {
                 let (info, emit, runtime_transition) = {
                     let tab = self.find_tab_mut(target_id)?;

@@ -472,6 +472,9 @@ pub(crate) enum BrokerMessage {
         height: u32,
         scale: f32,
     },
+    SetDocumentContent {
+        html: String,
+    },
     Reload,
     GoBack,
     GoForward,
@@ -851,6 +854,10 @@ impl BrokerMessage {
                 ("height", JsonValue::from(u64::from(*height))),
                 ("scale", JsonValue::from(f64::from(*scale))),
             ]),
+            BrokerMessage::SetDocumentContent { html } => JsonValue::obj([
+                ("type", JsonValue::from("SetDocumentContent")),
+                ("html", JsonValue::from(html.as_str())),
+            ]),
             BrokerMessage::Reload => JsonValue::obj([("type", JsonValue::from("Reload"))]),
             BrokerMessage::GoBack => JsonValue::obj([("type", JsonValue::from("GoBack"))]),
             BrokerMessage::GoForward => JsonValue::obj([("type", JsonValue::from("GoForward"))]),
@@ -1112,6 +1119,9 @@ impl BrokerMessage {
                 width: req_u32(&obj, "width")?,
                 height: req_u32(&obj, "height")?,
                 scale: req_f32(&obj, "scale")?,
+            }),
+            "SetDocumentContent" => Ok(BrokerMessage::SetDocumentContent {
+                html: req_str(&obj, "html")?.to_owned(),
             }),
             "Reload" => Ok(BrokerMessage::Reload),
             "GoBack" => Ok(BrokerMessage::GoBack),
@@ -2334,6 +2344,14 @@ impl SandboxedTab {
             width,
             height,
             scale,
+        })
+    }
+
+    /// Replaces the current document's HTML content in-place (for CDP
+    /// `Page.setDocumentContent`), re-rendering into [`SharedFrameSlot`].
+    pub fn set_document_content(&mut self, html: &str) -> Result<TabFrameMeta, BrokerError> {
+        self.send_expect_frame(&BrokerMessage::SetDocumentContent {
+            html: html.to_owned(),
         })
     }
 

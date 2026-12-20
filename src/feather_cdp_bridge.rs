@@ -1702,6 +1702,53 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                     ("loaderId", JsonValue::from(loader_id)),
                 ]))
             }
+            "Page.setDocumentContent" => {
+                let tid = self.require_target(target_id)?;
+                let html = params
+                    .get("html")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        CdpError::invalid_params("missing or invalid 'html' parameter")
+                    })?;
+                let tab = self.store.resolve_tab(tid)?;
+                let snap = tab.snapshot();
+                let scripts = self.with_state(tid, &snap.url, &snap.title, |st| {
+                    st.scripts_on_new_document.clone()
+                });
+                let mut meta = tab
+                    .set_document_content_sync(html)
+                    .map_err(map_broker_err)?;
+                let mut ran_script = false;
+                for (_, source) in &scripts {
+                    if !source.trim().is_empty() {
+                        let _ = tab.evaluate_js_sync(source);
+                        ran_script = true;
+                    }
+                }
+                if ran_script {
+                    let after = tab.snapshot();
+                    if !after.title.is_empty() {
+                        meta.title = after.title;
+                    }
+                }
+                let info = page_target_info(tid, meta.title.clone(), meta.url.clone());
+                let (loader_id, page_ev, lifecycle_ev, rt_transition) =
+                    self.with_state(tid, &meta.url, &meta.title, |st| {
+                        let old_ctx = st.execution_context_id;
+                        st.record_navigation();
+                        let transition = st
+                            .runtime_events_enabled
+                            .then_some((old_ctx, st.execution_context_id));
+                        (
+                            format!("loader-{}", st.loader_seq),
+                            st.page_events_enabled,
+                            st.lifecycle_events_enabled,
+                            transition,
+                        )
+                    });
+                self.emit_after_navigation(&info, &loader_id, page_ev, lifecycle_ev, rt_transition);
+                Ok(JsonValue::empty_object())
+            }
             "Page.reload" => {
                 let tid = self.require_target(target_id)?;
                 let tab = self.store.resolve_tab(tid)?;
@@ -5721,6 +5768,82 @@ mod tests {
             uv.get("text").and_then(JsonValue::as_str),
             Some("hello from trusted broker")
         );
+
+        backend.shutdown_store();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cdp_page_set_document_content_works_end_to_end() {
+        let Ok(worker_exe) = crate::feather_tab::discover_worker_exe(None) else {
+            return;
+        };
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "feather-cdp-set-doc-content-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let profile = FeatherProfile::open(tmp_dir.clone(), worker_exe, false, "", None).unwrap();
+        let event_sink_cell = Arc::new(OnceLock::new());
+        let protocol_states = Arc::new(Mutex::new(HashMap::new()));
+        let started_at = Instant::now();
+        let backend = FeatherCdpBackend::new(
+            HeadlessTargetStore::new(
+                Arc::clone(&profile),
+                Arc::clone(&protocol_states),
+                Arc::clone(&event_sink_cell),
+                started_at,
+            ),
+            Arc::clone(&profile),
+            protocol_states,
+            event_sink_cell,
+            started_at,
+        );
+        let target = backend.create_target("about:blank").unwrap();
+        let tid = target.target_id.as_str();
+
+        // Register script on new document before calling Page.setDocumentContent.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Page.addScriptToEvaluateOnNewDocument",
+                &JsonValue::obj([("source", JsonValue::from("window.__injected = 'yes';"))]),
+            )
+            .unwrap();
+
+        backend
+            .dispatch_command(
+                Some(tid),
+                "Page.setDocumentContent",
+                &JsonValue::obj([
+                    ("frameId", JsonValue::from(tid)),
+                    (
+                        "html",
+                        JsonValue::from(
+                            "<!doctype html><html><head><title>Injected Title</title></head><body><h1 id='h'>Hello Content</h1></body></html>",
+                        ),
+                    ),
+                ]),
+            )
+            .unwrap();
+
+        let eval_str = |expr: &str| -> String {
+            backend
+                .dispatch_command(
+                    Some(tid),
+                    "Runtime.evaluate",
+                    &JsonValue::obj([("expression", JsonValue::from(expr))]),
+                )
+                .unwrap()
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        assert_eq!(eval_str("document.title"), "Injected Title");
+        assert_eq!(eval_str("document.getElementById('h').textContent"), "Hello Content");
+        assert_eq!(eval_str("window.__injected"), "yes");
 
         backend.shutdown_store();
         let _ = std::fs::remove_dir_all(&tmp_dir);

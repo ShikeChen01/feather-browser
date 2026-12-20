@@ -1555,6 +1555,64 @@ impl ContentWorker {
         self.load_url(url, CacheMode::Default, None, HistoryOp::Push)
     }
 
+    fn handle_set_document_content(&mut self, html: &str) -> Result<TabFrameMeta, String> {
+        let preserved_url = if self.url.is_empty() {
+            "about:blank".to_owned()
+        } else {
+            self.url.clone()
+        };
+        let data_url = format!(
+            "data:text/html;charset=utf-8;base64,{}",
+            base64_encode(html.as_bytes())
+        );
+        let scripting = (!self.script_execution_disabled).then(|| self.scripting());
+        let mut fetcher = self.make_fetcher(CacheMode::NoStore, None);
+        let mut page = load_with_fetcher(&mut fetcher, &data_url, scripting.as_ref())
+            .map_err(|e| format!("setDocumentContent failed: {e}"))?;
+        if let Ok(parsed) = Url::parse(&preserved_url, None) {
+            page.url = parsed.clone();
+            page.base = parsed;
+        }
+        let mut cache = RenderCache::new();
+        cache.start_animation_clock();
+        let interaction = Interaction::for_page(&page);
+        let rendered = render_state(
+            &page,
+            &mut fetcher,
+            &self.options,
+            &mut cache,
+            Some(&interaction),
+            None,
+        )
+        .map_err(|e| format!("render failed: {e}"))?;
+        if let Some(script) = page.script.as_mut() {
+            script.sync_rendered(&page.document, &rendered);
+            script.mark_drawn(&page.document);
+            script.set_history_length(self.history.len().max(1));
+        }
+        let page_title = title(&page.document).unwrap_or_default();
+        if let Some(idx) = self.history_index
+            && let Some(entry) = self.history.get_mut(idx)
+        {
+            entry.title = page_title.clone();
+        } else {
+            self.push_history(&preserved_url, &page_title);
+        }
+        self.navigation_seq = self.navigation_seq.saturating_add(1);
+        self.url = preserved_url;
+        self.title = page_title;
+        self.cache = cache;
+        self.interaction = interaction;
+        self.rendered = Some(rendered);
+        self.page = Some(page);
+        self.drain_script_logs();
+        self.scroll = (0.0, 0.0);
+        self.container_scrolls.clear();
+        self.cursor = TabCursor::Default;
+        self.publish_frame()?;
+        Ok(self.frame_meta())
+    }
+
     fn handle_reload(&mut self) -> Result<TabFrameMeta, String> {
         let Some(url) = self.current_url().map(str::to_owned) else {
             return Err("no page loaded to reload".into());
@@ -2411,6 +2469,9 @@ pub fn run_content_worker() -> Result<(), String> {
                 height,
                 scale,
             } => wrap_frame(worker.handle_navigate(&url, width, height, scale)),
+            BrokerMessage::SetDocumentContent { html } => {
+                wrap_frame(worker.handle_set_document_content(&html))
+            }
             BrokerMessage::Reload => wrap_frame(worker.handle_reload()),
             BrokerMessage::GoBack => wrap_frame(worker.handle_go_back()),
             BrokerMessage::GoForward => wrap_frame(worker.handle_go_forward()),

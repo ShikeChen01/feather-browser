@@ -494,6 +494,7 @@ pub fn protocol_descriptor_json() -> JsonValue {
                         "enable",
                         "disable",
                         "navigate",
+                        "setDocumentContent",
                         "reload",
                         "captureScreenshot",
                         "getFrameTree",
