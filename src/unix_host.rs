@@ -20,17 +20,51 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use feather_cdp::CdpServerConfig;
+use feather_fetch::DomainBlocklist;
+use feather_viewer::{CdpViewerOptions, start_cdp_server_with_options};
 use serde_json::{Value, json};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUILTIN_BLOCKLIST: &str = include_str!("../assets/blocklist.txt");
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum EngineKind {
+    #[default]
+    Chromium,
+    Feather,
+}
+
+fn parse_engine_kind(value: &str) -> Result<EngineKind, String> {
+    if value.eq_ignore_ascii_case("feather") {
+        Ok(EngineKind::Feather)
+    } else if value.eq_ignore_ascii_case("chromium") {
+        Ok(EngineKind::Chromium)
+    } else {
+        Err(format!(
+            "invalid --engine value '{value}' (expected 'feather' or 'chromium')"
+        ))
+    }
+}
+
+fn push_csv_origins(out: &mut Vec<String>, raw: &str) {
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliOptions {
+    engine: EngineKind,
     headless: bool,
     remote_debugging_port: u16,
+    remote_allow_origins: Vec<String>,
     control_port: Option<u16>,
     browser_bin: Option<PathBuf>,
+    worker_exe: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     discard_after_secs: u64,
     memory_budget_mb: u64,
@@ -47,10 +81,13 @@ struct CliOptions {
 impl Default for CliOptions {
     fn default() -> Self {
         Self {
+            engine: EngineKind::Chromium,
             headless: false,
             remote_debugging_port: 9222,
+            remote_allow_origins: Vec::new(),
             control_port: None,
             browser_bin: None,
+            worker_exe: None,
             data_dir: None,
             discard_after_secs: 600,
             memory_budget_mb: 1200,
@@ -73,14 +110,33 @@ where
 {
     let mut opts = CliOptions::default();
     let mut iter = args.into_iter();
+    let mut positional_only = false;
     while let Some(raw) = iter.next() {
         let arg = raw.as_ref();
+        if positional_only {
+            opts.urls.push(arg.to_owned());
+            continue;
+        }
+        if arg == "--" {
+            positional_only = true;
+            continue;
+        }
         match arg {
             "-h" | "--help" => opts.show_help = true,
             "-V" | "--version" => opts.show_version = true,
             "--headless" => opts.headless = true,
             "--no-blocker" => opts.block_trackers = false,
             "--no-sandbox" => opts.no_sandbox = true,
+            "--engine" => {
+                let val = iter.next().ok_or_else(|| {
+                    "--engine requires a value ('feather' or 'chromium')".to_owned()
+                })?;
+                opts.engine = parse_engine_kind(val.as_ref())?;
+            }
+            s if s.starts_with("--engine=") => {
+                let val = &s["--engine=".len()..];
+                opts.engine = parse_engine_kind(val)?;
+            }
             "--remote-debugging-port" => {
                 let val = iter
                     .next()
@@ -95,6 +151,34 @@ where
                 opts.remote_debugging_port = val
                     .parse::<u16>()
                     .map_err(|_| format!("invalid --remote-debugging-port '{val}'"))?;
+            }
+            "--remote-allow-origins" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--remote-allow-origins requires an origin list".to_owned())?;
+                push_csv_origins(&mut opts.remote_allow_origins, val.as_ref());
+            }
+            s if s.starts_with("--remote-allow-origins=") => {
+                push_csv_origins(
+                    &mut opts.remote_allow_origins,
+                    &s["--remote-allow-origins=".len()..],
+                );
+            }
+            "--worker-exe" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--worker-exe requires a path".to_owned())?;
+                if val.as_ref().is_empty() {
+                    return Err("--worker-exe cannot be empty".to_owned());
+                }
+                opts.worker_exe = Some(PathBuf::from(val.as_ref()));
+            }
+            s if s.starts_with("--worker-exe=") => {
+                let val = &s["--worker-exe=".len()..];
+                if val.is_empty() {
+                    return Err("--worker-exe cannot be empty".to_owned());
+                }
+                opts.worker_exe = Some(PathBuf::from(val));
             }
             "--control-port" => {
                 let val = iter
@@ -227,10 +311,13 @@ Usage:
   feather [OPTIONS] [URL ...]
 
 Options:
-  --headless                     Run headless (--headless=new) for agent swarms & servers
+  --engine <feather|chromium>    Engine backend: native pure-Rust 'feather' or 'chromium' (default: chromium)
+  --headless                     Run headless for agent swarms & servers
   --remote-debugging-port <PORT> Expose Chrome DevTools Protocol on 127.0.0.1:<PORT> (default: 9222, 0 = auto)
+  --remote-allow-origins <LIST>  Comma-separated allowed Origin values for CDP WebSockets (feather engine)
   --control-port <PORT>          Enable loopback HTTP tab-control API (/state, /open, /unload_others, /memory, /quit)
   --browser-bin <PATH>           Path to Chromium/Chrome binary (or set FEATHER_BROWSER_BIN)
+  --worker-exe <PATH>            Path to feather-viewer worker binary (or set FEATHER_VIEWER_BIN)
   --data-dir <PATH>              Profile directory (or set FEATHER_DATA_DIR; defaults to isolated temp profile)
   --memory-budget-mb <MB>        Auto-close idle background tabs above budget (default: 1200, 0 = off)
   --discard-after-secs <SECS>    Auto-close idle background tabs after SECS (default: 600, 0 = off)
@@ -242,7 +329,8 @@ Options:
   -V, --version                  Print version and platform
   -h, --help                     Print this help message
 
-Playwright Quickstart:
+Quickstart:
+  feather --engine feather --headless --remote-debugging-port 9222
   feather --headless --remote-debugging-port 9222
   const browser = await chromium.connectOverCDP('http://127.0.0.1:9222');
 ",
@@ -351,8 +439,8 @@ fn start_blocker_servers(
         .map_err(|e| format!("failed to query sink addr: {e}"))?
         .port();
 
-    let pac_listener = TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("failed to bind PAC server: {e}"))?;
+    let pac_listener =
+        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("failed to bind PAC server: {e}"))?;
     pac_listener
         .set_nonblocking(true)
         .map_err(|e| format!("failed to configure PAC socket: {e}"))?;
@@ -469,7 +557,10 @@ fn discover_browser_binary(explicit: Option<&Path>) -> Result<PathBuf, String> {
         if path.is_file() {
             return Ok(path.to_path_buf());
         }
-        return Err(format!("specified --browser-bin not found: {}", path.display()));
+        return Err(format!(
+            "specified --browser-bin not found: {}",
+            path.display()
+        ));
     }
     if let Ok(env_bin) = std::env::var("FEATHER_BROWSER_BIN")
         && !env_bin.trim().is_empty()
@@ -675,7 +766,10 @@ fn parse_ps_tree_memory_kb(ps_output: &str, root_pid: u32) -> TreeMemory {
     }
     TreeMemory {
         rss_kb: total_kb,
-        procs: visited.iter().filter(|p| rss_by_pid.contains_key(p)).count(),
+        procs: visited
+            .iter()
+            .filter(|p| rss_by_pid.contains_key(p))
+            .count(),
     }
 }
 
@@ -761,7 +855,10 @@ fn read_linux_pid_private_kb(pid: u32) -> u64 {
     if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
         for line in status.lines() {
             if let Some(rest) = line.strip_prefix("VmRSS:")
-                && let Some(val) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+                && let Some(val) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
             {
                 return val;
             }
@@ -984,6 +1081,179 @@ impl Drop for ChildGuard {
     }
 }
 
+const FEATHER_VIEWER_RELATIVE_CANDIDATES: [&str; 4] = [
+    "engine/target/viewer/release/feather-viewer",
+    "engine/target/release/feather-viewer",
+    "engine/target/viewer/debug/feather-viewer",
+    "engine/target/debug/feather-viewer",
+];
+
+fn discover_feather_viewer_from(
+    explicit: Option<&Path>,
+    env_override: Option<&Path>,
+    current_exe: Option<&Path>,
+    search_roots: &[PathBuf],
+) -> Result<Option<PathBuf>, String> {
+    if let Some(path) = explicit {
+        if path.is_file() {
+            return Ok(Some(path.to_path_buf()));
+        }
+        return Err(format!(
+            "specified --worker-exe not found: {}",
+            path.display()
+        ));
+    }
+    if let Some(path) = env_override
+        && path.is_file()
+    {
+        return Ok(Some(path.to_path_buf()));
+    }
+    if let Some(sibling) = current_exe
+        .and_then(Path::parent)
+        .map(|dir| dir.join("feather-viewer"))
+        && sibling.is_file()
+    {
+        return Ok(Some(sibling));
+    }
+    for root in search_roots {
+        for rel in FEATHER_VIEWER_RELATIVE_CANDIDATES {
+            let candidate = root.join(rel);
+            if candidate.is_file() {
+                return Ok(Some(candidate));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn discover_feather_viewer(explicit: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let current_exe = std::env::current_exe().ok();
+    let env_override = std::env::var_os("FEATHER_VIEWER_BIN")
+        .or_else(|| std::env::var_os("FEATHER_WORKER_EXE"))
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from);
+    let mut roots = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    if let Some(exe) = current_exe.as_deref() {
+        let mut dir = exe.parent();
+        for _ in 0..6 {
+            let Some(parent) = dir else {
+                break;
+            };
+            if !roots.iter().any(|existing| existing == parent) {
+                roots.push(parent.to_path_buf());
+            }
+            dir = parent.parent();
+        }
+    }
+    discover_feather_viewer_from(
+        explicit,
+        env_override.as_deref(),
+        current_exe.as_deref(),
+        &roots,
+    )
+}
+
+fn resolve_profile_dir(explicit: Option<&Path>, prefix: &str) -> (PathBuf, bool) {
+    if let Some(dir) = explicit {
+        (dir.to_path_buf(), false)
+    } else if let Ok(env_dir) = std::env::var("FEATHER_DATA_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        (PathBuf::from(env_dir.trim()), false)
+    } else {
+        let tmp = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
+        (tmp, true)
+    }
+}
+
+fn build_feather_blocklist(opts: &CliOptions) -> Result<Option<Arc<DomainBlocklist>>, String> {
+    if !opts.block_trackers {
+        return Ok(None);
+    }
+    let mut list = DomainBlocklist::parse(BUILTIN_BLOCKLIST);
+    if let Some(extra_path) = &opts.extra_blocklist {
+        let extra_text = std::fs::read_to_string(extra_path).map_err(|e| {
+            format!(
+                "failed to read --extra-blocklist {}: {e}",
+                extra_path.display()
+            )
+        })?;
+        list.extend_from_str(&extra_text);
+    }
+    Ok(Some(Arc::new(list)))
+}
+
+struct TempDirGuard(Option<PathBuf>);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.0 {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn run_feather_engine(opts: CliOptions) -> Result<(), String> {
+    let _worker_bin = discover_feather_viewer(opts.worker_exe.as_deref())?;
+    let (profile_dir, is_temp_profile) =
+        resolve_profile_dir(opts.data_dir.as_deref(), "feather-engine");
+    std::fs::create_dir_all(&profile_dir).map_err(|e| {
+        format!(
+            "failed to create profile dir {}: {e}",
+            profile_dir.display()
+        )
+    })?;
+    let _temp_guard = TempDirGuard(is_temp_profile.then_some(profile_dir.clone()));
+
+    let blocklist = build_feather_blocklist(&opts)?;
+    let initial_url = opts.urls.first().map(String::as_str);
+    let cdp_options = CdpViewerOptions {
+        server: CdpServerConfig {
+            port: opts.remote_debugging_port,
+            allowed_origins: opts.remote_allow_origins.clone(),
+            ..CdpServerConfig::default()
+        },
+        profile_dir: Some(profile_dir),
+        blocklist,
+    };
+
+    let handle = start_cdp_server_with_options(cdp_options, initial_url)?;
+    let cdp_port = handle.port();
+
+    for extra_url in opts.urls.iter().skip(1) {
+        let encoded = extra_url.replace(' ', "%20");
+        let _ = cdp_http_request(cdp_port, "PUT", &format!("/json/new?{encoded}"));
+    }
+
+    println!("DevTools listening on {}", handle.ws_browser_url());
+    println!("HTTP discovery at {}/json/version", handle.http_url());
+    let _ = std::io::stdout().flush();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Some(ctrl_port) = opts.control_port {
+        start_control_server(ctrl_port, cdp_port, std::process::id(), Arc::clone(&stop))?;
+        println!("Control API at http://127.0.0.1:{ctrl_port}/state");
+        let _ = std::io::stdout().flush();
+    }
+
+    let start_time = Instant::now();
+    while !stop.load(Ordering::Acquire) && !handle.is_closed() {
+        if let Some(ms) = opts.close_after_ms
+            && start_time.elapsed() >= Duration::from_millis(ms)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    stop.store(true, Ordering::Release);
+    handle.shutdown();
+    Ok(())
+}
+
 fn run(opts: CliOptions) -> Result<(), String> {
     if opts.show_version {
         println!(
@@ -998,6 +1268,10 @@ fn run(opts: CliOptions) -> Result<(), String> {
         return Ok(());
     }
 
+    if opts.engine == EngineKind::Feather {
+        return run_feather_engine(opts);
+    }
+
     let browser_bin = discover_browser_binary(opts.browser_bin.as_deref())?;
     let cdp_port = if opts.remote_debugging_port == 0 {
         find_free_port()?
@@ -1005,18 +1279,14 @@ fn run(opts: CliOptions) -> Result<(), String> {
         opts.remote_debugging_port
     };
 
-    let (profile_dir, is_temp_profile) = if let Some(dir) = opts.data_dir.clone() {
-        (dir, false)
-    } else if let Ok(env_dir) = std::env::var("FEATHER_DATA_DIR")
-        && !env_dir.trim().is_empty()
-    {
-        (PathBuf::from(env_dir.trim()), false)
-    } else {
-        let tmp = std::env::temp_dir().join(format!("feather-agent-{}", std::process::id()));
-        (tmp, true)
-    };
-    std::fs::create_dir_all(&profile_dir)
-        .map_err(|e| format!("failed to create profile dir {}: {e}", profile_dir.display()))?;
+    let (profile_dir, is_temp_profile) =
+        resolve_profile_dir(opts.data_dir.as_deref(), "feather-agent");
+    std::fs::create_dir_all(&profile_dir).map_err(|e| {
+        format!(
+            "failed to create profile dir {}: {e}",
+            profile_dir.display()
+        )
+    })?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let pac_url = if opts.block_trackers {
@@ -1204,7 +1474,8 @@ mod tests {
 
     #[test]
     fn chromium_args_apply_memory_tuning_and_headless_mode() {
-        let opts = parse_cli(["--headless", "--no-sandbox", "--renderer-limit", "4"]).expect("opts");
+        let opts =
+            parse_cli(["--headless", "--no-sandbox", "--renderer-limit", "4"]).expect("opts");
         let args = build_chromium_args(
             &opts,
             9222,
@@ -1244,5 +1515,138 @@ mod tests {
         );
         assert_eq!(query_param("index=3", "index").as_deref(), Some("3"));
         assert_eq!(query_param("index=3", "missing"), None);
+    }
+
+    #[test]
+    fn cli_parses_feather_engine_flags_and_defaults_to_chromium() {
+        let default_opts = parse_cli(["--headless"]).expect("default opts");
+        assert_eq!(default_opts.engine, EngineKind::Chromium);
+        assert!(default_opts.worker_exe.is_none());
+        assert!(default_opts.remote_allow_origins.is_empty());
+
+        let feather_opts = parse_cli([
+            "--engine",
+            "feather",
+            "--headless",
+            "--remote-debugging-port=0",
+            "--worker-exe",
+            "/opt/feather/feather-viewer",
+            "--remote-allow-origins=http://localhost:3000,*",
+            "https://example.com",
+        ])
+        .expect("feather opts");
+        assert_eq!(feather_opts.engine, EngineKind::Feather);
+        assert!(feather_opts.headless);
+        assert_eq!(feather_opts.remote_debugging_port, 0);
+        assert_eq!(
+            feather_opts.worker_exe,
+            Some(PathBuf::from("/opt/feather/feather-viewer"))
+        );
+        assert_eq!(
+            feather_opts.remote_allow_origins,
+            vec!["http://localhost:3000".to_owned(), "*".to_owned()]
+        );
+        assert_eq!(feather_opts.urls, vec!["https://example.com"]);
+
+        let eq_opts = parse_cli(["--engine=chromium", "--worker-exe=/tmp/fv"]).expect("eq opts");
+        assert_eq!(eq_opts.engine, EngineKind::Chromium);
+        assert_eq!(eq_opts.worker_exe, Some(PathBuf::from("/tmp/fv")));
+
+        assert!(parse_cli(["--engine=gecko"]).is_err());
+        assert!(parse_cli(["--worker-exe="]).is_err());
+    }
+
+    #[test]
+    fn discover_feather_viewer_checks_explicit_sibling_env_and_engine_targets() {
+        let base = std::env::temp_dir().join(format!(
+            "feather-viewer-discover-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let sibling_dir = base.join("bin");
+        let target_dir = base.join("engine/target/viewer/release");
+        std::fs::create_dir_all(&sibling_dir).expect("mkdir bin");
+        std::fs::create_dir_all(&target_dir).expect("mkdir target");
+
+        let fake_exe = sibling_dir.join("feather");
+        let sibling_viewer = sibling_dir.join("feather-viewer");
+        let target_viewer = target_dir.join("feather-viewer");
+        std::fs::write(&target_viewer, b"").expect("touch target viewer");
+
+        // Falls back to engine/target/viewer/release/feather-viewer when no sibling/env exists.
+        let found =
+            discover_feather_viewer_from(None, None, Some(&fake_exe), std::slice::from_ref(&base))
+                .expect("discover target");
+        assert_eq!(found, Some(target_viewer.clone()));
+
+        // Sibling next to current_exe takes priority over engine/target/*.
+        std::fs::write(&sibling_viewer, b"").expect("touch sibling viewer");
+        let found_sibling =
+            discover_feather_viewer_from(None, None, Some(&fake_exe), std::slice::from_ref(&base))
+                .expect("discover sibling");
+        assert_eq!(found_sibling, Some(sibling_viewer.clone()));
+
+        // FEATHER_VIEWER_BIN takes priority over sibling.
+        let env_viewer = base.join("custom-viewer");
+        std::fs::write(&env_viewer, b"").expect("touch env viewer");
+        let found_env = discover_feather_viewer_from(
+            None,
+            Some(&env_viewer),
+            Some(&fake_exe),
+            std::slice::from_ref(&base),
+        )
+        .expect("discover env");
+        assert_eq!(found_env, Some(env_viewer));
+
+        // Explicit missing --worker-exe errors cleanly.
+        let missing = base.join("does-not-exist");
+        assert!(discover_feather_viewer_from(Some(&missing), None, Some(&fake_exe), &[]).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn feather_engine_headless_cdp_serves_version_list_and_shuts_down_cleanly() {
+        let blocklist = Arc::new(DomainBlocklist::parse(BUILTIN_BLOCKLIST));
+        assert!(blocklist.len() > 4000);
+
+        let handle = start_cdp_server_with_options(
+            CdpViewerOptions {
+                server: CdpServerConfig::with_port(0),
+                profile_dir: None,
+                blocklist: Some(blocklist),
+            },
+            Some("data:text/html;charset=utf-8,<!doctype html><title>Unix Feather</title><h1>OK</h1>"),
+        )
+        .expect("start feather headless CDP server");
+
+        let port = handle.port();
+        assert!(
+            handle
+                .ws_browser_url()
+                .starts_with(&format!("ws://127.0.0.1:{port}/devtools/browser/"))
+        );
+
+        let ver_body = cdp_http_request(port, "GET", "/json/version").expect("GET /json/version");
+        let ver_json: Value = serde_json::from_str(&ver_body).expect("parse /json/version JSON");
+        assert_eq!(
+            ver_json.get("webSocketDebuggerUrl").and_then(Value::as_str),
+            Some(handle.ws_browser_url().as_str())
+        );
+        assert!(
+            ver_json
+                .get("Browser")
+                .and_then(Value::as_str)
+                .is_some_and(|b| b.contains("Feather"))
+        );
+
+        let targets = list_page_targets(port);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets[0].get("title").and_then(Value::as_str),
+            Some("Unix Feather")
+        );
+
+        handle.shutdown();
     }
 }

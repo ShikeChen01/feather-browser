@@ -7,14 +7,14 @@ description = "Lightweight, low-RAM browser runtime and clean-room Rust headless
 
 [dependencies]
 serde_json = "1"
-
-[target.'cfg(windows)'.dependencies]
-serde = { version = "1", features = ["derive"] }
-feather-canvas = { path = "engine/crates/canvas" }
 feather-cdp = { path = "engine/crates/cdp" }
 feather-fetch = { path = "engine/crates/fetch" }
 feather-sandbox = { path = "engine/crates/sandbox" }
 feather-viewer = { path = "engine/crates/viewer" }
+
+[target.'cfg(windows)'.dependencies]
+serde = { version = "1", features = ["derive"] }
+feather-canvas = { path = "engine/crates/canvas" }
 tao = "0.37"
 wry = "0.57.3"
 webview2-com = "0.39"
