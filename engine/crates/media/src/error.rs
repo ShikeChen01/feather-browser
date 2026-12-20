@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+#[cfg(windows)]
 use crate::ffi;
 
 /// Categorized cause of a failed media operation.
@@ -56,9 +57,15 @@ impl Error {
     }
 
     pub(crate) fn from_io(err: &std::io::Error) -> Self {
+        #[cfg(windows)]
         let hresult = match err.raw_os_error() {
             Some(code @ 1..=0xFFFF) => (0x8007_0000u32 | code as u32) as i32,
             _ => 0,
+        };
+        #[cfg(not(windows))]
+        let hresult = {
+            let _ = err;
+            0
         };
         Self {
             kind: ErrorKind::Io,
@@ -108,6 +115,7 @@ impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Maps a native status code (other than `FM_OK` / `FM_EOF`) into an [`Error`].
+#[cfg(windows)]
 pub(crate) fn status_to_error(status: ffi::FmStatus) -> Error {
     let kind = match status {
         ffi::FM_ERR_INVALID_ARG => ErrorKind::InvalidArgument,
@@ -130,6 +138,7 @@ pub(crate) fn status_to_error(status: ffi::FmStatus) -> Error {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn check(status: ffi::FmStatus) -> Result<()> {
     if status == ffi::FM_OK {
         Ok(())

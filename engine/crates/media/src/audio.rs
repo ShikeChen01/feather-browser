@@ -3,9 +3,13 @@
 
 use std::fmt;
 use std::marker::PhantomData;
+#[cfg(windows)]
 use std::ptr::{self, NonNull};
 
-use crate::error::{self, Error, ErrorKind, Result};
+#[cfg(windows)]
+use crate::error;
+use crate::error::{Error, ErrorKind, Result};
+#[cfg(windows)]
 use crate::ffi;
 
 /// Minimum supported output sample rate in Hz.
@@ -79,13 +83,18 @@ pub trait AudioSink {
     fn write_frames(&mut self, interleaved_f32: &[f32]) -> Result<usize>;
 }
 
-/// Safe RAII handle to a Windows WASAPI shared-mode audio output stream
-/// (`IAudioClient` + `IAudioRenderClient` + `ISimpleAudioVolume`).
+/// Safe RAII handle to a native audio output stream.
+///
+/// On Windows this wraps a WASAPI shared-mode render endpoint (`IAudioClient` +
+/// `IAudioRenderClient` + `ISimpleAudioVolume`). On headless Unix hosts
+/// [`AudioOutput::open`] validates parameters and returns
+/// [`ErrorKind::AudioUnavailable`].
 ///
 /// Not `Send` or `Sync`: each `AudioOutput` belongs to the thread that created
 /// it so COM apartment rules are respected cleanly on both MTA workers and STA
 /// UI threads.
 pub struct AudioOutput {
+    #[cfg(windows)]
     raw: NonNull<ffi::FmAudioOutput>,
     sample_rate: u32,
     channels: u16,
@@ -104,13 +113,13 @@ impl fmt::Debug for AudioOutput {
 }
 
 impl AudioOutput {
-    /// Opens the system default Windows audio render endpoint in shared mode
-    /// using 32-bit IEEE float PCM with native WASAPI resampling and channel
-    /// mixing (`AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`).
+    /// Opens the system default audio render endpoint in shared mode using
+    /// 32-bit IEEE float PCM.
     ///
     /// Returns [`ErrorKind::AudioUnavailable`] when no audio device exists,
-    /// the Windows Audio service is stopped, or access is denied (e.g. inside
-    /// an AppContainer sandbox or headless CI host).
+    /// the audio service is stopped, or access is denied (e.g. inside a
+    /// sandbox or headless CI / Unix host).
+    #[cfg(windows)]
     pub fn open(sample_rate: u32, channels: u16) -> Result<Self> {
         validate_format(sample_rate, channels)?;
 
@@ -140,6 +149,18 @@ impl AudioOutput {
         })
     }
 
+    /// Opens the system default audio render endpoint in shared mode using
+    /// 32-bit IEEE float PCM.
+    ///
+    /// Validates `sample_rate` (`8_000..=384_000`) and `channels` (`1..=8`),
+    /// then returns [`ErrorKind::AudioUnavailable`] in headless Unix
+    /// environments (matching headless WASAPI behavior).
+    #[cfg(unix)]
+    pub fn open(sample_rate: u32, channels: u16) -> Result<Self> {
+        validate_format(sample_rate, channels)?;
+        Err(Error::new(ErrorKind::AudioUnavailable))
+    }
+
     /// Configured output sample rate in Hz.
     pub const fn sample_rate(&self) -> u32 {
         self.sample_rate
@@ -150,60 +171,104 @@ impl AudioOutput {
         self.channels
     }
 
-    /// Total allocated WASAPI render ring-buffer capacity in sample frames.
+    /// Total allocated render ring-buffer capacity in sample frames.
     pub const fn buffer_size(&self) -> u32 {
         self.buffer_size
     }
 
-    /// Starts the WASAPI audio stream (idempotent if already started).
+    /// Starts the audio stream (idempotent if already started).
     pub fn start(&mut self) -> Result<()> {
-        // SAFETY: `self.raw` is a live `FmAudioOutput` owned by `self`.
-        let status = unsafe { ffi::fm_audio_output_start(self.raw.as_ptr()) };
-        error::check(status)
+        #[cfg(windows)]
+        {
+            // SAFETY: `self.raw` is a live `FmAudioOutput` owned by `self`.
+            let status = unsafe { ffi::fm_audio_output_start(self.raw.as_ptr()) };
+            error::check(status)
+        }
+        #[cfg(unix)]
+        {
+            Err(Error::new(ErrorKind::AudioUnavailable))
+        }
     }
 
-    /// Stops the WASAPI audio stream (idempotent if already stopped).
+    /// Stops the audio stream (idempotent if already stopped).
     pub fn stop(&mut self) -> Result<()> {
-        // SAFETY: `self.raw` is a live `FmAudioOutput` owned by `self`.
-        let status = unsafe { ffi::fm_audio_output_stop(self.raw.as_ptr()) };
-        error::check(status)
+        #[cfg(windows)]
+        {
+            // SAFETY: `self.raw` is a live `FmAudioOutput` owned by `self`.
+            let status = unsafe { ffi::fm_audio_output_stop(self.raw.as_ptr()) };
+            error::check(status)
+        }
+        #[cfg(unix)]
+        {
+            Err(Error::new(ErrorKind::AudioUnavailable))
+        }
     }
 
-    /// Flushes all buffered audio frames via `IAudioClient::Reset` (used on seek).
+    /// Flushes all buffered audio frames (used on seek).
     pub fn reset(&mut self) -> Result<()> {
-        // SAFETY: `self.raw` is a live `FmAudioOutput` owned by `self`.
-        let status = unsafe { ffi::fm_audio_output_reset(self.raw.as_ptr()) };
-        error::check(status)
+        #[cfg(windows)]
+        {
+            // SAFETY: `self.raw` is a live `FmAudioOutput` owned by `self`.
+            let status = unsafe { ffi::fm_audio_output_reset(self.raw.as_ptr()) };
+            error::check(status)
+        }
+        #[cfg(unix)]
+        {
+            Err(Error::new(ErrorKind::AudioUnavailable))
+        }
     }
 
     /// Sets effective volume clamped to `[0.0, 1.0]`. Passing `0.0` (or a
-    /// non-finite value) also sets session mute via `ISimpleAudioVolume::SetMute`.
+    /// non-finite value) also sets session mute.
     pub fn set_volume(&mut self, volume: f32) -> Result<()> {
         let clamped = sanitize_volume(volume);
-        let muted = u8::from(clamped <= 0.0);
-        // SAFETY: `self.raw` is a live `FmAudioOutput` owned by `self`.
-        let status = unsafe { ffi::fm_audio_output_set_volume(self.raw.as_ptr(), clamped, muted) };
-        error::check(status)
+        #[cfg(windows)]
+        {
+            let muted = u8::from(clamped <= 0.0);
+            // SAFETY: `self.raw` is a live `FmAudioOutput` owned by `self`.
+            let status =
+                unsafe { ffi::fm_audio_output_set_volume(self.raw.as_ptr(), clamped, muted) };
+            error::check(status)
+        }
+        #[cfg(unix)]
+        {
+            let _ = clamped;
+            Err(Error::new(ErrorKind::AudioUnavailable))
+        }
     }
 
-    /// Number of writable frames currently free in the WASAPI render buffer
-    /// (`GetBufferSize - GetCurrentPadding`).
+    /// Number of writable frames currently free in the render buffer.
     pub fn available_frames(&self) -> Result<u32> {
-        let mut frames: u32 = 0;
-        // SAFETY: `self.raw` is live and `frames` is a valid out-pointer.
-        let status = unsafe { ffi::fm_audio_output_available_frames(self.raw.as_ptr(), &mut frames) };
-        error::check(status)?;
-        Ok(frames)
+        #[cfg(windows)]
+        {
+            let mut frames: u32 = 0;
+            // SAFETY: `self.raw` is live and `frames` is a valid out-pointer.
+            let status =
+                unsafe { ffi::fm_audio_output_available_frames(self.raw.as_ptr(), &mut frames) };
+            error::check(status)?;
+            Ok(frames)
+        }
+        #[cfg(unix)]
+        {
+            Err(Error::new(ErrorKind::AudioUnavailable))
+        }
     }
 
-    /// Number of frames currently queued in the WASAPI render buffer
-    /// (`GetCurrentPadding`).
+    /// Number of frames currently queued in the render buffer.
     pub fn buffered_frames(&self) -> Result<u32> {
-        let mut frames: u32 = 0;
-        // SAFETY: `self.raw` is live and `frames` is a valid out-pointer.
-        let status = unsafe { ffi::fm_audio_output_buffered_frames(self.raw.as_ptr(), &mut frames) };
-        error::check(status)?;
-        Ok(frames)
+        #[cfg(windows)]
+        {
+            let mut frames: u32 = 0;
+            // SAFETY: `self.raw` is live and `frames` is a valid out-pointer.
+            let status =
+                unsafe { ffi::fm_audio_output_buffered_frames(self.raw.as_ptr(), &mut frames) };
+            error::check(status)?;
+            Ok(frames)
+        }
+        #[cfg(unix)]
+        {
+            Err(Error::new(ErrorKind::AudioUnavailable))
+        }
     }
 
     /// Writes up to `available_frames()` interleaved `f32` PCM frames without
@@ -220,28 +285,38 @@ impl AudioOutput {
         if interleaved_f32.is_empty() {
             return Ok(0);
         }
-        let frame_count = interleaved_f32.len() / ch;
-        let mut written: usize = 0;
-        // SAFETY: `self.raw` is live and `interleaved_f32` holds
-        // `frame_count * self.channels` contiguous floats.
-        let status = unsafe {
-            ffi::fm_audio_output_write_frames(
-                self.raw.as_ptr(),
-                interleaved_f32.as_ptr(),
-                frame_count,
-                &mut written,
-            )
-        };
-        error::check(status)?;
-        Ok(written)
+        #[cfg(windows)]
+        {
+            let frame_count = interleaved_f32.len() / ch;
+            let mut written: usize = 0;
+            // SAFETY: `self.raw` is live and `interleaved_f32` holds
+            // `frame_count * self.channels` contiguous floats.
+            let status = unsafe {
+                ffi::fm_audio_output_write_frames(
+                    self.raw.as_ptr(),
+                    interleaved_f32.as_ptr(),
+                    frame_count,
+                    &mut written,
+                )
+            };
+            error::check(status)?;
+            Ok(written)
+        }
+        #[cfg(unix)]
+        {
+            Err(Error::new(ErrorKind::AudioUnavailable))
+        }
     }
 }
 
 impl Drop for AudioOutput {
     fn drop(&mut self) {
-        // SAFETY: `self.raw` was allocated by `fm_audio_output_open` and is
-        // destroyed exactly once here.
-        unsafe { ffi::fm_audio_output_destroy(self.raw.as_ptr()) };
+        #[cfg(windows)]
+        {
+            // SAFETY: `self.raw` was allocated by `fm_audio_output_open` and is
+            // destroyed exactly once here.
+            unsafe { ffi::fm_audio_output_destroy(self.raw.as_ptr()) };
+        }
     }
 }
 

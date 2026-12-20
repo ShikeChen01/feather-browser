@@ -409,10 +409,8 @@ pub fn parse_timestamp(input: &str) -> Option<f64> {
         return None;
     }
 
-    let secs = (hours as f64) * 3600.0
-        + (minutes as f64) * 60.0
-        + (seconds as f64)
-        + (ms as f64) / 1000.0;
+    let secs =
+        (hours as f64) * 3600.0 + (minutes as f64) * 60.0 + (seconds as f64) + (ms as f64) / 1000.0;
     if secs.is_finite() { Some(secs) } else { None }
 }
 
@@ -696,10 +694,8 @@ fn parse_cue_settings(input: &str) -> WebVttSettings {
                 "right" => settings.align = CueAlign::Right,
                 _ => {}
             },
-            "region" => {
-                if !value.is_empty() && value.len() <= 256 {
-                    settings.region = Some(value.to_string());
-                }
+            "region" if !value.is_empty() && value.len() <= 256 => {
+                settings.region = Some(value.to_string());
             }
             _ => {}
         }

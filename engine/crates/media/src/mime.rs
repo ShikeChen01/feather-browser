@@ -467,10 +467,7 @@ fn is_hevc_codec(codec: &str) -> bool {
     } else {
         return false;
     };
-    !rest.is_empty()
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
 }
 
 /// Validates AAC codec strings (`mp4a.40.2`, `mp4a.40.5`, `mp4a.40.29`, `mp4a.40`, `mp4a.67`).

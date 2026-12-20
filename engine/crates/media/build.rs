@@ -7,7 +7,9 @@ fn main() {
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
-        panic!("feather-media is a Windows Media Foundation layer and only builds on Windows");
+        // Linux and macOS use the pure-Rust WAV/AVI decoder and headless audio
+        // backend in `src/`; no native C++ compilation or Windows libs needed.
+        return;
     }
 
     cc::Build::new()

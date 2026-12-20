@@ -457,11 +457,7 @@ fn wmf_decodes_24bit_rgb_avi_frames_and_seeks_back_to_start() {
     );
     assert!(probe.seekable, "indexed AVI should be seekable");
 
-    let expected_colors = [
-        [255u8, 0, 0, 255],
-        [0u8, 255, 0, 255],
-        [0u8, 0, 255, 255],
-    ];
+    let expected_colors = [[255u8, 0, 0, 255], [0u8, 255, 0, 255], [0u8, 0, 255, 255]];
     for (idx, expected) in expected_colors.iter().enumerate() {
         let frame = decoder
             .next_video_frame()
@@ -500,9 +496,9 @@ fn wmf_decodes_24bit_rgb_avi_frames_and_seeks_back_to_start() {
 fn wmf_preserves_top_down_orientation_and_opaque_alpha_for_24bit_and_32bit_avi() {
     let quadrant_color = |_frame: u32, x: u32, y: u32| -> [u8; 3] {
         match (x < 32, y < 24) {
-            (true, true) => [255, 0, 0],    // Top-Left: Red
-            (false, true) => [0, 255, 0],   // Top-Right: Green
-            (true, false) => [0, 0, 255],   // Bottom-Left: Blue
+            (true, true) => [255, 0, 0],     // Top-Left: Red
+            (false, true) => [0, 255, 0],    // Top-Right: Green
+            (true, false) => [0, 0, 255],    // Bottom-Left: Blue
             (false, false) => [255, 255, 0], // Bottom-Right: Yellow
         }
     };
@@ -510,8 +506,8 @@ fn wmf_preserves_top_down_orientation_and_opaque_alpha_for_24bit_and_32bit_avi()
     for (bpp, bottom_up) in [(24u16, true), (32u16, true), (24u16, false), (32u16, false)] {
         let avi = build_uncompressed_rgb_avi(64, 48, 10, 2, bpp, bottom_up, quadrant_color);
         // Also exercise mime_hint = None magic-byte sniffing on AVI.
-        let mut decoder = MediaDecoder::open_bytes(&avi, None)
-            .expect("WMF should open sniffed quadrant AVI");
+        let mut decoder =
+            MediaDecoder::open_bytes(&avi, None).expect("WMF should open sniffed quadrant AVI");
         let frame = decoder
             .next_video_frame()
             .expect("decode quadrant frame")
@@ -786,7 +782,10 @@ fn can_play_type_html5_matrix() {
 
     // MP3, FLAC, AVI, WMV/WMA
     assert_eq!(can_play_type("audio/mpeg"), CanPlay::Probably);
-    assert_eq!(can_play_type(r#"audio/mpeg; codecs="mp3""#), CanPlay::Probably);
+    assert_eq!(
+        can_play_type(r#"audio/mpeg; codecs="mp3""#),
+        CanPlay::Probably
+    );
     assert_eq!(can_play_type("audio/flac"), CanPlay::Probably);
     assert_eq!(can_play_type("video/x-msvideo"), CanPlay::Maybe);
     assert_eq!(
@@ -800,7 +799,10 @@ fn can_play_type_html5_matrix() {
     assert_eq!(can_play_type(r#"video/ogg; codecs="theora""#), CanPlay::No);
     assert_eq!(can_play_type(r#"video/ogg; codecs="theora""#).as_str(), "");
     assert_eq!(can_play_type(r#"audio/ogg; codecs="vorbis""#), CanPlay::No);
-    assert_eq!(can_play_type(r#"video/mp4; codecs="vp09.00.10.08""#), CanPlay::No);
+    assert_eq!(
+        can_play_type(r#"video/mp4; codecs="vp09.00.10.08""#),
+        CanPlay::No
+    );
     assert_eq!(can_play_type("text/html"), CanPlay::No);
     assert_eq!(can_play_type("application/octet-stream"), CanPlay::No);
 
@@ -812,8 +814,14 @@ fn can_play_type_html5_matrix() {
     assert_eq!(can_play_type("/mp4"), CanPlay::No);
     assert_eq!(can_play_type("video/mp4/extra"), CanPlay::No);
     assert_eq!(can_play_type(r#"video/mp4; codecs="unclosed"#), CanPlay::No);
-    assert_eq!(can_play_type(r#"video/mp4; codecs="avc1.ZZZZZZ""#), CanPlay::No);
-    assert_eq!(can_play_type(r#"video/mp4; codecs="avc1.42E01E,""#), CanPlay::No);
+    assert_eq!(
+        can_play_type(r#"video/mp4; codecs="avc1.ZZZZZZ""#),
+        CanPlay::No
+    );
+    assert_eq!(
+        can_play_type(r#"video/mp4; codecs="avc1.42E01E,""#),
+        CanPlay::No
+    );
     assert_eq!(can_play_type("video/mp4; =bad"), CanPlay::No);
     assert_eq!(
         can_play_type(r#"video/mp4; codecs="avc1.42E01E"; codecs="mp4a.40.2""#),
@@ -840,7 +848,12 @@ fn hostile_inputs_return_clean_errors_without_panics_or_leaks() {
         rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
         *byte = (rng >> 32) as u8;
     }
-    for hint in [None, Some("audio/wav"), Some("video/x-msvideo"), Some("video/mp4")] {
+    for hint in [
+        None,
+        Some("audio/wav"),
+        Some("video/x-msvideo"),
+        Some("video/mp4"),
+    ] {
         assert!(
             MediaDecoder::open_bytes(&garbage, hint).is_err(),
             "garbage with hint {hint:?} must fail"
@@ -920,7 +933,10 @@ fn hostile_inputs_return_clean_errors_without_panics_or_leaks() {
 
     // 7. Non-finite seek arguments
     let mut dec = MediaDecoder::open_bytes(&valid_wav, Some("audio/wav")).expect("open valid wav");
-    assert_eq!(dec.seek(f64::NAN).unwrap_err().kind(), ErrorKind::InvalidArgument);
+    assert_eq!(
+        dec.seek(f64::NAN).unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
     assert_eq!(
         dec.seek(f64::INFINITY).unwrap_err().kind(),
         ErrorKind::InvalidArgument
@@ -959,7 +975,13 @@ fn concurrent_threads_open_decode_and_teardown_wmf_cleanly() {
         2,
         24,
         true,
-        |frame, _, _| if frame == 0 { [200, 10, 20] } else { [20, 200, 10] },
+        |frame, _, _| {
+            if frame == 0 {
+                [200, 10, 20]
+            } else {
+                [20, 200, 10]
+            }
+        },
     ));
 
     let mut handles = Vec::new();
@@ -993,19 +1015,39 @@ fn concurrent_threads_open_decode_and_teardown_wmf_cleanly() {
 
 #[test]
 fn can_play_type_skips_empty_parameters_and_knows_webm() {
-    for t in ["video/mp4;", "video/mp4;codecs", "video/mp4;codecs=", "audio/wav; foo; codecs="] {
+    for t in [
+        "video/mp4;",
+        "video/mp4;codecs",
+        "video/mp4;codecs=",
+        "audio/wav; foo; codecs=",
+    ] {
         assert_eq!(can_play_type(t), CanPlay::Maybe, "{t}");
     }
     assert_eq!(can_play_type("video/webm"), CanPlay::Maybe);
-    assert_eq!(can_play_type(r#"video/webm; codecs="vp9, opus""#), CanPlay::Probably);
-    assert_eq!(can_play_type(r#"audio/webm; codecs="vorbis""#), CanPlay::Probably);
+    assert_eq!(
+        can_play_type(r#"video/webm; codecs="vp9, opus""#),
+        CanPlay::Probably
+    );
+    assert_eq!(
+        can_play_type(r#"audio/webm; codecs="vorbis""#),
+        CanPlay::Probably
+    );
     assert_eq!(can_play_type(r#"audio/webm; codecs="vp9""#), CanPlay::No);
     assert_eq!(can_play_type(r#"video/webm; codecs="bogus""#), CanPlay::No);
 }
 
 #[test]
 fn can_play_type_knows_mpeg4_part2() {
-    assert_eq!(can_play_type(r#"video/3gpp; codecs="mp4v.20.8""#), CanPlay::Probably);
-    assert_eq!(can_play_type(r#"video/mp4; codecs="mp4v.20.240""#), CanPlay::Probably);
-    assert_eq!(can_play_type(r#"video/mp4; codecs="mp4v.20.""#), CanPlay::No);
+    assert_eq!(
+        can_play_type(r#"video/3gpp; codecs="mp4v.20.8""#),
+        CanPlay::Probably
+    );
+    assert_eq!(
+        can_play_type(r#"video/mp4; codecs="mp4v.20.240""#),
+        CanPlay::Probably
+    );
+    assert_eq!(
+        can_play_type(r#"video/mp4; codecs="mp4v.20.""#),
+        CanPlay::No
+    );
 }

@@ -112,16 +112,10 @@ unsafe extern "C" {
 
     pub fn fm_audio_output_reset(out: *mut FmAudioOutput) -> FmStatus;
 
-    pub fn fm_audio_output_set_volume(
-        out: *mut FmAudioOutput,
-        volume: f32,
-        muted: u8,
-    ) -> FmStatus;
+    pub fn fm_audio_output_set_volume(out: *mut FmAudioOutput, volume: f32, muted: u8) -> FmStatus;
 
-    pub fn fm_audio_output_buffer_size(
-        out: *const FmAudioOutput,
-        out_frames: *mut u32,
-    ) -> FmStatus;
+    pub fn fm_audio_output_buffer_size(out: *const FmAudioOutput, out_frames: *mut u32)
+    -> FmStatus;
 
     pub fn fm_audio_output_buffered_frames(
         out: *const FmAudioOutput,

@@ -591,9 +591,7 @@ impl MediaController {
 
     /// Heap capacity currently retained by the cached RGBA video frame buffer.
     pub fn frame_bytes_allocated(&self) -> usize {
-        self.current_frame
-            .as_ref()
-            .map_or(0, |f| f.rgba.capacity())
+        self.current_frame.as_ref().map_or(0, |f| f.rgba.capacity())
     }
 
     pub fn ready_state(&self) -> ReadyState {

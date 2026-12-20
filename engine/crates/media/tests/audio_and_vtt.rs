@@ -3,7 +3,9 @@
 //! cue activation.
 
 use std::f64::consts::TAU;
+#[cfg(windows)]
 use std::ffi::c_void;
+#[cfg(windows)]
 use std::ptr;
 
 use feather_media::{
@@ -134,8 +136,7 @@ fn wasapi_live_endpoint_probe_muted_playback_or_unavailable() {
 
             // Decode real PCM frames from an in-memory WAV and write while muted.
             let wav = build_pcm16_wav(44_100, 2, 0.05, 440.0, 0.5);
-            let mut dec =
-                MediaDecoder::open_bytes(&wav, Some("audio/wav")).expect("open test WAV");
+            let mut dec = MediaDecoder::open_bytes(&wav, Some("audio/wav")).expect("open test WAV");
             let chunk = dec
                 .next_audio_chunk()
                 .expect("decode WAV chunk")
@@ -146,8 +147,12 @@ fn wasapi_live_endpoint_probe_muted_playback_or_unavailable() {
             assert!(w_wav > 0);
 
             // Query buffered & available frames while running.
-            let _buffered = out.buffered_frames().expect("buffered frames while running");
-            let _avail = out.available_frames().expect("available frames while running");
+            let _buffered = out
+                .buffered_frames()
+                .expect("buffered frames while running");
+            let _avail = out
+                .available_frames()
+                .expect("available frames while running");
 
             // Stop (verify idempotent double-stop), reset, and verify buffer flushed to 0.
             out.stop().expect("WASAPI stop");
@@ -188,6 +193,7 @@ fn wasapi_live_endpoint_probe_muted_playback_or_unavailable() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn wasapi_sta_thread_coexistence() {
     unsafe extern "system" {
@@ -205,7 +211,9 @@ fn wasapi_sta_thread_coexistence() {
             Ok(mut out) => {
                 out.set_volume(0.0).expect("mute on STA thread");
                 out.start().expect("start on STA thread");
-                let written = out.write_frames(&[0.0f32; 64]).expect("write on STA thread");
+                let written = out
+                    .write_frames(&[0.0f32; 64])
+                    .expect("write on STA thread");
                 assert_eq!(written, 32);
                 out.stop().expect("stop on STA thread");
                 out.reset().expect("reset on STA thread");
@@ -464,10 +472,7 @@ fn webvtt_parses_mm_ss_and_hh_mm_ss_bom_crlf_blocks_ids_and_settings() {
     assert!((c2.end_secs - 360_001.25).abs() < 1e-9);
     assert_eq!(c2.settings.align, CueAlign::Start);
     assert!((c2.settings.size - 80.0).abs() < 1e-9);
-    assert_eq!(
-        c2.plain_text(),
-        "Long duration\u{200E}\u{200F} &unknown;"
-    );
+    assert_eq!(c2.plain_text(), "Long duration\u{200E}\u{200F} &unknown;");
 }
 
 #[test]
@@ -511,7 +516,10 @@ fn webvtt_handles_lone_cr_overlapping_cues_and_half_open_intervals() {
 #[test]
 fn webvtt_strip_markup_does_not_strip_unescaped_entities_and_handles_unclosed_tags() {
     // `&lt;b&gt;` must decode to literal `<b>`, not get stripped as a tag.
-    assert_eq!(strip_cue_markup("&lt;b&gt;literal&lt;/b&gt;"), "<b>literal</b>");
+    assert_eq!(
+        strip_cue_markup("&lt;b&gt;literal&lt;/b&gt;"),
+        "<b>literal</b>"
+    );
     assert_eq!(
         strip_cue_markup("<v Mary>Hi <c.yellow.bg>there</c> &amp; all</v>"),
         "Hi there & all"
@@ -540,8 +548,18 @@ fn webvtt_rejects_missing_header_and_discards_malformed_timestamps() {
 
     // Minimal valid headers (EOF, space, tab)
     assert!(parse_webvtt("WEBVTT").expect("EOF header").cues.is_empty());
-    assert!(parse_webvtt("WEBVTT ").expect("space header").cues.is_empty());
-    assert!(parse_webvtt("WEBVTT\tTitle").expect("tab header").cues.is_empty());
+    assert!(
+        parse_webvtt("WEBVTT ")
+            .expect("space header")
+            .cues
+            .is_empty()
+    );
+    assert!(
+        parse_webvtt("WEBVTT\tTitle")
+            .expect("tab header")
+            .cues
+            .is_empty()
+    );
 
     // Direct timestamp validation
     assert_eq!(parse_timestamp("00:00.000"), Some(0.0));
@@ -684,9 +702,18 @@ fn media_controller_text_tracks_and_active_cues_respect_mode_and_clock() {
     assert_eq!(idx_en, 0);
     assert_eq!(idx_es, 1);
     assert_eq!(ctrl.text_tracks().len(), 3);
-    assert_eq!(TextTrackKind::from_html_attr("CAPTIONS"), TextTrackKind::Captions);
-    assert_eq!(TextTrackKind::from_html_attr("unknown"), TextTrackKind::Subtitles);
-    assert_eq!(TextTrackMode::from_html_attr("showing"), Some(TextTrackMode::Showing));
+    assert_eq!(
+        TextTrackKind::from_html_attr("CAPTIONS"),
+        TextTrackKind::Captions
+    );
+    assert_eq!(
+        TextTrackKind::from_html_attr("unknown"),
+        TextTrackKind::Subtitles
+    );
+    assert_eq!(
+        TextTrackMode::from_html_attr("showing"),
+        Some(TextTrackMode::Showing)
+    );
     assert_eq!(TextTrackMode::from_html_attr("bogus"), None);
 
     // At t = 0.0, no active cues.
@@ -789,7 +816,10 @@ fn webvtt_header_immediate_cue_adjacent_cues_and_invalid_settings_ignored() {
     assert_eq!(track.cues[0].text, "Immediate");
     assert_eq!(track.cues[1].text, "Next");
     // All malformed settings were ignored, preserving defaults.
-    assert_eq!(track.cues[1].settings.vertical, WritingDirection::Horizontal);
+    assert_eq!(
+        track.cues[1].settings.vertical,
+        WritingDirection::Horizontal
+    );
     assert_eq!(track.cues[1].settings.line, CueLine::Auto);
     assert_eq!(track.cues[1].settings.position, None);
     assert!((track.cues[1].settings.size - 100.0).abs() < 1e-9);

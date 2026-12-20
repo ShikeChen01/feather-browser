@@ -38,15 +38,16 @@
 
 #![deny(unsafe_code)]
 
-#[allow(unsafe_code)]
+#[cfg_attr(windows, allow(unsafe_code))]
 mod audio;
 mod element;
 mod error;
+#[cfg(windows)]
 #[allow(unsafe_code)]
 mod ffi;
 mod mime;
 mod vtt;
-#[allow(unsafe_code)]
+#[cfg_attr(windows, allow(unsafe_code))]
 mod wmf;
 
 pub use audio::{
