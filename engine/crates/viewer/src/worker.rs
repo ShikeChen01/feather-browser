@@ -21,9 +21,10 @@ use feather_url::Url;
 
 use crate::broker::{
     BrokerFetchRequest, BrokerFetchResponse, BrokerMessage, CompactMemoryResult, ConsoleLogEntry,
-    DialogRecord, JsEvalResult, MAX_BROKER_FETCH_BODY_BYTES, MAX_CONSOLE_LOG_ENTRIES,
-    MAX_DIALOG_LOG_ENTRIES, NavigationHistory, NavigationHistoryEntry, TabCursor, TabFrameMeta,
-    WorkerMessage, WorkerSecurityStatus, export_document_cookies_for_url, ingest_response_cookies,
+    DialogRecord, ExceptionRecord, JsEvalResult, MAX_BROKER_FETCH_BODY_BYTES,
+    MAX_CONSOLE_LOG_ENTRIES, MAX_DIALOG_LOG_ENTRIES, NavigationHistory, NavigationHistoryEntry,
+    TabCursor, TabFrameMeta, WorkerMessage, WorkerSecurityStatus, export_document_cookies_for_url,
+    ingest_response_cookies,
 };
 use crate::interact::{
     Action, Interaction, Key, Modifiers, Outcome, Pointer, PointerKind, fragment_scroll_target,
@@ -129,6 +130,18 @@ impl SharedIpc {
             .channel
             .send(&msg.encode())
             .map_err(|e| format!("IPC send reply failed: {e}"))
+    }
+
+    fn send_event(&self, msg: &WorkerMessage) {
+        let mut guard = self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.in_command || guard.shutting_down {
+            return;
+        }
+        let _ = guard.channel.send(&msg.encode());
     }
 
     fn mark_shutdown(&self) {
@@ -671,6 +684,7 @@ struct ContentWorker {
     title: String,
     console_log: VecDeque<ConsoleLogEntry>,
     next_console_id: u64,
+    next_exception_id: u64,
     dialog_log: VecDeque<DialogRecord>,
     next_dialog_id: u64,
     dialog_policy: feather_runtime::DialogPolicy,
@@ -717,6 +731,7 @@ impl ContentWorker {
             title: String::new(),
             console_log: VecDeque::new(),
             next_console_id: 1,
+            next_exception_id: 1,
             dialog_log: VecDeque::new(),
             next_dialog_id: 1,
             dialog_policy: feather_runtime::DialogPolicy::default(),
@@ -754,17 +769,42 @@ impl ContentWorker {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         let url = self.url.clone();
+        let mut streamed_console = Vec::new();
+        let mut streamed_exceptions = Vec::new();
+        let mut streamed_dialogs = Vec::new();
+
         for msg in script.take_console() {
             if self.console_log.len() >= MAX_CONSOLE_LOG_ENTRIES {
                 self.console_log.pop_front();
             }
             let id = self.next_console_id;
             self.next_console_id = self.next_console_id.saturating_add(1);
-            self.console_log.push_back(ConsoleLogEntry {
+            let entry = ConsoleLogEntry {
                 id,
                 level: msg.level.as_str().to_owned(),
                 text: msg.text,
                 url: url.clone(),
+                timestamp_ms: ts,
+            };
+            self.console_log.push_back(entry.clone());
+            streamed_console.push(entry);
+        }
+        for exc in script.take_exceptions() {
+            let id = self.next_exception_id;
+            self.next_exception_id = self.next_exception_id.saturating_add(1);
+            let exc_url = if exc.url.is_empty() {
+                url.clone()
+            } else {
+                exc.url
+            };
+            streamed_exceptions.push(ExceptionRecord {
+                id,
+                text: exc.text,
+                name: exc.name,
+                message: exc.message,
+                url: exc_url,
+                line: exc.line,
+                column: exc.column,
                 timestamp_ms: ts,
             });
         }
@@ -774,7 +814,7 @@ impl ContentWorker {
             }
             let id = self.next_dialog_id;
             self.next_dialog_id = self.next_dialog_id.saturating_add(1);
-            self.dialog_log.push_back(DialogRecord {
+            let record = DialogRecord {
                 id,
                 kind: dlg.kind,
                 message: dlg.message,
@@ -783,6 +823,19 @@ impl ContentWorker {
                 response: dlg.response,
                 url: url.clone(),
                 timestamp_ms: ts,
+            };
+            self.dialog_log.push_back(record.clone());
+            streamed_dialogs.push(record);
+        }
+
+        if !streamed_console.is_empty()
+            || !streamed_exceptions.is_empty()
+            || !streamed_dialogs.is_empty()
+        {
+            self.ipc.send_event(&WorkerMessage::Events {
+                console: streamed_console,
+                exceptions: streamed_exceptions,
+                dialogs: streamed_dialogs,
             });
         }
     }

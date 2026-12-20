@@ -43,8 +43,9 @@ mod window;
 mod worker;
 
 pub use broker::{
-    BrokerError, CompactMemoryResult, ConsoleLogEntry, DEFAULT_MAX_FRAME_HEIGHT,
-    DEFAULT_MAX_FRAME_WIDTH, DialogRecord, JsEvalResult, MAX_BROKER_FETCH_BODY_BYTES,
+    BrokerError, BrokerEventObserver, CompactMemoryResult, ConsoleLogEntry,
+    DEFAULT_MAX_FRAME_HEIGHT, DEFAULT_MAX_FRAME_WIDTH, DialogRecord, ExceptionRecord, JsEvalResult,
+    MAX_BROKER_FETCH_BODY_BYTES, MAX_RESPONSE_BODY_ENTRY_BYTES, MAX_RESPONSE_BODY_TOTAL_BYTES,
     NavigationHistory, NavigationHistoryEntry, NetworkLogEntry, SandboxedTab, SandboxedTabConfig,
     TabCursor, TabFrameMeta, WorkerSecurityStatus,
 };

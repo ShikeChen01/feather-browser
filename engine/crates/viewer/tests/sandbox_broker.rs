@@ -37,7 +37,8 @@ use feather_cdp::CdpServerConfig;
 use feather_fetch::DomainBlocklist;
 use feather_security::base64_decode;
 use feather_viewer::{
-    BrokerError, BrowserSession, CdpViewerOptions, Modifiers, PointerKind, RenderOptions,
+    BrokerError, BrokerEventObserver, BrowserSession, CdpViewerOptions, ConsoleLogEntry,
+    DialogRecord, ExceptionRecord, Modifiers, NetworkLogEntry, PointerKind, RenderOptions,
     SandboxedTab, SandboxedTabConfig, Scripting, start_cdp_server_with_options,
 };
 
@@ -1936,6 +1937,206 @@ fn sandboxed_worker_timers_fetch_scroll_history_images_and_eval_nav_errors() {
 
     let bad_entry = tab.navigate_to_history_entry(999_999);
     assert!(matches!(bad_entry, Err(BrokerError::WorkerError(_))));
+
+    tab.shutdown();
+}
+
+#[test]
+fn sandboxed_worker_streams_events_and_buffers_response_bodies() {
+    #[derive(Default)]
+    struct RecordedEvents {
+        console: Vec<ConsoleLogEntry>,
+        exceptions: Vec<ExceptionRecord>,
+        dialogs: Vec<DialogRecord>,
+        requests: Vec<(u64, String, String, bool)>,
+        responses: Vec<NetworkLogEntry>,
+        finished: Vec<(u64, usize)>,
+        failed: Vec<(u64, String, bool)>,
+    }
+
+    struct CaptureObserver(Arc<Mutex<RecordedEvents>>);
+
+    impl BrokerEventObserver for CaptureObserver {
+        fn on_console(&self, entry: &ConsoleLogEntry) {
+            self.0.lock().unwrap().console.push(entry.clone());
+        }
+        fn on_exception(&self, record: &ExceptionRecord) {
+            self.0.lock().unwrap().exceptions.push(record.clone());
+        }
+        fn on_dialog(&self, record: &DialogRecord) {
+            self.0.lock().unwrap().dialogs.push(record.clone());
+        }
+        fn on_network_request_will_be_sent(
+            &self,
+            id: u64,
+            method: &str,
+            url: &str,
+            _headers: &[(String, String)],
+            is_subresource: bool,
+            _timestamp_ms: u64,
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .requests
+                .push((id, method.to_owned(), url.to_owned(), is_subresource));
+        }
+        fn on_network_response_received(&self, entry: &NetworkLogEntry) {
+            self.0.lock().unwrap().responses.push(entry.clone());
+        }
+        fn on_network_loading_finished(
+            &self,
+            id: u64,
+            encoded_data_length: usize,
+            _timestamp_ms: u64,
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .finished
+                .push((id, encoded_data_length));
+        }
+        fn on_network_loading_failed(
+            &self,
+            id: u64,
+            error: &str,
+            blocked: bool,
+            _timestamp_ms: u64,
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .failed
+                .push((id, error.to_owned(), blocked));
+        }
+    }
+
+    let png_bytes = solid_png(8, 8, 12, 34, 56);
+    let png_clone = png_bytes.clone();
+    let server = TestHttpServer::start(move |req| match req.path.as_str() {
+        "/" => HttpReply::new(
+            "200 OK",
+            "text/html; charset=utf-8",
+            concat!(
+                "<!doctype html><html><head><title>Events</title></head><body>",
+                "<img src=\"/pixel.png\" width=\"8\" height=\"8\">",
+                "<script>",
+                "console.log('hello-stream');",
+                "window.confirm('proceed?');",
+                "fetch('/data.json').then(r => r.text()).then(t => { window.__fetched = t; });",
+                "throw new TypeError('stream-boom');",
+                "</script>",
+                "</body></html>",
+            ),
+        ),
+        "/data.json" => HttpReply::new("200 OK", "application/json", r#"{"ok":true}"#),
+        "/pixel.png" => HttpReply::new("200 OK", "image/png", png_clone.clone()),
+        _ => HttpReply::new("404 Not Found", "text/plain", "missing"),
+    });
+
+    let mut session = BrowserSession::new("FeatherTest/0.1").unwrap();
+    let blocklist = Arc::new(DomainBlocklist::parse("blocked.invalid").with_enabled(true));
+    session.set_blocklist(Some(blocklist));
+
+    let worker_exe = Path::new(env!("CARGO_BIN_EXE_feather-viewer"));
+    let mut tab =
+        SandboxedTab::spawn(worker_exe, SandboxedTabConfig::default(), session).unwrap();
+    let events = Arc::new(Mutex::new(RecordedEvents::default()));
+    tab.set_observer(Some(Arc::new(CaptureObserver(Arc::clone(&events)))));
+
+    tab.set_dialog_policy(true, None).unwrap();
+    tab.navigate(&format!("{}/", server.origin), 640, 480, 1.0)
+        .unwrap();
+
+    // Pump ticks until async fetch('/data.json') completes.
+    for _ in 0..20 {
+        let _ = tab.script_tick();
+        if tab
+            .evaluate_js("window.__fetched || ''")
+            .unwrap()
+            .value_json
+            .contains("ok")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Trigger a blocked subresource fetch to verify on_network_loading_failed.
+    let _ = tab
+        .evaluate_js("fetch('http://blocked.invalid/pixel.js').catch(() => {})")
+        .unwrap();
+    for _ in 0..10 {
+        let _ = tab.script_tick();
+        if !events.lock().unwrap().failed.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Verify observer received live streamed events.
+    let snap = events.lock().unwrap();
+    assert!(
+        snap.console
+            .iter()
+            .any(|c| c.level == "log" && c.text.contains("hello-stream")),
+        "expected console log event, got {:?}",
+        snap.console
+    );
+    assert!(
+        snap.exceptions
+            .iter()
+            .any(|e| e.name == "TypeError" && e.message == "stream-boom"),
+        "expected structured exception event, got {:?}",
+        snap.exceptions
+    );
+    assert!(
+        snap.dialogs
+            .iter()
+            .any(|d| d.kind == "confirm" && d.message == "proceed?" && d.accepted),
+        "expected dialog event, got {:?}",
+        snap.dialogs
+    );
+
+    let json_resp = snap
+        .responses
+        .iter()
+        .find(|r| r.url.ends_with("/data.json"))
+        .expect("expected /data.json response event");
+    let png_resp = snap
+        .responses
+        .iter()
+        .find(|r| r.url.ends_with("/pixel.png"))
+        .expect("expected /pixel.png response event");
+    assert!(snap.requests.iter().any(|(id, _, _, _)| *id == json_resp.id));
+    assert!(snap.finished.iter().any(|(id, _)| *id == json_resp.id));
+    assert!(
+        snap.failed.iter().any(|(_, _, blocked)| *blocked),
+        "expected blocked failure event, got {:?}",
+        snap.failed
+    );
+    let json_id = json_resp.id;
+    let png_id = png_resp.id;
+    drop(snap);
+
+    // Verify response bodies: UTF-8 JSON (not base64) and binary PNG (base64).
+    let (json_body, json_b64) = tab
+        .network_response_body(json_id)
+        .expect("json response body");
+    assert!(!json_b64);
+    assert_eq!(json_body, r#"{"ok":true}"#);
+
+    let (png_body_b64, png_is_b64) = tab
+        .network_response_body(png_id)
+        .expect("png response body");
+    assert!(png_is_b64);
+    assert_eq!(base64_decode(&png_body_b64).as_deref(), Some(png_bytes.as_slice()));
+
+    // Verify existing Feather.* polling helpers remain populated.
+    let polled_console = tab.console_messages(false).unwrap();
+    assert!(polled_console.iter().any(|c| c.text.contains("hello-stream")));
+    let polled_dialogs = tab.dialogs(false).unwrap();
+    assert!(polled_dialogs.iter().any(|d| d.message == "proceed?"));
 
     tab.shutdown();
 }

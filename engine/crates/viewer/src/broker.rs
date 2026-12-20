@@ -12,6 +12,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use feather_cdp::JsonValue;
@@ -43,11 +44,20 @@ pub const MAX_CONSOLE_LOG_ENTRIES: usize = 500;
 /// Maximum JS modal dialog records buffered per worker tab.
 pub const MAX_DIALOG_LOG_ENTRIES: usize = 200;
 
+/// Maximum uncaught exception records streamed in a single IPC batch.
+pub const MAX_EXCEPTION_LOG_ENTRIES: usize = 500;
+
 /// Maximum broker network request entries buffered per tab.
 pub const MAX_NETWORK_LOG_ENTRIES: usize = 500;
 
 /// Maximum UTF-8 bytes kept as a text body preview for one network request.
 pub const MAX_NETWORK_BODY_PREVIEW_BYTES: usize = 64 * 1024;
+
+/// Maximum total bytes buffered across stored network response bodies per tab (8 MiB).
+pub const MAX_RESPONSE_BODY_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum bytes stored for a single network response body (2 MiB).
+pub const MAX_RESPONSE_BODY_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum extra HTTP headers stored per tab via `Network.setExtraHTTPHeaders`.
 pub const MAX_EXTRA_HEADERS: usize = 64;
@@ -62,6 +72,19 @@ pub struct ConsoleLogEntry {
     pub timestamp_ms: u64,
 }
 
+/// A single uncaught JavaScript exception recorded by a content worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExceptionRecord {
+    pub id: u64,
+    pub text: String,
+    pub name: String,
+    pub message: String,
+    pub url: String,
+    pub line: u32,
+    pub column: u32,
+    pub timestamp_ms: u64,
+}
+
 /// A single JavaScript modal dialog (`alert`, `confirm`, `prompt`) recorded by a worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DialogRecord {
@@ -73,6 +96,96 @@ pub struct DialogRecord {
     pub response: Option<String>,
     pub url: String,
     pub timestamp_ms: u64,
+}
+
+/// Optional broker-side observer invoked synchronously as content-worker
+/// telemetry and broker-proxied network lifecycle events arrive.
+pub trait BrokerEventObserver: Send + Sync + 'static {
+    fn on_console(&self, _entry: &ConsoleLogEntry) {}
+    fn on_exception(&self, _record: &ExceptionRecord) {}
+    fn on_dialog(&self, _record: &DialogRecord) {}
+    fn on_network_request_will_be_sent(
+        &self,
+        _id: u64,
+        _method: &str,
+        _url: &str,
+        _headers: &[(String, String)],
+        _is_subresource: bool,
+        _timestamp_ms: u64,
+    ) {
+    }
+    fn on_network_response_received(&self, _entry: &NetworkLogEntry) {}
+    fn on_network_loading_finished(
+        &self,
+        _id: u64,
+        _encoded_data_length: usize,
+        _timestamp_ms: u64,
+    ) {
+    }
+    fn on_network_loading_failed(
+        &self,
+        _id: u64,
+        _error: &str,
+        _blocked: bool,
+        _timestamp_ms: u64,
+    ) {
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ResponseBodyEntry {
+    id: u64,
+    bytes: Vec<u8>,
+    is_base64: bool,
+}
+
+/// Bounded FIFO ring buffer storing recent network response bodies per tab.
+#[derive(Debug, Default)]
+struct ResponseBodyStore {
+    entries: VecDeque<ResponseBodyEntry>,
+    total_bytes: usize,
+    max_total_bytes: usize,
+    max_entry_bytes: usize,
+}
+
+impl ResponseBodyStore {
+    fn new(max_total_bytes: usize, max_entry_bytes: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            total_bytes: 0,
+            max_total_bytes,
+            max_entry_bytes,
+        }
+    }
+
+    fn insert(&mut self, id: u64, bytes: Vec<u8>, is_base64: bool) {
+        let len = bytes.len();
+        if len > self.max_entry_bytes || len > self.max_total_bytes {
+            return;
+        }
+        while self.total_bytes.saturating_add(len) > self.max_total_bytes {
+            let Some(evicted) = self.entries.pop_front() else {
+                self.total_bytes = 0;
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes.len());
+        }
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.entries.push_back(ResponseBodyEntry {
+            id,
+            bytes,
+            is_base64,
+        });
+    }
+
+    fn get(&self, id: u64) -> Option<(String, bool)> {
+        let entry = self.entries.iter().find(|e| e.id == id)?;
+        if entry.is_base64 {
+            Some((base64_encode(&entry.bytes), true))
+        } else {
+            Some((String::from_utf8_lossy(&entry.bytes).into_owned(), false))
+        }
+    }
 }
 
 /// A single HTTP/HTTPS/file/blocked request observed by the trusted broker.
@@ -422,6 +535,11 @@ pub(crate) enum WorkerMessage {
     CompactResult(CompactMemoryResult),
     ConsoleMessages(Vec<ConsoleLogEntry>),
     Dialogs(Vec<DialogRecord>),
+    Events {
+        console: Vec<ConsoleLogEntry>,
+        exceptions: Vec<ExceptionRecord>,
+        dialogs: Vec<DialogRecord>,
+    },
     Ack,
     ShutdownAck,
     Error { message: String },
@@ -1076,50 +1194,39 @@ impl WorkerMessage {
                 ("before_bytes", JsonValue::from(res.before_bytes)),
                 ("after_bytes", JsonValue::from(res.after_bytes)),
             ]),
-            WorkerMessage::ConsoleMessages(entries) => {
-                let arr = entries
-                    .iter()
-                    .map(|e| {
-                        JsonValue::obj([
-                            ("id", JsonValue::from(e.id)),
-                            ("level", JsonValue::from(e.level.as_str())),
-                            ("text", JsonValue::from(e.text.as_str())),
-                            ("url", JsonValue::from(e.url.as_str())),
-                            ("timestamp_ms", JsonValue::from(e.timestamp_ms)),
-                        ])
-                    })
-                    .collect();
-                JsonValue::obj([
-                    ("type", JsonValue::from("ConsoleMessages")),
-                    ("entries", JsonValue::Array(arr)),
-                ])
-            }
-            WorkerMessage::Dialogs(entries) => {
-                let arr = entries
-                    .iter()
-                    .map(|e| {
-                        let mut obj = JsonValue::obj([
-                            ("id", JsonValue::from(e.id)),
-                            ("kind", JsonValue::from(e.kind.as_str())),
-                            ("message", JsonValue::from(e.message.as_str())),
-                            ("accepted", JsonValue::Bool(e.accepted)),
-                            ("url", JsonValue::from(e.url.as_str())),
-                            ("timestamp_ms", JsonValue::from(e.timestamp_ms)),
-                        ]);
-                        if let Some(dv) = &e.default_value {
-                            obj.set("default_value", JsonValue::from(dv.as_str()));
-                        }
-                        if let Some(resp) = &e.response {
-                            obj.set("response", JsonValue::from(resp.as_str()));
-                        }
-                        obj
-                    })
-                    .collect();
-                JsonValue::obj([
-                    ("type", JsonValue::from("Dialogs")),
-                    ("entries", JsonValue::Array(arr)),
-                ])
-            }
+            WorkerMessage::ConsoleMessages(entries) => JsonValue::obj([
+                ("type", JsonValue::from("ConsoleMessages")),
+                (
+                    "entries",
+                    JsonValue::Array(entries.iter().map(console_entry_to_json).collect()),
+                ),
+            ]),
+            WorkerMessage::Dialogs(entries) => JsonValue::obj([
+                ("type", JsonValue::from("Dialogs")),
+                (
+                    "entries",
+                    JsonValue::Array(entries.iter().map(dialog_record_to_json).collect()),
+                ),
+            ]),
+            WorkerMessage::Events {
+                console,
+                exceptions,
+                dialogs,
+            } => JsonValue::obj([
+                ("type", JsonValue::from("Events")),
+                (
+                    "console",
+                    JsonValue::Array(console.iter().map(console_entry_to_json).collect()),
+                ),
+                (
+                    "exceptions",
+                    JsonValue::Array(exceptions.iter().map(exception_record_to_json).collect()),
+                ),
+                (
+                    "dialogs",
+                    JsonValue::Array(dialogs.iter().map(dialog_record_to_json).collect()),
+                ),
+            ]),
             WorkerMessage::Ack => JsonValue::obj([("type", JsonValue::from("Ack"))]),
             WorkerMessage::ShutdownAck => {
                 JsonValue::obj([("type", JsonValue::from("ShutdownAck"))])
@@ -1231,78 +1338,17 @@ impl WorkerMessage {
                 before_bytes: req_u64(&obj, "before_bytes")?,
                 after_bytes: req_u64(&obj, "after_bytes")?,
             })),
-            "ConsoleMessages" => {
-                let mut entries = Vec::new();
-                if let Some(arr) = obj.get("entries").and_then(JsonValue::as_array) {
-                    for item in arr {
-                        entries.push(ConsoleLogEntry {
-                            id: req_u64(item, "id")?,
-                            level: item
-                                .get("level")
-                                .and_then(JsonValue::as_str)
-                                .unwrap_or("log")
-                                .to_owned(),
-                            text: item
-                                .get("text")
-                                .and_then(JsonValue::as_str)
-                                .unwrap_or("")
-                                .to_owned(),
-                            url: item
-                                .get("url")
-                                .and_then(JsonValue::as_str)
-                                .unwrap_or("")
-                                .to_owned(),
-                            timestamp_ms: item
-                                .get("timestamp_ms")
-                                .and_then(JsonValue::as_u64)
-                                .unwrap_or(0),
-                        });
-                    }
-                }
-                Ok(WorkerMessage::ConsoleMessages(entries))
-            }
-            "Dialogs" => {
-                let mut entries = Vec::new();
-                if let Some(arr) = obj.get("entries").and_then(JsonValue::as_array) {
-                    for item in arr {
-                        entries.push(DialogRecord {
-                            id: req_u64(item, "id")?,
-                            kind: item
-                                .get("kind")
-                                .and_then(JsonValue::as_str)
-                                .unwrap_or("alert")
-                                .to_owned(),
-                            message: item
-                                .get("message")
-                                .and_then(JsonValue::as_str)
-                                .unwrap_or("")
-                                .to_owned(),
-                            default_value: item
-                                .get("default_value")
-                                .and_then(JsonValue::as_str)
-                                .map(str::to_owned),
-                            accepted: item
-                                .get("accepted")
-                                .and_then(JsonValue::as_bool)
-                                .unwrap_or(false),
-                            response: item
-                                .get("response")
-                                .and_then(JsonValue::as_str)
-                                .map(str::to_owned),
-                            url: item
-                                .get("url")
-                                .and_then(JsonValue::as_str)
-                                .unwrap_or("")
-                                .to_owned(),
-                            timestamp_ms: item
-                                .get("timestamp_ms")
-                                .and_then(JsonValue::as_u64)
-                                .unwrap_or(0),
-                        });
-                    }
-                }
-                Ok(WorkerMessage::Dialogs(entries))
-            }
+            "ConsoleMessages" => Ok(WorkerMessage::ConsoleMessages(decode_console_entries(
+                obj.get("entries"),
+            )?)),
+            "Dialogs" => Ok(WorkerMessage::Dialogs(decode_dialog_records(
+                obj.get("entries"),
+            )?)),
+            "Events" => Ok(WorkerMessage::Events {
+                console: decode_console_entries(obj.get("console"))?,
+                exceptions: decode_exception_records(obj.get("exceptions"))?,
+                dialogs: decode_dialog_records(obj.get("dialogs"))?,
+            }),
             "Ack" => Ok(WorkerMessage::Ack),
             "ShutdownAck" => Ok(WorkerMessage::ShutdownAck),
             "Error" => Ok(WorkerMessage::Error {
@@ -1315,6 +1361,167 @@ impl WorkerMessage {
             other => Err(format!("unknown worker message type '{other}'")),
         }
     }
+}
+
+fn console_entry_to_json(e: &ConsoleLogEntry) -> JsonValue {
+    JsonValue::obj([
+        ("id", JsonValue::from(e.id)),
+        ("level", JsonValue::from(e.level.as_str())),
+        ("text", JsonValue::from(e.text.as_str())),
+        ("url", JsonValue::from(e.url.as_str())),
+        ("timestamp_ms", JsonValue::from(e.timestamp_ms)),
+    ])
+}
+
+fn decode_console_entries(val: Option<&JsonValue>) -> Result<Vec<ConsoleLogEntry>, String> {
+    let mut entries = Vec::new();
+    if let Some(arr) = val.and_then(JsonValue::as_array) {
+        for item in arr.iter().take(MAX_CONSOLE_LOG_ENTRIES) {
+            entries.push(ConsoleLogEntry {
+                id: req_u64(item, "id")?,
+                level: item
+                    .get("level")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("log")
+                    .to_owned(),
+                text: item
+                    .get("text")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                url: item
+                    .get("url")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                timestamp_ms: item
+                    .get("timestamp_ms")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0),
+            });
+        }
+    }
+    Ok(entries)
+}
+
+fn exception_record_to_json(e: &ExceptionRecord) -> JsonValue {
+    JsonValue::obj([
+        ("id", JsonValue::from(e.id)),
+        ("text", JsonValue::from(e.text.as_str())),
+        ("name", JsonValue::from(e.name.as_str())),
+        ("message", JsonValue::from(e.message.as_str())),
+        ("url", JsonValue::from(e.url.as_str())),
+        ("line", JsonValue::from(u64::from(e.line))),
+        ("column", JsonValue::from(u64::from(e.column))),
+        ("timestamp_ms", JsonValue::from(e.timestamp_ms)),
+    ])
+}
+
+fn decode_exception_records(val: Option<&JsonValue>) -> Result<Vec<ExceptionRecord>, String> {
+    let mut entries = Vec::new();
+    if let Some(arr) = val.and_then(JsonValue::as_array) {
+        for item in arr.iter().take(MAX_EXCEPTION_LOG_ENTRIES) {
+            entries.push(ExceptionRecord {
+                id: req_u64(item, "id")?,
+                text: item
+                    .get("text")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                name: item
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                message: item
+                    .get("message")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                url: item
+                    .get("url")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                line: item
+                    .get("line")
+                    .and_then(JsonValue::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0),
+                column: item
+                    .get("column")
+                    .and_then(JsonValue::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0),
+                timestamp_ms: item
+                    .get("timestamp_ms")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0),
+            });
+        }
+    }
+    Ok(entries)
+}
+
+fn dialog_record_to_json(e: &DialogRecord) -> JsonValue {
+    let mut obj = JsonValue::obj([
+        ("id", JsonValue::from(e.id)),
+        ("kind", JsonValue::from(e.kind.as_str())),
+        ("message", JsonValue::from(e.message.as_str())),
+        ("accepted", JsonValue::Bool(e.accepted)),
+        ("url", JsonValue::from(e.url.as_str())),
+        ("timestamp_ms", JsonValue::from(e.timestamp_ms)),
+    ]);
+    if let Some(dv) = &e.default_value {
+        obj.set("default_value", JsonValue::from(dv.as_str()));
+    }
+    if let Some(resp) = &e.response {
+        obj.set("response", JsonValue::from(resp.as_str()));
+    }
+    obj
+}
+
+fn decode_dialog_records(val: Option<&JsonValue>) -> Result<Vec<DialogRecord>, String> {
+    let mut entries = Vec::new();
+    if let Some(arr) = val.and_then(JsonValue::as_array) {
+        for item in arr.iter().take(MAX_DIALOG_LOG_ENTRIES) {
+            entries.push(DialogRecord {
+                id: req_u64(item, "id")?,
+                kind: item
+                    .get("kind")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("alert")
+                    .to_owned(),
+                message: item
+                    .get("message")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                default_value: item
+                    .get("default_value")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned),
+                accepted: item
+                    .get("accepted")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false),
+                response: item
+                    .get("response")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned),
+                url: item
+                    .get("url")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                timestamp_ms: item
+                    .get("timestamp_ms")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0),
+            });
+        }
+    }
+    Ok(entries)
 }
 
 // =========================================================================
@@ -1334,8 +1541,10 @@ pub struct SandboxedTab {
     session: BrowserSession,
     security: WorkerSecurityStatus,
     network_log: VecDeque<NetworkLogEntry>,
+    response_bodies: ResponseBodyStore,
     next_network_id: u64,
     extra_headers: Vec<(String, String)>,
+    observer: Option<Arc<dyn BrokerEventObserver>>,
     crashed: bool,
     shut_down: bool,
 }
@@ -1396,11 +1605,21 @@ impl SandboxedTab {
             session,
             security,
             network_log: VecDeque::new(),
+            response_bodies: ResponseBodyStore::new(
+                MAX_RESPONSE_BODY_TOTAL_BYTES,
+                MAX_RESPONSE_BODY_ENTRY_BYTES,
+            ),
             next_network_id: 1,
             extra_headers: Vec::new(),
+            observer: None,
             crashed: false,
             shut_down: false,
         })
+    }
+
+    /// Attaches or clears an optional broker-side event observer.
+    pub fn set_observer(&mut self, observer: Option<Arc<dyn BrokerEventObserver>>) {
+        self.observer = observer;
     }
 
     /// Returns the OS process identifier (PID) of the sandboxed content worker.
@@ -1663,6 +1882,12 @@ impl SandboxedTab {
         self.network_log.iter().find(|e| e.id == id).cloned()
     }
 
+    /// Returns the buffered response body for network request `id` as
+    /// `(body, base64_encoded)`, or `None` if evicted, oversized (>2 MiB), or unknown.
+    pub fn network_response_body(&self, id: u64) -> Option<(String, bool)> {
+        self.response_bodies.get(id)
+    }
+
     /// Sets extra HTTP headers sent on subsequent outgoing HTTP/HTTPS fetches for this tab.
     pub fn set_extra_headers(&mut self, headers: Vec<(String, String)>) {
         self.extra_headers = headers
@@ -1770,6 +1995,23 @@ impl SandboxedTab {
                         return Err(self.handle_ipc_failure(err));
                     }
                 }
+                WorkerMessage::Events {
+                    console,
+                    exceptions,
+                    dialogs,
+                } => {
+                    if let Some(observer) = self.observer.as_ref() {
+                        for entry in &console {
+                            observer.on_console(entry);
+                        }
+                        for record in &exceptions {
+                            observer.on_exception(record);
+                        }
+                        for record in &dialogs {
+                            observer.on_dialog(record);
+                        }
+                    }
+                }
                 other => return Ok(other),
             }
         }
@@ -1804,22 +2046,43 @@ impl SandboxedTab {
             }
         }
         let req_bytes = (req.body_b64.len() / 4) * 3;
+        let id = self.next_network_id;
+        self.next_network_id = self.next_network_id.saturating_add(1);
 
-        let (resp, blocked, raw_body_len, body_preview) =
+        if let Some(observer) = self.observer.as_ref() {
+            observer.on_network_request_will_be_sent(
+                id,
+                &req.method,
+                &req.url,
+                &effective_headers,
+                req.is_subresource,
+                timestamp_ms,
+            );
+        }
+
+        let (resp, blocked, raw_body_len, body_preview, raw_body) =
             self.execute_broker_fetch_inner(req, &effective_headers);
 
         let duration_ms = started.elapsed().as_millis() as u64;
+        let finish_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(timestamp_ms, |d| d.as_millis() as u64);
         let content_type = resp
             .headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
             .map(|(_, v)| v.clone());
-        let id = self.next_network_id;
-        self.next_network_id = self.next_network_id.saturating_add(1);
+        if resp.ok
+            && let Some(bytes) = raw_body
+        {
+            let is_base64 =
+                !(is_text_content_type(&resp.headers) && std::str::from_utf8(&bytes).is_ok());
+            self.response_bodies.insert(id, bytes, is_base64);
+        }
         if self.network_log.len() >= MAX_NETWORK_LOG_ENTRIES {
             self.network_log.pop_front();
         }
-        self.network_log.push_back(NetworkLogEntry {
+        let entry = NetworkLogEntry {
             id,
             method: req.method.clone(),
             url: req.url.clone(),
@@ -1838,7 +2101,21 @@ impl SandboxedTab {
             timestamp_ms,
             error: resp.error.clone(),
             body_preview,
-        });
+        };
+        if let Some(observer) = self.observer.as_ref() {
+            if entry.ok {
+                observer.on_network_response_received(&entry);
+                observer.on_network_loading_finished(id, raw_body_len, finish_ts);
+            } else {
+                observer.on_network_loading_failed(
+                    id,
+                    entry.error.as_deref().unwrap_or("request failed"),
+                    blocked,
+                    finish_ts,
+                );
+            }
+        }
+        self.network_log.push_back(entry);
         resp
     }
 
@@ -1846,7 +2123,7 @@ impl SandboxedTab {
         &mut self,
         req: &BrokerFetchRequest,
         effective_headers: &[(String, String)],
-    ) -> (BrokerFetchResponse, bool, usize, Option<String>) {
+    ) -> (BrokerFetchResponse, bool, usize, Option<String>, Option<Vec<u8>>) {
         let fail = |id: u64, msg: String, blocked: bool| {
             (
                 BrokerFetchResponse {
@@ -1862,6 +2139,7 @@ impl SandboxedTab {
                 },
                 blocked,
                 0,
+                None,
                 None,
             )
         };
@@ -1904,6 +2182,9 @@ impl SandboxedTab {
                         }
                         let body_len = res.body.len();
                         let preview = extract_text_body_preview(&headers, &res.body);
+                        let body_b64 = base64_encode(&res.body);
+                        let stored_body = (body_len <= MAX_RESPONSE_BODY_ENTRY_BYTES)
+                            .then_some(res.body);
                         (
                             BrokerFetchResponse {
                                 id: req.id,
@@ -1912,13 +2193,14 @@ impl SandboxedTab {
                                 status_text: "OK".to_owned(),
                                 final_url: res.url,
                                 headers,
-                                body_b64: base64_encode(&res.body),
+                                body_b64,
                                 error: None,
                                 document_cookies: Vec::new(),
                             },
                             false,
                             body_len,
                             preview,
+                            stored_body,
                         )
                     }
                     Err(e) => fail(req.id, e, false),
@@ -2018,6 +2300,9 @@ impl SandboxedTab {
                     .unwrap_or_default();
                 let body_len = resp.body.len();
                 let preview = extract_text_body_preview(&resp.headers, &resp.body);
+                let body_b64 = base64_encode(&resp.body);
+                let stored_body = (body_len <= MAX_RESPONSE_BODY_ENTRY_BYTES)
+                    .then_some(resp.body);
                 (
                     BrokerFetchResponse {
                         id: req.id,
@@ -2026,13 +2311,14 @@ impl SandboxedTab {
                         status_text: resp.status_text,
                         final_url: resp.url,
                         headers: resp.headers,
-                        body_b64: base64_encode(&resp.body),
+                        body_b64,
                         error: None,
                         document_cookies,
                     },
                     false,
                     body_len,
                     preview,
+                    stored_body,
                 )
             }
             Err(err) => {
@@ -2043,23 +2329,23 @@ impl SandboxedTab {
     }
 }
 
-fn extract_text_body_preview(headers: &[(String, String)], body: &[u8]) -> Option<String> {
-    if body.is_empty() {
-        return None;
-    }
+fn is_text_content_type(headers: &[(String, String)]) -> bool {
     let ct = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
         .map(|(_, v)| v.to_ascii_lowercase())
         .unwrap_or_default();
-    let is_text = ct.is_empty()
+    ct.is_empty()
         || ct.starts_with("text/")
         || ct.contains("json")
         || ct.contains("javascript")
         || ct.contains("ecmascript")
         || ct.contains("xml")
-        || ct.contains("x-www-form-urlencoded");
-    if !is_text {
+        || ct.contains("x-www-form-urlencoded")
+}
+
+fn extract_text_body_preview(headers: &[(String, String)], body: &[u8]) -> Option<String> {
+    if body.is_empty() || !is_text_content_type(headers) {
         return None;
     }
     let slice = &body[..body.len().min(MAX_NETWORK_BODY_PREVIEW_BYTES)];
@@ -2096,5 +2382,94 @@ fn map_ipc_error(err: IpcError) -> BrokerError {
             BrokerError::WorkerCrashed
         }
         other => BrokerError::Ipc(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_events_message_round_trips() {
+        let msg = WorkerMessage::Events {
+            console: vec![ConsoleLogEntry {
+                id: 1,
+                level: "warning".to_owned(),
+                text: "be careful".to_owned(),
+                url: "http://127.0.0.1/app".to_owned(),
+                timestamp_ms: 1234,
+            }],
+            exceptions: vec![ExceptionRecord {
+                id: 2,
+                text: "Uncaught TypeError: bad".to_owned(),
+                name: "TypeError".to_owned(),
+                message: "bad".to_owned(),
+                url: "http://127.0.0.1/app.js".to_owned(),
+                line: 4,
+                column: 9,
+                timestamp_ms: 1235,
+            }],
+            dialogs: vec![DialogRecord {
+                id: 3,
+                kind: "prompt".to_owned(),
+                message: "Name?".to_owned(),
+                default_value: Some("Ada".to_owned()),
+                accepted: true,
+                response: Some("Grace".to_owned()),
+                url: "http://127.0.0.1/app".to_owned(),
+                timestamp_ms: 1236,
+            }],
+        };
+
+        let encoded = msg.encode();
+        let decoded = WorkerMessage::decode(&encoded).expect("decode Events");
+        match decoded {
+            WorkerMessage::Events {
+                console,
+                exceptions,
+                dialogs,
+            } => {
+                assert_eq!(console.len(), 1);
+                assert_eq!(console[0].level, "warning");
+                assert_eq!(console[0].text, "be careful");
+
+                assert_eq!(exceptions.len(), 1);
+                assert_eq!(exceptions[0].name, "TypeError");
+                assert_eq!(exceptions[0].message, "bad");
+                assert_eq!(exceptions[0].line, 4);
+                assert_eq!(exceptions[0].column, 9);
+
+                assert_eq!(dialogs.len(), 1);
+                assert_eq!(dialogs[0].kind, "prompt");
+                assert_eq!(dialogs[0].response.as_deref(), Some("Grace"));
+            }
+            other => panic!("expected WorkerMessage::Events, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn response_body_store_enforces_entry_and_total_caps() {
+        let mut store = ResponseBodyStore::new(10, 6);
+
+        // Oversized entry (> 6 bytes) is rejected without disturbing existing entries.
+        store.insert(1, vec![b'a'; 7], false);
+        assert!(store.get(1).is_none());
+        assert_eq!(store.total_bytes, 0);
+
+        // Text entry stored cleanly as UTF-8.
+        store.insert(2, b"hello".to_vec(), false);
+        assert_eq!(store.get(2), Some(("hello".to_owned(), false)));
+
+        // Binary entry stored as base64 on read.
+        store.insert(3, vec![0x89, 0x50, 0x4E, 0x47], true);
+        assert_eq!(store.get(3), Some((base64_encode(&[0x89, 0x50, 0x4E, 0x47]), true)));
+        assert_eq!(store.total_bytes, 9);
+
+        // Inserting 5 more bytes evicts id=2 (oldest) to stay within 10-byte total cap.
+        store.insert(4, b"world".to_vec(), false);
+        assert!(store.get(2).is_none());
+        assert!(store.get(3).is_some());
+        assert_eq!(store.get(4), Some(("world".to_owned(), false)));
+        assert_eq!(store.total_bytes, 9);
     }
 }
