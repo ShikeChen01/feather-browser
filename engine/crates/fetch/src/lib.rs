@@ -53,8 +53,9 @@ pub use cache::{
     DEFAULT_MAX_ENTRY_BYTES, HttpCache, RangeLookup, RevalidateOutcome,
 };
 pub use cookies::{
-    Cookie, CookieJar, CookieJarLimits, DEFAULT_MAX_COOKIE_BYTES, DEFAULT_MAX_COOKIES_PER_DOMAIN,
-    DEFAULT_MAX_TOTAL_COOKIES, MAX_COOKIE_FILE_BYTES, SameSite, SameSiteContext,
+    CdpCookieParams, Cookie, CookieJar, CookieJarLimits, DEFAULT_MAX_COOKIE_BYTES,
+    DEFAULT_MAX_COOKIES_PER_DOMAIN, DEFAULT_MAX_TOTAL_COOKIES, MAX_COOKIE_FILE_BYTES, SameSite,
+    SameSiteContext,
 };
 pub use cors::{
     CorsError, CredentialsMode, DEFAULT_MAX_PREFLIGHT_ENTRIES, DEFAULT_PREFLIGHT_MAX_AGE,

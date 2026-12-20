@@ -139,6 +139,20 @@ impl Cookie {
     }
 }
 
+/// Structured cookie parameters for DevTools / CDP `Network.setCookie`.
+#[derive(Debug, Clone, Default)]
+pub struct CdpCookieParams<'a> {
+    pub name: &'a str,
+    pub value: &'a str,
+    pub url: Option<&'a Url>,
+    pub domain: Option<&'a str>,
+    pub path: Option<&'a str>,
+    pub secure: Option<bool>,
+    pub http_only: bool,
+    pub same_site: Option<SameSite>,
+    pub expires: Option<i64>,
+}
+
 /// Memory-bounded RFC 6265 cookie store.
 #[derive(Debug, Clone)]
 pub struct CookieJar {
@@ -235,6 +249,277 @@ impl CookieJar {
     /// overwrite or delete existing `HttpOnly` cookies.
     pub fn set_document_cookie(&mut self, url: &Url, raw: &str, now: u64) -> bool {
         self.store_cookie_internal(url, raw, now, false)
+    }
+
+    /// Stores or updates a structured cookie via DevTools / CDP `Network.setCookie`.
+    ///
+    /// Handles `url` vs `domain` resolution, leading-dot normalization,
+    /// `SameSite=None` + `Secure` validation, `__Secure-` / `__Host-` prefix
+    /// invariants, and replacing any existing cookie sharing `(name, domain, path)`.
+    /// An expired timestamp deletes any matching existing cookie and returns `true`.
+    pub fn set_cdp_cookie(&mut self, params: &CdpCookieParams<'_>, now: u64) -> bool {
+        let name = params.name;
+        let value = params.value;
+        if name.is_empty()
+            || name
+                .bytes()
+                .any(|b| is_cookie_control_byte(b) || b == b'=' || b == b';')
+            || value
+                .bytes()
+                .any(|b| is_cookie_control_byte(b) || b == b';')
+        {
+            return false;
+        }
+        if name.len().saturating_add(value.len()) > self.limits.max_cookie_bytes {
+            return false;
+        }
+
+        if let Some(u) = params.url
+            && (!matches!(u.scheme(), "http" | "https") || u.hostname().is_empty())
+        {
+            return false;
+        }
+
+        let raw_domain = params.domain.filter(|d| !d.is_empty());
+        let (domain, host_only) = match (params.url, raw_domain) {
+            (None, None) => return false,
+            (Some(u), None) => (u.hostname().to_owned(), true),
+            (Some(u), Some(raw_dom)) => {
+                let has_leading_dot = raw_dom.starts_with('.');
+                let Some(canonical_dom) = canonicalize_domain_attr(raw_dom) else {
+                    return false;
+                };
+                let req_host = u.hostname();
+                let req_host_is_ip = matches!(u.host_kind(), HostKind::Ipv4 | HostKind::Ipv6);
+                if req_host_is_ip || is_ip_literal(&canonical_dom) || is_public_suffix(&canonical_dom)
+                {
+                    if !has_leading_dot && canonical_dom == req_host {
+                        (req_host.to_owned(), true)
+                    } else {
+                        return false;
+                    }
+                } else if domain_matches(req_host, false, &canonical_dom)
+                    && reaches_registrable_domain(req_host, &canonical_dom)
+                {
+                    let is_host_only = !has_leading_dot && canonical_dom == req_host;
+                    (canonical_dom, is_host_only)
+                } else {
+                    return false;
+                }
+            }
+            (None, Some(raw_dom)) => {
+                let has_leading_dot = raw_dom.starts_with('.');
+                let Some(canonical_dom) = canonicalize_domain_attr(raw_dom) else {
+                    return false;
+                };
+                if is_ip_literal(&canonical_dom) {
+                    if has_leading_dot {
+                        return false;
+                    }
+                    (canonical_dom, true)
+                } else if is_public_suffix(&canonical_dom) {
+                    if !has_leading_dot && canonical_dom == "localhost" {
+                        (canonical_dom, true)
+                    } else {
+                        return false;
+                    }
+                } else {
+                    (canonical_dom, !has_leading_dot)
+                }
+            }
+        };
+
+        let path = match params.path {
+            Some(p) if !p.is_empty() => {
+                if !p.starts_with('/')
+                    || p.len() > MAX_ATTRIBUTE_VALUE_LEN
+                    || p.bytes().any(is_cookie_control_byte)
+                {
+                    return false;
+                }
+                p.to_owned()
+            }
+            _ => params.url.map_or_else(|| "/".to_owned(), default_path),
+        };
+
+        let secure = params
+            .secure
+            .unwrap_or_else(|| params.url.is_some_and(|u| u.scheme() == "https"));
+
+        let resolved_same_site = match params.same_site {
+            Some(SameSite::None) => {
+                if !secure {
+                    return false;
+                }
+                SameSite::None
+            }
+            Some(mode) => mode,
+            None => SameSite::Lax,
+        };
+
+        let url_trustworthy = params.url.is_none_or(is_potentially_trustworthy);
+        let name_lower = name.to_ascii_lowercase();
+        if name_lower.starts_with("__secure-") && (!secure || !url_trustworthy) {
+            return false;
+        }
+        if name_lower.starts_with("__host-")
+            && (!secure || !url_trustworthy || !host_only || path != "/")
+        {
+            return false;
+        }
+
+        let existing_idx = self
+            .cookies
+            .iter()
+            .position(|c| c.name == name && c.domain == domain && c.path == path);
+
+        let mut preserved_creation: Option<(u64, u64)> = None;
+        if let Some(idx) = existing_idx {
+            let existing = &self.cookies[idx];
+            preserved_creation = Some((existing.creation_time, existing.creation_seq));
+            self.cookies.swap_remove(idx);
+        }
+
+        if is_expired_at(params.expires, now) {
+            return true;
+        }
+
+        if self.limits.max_total_cookies == 0 || self.limits.max_cookies_per_domain == 0 {
+            return false;
+        }
+
+        self.evict_for_domain(&domain, now);
+        self.evict_for_global_cap(now);
+
+        let (creation_time, creation_seq) = match preserved_creation {
+            Some(pair) => pair,
+            None => {
+                self.next_creation_seq = self.next_creation_seq.wrapping_add(1);
+                (now, self.next_creation_seq)
+            }
+        };
+        self.next_access_seq = self.next_access_seq.wrapping_add(1);
+        let access_seq = self.next_access_seq;
+
+        self.cookies.push(Cookie {
+            name: name.to_owned(),
+            value: value.to_owned(),
+            domain,
+            path,
+            host_only,
+            expires: params.expires,
+            secure,
+            http_only: params.http_only,
+            same_site: resolved_same_site,
+            creation_time,
+            last_access: now,
+            creation_seq,
+            access_seq,
+        });
+        true
+    }
+
+    /// Removes cookies matching `name` and optional `url`, `domain`, and `path`
+    /// filters (CDP `Network.deleteCookies`), returning the number removed.
+    pub fn delete_cookies(
+        &mut self,
+        name: &str,
+        url: Option<&Url>,
+        domain: Option<&str>,
+        path: Option<&str>,
+    ) -> usize {
+        if name.is_empty() {
+            return 0;
+        }
+        let domain_filter = match domain.filter(|d| !d.is_empty()) {
+            Some(raw) => match canonicalize_domain_attr(raw) {
+                Some(canon) => Some(canon),
+                None => return 0,
+            },
+            None => None,
+        };
+        let path_filter = path.filter(|p| !p.is_empty());
+        let url_filter = match url {
+            Some(u) if matches!(u.scheme(), "http" | "https") && !u.hostname().is_empty() => {
+                Some((
+                    u.hostname().to_owned(),
+                    matches!(u.host_kind(), HostKind::Ipv4 | HostKind::Ipv6),
+                    u.pathname().to_owned(),
+                ))
+            }
+            Some(_) => return 0,
+            None => None,
+        };
+
+        let before = self.cookies.len();
+        self.cookies.retain(|c| {
+            if c.name != name {
+                return true;
+            }
+            if let Some(ref dom) = domain_filter
+                && c.domain != *dom
+            {
+                return true;
+            }
+            if let Some(p) = path_filter
+                && c.path != p
+            {
+                return true;
+            }
+            if let Some((ref req_host, req_host_is_ip, ref req_path)) = url_filter {
+                if domain_filter.is_none() {
+                    let dom_ok = if c.host_only {
+                        c.domain == *req_host
+                    } else {
+                        domain_matches(req_host, req_host_is_ip, &c.domain)
+                    };
+                    if !dom_ok {
+                        return true;
+                    }
+                }
+                if path_filter.is_none() && !path_matches(req_path, &c.path) {
+                    return true;
+                }
+            }
+            false
+        });
+        before - self.cookies.len()
+    }
+
+    /// Returns all non-expired cookies (including `HttpOnly`) applicable to `url`
+    /// at timestamp `now`, ordered per RFC 6265 §5.4.
+    pub fn matching_cookies(&self, url: &Url, now: u64) -> Vec<&Cookie> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return Vec::new();
+        }
+        let req_host = url.hostname();
+        if req_host.is_empty() {
+            return Vec::new();
+        }
+        let req_host_is_ip = matches!(url.host_kind(), HostKind::Ipv4 | HostKind::Ipv6);
+        let req_path = url.pathname();
+        let req_secure = is_potentially_trustworthy(url);
+
+        let mut matched: Vec<&Cookie> = self
+            .cookies
+            .iter()
+            .filter(|c| {
+                if c.is_expired(now) {
+                    return false;
+                }
+                if c.secure && !req_secure {
+                    return false;
+                }
+                let domain_ok = if c.host_only {
+                    req_host == c.domain
+                } else {
+                    domain_matches(req_host, req_host_is_ip, &c.domain)
+                };
+                domain_ok && path_matches(req_path, &c.path)
+            })
+            .collect();
+        matched.sort_by_key(|c| (Reverse(c.path.len()), c.creation_time, c.creation_seq));
+        matched
     }
 
     /// Builds the HTTP `Cookie` header value for an HTTP request to `url` in `context` at `now`.
@@ -1058,6 +1343,13 @@ fn parse_max_age(s: &str) -> Option<i64> {
     Some(val)
 }
 
+fn is_ip_literal(host: &str) -> bool {
+    if host.starts_with('[') && host.ends_with(']') {
+        return true;
+    }
+    host.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
 /// Normalizes a `Set-Cookie` `Domain` attribute value (strips a single leading `.`,
 /// lowercases ASCII / runs UTS #46 IDNA, and rejects malformed domain syntax).
 fn canonicalize_domain_attr(raw: &str) -> Option<String> {
@@ -1640,5 +1932,233 @@ mod tests {
         assert!(CookieJar::load_from_file(&path, now).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cdp_set_cookie_handles_url_domain_prefixes_and_replacement() {
+        let mut jar = CookieJar::new();
+        let now = 1_700_000_000;
+        let app_url = url("https://app.example.com/v1/home");
+        let sub_url = url("https://sub.example.com/v1/other");
+        let http_url = url("http://example.com/");
+
+        // Reject missing both url and domain.
+        assert!(!jar.set_cdp_cookie(
+            &CdpCookieParams {
+                name: "a",
+                value: "1",
+                ..CdpCookieParams::default()
+            },
+            now
+        ));
+
+        // URL-only creates host-only cookie with default path and secure=true for https.
+        assert!(jar.set_cdp_cookie(
+            &CdpCookieParams {
+                name: "sid",
+                value: "v1",
+                url: Some(&app_url),
+                http_only: true,
+                ..CdpCookieParams::default()
+            },
+            now
+        ));
+        let sid = jar.cookies().iter().find(|c| c.name == "sid").unwrap();
+        assert_eq!(sid.domain, "app.example.com");
+        assert_eq!(sid.path, "/v1");
+        assert!(sid.host_only);
+        assert!(sid.secure);
+        assert!(sid.http_only);
+
+        // Replacing matching (name, domain, path) updates value in place.
+        assert!(jar.set_cdp_cookie(
+            &CdpCookieParams {
+                name: "sid",
+                value: "v2",
+                url: Some(&app_url),
+                path: Some("/v1"),
+                ..CdpCookieParams::default()
+            },
+            now + 5
+        ));
+        assert_eq!(jar.len(), 1);
+        assert_eq!(jar.cookies()[0].value, "v2");
+
+        // Leading-dot domain normalizes and matches subdomains.
+        assert!(jar.set_cdp_cookie(
+            &CdpCookieParams {
+                name: "shared",
+                value: "yes",
+                domain: Some(".Example.COM"),
+                path: Some("/"),
+                secure: Some(false),
+                ..CdpCookieParams::default()
+            },
+            now
+        ));
+        assert_eq!(
+            jar.cookie_header(&sub_url, SameSiteContext::SameSite, now)
+                .as_deref(),
+            Some("shared=yes")
+        );
+
+        // Public suffixes rejected.
+        assert!(!jar.set_cdp_cookie(
+            &CdpCookieParams {
+                name: "bad",
+                value: "1",
+                domain: Some(".com"),
+                ..CdpCookieParams::default()
+            },
+            now
+        ));
+        // Localhost and IPv4 allowed as host-only (no leading dot).
+        assert!(jar.set_cdp_cookie(
+            &CdpCookieParams {
+                name: "local",
+                value: "ok",
+                domain: Some("127.0.0.1"),
+                ..CdpCookieParams::default()
+            },
+            now
+        ));
+        assert!(!jar.set_cdp_cookie(
+            &CdpCookieParams {
+                name: "badip",
+                value: "no",
+                domain: Some(".127.0.0.1"),
+                ..CdpCookieParams::default()
+            },
+            now
+        ));
+
+        // __Secure- and __Host- rules enforced.
+        assert!(!jar.set_cdp_cookie(
+            &CdpCookieParams {
+                name: "__Secure-tok",
+                value: "1",
+                url: Some(&http_url),
+                secure: Some(false),
+                ..CdpCookieParams::default()
+            },
+            now
+        ));
+        assert!(jar.set_cdp_cookie(
+            &CdpCookieParams {
+                name: "__Secure-tok",
+                value: "1",
+                url: Some(&app_url),
+                secure: Some(true),
+                ..CdpCookieParams::default()
+            },
+            now
+        ));
+        assert!(!jar.set_cdp_cookie(
+            &CdpCookieParams {
+                name: "__Host-id",
+                value: "1",
+                domain: Some(".example.com"),
+                path: Some("/"),
+                secure: Some(true),
+                ..CdpCookieParams::default()
+            },
+            now
+        ));
+        assert!(!jar.set_cdp_cookie(
+            &CdpCookieParams {
+                name: "__Host-id",
+                value: "1",
+                url: Some(&app_url),
+                path: Some("/sub"),
+                secure: Some(true),
+                ..CdpCookieParams::default()
+            },
+            now
+        ));
+        assert!(jar.set_cdp_cookie(
+            &CdpCookieParams {
+                name: "__Host-id",
+                value: "1",
+                url: Some(&app_url),
+                path: Some("/"),
+                secure: Some(true),
+                ..CdpCookieParams::default()
+            },
+            now
+        ));
+
+        // SameSite=None requires Secure.
+        assert!(!jar.set_cdp_cookie(
+            &CdpCookieParams {
+                name: "cross",
+                value: "1",
+                domain: Some("example.com"),
+                secure: Some(false),
+                same_site: Some(SameSite::None),
+                ..CdpCookieParams::default()
+            },
+            now
+        ));
+    }
+
+    #[test]
+    fn cdp_delete_cookies_and_matching_cookies_filter_accurately() {
+        let mut jar = CookieJar::new();
+        let now = 1_700_000_000;
+        let u_app = url("https://app.example.com/admin/panel");
+        let u_other = url("https://other.example.com/public");
+
+        assert!(jar.set_cdp_cookie(
+            &CdpCookieParams {
+                name: "tok",
+                value: "app-admin",
+                url: Some(&u_app),
+                path: Some("/admin"),
+                http_only: true,
+                ..CdpCookieParams::default()
+            },
+            now
+        ));
+        assert!(jar.set_cdp_cookie(
+            &CdpCookieParams {
+                name: "tok",
+                value: "domain-root",
+                domain: Some(".example.com"),
+                path: Some("/"),
+                secure: Some(false),
+                ..CdpCookieParams::default()
+            },
+            now
+        ));
+        assert!(jar.set_cdp_cookie(
+            &CdpCookieParams {
+                name: "keep",
+                value: "yes",
+                domain: Some("other.example.com"),
+                path: Some("/"),
+                secure: Some(false),
+                ..CdpCookieParams::default()
+            },
+            now
+        ));
+
+        let app_matches = jar.matching_cookies(&u_app, now);
+        assert_eq!(app_matches.len(), 2);
+        assert_eq!(app_matches[0].value, "app-admin"); // longer path first
+        assert_eq!(app_matches[1].value, "domain-root");
+
+        let other_matches = jar.matching_cookies(&u_other, now);
+        assert_eq!(other_matches.len(), 2);
+
+        // Delete only the /admin cookie by domain + path.
+        let removed = jar.delete_cookies("tok", None, Some("app.example.com"), Some("/admin"));
+        assert_eq!(removed, 1);
+        assert_eq!(jar.len(), 2);
+
+        // Delete remaining "tok" matching u_other via url filter.
+        let removed2 = jar.delete_cookies("tok", Some(&u_other), None, None);
+        assert_eq!(removed2, 1);
+        assert_eq!(jar.len(), 1);
+        assert_eq!(jar.cookies()[0].name, "keep");
     }
 }

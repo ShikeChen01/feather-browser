@@ -406,7 +406,7 @@ impl HttpCache {
         self.live_count == 0
     }
 
-    /// Removes all cached entries.
+    /// Removes all cached entries and invalidates outstanding [`CacheEntryId`] handles.
     pub fn clear(&mut self) {
         self.slots.clear();
         self.free_slots.clear();
@@ -415,6 +415,7 @@ impl HttpCache {
         self.tail = None;
         self.bytes_used = 0;
         self.live_count = 0;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
     }
 
     /// Evicts least-recently-used entries until `bytes_used() <= target_bytes`.
@@ -2447,5 +2448,77 @@ mod tests {
             cache.lookup_range(&u, &[] as &[(&str, &str)], "bytes=0-1", t0 + 120),
             RangeLookup::Miss
         );
+    }
+
+    #[test]
+    fn clear_resets_all_cache_state_and_allows_fresh_stores() {
+        let mut cache = HttpCache::new();
+        let u1 = url("https://example.com/one");
+        let u2 = url("https://example.com/two");
+        let t0 = 1_700_000_000;
+
+        cache.store(
+            "GET",
+            &u1,
+            &u1,
+            &[] as &[(&str, &str)],
+            200,
+            &[("Cache-Control".to_owned(), "max-age=600".to_owned())],
+            b"first-body",
+            t0,
+            t0,
+        );
+        cache.store(
+            "GET",
+            &u2,
+            &u2,
+            &[] as &[(&str, &str)],
+            200,
+            &[("Cache-Control".to_owned(), "max-age=600".to_owned())],
+            b"second-body",
+            t0,
+            t0,
+        );
+        assert_eq!(cache.len(), 2);
+        assert!(cache.bytes_used() > 0);
+
+        let old_id = match cache.lookup("GET", &u1, &[] as &[(&str, &str)], t0 + 1) {
+            CacheLookup::Fresh { id, .. } => id,
+            other => panic!("expected Fresh hit before clear, got {other:?}"),
+        };
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+        assert_eq!(cache.bytes_used(), 0);
+        assert!(matches!(
+            cache.lookup("GET", &u1, &[] as &[(&str, &str)], t0 + 2),
+            CacheLookup::Miss
+        ));
+        assert!(matches!(
+            cache.lookup("GET", &u2, &[] as &[(&str, &str)], t0 + 2),
+            CacheLookup::Miss
+        ));
+
+        // Storing again after clear allocates a new generation so stale ids never match.
+        cache.store(
+            "GET",
+            &u1,
+            &u1,
+            &[] as &[(&str, &str)],
+            200,
+            &[("Cache-Control".to_owned(), "max-age=600".to_owned())],
+            b"reloaded",
+            t0 + 5,
+            t0 + 5,
+        );
+        assert_eq!(cache.len(), 1);
+        match cache.lookup("GET", &u1, &[] as &[(&str, &str)], t0 + 6) {
+            CacheLookup::Fresh { id, entry } => {
+                assert_ne!(id, old_id);
+                assert_eq!(entry.body, b"reloaded");
+            }
+            other => panic!("expected Fresh hit after re-store, got {other:?}"),
+        }
     }
 }
