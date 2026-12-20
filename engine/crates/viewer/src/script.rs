@@ -452,6 +452,11 @@ impl PageScript {
         self.runtime.object_to_node(object_id)
     }
 
+    /// Moves focus to `element` (`None`: blur), dispatching focus/blur events.
+    pub fn focus(&mut self, document: &mut Document, element: Option<NodeId>) -> bool {
+        self.runtime.focus(document, element)
+    }
+
     /// A trusted `click` at `node` with its activation behavior (a link
     /// followed, a checkbox ticked), as a keyboard press makes it.
     pub fn click(&mut self, document: &mut Document, node: feather_dom::NodeId) {

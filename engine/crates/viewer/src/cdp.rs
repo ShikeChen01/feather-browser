@@ -1864,6 +1864,120 @@ impl EngineWorker {
                 let outer_html = page.document.outer_html(node);
                 Ok(JsonValue::obj([("outerHTML", JsonValue::from(outer_html))]))
             }
+            "DOM.describeNode" => {
+                let tab = self.find_tab_mut(target_id)?;
+                let target_node = resolve_tab_target_node(tab, params)?;
+                let max_depth = match params.get("depth") {
+                    None | Some(JsonValue::Null) => 1_usize,
+                    Some(v) => match v.as_i64() {
+                        Some(d) if d < 0 => MAX_DOM_SERIALIZE_DEPTH,
+                        Some(d) => (d as usize).min(MAX_DOM_SERIALIZE_DEPTH),
+                        None => {
+                            return Err(CdpError::invalid_params("'depth' must be an integer"));
+                        }
+                    },
+                };
+                let pierce = params
+                    .get("pierce")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let Some(page) = tab.page.as_ref() else {
+                    return Err(CdpError::server_error("no document loaded"));
+                };
+                let node_json = serialize_dom_tree_with_options(
+                    &page.document,
+                    target_node,
+                    &tab.url,
+                    page.base.href(),
+                    max_depth,
+                    pierce,
+                );
+                Ok(JsonValue::obj([("node", node_json)]))
+            }
+            "DOM.focus" => {
+                let tab = self.find_tab_mut(target_id)?;
+                let target_node = resolve_tab_target_node(tab, params)?;
+                if let Some(page) = tab.page.as_mut() {
+                    if let Some(script) = page.script.as_mut() {
+                        let _ = script.focus(&mut page.document, Some(target_node));
+                        script.run_due(&mut page.document, false);
+                    } else {
+                        let _ = tab.interaction.forms.focus(&page.document, target_node);
+                    }
+                    tab.interaction.sync(page);
+                    tab.rerender()?;
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "DOM.setFileInputFiles" => {
+                let raw_files = params
+                    .get("files")
+                    .and_then(JsonValue::as_array)
+                    .ok_or_else(|| CdpError::invalid_params("missing array 'files' parameter"))?;
+                let mut paths = Vec::with_capacity(raw_files.len());
+                for item in raw_files {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| CdpError::invalid_params("'files' entries must be strings"))?;
+                    paths.push(s.to_owned());
+                }
+                let validated = crate::read_validated_upload_files(&paths)
+                    .map_err(CdpError::invalid_params)?;
+                let fn_decl = crate::build_set_file_input_files_fn_declaration(&validated);
+                let tab = self.find_tab_mut(target_id)?;
+                let target_node = resolve_tab_target_node(tab, params)?;
+                if let Some(page) = tab.page.as_mut()
+                    && page.script.is_none()
+                    && page.syntax == crate::Syntax::Html
+                {
+                    let scripting = tab
+                        .session
+                        .scripting
+                        .clone()
+                        .or_else(|| tab.saved_scripting.clone())
+                        .unwrap_or_default();
+                    page.script = tab.session.attach_script(
+                        &page.url,
+                        &scripting,
+                        tab.interaction.forms.clone(),
+                    );
+                }
+                let Some(page) = tab.page.as_mut() else {
+                    return Err(CdpError::server_error("no document loaded"));
+                };
+                let Some(script) = page.script.as_mut() else {
+                    return Err(CdpError::server_error("scripting unavailable"));
+                };
+                let remote = script
+                    .resolve_node_to_object(&mut page.document, target_node, None)
+                    .map_err(CdpError::server_error)?;
+                let oid = remote
+                    .object_id
+                    .ok_or_else(|| CdpError::server_error("failed to resolve node handle"))?;
+                let outcome = script
+                    .call_function_on(
+                        &mut page.document,
+                        &fn_decl,
+                        Some(&oid),
+                        &[],
+                        crate::CdpEvalOptions {
+                            return_by_value: true,
+                            await_promise: false,
+                            object_group: None,
+                            silent: true,
+                        },
+                    )
+                    .map_err(CdpError::server_error)?;
+                let _ = script.release_object(&oid);
+                let eval = settle_cdp_outcome_in_tab(script, &mut page.document, outcome)?;
+                if let Some(ex) = eval.exception {
+                    return Err(CdpError::invalid_params(ex));
+                }
+                script.run_due(&mut page.document, false);
+                tab.interaction.sync(page);
+                tab.rerender()?;
+                Ok(JsonValue::empty_object())
+            }
             "DOM.resolveNode" => {
                 let node_id = params
                     .get("nodeId")
@@ -3698,6 +3812,31 @@ fn capture_surface_png(surface: &feather_gfx::Surface) -> Result<Vec<u8>, CdpErr
 
 /// Iteratively serializes a [`Document`] subtree rooted at `root` into a CDP
 /// `DOM.Node` JSON object without recursion.
+fn resolve_tab_target_node(tab: &TabState, params: &JsonValue) -> Result<NodeId, CdpError> {
+    if let Some(oid) = params.get("objectId").and_then(JsonValue::as_str) {
+        let node = tab
+            .page
+            .as_ref()
+            .and_then(|p| p.script.as_ref())
+            .and_then(|s| s.object_to_node(oid))
+            .ok_or_else(|| CdpError::invalid_params("Object does not refer to a DOM node"))?;
+        return Ok(node);
+    }
+    let node_id = params
+        .get("nodeId")
+        .or_else(|| params.get("backendNodeId"))
+        .and_then(JsonValue::as_i64)
+        .ok_or_else(|| {
+            CdpError::invalid_params(
+                "Either nodeId, backendNodeId, or objectId must be specified",
+            )
+        })?;
+    u32::try_from(node_id)
+        .ok()
+        .and_then(|raw| tab.node_map.get(&raw).copied().or_else(|| NodeId::from_raw(raw)))
+        .ok_or_else(|| CdpError::invalid_params("No node with given id found"))
+}
+
 fn serialize_dom_tree(
     document: &Document,
     root: NodeId,
@@ -3705,12 +3844,25 @@ fn serialize_dom_tree(
     base_url: &str,
     max_depth: usize,
 ) -> JsonValue {
+    serialize_dom_tree_with_options(document, root, document_url, base_url, max_depth, false)
+}
+
+fn serialize_dom_tree_with_options(
+    document: &Document,
+    root: NodeId,
+    document_url: &str,
+    base_url: &str,
+    max_depth: usize,
+    pierce: bool,
+) -> JsonValue {
     struct Frame {
         node: NodeId,
         depth: usize,
         next_child: Option<NodeId>,
         children: Vec<JsonValue>,
         child_count: usize,
+        shadow_roots: Vec<JsonValue>,
+        shadow_pushed: bool,
     }
 
     impl Frame {
@@ -3721,6 +3873,8 @@ fn serialize_dom_tree(
                 next_child: document.first_child(node),
                 children: Vec::new(),
                 child_count: 0,
+                shadow_roots: Vec::new(),
+                shadow_pushed: false,
             }
         }
     }
@@ -3729,32 +3883,56 @@ fn serialize_dom_tree(
     let mut serialized_nodes = 1usize;
 
     loop {
-        let push_child = {
+        enum NextPush {
+            Child(NodeId, usize),
+            Shadow(NodeId, usize),
+            Done,
+        }
+        let next_push = {
             let Some(top) = stack.last_mut() else {
                 return JsonValue::empty_object();
             };
-            let mut next_to_push = None;
+            let mut action = NextPush::Done;
             while let Some(child) = top.next_child {
                 top.next_child = document.next_sibling(child);
                 top.child_count += 1;
                 if top.depth < max_depth && serialized_nodes < MAX_DOM_SERIALIZE_NODES {
                     serialized_nodes += 1;
-                    next_to_push = Some((child, top.depth + 1));
+                    action = NextPush::Child(child, top.depth + 1);
                     break;
                 }
             }
-            next_to_push
+            if matches!(action, NextPush::Done)
+                && pierce
+                && !top.shadow_pushed
+                && top.depth < max_depth
+                && serialized_nodes < MAX_DOM_SERIALIZE_NODES
+            {
+                top.shadow_pushed = true;
+                if let Some(sr) = document.shadow_root(top.node) {
+                    serialized_nodes += 1;
+                    action = NextPush::Shadow(sr, top.depth + 1);
+                }
+            }
+            action
         };
 
-        if let Some((child, depth)) = push_child {
-            stack.push(Frame::new(document, child, depth));
-            continue;
+        match next_push {
+            NextPush::Child(child, depth) => {
+                stack.push(Frame::new(document, child, depth));
+                continue;
+            }
+            NextPush::Shadow(sr, depth) => {
+                stack.push(Frame::new(document, sr, depth));
+                continue;
+            }
+            NextPush::Done => {}
         }
 
         let Some(done) = stack.pop() else {
             return JsonValue::empty_object();
         };
-        let node_json = build_dom_node_json(
+        let mut node_json = build_dom_node_json(
             document,
             done.node,
             document_url,
@@ -3763,9 +3941,16 @@ fn serialize_dom_tree(
             done.children,
             done.depth < max_depth,
         );
+        if !done.shadow_roots.is_empty() {
+            node_json.set("shadowRoots", JsonValue::Array(done.shadow_roots));
+        }
 
         if let Some(parent) = stack.last_mut() {
-            parent.children.push(node_json);
+            if document.is_shadow_root(done.node) {
+                parent.shadow_roots.push(node_json);
+            } else {
+                parent.children.push(node_json);
+            }
         } else {
             return node_json;
         }

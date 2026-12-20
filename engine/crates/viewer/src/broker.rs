@@ -1650,6 +1650,184 @@ impl WorkerMessage {
     }
 }
 
+/// Maximum number of host files accepted in a single `DOM.setFileInputFiles` call.
+pub const MAX_UPLOAD_FILES: usize = 64;
+
+/// Maximum size of one host file read by the trusted broker for `DOM.setFileInputFiles` (8 MiB).
+pub const MAX_UPLOAD_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum cumulative size of all host files in one `DOM.setFileInputFiles` call (16 MiB).
+pub const MAX_UPLOAD_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// A broker-validated file payload transferred to a sandboxed content worker
+/// without ever exposing raw host filesystem paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedUploadFile {
+    pub name: String,
+    pub mime_type: String,
+    pub last_modified: u64,
+    pub bytes_b64: String,
+}
+
+fn infer_upload_mime(name: &str) -> &'static str {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "txt" | "log" | "md" => "text/plain",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "xml" => "application/xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Reads and validates host files strictly in the trusted broker (Rule of 2):
+/// verifies each path is a regular file, enforces 8 MiB/file and 16 MiB total
+/// caps via bounded reads, and strips host directory prefixes down to basename.
+pub fn read_validated_upload_files(paths: &[String]) -> Result<Vec<ValidatedUploadFile>, String> {
+    use std::io::Read;
+
+    if paths.len() > MAX_UPLOAD_FILES {
+        return Err(format!(
+            "too many files ({} exceeds limit of {MAX_UPLOAD_FILES})",
+            paths.len()
+        ));
+    }
+    let mut total: usize = 0;
+    let mut out = Vec::with_capacity(paths.len());
+    for raw_path in paths {
+        if raw_path.is_empty() || raw_path.contains('\0') {
+            return Err("invalid empty or NUL file path".to_owned());
+        }
+        let path = Path::new(raw_path);
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("cannot access file '{raw_path}': {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("path '{raw_path}' is not a regular file"));
+        }
+        if meta.len() > MAX_UPLOAD_FILE_BYTES as u64 {
+            return Err(format!(
+                "file '{raw_path}' exceeds maximum size of {} bytes",
+                MAX_UPLOAD_FILE_BYTES
+            ));
+        }
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("cannot open file '{raw_path}': {e}"))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_UPLOAD_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("cannot read file '{raw_path}': {e}"))?;
+        if bytes.len() > MAX_UPLOAD_FILE_BYTES {
+            return Err(format!(
+                "file '{raw_path}' exceeds maximum size of {} bytes",
+                MAX_UPLOAD_FILE_BYTES
+            ));
+        }
+        total = total.saturating_add(bytes.len());
+        if total > MAX_UPLOAD_TOTAL_BYTES {
+            return Err(format!(
+                "total upload size exceeds maximum of {} bytes",
+                MAX_UPLOAD_TOTAL_BYTES
+            ));
+        }
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("cannot determine file name for '{raw_path}'"))?
+            .to_owned();
+        let mime_type = infer_upload_mime(&name).to_owned();
+        let last_modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as u64);
+        let bytes_b64 = base64_encode(&bytes);
+        out.push(ValidatedUploadFile {
+            name,
+            mime_type,
+            last_modified,
+            bytes_b64,
+        });
+    }
+    Ok(out)
+}
+
+/// Builds a JS function declaration (`function() { ... }`) to invoke via
+/// `Runtime.callFunctionOn` with `this` bound to an `<input type="file">`.
+/// Receives ONLY validated basenames and base64 bytes (never raw host paths).
+pub fn build_set_file_input_files_fn_declaration(files: &[ValidatedUploadFile]) -> String {
+    let payload = JsonValue::Array(
+        files
+            .iter()
+            .map(|f| {
+                JsonValue::obj([
+                    ("name", JsonValue::from(f.name.as_str())),
+                    ("mime_type", JsonValue::from(f.mime_type.as_str())),
+                    ("last_modified", JsonValue::from(f.last_modified)),
+                    ("bytes_b64", JsonValue::from(f.bytes_b64.as_str())),
+                ])
+            })
+            .collect(),
+    )
+    .to_json_string();
+    format!(
+        r#"function() {{
+  var el = this;
+  if (!el || el.nodeType !== 1 || String(el.tagName || '').toUpperCase() !== 'INPUT' || String(el.type || '').toLowerCase() !== 'file') {{
+    throw new Error('Node is not a file input element');
+  }}
+  var incoming = {payload};
+  var list = [];
+  var names = [];
+  for (var i = 0; i < incoming.length; i++) {{
+    var f = incoming[i];
+    var bin = f.bytes_b64 ? atob(f.bytes_b64) : '';
+    var bytes = new Uint8Array(bin.length);
+    for (var k = 0; k < bin.length; k++) bytes[k] = bin.charCodeAt(k) & 0xff;
+    var fileObj = (typeof File === 'function')
+      ? new File([bytes], String(f.name), {{ type: String(f.mime_type || 'application/octet-stream'), lastModified: Number(f.last_modified) || Date.now() }})
+      : {{ name: String(f.name), type: String(f.mime_type || 'application/octet-stream'), size: bytes.length, lastModified: Number(f.last_modified) || Date.now() }};
+    list.push(fileObj);
+    names.push(String(f.name));
+  }}
+  var fileList = {{
+    length: list.length,
+    item: function(idx) {{ return idx >= 0 && idx < list.length ? list[idx] : null; }}
+  }};
+  for (var j = 0; j < list.length; j++) fileList[j] = list[j];
+  if (typeof Symbol === 'function' && Symbol.iterator) {{
+    fileList[Symbol.iterator] = function() {{
+      var idx = 0;
+      return {{ next: function() {{ return idx < list.length ? {{ value: list[idx++], done: false }} : {{ value: undefined, done: true }}; }} }};
+    }};
+  }}
+  Object.defineProperty(el, 'files', {{ value: fileList, configurable: true, enumerable: true }});
+  var fakePath = names.length ? ('C:\\fakepath\\' + names[0]) : '';
+  Object.defineProperty(el, 'value', {{
+    get: function() {{ return fakePath; }},
+    set: function(v) {{ if (v === '') fakePath = ''; }},
+    configurable: true
+  }});
+  el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+  el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  return list.length;
+}}"#
+    )
+}
+
 /// Parses standard CDP `Runtime.evaluate` / `Runtime.callFunctionOn` options.
 pub fn parse_cdp_eval_options(params: &JsonValue) -> crate::CdpEvalOptions {
     crate::CdpEvalOptions {

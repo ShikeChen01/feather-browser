@@ -47,8 +47,9 @@ pub use broker::{
     DEFAULT_MAX_FRAME_HEIGHT, DEFAULT_MAX_FRAME_WIDTH, DialogRecord, ExceptionRecord, JsEvalResult,
     MAX_BROKER_FETCH_BODY_BYTES, MAX_RESPONSE_BODY_ENTRY_BYTES, MAX_RESPONSE_BODY_TOTAL_BYTES,
     NavigationHistory, NavigationHistoryEntry, NetworkLogEntry, SandboxedTab, SandboxedTabConfig,
-    TabCursor, TabFrameMeta, WorkerSecurityStatus, cdp_eval_result_to_json,
-    cdp_remote_object_to_json, parse_cdp_call_arguments, parse_cdp_eval_options,
+    TabCursor, TabFrameMeta, ValidatedUploadFile, WorkerSecurityStatus,
+    build_set_file_input_files_fn_declaration, cdp_eval_result_to_json, cdp_remote_object_to_json,
+    parse_cdp_call_arguments, parse_cdp_eval_options, read_validated_upload_files,
 };
 pub use cdp::{
     CdpViewerHandle, CdpViewerOptions, ViewerCdpBackend, start_cdp_server,

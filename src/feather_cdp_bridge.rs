@@ -1036,6 +1036,56 @@ impl<S: TargetStore> FeatherCdpBackend<S> {
         }
     }
 
+    fn resolve_dom_node_id_from_params(
+        &self,
+        tab: &FeatherTabHandle,
+        params: &JsonValue,
+    ) -> Result<i64, CdpError> {
+        if let Some(node_id) = params
+            .get("nodeId")
+            .or_else(|| params.get("backendNodeId"))
+            .and_then(JsonValue::as_i64)
+        {
+            return Ok(node_id);
+        }
+        if let Some(object_id) = params.get("objectId").and_then(JsonValue::as_str) {
+            let fn_decl = format!(
+                "function() {{ {DOM_REGISTRY_PREAMBLE} if (!this || typeof this.nodeType !== 'number') return 0; return __fReg(this); }}"
+            );
+            let eval = tab
+                .call_function_on_sync(
+                    fn_decl,
+                    Some(object_id.to_owned()),
+                    Vec::new(),
+                    feather_viewer::CdpEvalOptions {
+                        return_by_value: true,
+                        await_promise: false,
+                        object_group: None,
+                        silent: true,
+                    },
+                )
+                .map_err(map_broker_err)?;
+            if let Some(ex) = eval.exception {
+                return Err(CdpError::invalid_params(ex));
+            }
+            let node_id = eval
+                .result
+                .value_json
+                .as_deref()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            if node_id <= 0 {
+                return Err(CdpError::invalid_params(
+                    "Object does not refer to a DOM node",
+                ));
+            }
+            return Ok(node_id);
+        }
+        Err(CdpError::invalid_params(
+            "Either nodeId, backendNodeId, or objectId must be specified",
+        ))
+    }
+
     fn run_dom_js(&self, tab: &FeatherTabHandle, script: &str) -> Result<JsonValue, CdpError> {
         let eval = tab.evaluate_js_sync(script).map_err(map_broker_err)?;
         if !eval.ok {
@@ -1929,6 +1979,117 @@ impl<S: TargetStore> CdpBackend for FeatherCdpBackend<S> {
                 let tab = self.store.resolve_tab(tid)?;
                 let script = build_dom_outer_html_js(node_id);
                 self.run_dom_js(&tab, &script)
+            }
+            "DOM.describeNode" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let node_id = self.resolve_dom_node_id_from_params(&tab, params)?;
+                let max_depth = match params.get("depth") {
+                    None | Some(JsonValue::Null) => 1_usize,
+                    Some(v) => match v.as_i64() {
+                        Some(d) if d < 0 => 48_usize,
+                        Some(d) => (d as usize).min(48),
+                        None => {
+                            return Err(CdpError::invalid_params("'depth' must be an integer"));
+                        }
+                    },
+                };
+                let pierce = params
+                    .get("pierce")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let script = build_dom_describe_node_js(node_id, max_depth, pierce);
+                self.run_dom_js(&tab, &script)
+            }
+            "DOM.focus" => {
+                let tid = self.require_target(target_id)?;
+                let tab = self.store.resolve_tab(tid)?;
+                let node_id = self.resolve_dom_node_id_from_params(&tab, params)?;
+                let expr = format!(
+                    "(function() {{ {DOM_REGISTRY_PREAMBLE} var n = ({node_id} === 1) ? document.documentElement : __fNodes[{node_id}]; if (!n || n.nodeType !== 1) throw new Error('Node is not focusable'); if (typeof n.focus === 'function') n.focus(); return true; }})()"
+                );
+                let eval = tab
+                    .evaluate_cdp_sync(
+                        expr,
+                        feather_viewer::CdpEvalOptions {
+                            return_by_value: true,
+                            await_promise: false,
+                            object_group: None,
+                            silent: true,
+                        },
+                    )
+                    .map_err(map_broker_err)?;
+                if let Some(ex) = eval.exception {
+                    return Err(CdpError::invalid_params(ex));
+                }
+                Ok(JsonValue::empty_object())
+            }
+            "DOM.setFileInputFiles" => {
+                let tid = self.require_target(target_id)?;
+                let raw_files = params
+                    .get("files")
+                    .and_then(JsonValue::as_array)
+                    .ok_or_else(|| CdpError::invalid_params("missing array 'files' parameter"))?;
+                let mut paths = Vec::with_capacity(raw_files.len());
+                for item in raw_files {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| CdpError::invalid_params("'files' entries must be strings"))?;
+                    paths.push(s.to_owned());
+                }
+                // Rule of 2: read and validate host files strictly inside the trusted broker;
+                // transfer ONLY basename + MIME + mtime + base64 bytes (never raw paths) to worker.
+                let validated = feather_viewer::read_validated_upload_files(&paths)
+                    .map_err(CdpError::invalid_params)?;
+                let fn_decl = feather_viewer::build_set_file_input_files_fn_declaration(&validated);
+                let tab = self.store.resolve_tab(tid)?;
+                let (object_id, release_after) =
+                    if let Some(oid) = params.get("objectId").and_then(JsonValue::as_str) {
+                        (oid.to_owned(), false)
+                    } else {
+                        let node_id = self.resolve_dom_node_id_from_params(&tab, params)?;
+                        let expr = format!(
+                            "(function() {{ {DOM_REGISTRY_PREAMBLE} var n = __fNodes[{node_id}]; if (!n) throw new Error('No node with given id found'); return n; }})()"
+                        );
+                        let res = tab
+                            .evaluate_cdp_sync(
+                                expr,
+                                feather_viewer::CdpEvalOptions {
+                                    return_by_value: false,
+                                    await_promise: false,
+                                    object_group: None,
+                                    silent: true,
+                                },
+                            )
+                            .map_err(map_broker_err)?;
+                        if let Some(ex) = res.exception {
+                            return Err(CdpError::invalid_params(ex));
+                        }
+                        let oid = res.result.object_id.ok_or_else(|| {
+                            CdpError::invalid_params("Could not resolve target node")
+                        })?;
+                        (oid, true)
+                    };
+                let eval = tab
+                    .call_function_on_sync(
+                        fn_decl,
+                        Some(object_id.clone()),
+                        Vec::new(),
+                        feather_viewer::CdpEvalOptions {
+                            return_by_value: true,
+                            await_promise: false,
+                            object_group: None,
+                            silent: true,
+                        },
+                    )
+                    .map_err(map_broker_err)?;
+                if release_after {
+                    let _ = tab.release_object_sync(&object_id);
+                }
+                if let Some(ex) = eval.exception {
+                    return Err(CdpError::invalid_params(ex));
+                }
+                Ok(JsonValue::empty_object())
             }
             "DOM.resolveNode" => {
                 let tid = self.require_target(target_id)?;
@@ -2995,6 +3156,70 @@ function __fReg(n) {
   return __fNodes.length - 1;
 }
 "#;
+
+fn build_dom_describe_node_js(node_id: i64, max_depth: usize, pierce: bool) -> String {
+    let pierce_js = if pierce { "true" } else { "false" };
+    format!(
+        r#"(function() {{
+  {DOM_REGISTRY_PREAMBLE}
+  var root = ({node_id} === 1) ? document : __fNodes[{node_id}];
+  if (!root) return JSON.stringify({{ error: 'Could not find node with given id' }});
+  var maxDepth = {max_depth};
+  var pierce = {pierce_js};
+  var maxNodes = 10000;
+  var count = 1;
+  function serialize(node, depth) {{
+    var id = __fReg(node);
+    var t = node.nodeType || 0;
+    var obj = {{
+      nodeId: id,
+      backendNodeId: id,
+      nodeType: t,
+      nodeName: node.nodeName || '',
+      localName: node.localName || '',
+      nodeValue: node.nodeValue || ''
+    }};
+    var kids = node.childNodes;
+    var kidLen = kids ? kids.length : 0;
+    if (t === 9) {{
+      obj.documentURL = String(location.href || 'about:blank');
+      obj.baseURL = String(document.baseURI || location.href || 'about:blank');
+      obj.xmlVersion = '';
+      obj.childNodeCount = kidLen;
+    }} else if (t === 1) {{
+      var attrs = [];
+      var list = node.attributes;
+      if (list) {{
+        for (var a = 0; a < list.length; a++) {{
+          attrs.push(String(list[a].name || ''));
+          attrs.push(String(list[a].value || ''));
+        }}
+      }}
+      obj.attributes = attrs;
+      obj.childNodeCount = kidLen;
+    }} else if (t === 11) {{
+      obj.childNodeCount = kidLen;
+    }}
+    if ((t === 9 || t === 1 || t === 11) && depth < maxDepth) {{
+      var outKids = [];
+      for (var i = 0; i < kidLen && count < maxNodes; i++) {{
+        count++;
+        outKids.push(serialize(kids[i], depth + 1));
+      }}
+      obj.children = outKids;
+    }}
+    if (pierce && t === 1 && node.shadowRoot && depth < maxDepth && count < maxNodes) {{
+      count++;
+      var sr = serialize(node.shadowRoot, depth + 1);
+      sr.shadowRootType = node.shadowRoot.mode || 'open';
+      obj.shadowRoots = [sr];
+    }}
+    return obj;
+  }}
+  return JSON.stringify({{ node: serialize(root, 0) }});
+}})()"#
+    )
+}
 
 fn build_dom_get_document_js(max_depth: usize) -> String {
     format!(
@@ -5286,6 +5511,216 @@ mod tests {
             ]),
         );
         assert!(after_release.is_err(), "released objectId must fail");
+
+        backend.shutdown_store();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cdp_dom_describe_focus_and_file_input_work_end_to_end() {
+        let Ok(worker_exe) = crate::feather_tab::discover_worker_exe(None) else {
+            return;
+        };
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "feather-cdp-dom-file-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let sample_file = tmp_dir.join("hello-upload.txt");
+        std::fs::write(&sample_file, b"hello from trusted broker").unwrap();
+
+        let profile = FeatherProfile::open(tmp_dir.clone(), worker_exe, false, "", None).unwrap();
+        let event_sink_cell = Arc::new(OnceLock::new());
+        let protocol_states = Arc::new(Mutex::new(HashMap::new()));
+        let started_at = Instant::now();
+        let backend = FeatherCdpBackend::new(
+            HeadlessTargetStore::new(
+                Arc::clone(&profile),
+                Arc::clone(&protocol_states),
+                Arc::clone(&event_sink_cell),
+                started_at,
+            ),
+            Arc::clone(&profile),
+            protocol_states,
+            event_sink_cell,
+            started_at,
+        );
+        let html = "<!doctype html><html><head><style>\
+            #txt:focus { color: rgb(11, 22, 33); }\
+            </style></head><body>\
+            <div id='host'></div>\
+            <input id='txt' type='text'>\
+            <input id='up' type='file'>\
+            <script>\
+              const host = document.getElementById('host');\
+              const sr = host.attachShadow({ mode: 'open' });\
+              sr.innerHTML = '<span class=\"inner\">inside-shadow</span>';\
+              window.__events = [];\
+              const up = document.getElementById('up');\
+              up.addEventListener('input', () => window.__events.push('input'));\
+              up.addEventListener('change', () => window.__events.push('change'));\
+            </script>\
+            </body></html>";
+        let data_url = format!("data:text/html;charset=utf-8,{}", url_encode_simple(html));
+        let target = backend.create_target(&data_url).unwrap();
+        let tid = target.target_id.as_str();
+
+        // 1. DOM.describeNode with pierce: true includes shadowRoots.
+        let host_id = backend
+            .dispatch_command(
+                Some(tid),
+                "DOM.querySelector",
+                &JsonValue::obj([("selector", JsonValue::from("#host"))]),
+            )
+            .unwrap()
+            .get("nodeId")
+            .and_then(JsonValue::as_i64)
+            .unwrap();
+        let desc = backend
+            .dispatch_command(
+                Some(tid),
+                "DOM.describeNode",
+                &JsonValue::obj([
+                    ("nodeId", JsonValue::from(host_id)),
+                    ("depth", JsonValue::from(3_i64)),
+                    ("pierce", JsonValue::Bool(true)),
+                ]),
+            )
+            .unwrap();
+        let shadow_roots = desc
+            .get("node")
+            .and_then(|n| n.get("shadowRoots"))
+            .and_then(JsonValue::as_array)
+            .expect("pierce: true must include shadowRoots");
+        assert_eq!(shadow_roots.len(), 1);
+        assert_eq!(
+            shadow_roots[0]
+                .get("children")
+                .and_then(JsonValue::as_array)
+                .and_then(|c| c.first())
+                .and_then(|n| n.get("localName"))
+                .and_then(JsonValue::as_str),
+            Some("span")
+        );
+
+        // 2. DOM.focus updates document.activeElement.
+        let txt_id = backend
+            .dispatch_command(
+                Some(tid),
+                "DOM.querySelector",
+                &JsonValue::obj([("selector", JsonValue::from("#txt"))]),
+            )
+            .unwrap()
+            .get("nodeId")
+            .and_then(JsonValue::as_i64)
+            .unwrap();
+        backend
+            .dispatch_command(
+                Some(tid),
+                "DOM.focus",
+                &JsonValue::obj([("nodeId", JsonValue::from(txt_id))]),
+            )
+            .unwrap();
+        let active_id = backend
+            .dispatch_command(
+                Some(tid),
+                "Runtime.evaluate",
+                &JsonValue::obj([(
+                    "expression",
+                    JsonValue::from("document.activeElement && document.activeElement.id"),
+                )]),
+            )
+            .unwrap()
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned();
+        assert_eq!(active_id, "txt");
+
+        // 3. DOM.setFileInputFiles rejects directories / missing files in the broker.
+        let up_id = backend
+            .dispatch_command(
+                Some(tid),
+                "DOM.querySelector",
+                &JsonValue::obj([("selector", JsonValue::from("#up"))]),
+            )
+            .unwrap()
+            .get("nodeId")
+            .and_then(JsonValue::as_i64)
+            .unwrap();
+        let dir_err = backend.dispatch_command(
+            Some(tid),
+            "DOM.setFileInputFiles",
+            &JsonValue::obj([
+                ("nodeId", JsonValue::from(up_id)),
+                (
+                    "files",
+                    JsonValue::Array(vec![JsonValue::from(tmp_dir.to_string_lossy().as_ref())]),
+                ),
+            ]),
+        );
+        assert!(dir_err.is_err(), "directory path must be rejected by broker");
+
+        // 4. DOM.setFileInputFiles uploads validated file, sets fakepath, fires input+change, readable via FileReader.
+        backend
+            .dispatch_command(
+                Some(tid),
+                "DOM.setFileInputFiles",
+                &JsonValue::obj([
+                    ("nodeId", JsonValue::from(up_id)),
+                    (
+                        "files",
+                        JsonValue::Array(vec![JsonValue::from(
+                            sample_file.to_string_lossy().as_ref(),
+                        )]),
+                    ),
+                ]),
+            )
+            .unwrap();
+        let upload_check = backend
+            .dispatch_command(
+                Some(tid),
+                "Runtime.evaluate",
+                &JsonValue::obj([
+                    (
+                        "expression",
+                        JsonValue::from(
+                            "new Promise((resolve, reject) => {\
+                                const up = document.getElementById('up');\
+                                const f = up.files[0];\
+                                const reader = new FileReader();\
+                                reader.onload = () => resolve({\
+                                  value: up.value,\
+                                  name: f.name,\
+                                  type: f.type,\
+                                  size: f.size,\
+                                  events: window.__events.join(','),\
+                                  text: reader.result\
+                                });\
+                                reader.onerror = () => reject(new Error('read failed'));\
+                                reader.readAsText(f);\
+                            })",
+                        ),
+                    ),
+                    ("awaitPromise", JsonValue::Bool(true)),
+                    ("returnByValue", JsonValue::Bool(true)),
+                ]),
+            )
+            .unwrap();
+        let uv = upload_check.get("result").and_then(|r| r.get("value")).unwrap();
+        assert_eq!(
+            uv.get("value").and_then(JsonValue::as_str),
+            Some(r"C:\fakepath\hello-upload.txt")
+        );
+        assert_eq!(uv.get("name").and_then(JsonValue::as_str), Some("hello-upload.txt"));
+        assert_eq!(uv.get("type").and_then(JsonValue::as_str), Some("text/plain"));
+        assert_eq!(uv.get("size").and_then(JsonValue::as_i64), Some(25));
+        assert_eq!(uv.get("events").and_then(JsonValue::as_str), Some("input,change"));
+        assert_eq!(
+            uv.get("text").and_then(JsonValue::as_str),
+            Some("hello from trusted broker")
+        );
 
         backend.shutdown_store();
         let _ = std::fs::remove_dir_all(&tmp_dir);
