@@ -31,19 +31,29 @@
 //! assert_eq!(posted.status, 200);
 //! ```
 
+#[cfg(unix)]
+mod unix_http;
+#[cfg(unix)]
+mod unix_ws;
 mod websocket;
 pub use websocket::{MAX_MESSAGE, Message, WebSocket, WebSocketError};
 
 use std::collections::TryReserveError;
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::fmt;
 use std::io;
+#[cfg(windows)]
 use std::sync::Arc;
 
 /// WinHTTP's code for a certificate or TLS failure.
+#[cfg(windows)]
 const ERROR_WINHTTP_SECURE_FAILURE: u32 = 12175;
-/// Windows error code for out-of-memory (`ERROR_NOT_ENOUGH_MEMORY`).
+/// OS error code for out-of-memory (`ERROR_NOT_ENOUGH_MEMORY` on Windows, `ENOMEM` on Unix).
+#[cfg(windows)]
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+#[cfg(not(windows))]
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 12;
 
 /// Default `Accept` header sent when the caller does not specify one.
 const DEFAULT_ACCEPT_HEADER: &str = "Accept: text/html,application/xhtml+xml,*/*;q=0.8\r\n";
@@ -53,18 +63,27 @@ const DEFAULT_ACCEPT_HEADER: &str = "Accept: text/html,application/xhtml+xml,*/*
 pub const DEFAULT_MAX_BODY: usize = 64 * 1024 * 1024;
 
 const FEATHER_NET_OK: i32 = 0;
+#[cfg(windows)]
 const FEATHER_NET_URL: u32 = 1;
+#[cfg(windows)]
 const FEATHER_NET_CONNECT: u32 = 2;
+#[cfg(windows)]
 const FEATHER_NET_SEND: u32 = 3;
+#[cfg(windows)]
 const FEATHER_NET_RESPONSE: u32 = 4;
+#[cfg(windows)]
 const FEATHER_NET_BODY: u32 = 5;
 const FEATHER_NET_TOO_LARGE: u32 = 6;
 const FEATHER_NET_MEMORY: u32 = 7;
+#[cfg(windows)]
 const FEATHER_NET_REQUEST: u32 = 8;
+#[cfg(windows)]
 const FEATHER_NET_CANCELED: u32 = 9;
 
+#[cfg(windows)]
 type BodySinkFn = unsafe extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize) -> i32;
 
+#[cfg(windows)]
 #[repr(C)]
 struct RawRequest {
     method: *const u16,
@@ -79,6 +98,7 @@ struct RawRequest {
     follow_redirects: u32,
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct RawResponse {
     stage: u32,
@@ -90,8 +110,10 @@ struct RawResponse {
     final_url_len: usize,
 }
 
+#[cfg(windows)]
 struct RawResponseGuard(RawResponse);
 
+#[cfg(windows)]
 impl RawResponseGuard {
     fn new() -> Self {
         Self(RawResponse {
@@ -106,6 +128,7 @@ impl RawResponseGuard {
     }
 }
 
+#[cfg(windows)]
 impl Drop for RawResponseGuard {
     fn drop(&mut self) {
         // SAFETY: `self.0` was initialized to null pointers and either filled by
@@ -166,6 +189,7 @@ impl BodySink {
     }
 }
 
+#[cfg(windows)]
 unsafe extern "C" fn write_body_chunk(ctx: *mut c_void, data: *const u8, len: usize) -> i32 {
     if len == 0 {
         return FEATHER_NET_OK;
@@ -185,6 +209,7 @@ unsafe extern "C" fn write_body_chunk(ctx: *mut c_void, data: *const u8, len: us
     result.unwrap_or(FEATHER_NET_MEMORY as i32)
 }
 
+#[cfg(windows)]
 unsafe extern "C" {
     fn feather_net_session_new(user_agent: *const u16) -> *mut c_void;
     fn feather_net_session_free(session: *mut c_void);
@@ -244,21 +269,25 @@ pub enum Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(windows)]
+        const ERR_LABEL: &str = "Windows error";
+        #[cfg(not(windows))]
+        const ERR_LABEL: &str = "error";
         match self {
             Error::InvalidUrl => write!(f, "not an http or https address"),
             Error::InvalidRequest => write!(f, "invalid HTTP request method, header, or body"),
             Error::Connect { code } => {
-                write!(f, "could not reach the server (Windows error {code})")
+                write!(f, "could not reach the server ({ERR_LABEL} {code})")
             }
             Error::Insecure { code } => write!(
                 f,
-                "the server's certificate was not accepted (Windows error {code})"
+                "the server's certificate was not accepted ({ERR_LABEL} {code})"
             ),
             Error::Transfer { code } => {
-                write!(f, "the connection failed (Windows error {code})")
+                write!(f, "the connection failed ({ERR_LABEL} {code})")
             }
             Error::TooLarge => write!(f, "the response is larger than the allowed size"),
-            Error::System { code } => write!(f, "network set-up failed (Windows error {code})"),
+            Error::System { code } => write!(f, "network set-up failed ({ERR_LABEL} {code})"),
             Error::Canceled => write!(f, "the request was canceled"),
         }
     }
@@ -266,6 +295,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+#[cfg(windows)]
 fn map_stage_error(stage: u32, code: u32) -> Error {
     match stage {
         FEATHER_NET_CANCELED => Error::Canceled,
@@ -303,38 +333,64 @@ fn io_error_from_net_error(err: Error) -> io::Error {
 /// Calling [`CancelToken::cancel`] is idempotent and safe from any thread,
 /// whether before, during, or after a request.
 pub struct CancelToken {
+    #[cfg(windows)]
     raw: *mut c_void,
+    #[cfg(unix)]
+    inner: unix_http::UnixCancelToken,
 }
 
+#[cfg(windows)]
 // SAFETY: `FeatherNetCancel` uses atomic reference counting and an internal
 // `std::mutex` to synchronize all state transitions and handle cancellation.
 unsafe impl Send for CancelToken {}
+#[cfg(windows)]
 // SAFETY: all methods take `&self` and synchronize via atomic ops / mutexes.
 unsafe impl Sync for CancelToken {}
 
 impl CancelToken {
     /// Creates a new, uncanceled token.
     pub fn new() -> Self {
-        // SAFETY: returns either a valid refcounted `FeatherNetCancel*` (refs=1)
-        // or NULL on allocation failure (all native cancel functions tolerate NULL).
-        let raw = unsafe { feather_net_cancel_new() };
-        Self { raw }
+        #[cfg(windows)]
+        {
+            // SAFETY: returns either a valid refcounted `FeatherNetCancel*` (refs=1)
+            // or NULL on allocation failure (all native cancel functions tolerate NULL).
+            let raw = unsafe { feather_net_cancel_new() };
+            Self { raw }
+        }
+        #[cfg(unix)]
+        {
+            Self {
+                inner: unix_http::UnixCancelToken::new(),
+            }
+        }
     }
 
     /// Cancels every request and stream attached to this token (and any future
     /// request given it). Idempotent and safe to call from any thread.
     pub fn cancel(&self) {
+        #[cfg(windows)]
         // SAFETY: `self.raw` is either valid or NULL; `feather_net_cancel_trigger`
         // is thread-safe and tolerates NULL.
-        unsafe { feather_net_cancel_trigger(self.raw) };
+        unsafe {
+            feather_net_cancel_trigger(self.raw);
+        }
+        #[cfg(unix)]
+        self.inner.cancel();
     }
 
     /// Returns whether [`cancel`](Self::cancel) has been called on this token
     /// (or any clone of it).
     pub fn is_canceled(&self) -> bool {
+        #[cfg(windows)]
         // SAFETY: `self.raw` is either valid or NULL; `feather_net_cancel_is_canceled`
         // performs an acquire atomic load and returns 1 for NULL.
-        unsafe { feather_net_cancel_is_canceled(self.raw) != 0 }
+        unsafe {
+            feather_net_cancel_is_canceled(self.raw) != 0
+        }
+        #[cfg(unix)]
+        {
+            self.inner.is_canceled()
+        }
     }
 }
 
@@ -346,13 +402,23 @@ impl Default for CancelToken {
 
 impl Clone for CancelToken {
     fn clone(&self) -> Self {
-        // SAFETY: `self.raw` is either valid (live while `&self` exists) or NULL;
-        // `feather_net_cancel_retain` increments the atomic refcount safely.
-        unsafe { feather_net_cancel_retain(self.raw) };
-        Self { raw: self.raw }
+        #[cfg(windows)]
+        {
+            // SAFETY: `self.raw` is either valid (live while `&self` exists) or NULL;
+            // `feather_net_cancel_retain` increments the atomic refcount safely.
+            unsafe { feather_net_cancel_retain(self.raw) };
+            Self { raw: self.raw }
+        }
+        #[cfg(unix)]
+        {
+            Self {
+                inner: self.inner.clone(),
+            }
+        }
     }
 }
 
+#[cfg(windows)]
 impl Drop for CancelToken {
     fn drop(&mut self) {
         // SAFETY: each `CancelToken` owns one refcount on `self.raw` (or NULL).
@@ -505,16 +571,20 @@ impl Response {
 
 /// Reference-counted wrapper around a WinHTTP session handle so
 /// [`StreamingResponse`] values safely outlive the [`Client`] that created them.
+#[cfg(windows)]
 struct Session {
     raw: *mut c_void,
 }
 
+#[cfg(windows)]
 // SAFETY: a WinHTTP session handle may be used from any thread.
 unsafe impl Send for Session {}
+#[cfg(windows)]
 // SAFETY: WinHTTP allows multiple threads to open connections/requests on one
 // session handle concurrently.
 unsafe impl Sync for Session {}
 
+#[cfg(windows)]
 impl Drop for Session {
     fn drop(&mut self) {
         // SAFETY: the handle came from `feather_net_session_new` and is closed once.
@@ -526,12 +596,16 @@ impl Drop for Session {
 /// incrementally chunk by chunk via [`read_chunk`](Self::read_chunk) or
 /// [`std::io::Read`].
 ///
-/// Dropping a `StreamingResponse` mid-stream closes its WinHTTP handles cleanly.
+/// Dropping a `StreamingResponse` mid-stream closes its underlying handles cleanly.
 pub struct StreamingResponse {
+    #[cfg(windows)]
     raw: *mut c_void,
     // Keep the WinHTTP session and optional cancel token alive until after
     // `Drop::drop` finishes freeing `self.raw`.
+    #[cfg(windows)]
     _session: Arc<Session>,
+    #[cfg(unix)]
+    inner: unix_http::UnixStream,
     _cancel: Option<CancelToken>,
     url: String,
     status: u16,
@@ -545,6 +619,7 @@ pub struct StreamingResponse {
     eof: bool,
 }
 
+#[cfg(windows)]
 // SAFETY: `self.raw` (`FeatherNetStream*`) is uniquely owned by this struct
 // (apart from mutex-synchronized handle abort in `FeatherNetCancel`), WinHTTP
 // request handles are not thread-affine, and all other fields are `Send`.
@@ -617,23 +692,29 @@ impl StreamingResponse {
         if self.eof {
             return Ok(0);
         }
-        let mut read = 0usize;
-        let mut stage = 0u32;
-        let mut code = 0u32;
-        let ptr = if buf.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            buf.as_mut_ptr()
+        #[cfg(windows)]
+        let read = {
+            let mut read = 0usize;
+            let mut stage = 0u32;
+            let mut code = 0u32;
+            let ptr = if buf.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                buf.as_mut_ptr()
+            };
+            // SAFETY: `self.raw` is a live `FeatherNetStream*` until `Drop`; when
+            // `buf.len() > 0`, `ptr` is valid for writes of `buf.len()` bytes;
+            // output pointers are valid stack references.
+            let ok = unsafe {
+                feather_net_stream_read(self.raw, ptr, buf.len(), &mut read, &mut stage, &mut code)
+            };
+            if ok == 0 {
+                return Err(map_stage_error(stage, code));
+            }
+            read
         };
-        // SAFETY: `self.raw` is a live `FeatherNetStream*` until `Drop`; when
-        // `buf.len() > 0`, `ptr` is valid for writes of `buf.len()` bytes;
-        // output pointers are valid stack references.
-        let ok = unsafe {
-            feather_net_stream_read(self.raw, ptr, buf.len(), &mut read, &mut stage, &mut code)
-        };
-        if ok == 0 {
-            return Err(map_stage_error(stage, code));
-        }
+        #[cfg(unix)]
+        let read = self.inner.read_chunk(buf)?;
         if read == 0 {
             if !buf.is_empty() {
                 self.eof = true;
@@ -685,6 +766,7 @@ impl io::Read for StreamingResponse {
     }
 }
 
+#[cfg(windows)]
 impl Drop for StreamingResponse {
     fn drop(&mut self) {
         if !self.raw.is_null() {
@@ -709,6 +791,7 @@ impl fmt::Debug for StreamingResponse {
     }
 }
 
+#[cfg(windows)]
 struct PreparedRequest<'a> {
     method_wide: Vec<u16>,
     url_wide: Vec<u16>,
@@ -717,6 +800,7 @@ struct PreparedRequest<'a> {
     body: &'a [u8],
 }
 
+#[cfg(windows)]
 impl<'a> PreparedRequest<'a> {
     fn prepare(request: &'a Request<'a>) -> Result<Self, Error> {
         if request.url.is_empty()
@@ -808,7 +892,10 @@ impl<'a> PreparedRequest<'a> {
 /// A connection pool with the system's network settings. Make one and keep
 /// it: connections to the same server are reused across requests.
 pub struct Client {
+    #[cfg(windows)]
     session: Arc<Session>,
+    #[cfg(unix)]
+    inner: unix_http::UnixClient,
     max_body: usize,
 }
 
@@ -817,18 +904,29 @@ impl Client {
         if !is_valid_header_value(user_agent) {
             return Err(Error::InvalidRequest);
         }
-        let agent = wide(user_agent);
-        // SAFETY: `agent` is a NUL-terminated UTF-16 string that outlives the call.
-        let session = unsafe { feather_net_session_new(agent.as_ptr()) };
-        if session.is_null() {
-            return Err(Error::System {
-                code: io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32,
-            });
+        #[cfg(windows)]
+        {
+            let agent = wide(user_agent);
+            // SAFETY: `agent` is a NUL-terminated UTF-16 string that outlives the call.
+            let session = unsafe { feather_net_session_new(agent.as_ptr()) };
+            if session.is_null() {
+                return Err(Error::System {
+                    code: io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32,
+                });
+            }
+            Ok(Self {
+                session: Arc::new(Session { raw: session }),
+                max_body: DEFAULT_MAX_BODY,
+            })
         }
-        Ok(Self {
-            session: Arc::new(Session { raw: session }),
-            max_body: DEFAULT_MAX_BODY,
-        })
+        #[cfg(unix)]
+        {
+            let inner = unix_http::UnixClient::new(user_agent)?;
+            Ok(Self {
+                inner,
+                max_body: DEFAULT_MAX_BODY,
+            })
+        }
     }
 
     /// Refuse bodies larger than `bytes` with [`Error::TooLarge`].
@@ -852,7 +950,7 @@ impl Client {
         self.send_with_redirects(request, Redirects::Follow)
     }
 
-    /// Sends an HTTP [`Request`]; `redirects` says whether WinHTTP follows
+    /// Sends an HTTP [`Request`]; `redirects` says whether the backend follows
     /// 3xx responses or returns them ([`Redirects::Manual`]).
     pub fn send_with_redirects(
         &self,
@@ -882,68 +980,89 @@ impl Client {
         redirects: Redirects,
         cancel: Option<&CancelToken>,
     ) -> Result<StreamingResponse, Error> {
-        let cancel_ptr = match cancel {
-            Some(token) => {
-                if token.is_canceled() {
-                    return Err(Error::Canceled);
+        #[cfg(windows)]
+        {
+            let cancel_ptr = match cancel {
+                Some(token) => {
+                    if token.is_canceled() {
+                        return Err(Error::Canceled);
+                    }
+                    token.raw
                 }
-                token.raw
+                None => std::ptr::null_mut(),
+            };
+            let prepared = PreparedRequest::prepare(request)?;
+            let raw_request = prepared.as_raw(self.max_body, None, std::ptr::null_mut(), redirects);
+
+            let mut raw_meta = RawResponseGuard::new();
+            // SAFETY: `self.session.raw` is live; all buffers in `prepared` outlive
+            // the synchronous open call; `cancel_ptr` is either NULL or a live
+            // `FeatherNetCancel*` (retained by the stream while attached); `raw_meta.0`
+            // is a valid destination.
+            let stream_ptr = unsafe {
+                feather_net_stream_open(self.session.raw, &raw_request, cancel_ptr, &mut raw_meta.0)
+            };
+            if stream_ptr.is_null() {
+                return Err(map_stage_error(raw_meta.0.stage, raw_meta.0.error));
             }
-            None => std::ptr::null_mut(),
-        };
-        let prepared = PreparedRequest::prepare(request)?;
-        let raw_request =
-            prepared.as_raw(self.max_body, None, std::ptr::null_mut(), redirects);
 
-        let mut raw_meta = RawResponseGuard::new();
-        // SAFETY: `self.session.raw` is live; all buffers in `prepared` outlive
-        // the synchronous open call; `cancel_ptr` is either NULL or a live
-        // `FeatherNetCancel*` (retained by the stream while attached); `raw_meta.0`
-        // is a valid destination.
-        let stream_ptr = unsafe {
-            feather_net_stream_open(
-                self.session.raw,
-                &raw_request,
-                cancel_ptr,
-                &mut raw_meta.0,
-            )
-        };
-        if stream_ptr.is_null() {
-            return Err(map_stage_error(raw_meta.0.stage, raw_meta.0.error));
+            let status = raw_meta.0.status as u16;
+            // SAFETY: on success `raw_meta.0.headers` and `raw_meta.0.final_url`
+            // are valid for their reported lengths until `raw_meta` is dropped.
+            let (headers_block, final_url) = unsafe {
+                (
+                    decode_wide(raw_meta.0.headers, raw_meta.0.headers_len),
+                    decode_wide(raw_meta.0.final_url, raw_meta.0.final_url_len),
+                )
+            };
+            drop(raw_meta);
+
+            let headers = parse_headers(&headers_block);
+            let content_type = find_header(&headers, "content-type");
+            let media_type = content_type.and_then(parse_media_type);
+            let charset = content_type.and_then(parse_charset);
+            let content_length =
+                find_header(&headers, "content-length").and_then(parse_content_length);
+
+            Ok(StreamingResponse {
+                raw: stream_ptr,
+                _session: Arc::clone(&self.session),
+                _cancel: cancel.cloned(),
+                url: final_url,
+                status,
+                status_text: status_text(&headers_block),
+                headers,
+                media_type,
+                charset,
+                content_length,
+                max_body: self.max_body,
+                bytes_read: 0,
+                eof: false,
+            })
         }
-
-        let status = raw_meta.0.status as u16;
-        // SAFETY: on success `raw_meta.0.headers` and `raw_meta.0.final_url`
-        // are valid for their reported lengths until `raw_meta` is dropped.
-        let (headers_block, final_url) = unsafe {
-            (
-                decode_wide(raw_meta.0.headers, raw_meta.0.headers_len),
-                decode_wide(raw_meta.0.final_url, raw_meta.0.final_url_len),
-            )
-        };
-        drop(raw_meta);
-
-        let headers = parse_headers(&headers_block);
-        let content_type = find_header(&headers, "content-type");
-        let media_type = content_type.and_then(parse_media_type);
-        let charset = content_type.and_then(parse_charset);
-        let content_length = find_header(&headers, "content-length").and_then(parse_content_length);
-
-        Ok(StreamingResponse {
-            raw: stream_ptr,
-            _session: Arc::clone(&self.session),
-            _cancel: cancel.cloned(),
-            url: final_url,
-            status,
-            status_text: status_text(&headers_block),
-            headers,
-            media_type,
-            charset,
-            content_length,
-            max_body: self.max_body,
-            bytes_read: 0,
-            eof: false,
-        })
+        #[cfg(unix)]
+        {
+            let opened = self.inner.send_stream(
+                request,
+                self.max_body,
+                redirects,
+                cancel.map(|tok| &tok.inner),
+            )?;
+            Ok(StreamingResponse {
+                inner: opened.stream,
+                _cancel: cancel.cloned(),
+                url: opened.url,
+                status: opened.status,
+                status_text: opened.status_text,
+                headers: opened.headers,
+                media_type: opened.media_type,
+                charset: opened.charset,
+                content_length: opened.content_length,
+                max_body: self.max_body,
+                bytes_read: 0,
+                eof: false,
+            })
+        }
     }
 
     fn send_internal(
@@ -952,57 +1071,70 @@ impl Client {
         redirects: Redirects,
         cancel: Option<&CancelToken>,
     ) -> Result<Response, Error> {
-        let cancel_ptr = match cancel {
-            Some(token) => {
-                if token.is_canceled() {
-                    return Err(Error::Canceled);
+        #[cfg(windows)]
+        {
+            let cancel_ptr = match cancel {
+                Some(token) => {
+                    if token.is_canceled() {
+                        return Err(Error::Canceled);
+                    }
+                    token.raw
                 }
-                token.raw
+                None => std::ptr::null_mut(),
+            };
+            let prepared = PreparedRequest::prepare(request)?;
+            let mut sink = BodySink::new(self.max_body);
+            let raw_request = prepared.as_raw(
+                self.max_body,
+                Some(write_body_chunk),
+                (&mut sink as *mut BodySink).cast::<c_void>(),
+                redirects,
+            );
+
+            let mut raw = RawResponseGuard::new();
+            // SAFETY: `self.session.raw` is live for the lifetime of `self`; all
+            // buffers in `prepared`, `sink`, and `cancel` live for the entire
+            // synchronous call; `raw.0` is a valid destination.
+            let ok = unsafe {
+                feather_net_send_cancellable(self.session.raw, &raw_request, cancel_ptr, &mut raw.0)
+            };
+            if ok == 0 {
+                return Err(map_stage_error(raw.0.stage, raw.0.error));
             }
-            None => std::ptr::null_mut(),
-        };
-        let prepared = PreparedRequest::prepare(request)?;
-        let mut sink = BodySink::new(self.max_body);
-        let raw_request = prepared.as_raw(
-            self.max_body,
-            Some(write_body_chunk),
-            (&mut sink as *mut BodySink).cast::<c_void>(),
-            redirects,
-        );
 
-        let mut raw = RawResponseGuard::new();
-        // SAFETY: `self.session.raw` is live for the lifetime of `self`; all
-        // buffers in `prepared`, `sink`, and `cancel` live for the entire
-        // synchronous call; `raw.0` is a valid destination.
-        let ok = unsafe {
-            feather_net_send_cancellable(self.session.raw, &raw_request, cancel_ptr, &mut raw.0)
-        };
-        if ok == 0 {
-            return Err(map_stage_error(raw.0.stage, raw.0.error));
+            let status = raw.0.status as u16;
+            // SAFETY: on success `raw.0.headers` and `raw.0.final_url` are valid
+            // for their reported lengths until `raw` is dropped. `decode_wide`
+            // guards against null pointers and zero lengths before constructing slices.
+            let (headers, final_url) = unsafe {
+                (
+                    decode_wide(raw.0.headers, raw.0.headers_len),
+                    decode_wide(raw.0.final_url, raw.0.final_url_len),
+                )
+            };
+            drop(raw);
+
+            Ok(Response {
+                url: final_url,
+                status,
+                status_text: status_text(&headers),
+                headers: parse_headers(&headers),
+                body: sink.body,
+            })
         }
-
-        let status = raw.0.status as u16;
-        // SAFETY: on success `raw.0.headers` and `raw.0.final_url` are valid
-        // for their reported lengths until `raw` is dropped. `decode_wide`
-        // guards against null pointers and zero lengths before constructing slices.
-        let (headers, final_url) = unsafe {
-            (
-                decode_wide(raw.0.headers, raw.0.headers_len),
-                decode_wide(raw.0.final_url, raw.0.final_url_len),
+        #[cfg(unix)]
+        {
+            self.inner.send_internal(
+                request,
+                self.max_body,
+                redirects,
+                cancel.map(|tok| &tok.inner),
             )
-        };
-        drop(raw);
-
-        Ok(Response {
-            url: final_url,
-            status,
-            status_text: status_text(&headers),
-            headers: parse_headers(&headers),
-            body: sink.body,
-        })
+        }
     }
 }
 
+#[cfg(windows)]
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -1013,6 +1145,7 @@ fn wide(text: &str) -> Vec<u16> {
 /// # Safety
 /// Whenever `ptr` is non-null and `len > 0`, `ptr` must be aligned and valid
 /// for reads of `len` `u16` values.
+#[cfg(windows)]
 unsafe fn decode_wide(ptr: *const u16, len: usize) -> String {
     if ptr.is_null() || len == 0 {
         return String::new();
@@ -1100,7 +1233,9 @@ fn is_valid_http_token(text: &str) -> bool {
 
 /// Validates an HTTP header value against CR, LF, NUL, and control characters.
 fn is_valid_header_value(value: &str) -> bool {
-    value.bytes().all(|b| b == b'\t' || (b >= 0x20 && b != 0x7F))
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7F))
 }
 
 /// Splits WinHTTP's header block: a status line, then `Name: value` lines.
@@ -1292,6 +1427,7 @@ mod tests {
         assert!(huge.reserve_for(usize::MAX / 2).is_err());
 
         // C callback guards null pointers and zero lengths.
+        #[cfg(windows)]
         unsafe {
             assert_eq!(
                 write_body_chunk(std::ptr::null_mut(), std::ptr::null(), 0),

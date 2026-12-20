@@ -115,7 +115,9 @@ fn answer(mut stream: TcpStream) {
             body.extend_from_slice(b"hello");
         }
         "/head-sized" => {
-            head.push_str("Content-Type: text/plain\r\nContent-Length: 12345\r\nConnection: close\r\n\r\n");
+            head.push_str(
+                "Content-Type: text/plain\r\nContent-Length: 12345\r\nConnection: close\r\n\r\n",
+            );
             let _ = stream.write_all(head.as_bytes());
             return;
         }
@@ -407,18 +409,22 @@ fn post_with_body_and_custom_headers_is_echoed_back() {
     let echoed = response.text_lossy();
     let lower = echoed.to_ascii_lowercase();
     assert!(lower.starts_with("post /echo http/1.1\r\n"), "{echoed}");
-    assert!(lower.contains("content-type: application/json\r\n"), "{echoed}");
+    assert!(
+        lower.contains("content-type: application/json\r\n"),
+        "{echoed}"
+    );
     assert!(lower.contains("x-custom: alpha\tbeta\r\n"), "{echoed}");
     assert!(lower.contains("x-empty:"), "{echoed}");
     assert!(lower.contains("content-length: 17\r\n"), "{echoed}");
-    assert!(echoed.ends_with("\r\n\r\n{\"hello\":\"world\"}"), "{echoed}");
+    assert!(
+        echoed.ends_with("\r\n\r\n{\"hello\":\"world\"}"),
+        "{echoed}"
+    );
 
     // Binary payload with NUL and non-UTF-8 bytes arrives intact.
     let binary = [0u8, 1, 2, 0x7F, 0x80, 0xFE, 0xFF, b'z'];
     let bin_url = format!("{origin}/echo-body");
-    let bin_resp = client
-        .send(&Request::post(&bin_url).body(&binary))
-        .unwrap();
+    let bin_resp = client.send(&Request::post(&bin_url).body(&binary)).unwrap();
     assert_eq!(bin_resp.status, 200);
     assert_eq!(bin_resp.header("x-echo-method"), Some("POST"));
     assert_eq!(bin_resp.body, binary);
@@ -525,7 +531,9 @@ fn head_request_reads_headers_with_empty_body() {
     let origin = serve();
     let client = client();
 
-    let hello = client.send(&Request::head(&format!("{origin}/hello"))).unwrap();
+    let hello = client
+        .send(&Request::head(&format!("{origin}/hello")))
+        .unwrap();
     assert_eq!(hello.status, 200);
     assert_eq!(hello.header("x-test"), Some("one"));
     assert_eq!(hello.header("content-length"), Some("5"));
@@ -558,7 +566,10 @@ fn put_delete_patch_options_and_custom_methods() {
         .send(&Request::delete(&echo_url).header("X-Reason", "cleanup"))
         .unwrap();
     let del_text = del.text_lossy().to_ascii_lowercase();
-    assert!(del_text.starts_with("delete /echo http/1.1\r\n"), "{del_text}");
+    assert!(
+        del_text.starts_with("delete /echo http/1.1\r\n"),
+        "{del_text}"
+    );
     assert!(del_text.contains("x-reason: cleanup\r\n"), "{del_text}");
 
     let patch = client
@@ -797,10 +808,12 @@ fn streaming_chunked_delivers_chunk_before_eof() {
     assert_eq!(stream.status_text(), "OK");
     assert_eq!(stream.url(), url);
     assert_eq!(stream.header("x-stream"), Some("yes"));
-    assert!(stream
-        .headers()
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("x-stream") && v == "yes"));
+    assert!(
+        stream
+            .headers()
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-stream") && v == "yes")
+    );
     assert_eq!(stream.media_type(), Some("text/event-stream"));
     assert_eq!(stream.charset(), Some("utf-8"));
     assert_eq!(stream.content_length(), None);
@@ -842,7 +855,11 @@ fn streaming_io_read_gzip_read_all_and_outliving_client() {
 
     // StreamingResponse implements std::io::Read and works with BufReader.
     let stream = client()
-        .send_stream(&Request::get(&format!("{origin}/chunked")), Redirects::Follow, None)
+        .send_stream(
+            &Request::get(&format!("{origin}/chunked")),
+            Redirects::Follow,
+            None,
+        )
         .unwrap();
     let mut reader = BufReader::new(stream);
     let mut text = String::new();
@@ -851,7 +868,11 @@ fn streaming_io_read_gzip_read_all_and_outliving_client() {
 
     // Gzip responses decompress transparently while streaming.
     let mut gz = client()
-        .send_stream(&Request::get(&format!("{origin}/gzip")), Redirects::Follow, None)
+        .send_stream(
+            &Request::get(&format!("{origin}/gzip")),
+            Redirects::Follow,
+            None,
+        )
         .unwrap();
     assert_eq!(gz.media_type(), Some("text/html"));
     let mut gz_body = Vec::new();
@@ -875,7 +896,11 @@ fn streaming_io_read_gzip_read_all_and_outliving_client() {
 
     // Partial read_chunk followed by read_all returns remaining bytes.
     let mut partial = client()
-        .send_stream(&Request::get(&format!("{origin}/hello")), Redirects::Follow, None)
+        .send_stream(
+            &Request::get(&format!("{origin}/hello")),
+            Redirects::Follow,
+            None,
+        )
         .unwrap();
     assert_eq!(partial.content_length(), Some(5));
     let mut first2 = [0u8; 2];
@@ -903,7 +928,11 @@ fn streaming_io_read_gzip_read_all_and_outliving_client() {
     let orphan_stream = {
         let ephemeral = client();
         ephemeral
-            .send_stream(&Request::get(&format!("{origin}/hello")), Redirects::Follow, None)
+            .send_stream(
+                &Request::get(&format!("{origin}/hello")),
+                Redirects::Follow,
+                None,
+            )
             .unwrap()
     };
     let resp = orphan_stream.read_all().unwrap();
@@ -930,7 +959,11 @@ fn streaming_max_body_head_204_zero_buf_and_midstream_drop() {
 
     for path in ["/empty", "/empty-204"] {
         let mut s = zero_limit
-            .send_stream(&Request::get(&format!("{origin}{path}")), Redirects::Follow, None)
+            .send_stream(
+                &Request::get(&format!("{origin}{path}")),
+                Redirects::Follow,
+                None,
+            )
             .unwrap();
         assert_eq!(s.status(), 204);
         assert_eq!(s.read_chunk(&mut buf).unwrap(), 0);
@@ -938,7 +971,11 @@ fn streaming_max_body_head_204_zero_buf_and_midstream_drop() {
 
     // Non-empty body fails under max_body(0).
     let mut over_zero = zero_limit
-        .send_stream(&Request::get(&format!("{origin}/hello")), Redirects::Follow, None)
+        .send_stream(
+            &Request::get(&format!("{origin}/hello")),
+            Redirects::Follow,
+            None,
+        )
         .unwrap();
     assert_eq!(over_zero.read_chunk(&mut buf).unwrap_err(), Error::TooLarge);
     // Repeated reads after TooLarge stay TooLarge (never falsely report EOF).
@@ -947,19 +984,31 @@ fn streaming_max_body_head_204_zero_buf_and_midstream_drop() {
     // Exact boundary (5 bytes) succeeds; 4 bytes fails with TooLarge.
     let exact = client()
         .with_max_body(5)
-        .send_stream(&Request::get(&format!("{origin}/hello")), Redirects::Follow, None)
+        .send_stream(
+            &Request::get(&format!("{origin}/hello")),
+            Redirects::Follow,
+            None,
+        )
         .unwrap();
     assert_eq!(exact.read_all().unwrap().body, b"hello");
 
     let too_small = client()
         .with_max_body(4)
-        .send_stream(&Request::get(&format!("{origin}/hello")), Redirects::Follow, None)
+        .send_stream(
+            &Request::get(&format!("{origin}/hello")),
+            Redirects::Follow,
+            None,
+        )
         .unwrap();
     assert_eq!(too_small.read_all().unwrap_err(), Error::TooLarge);
 
     // Zero-length buffer returns Ok(0) without marking EOF.
     let mut zero_buf = client()
-        .send_stream(&Request::get(&format!("{origin}/hello")), Redirects::Follow, None)
+        .send_stream(
+            &Request::get(&format!("{origin}/hello")),
+            Redirects::Follow,
+            None,
+        )
         .unwrap();
     assert_eq!(zero_buf.read_chunk(&mut []).unwrap(), 0);
     assert_eq!(zero_buf.bytes_read(), 0);
@@ -997,7 +1046,9 @@ fn streaming_max_body_head_204_zero_buf_and_midstream_drop() {
         // Drop `stream` mid-stream here.
     }
     assert!(
-        closed_rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false),
+        closed_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap_or(false),
         "dropping StreamingResponse mid-stream should close the connection"
     );
     server.join().unwrap();
@@ -1117,7 +1168,11 @@ fn cancel_pre_canceled_shared_multi_request_and_isolation() {
     pre.cancel();
     assert_eq!(
         client
-            .send_cancellable(&Request::get(&format!("{origin}/hello")), Redirects::Follow, &pre)
+            .send_cancellable(
+                &Request::get(&format!("{origin}/hello")),
+                Redirects::Follow,
+                &pre
+            )
             .unwrap_err(),
         Error::Canceled
     );
@@ -1176,7 +1231,10 @@ fn cancel_pre_canceled_shared_multi_request_and_isolation() {
         thread::sleep(Duration::from_millis(20));
 
         // Independent request on the same Client succeeds concurrently before & after cancel.
-        assert_eq!(client.get(&format!("{origin}/hello")).unwrap().body, b"hello");
+        assert_eq!(
+            client.get(&format!("{origin}/hello")).unwrap().body,
+            b"hello"
+        );
 
         let started = Instant::now();
         shared.cancel();
@@ -1198,7 +1256,10 @@ fn cancel_pre_canceled_shared_multi_request_and_isolation() {
     }
 
     // Client remains completely healthy after cancellation.
-    assert_eq!(client.get(&format!("{origin}/hello")).unwrap().body, b"hello");
+    assert_eq!(
+        client.get(&format!("{origin}/hello")).unwrap().body,
+        b"hello"
+    );
 
     // Dropping an uncanceled CancelToken does NOT cancel an active stream.
     let stream = {
@@ -1223,7 +1284,11 @@ fn streaming_gzip_exact_max_body_and_one_byte_chunks() {
     // Exact decompressed max_body boundary on a gzipped response succeeds.
     let exact_gz = client()
         .with_max_body(expected.len())
-        .send_stream(&Request::get(&format!("{origin}/gzip")), Redirects::Follow, None)
+        .send_stream(
+            &Request::get(&format!("{origin}/gzip")),
+            Redirects::Follow,
+            None,
+        )
         .unwrap()
         .read_all()
         .unwrap();
@@ -1232,7 +1297,11 @@ fn streaming_gzip_exact_max_body_and_one_byte_chunks() {
     // One byte below decompressed size fails with TooLarge.
     let under_gz = client()
         .with_max_body(expected.len() - 1)
-        .send_stream(&Request::get(&format!("{origin}/gzip")), Redirects::Follow, None)
+        .send_stream(
+            &Request::get(&format!("{origin}/gzip")),
+            Redirects::Follow,
+            None,
+        )
         .unwrap()
         .read_all();
     assert_eq!(under_gz.unwrap_err(), Error::TooLarge);
@@ -1240,7 +1309,11 @@ fn streaming_gzip_exact_max_body_and_one_byte_chunks() {
     // Cumulative multi-chunk cap enforcement on chunked body ("hello chunked" = 13 bytes).
     let mut capped_chunked = client()
         .with_max_body(10)
-        .send_stream(&Request::get(&format!("{origin}/chunked")), Redirects::Follow, None)
+        .send_stream(
+            &Request::get(&format!("{origin}/chunked")),
+            Redirects::Follow,
+            None,
+        )
         .unwrap();
     let mut small = [0u8; 4];
     let mut total = Vec::new();
@@ -1261,7 +1334,11 @@ fn streaming_gzip_exact_max_body_and_one_byte_chunks() {
 
     // Tiny 1-byte buffer reads all chunks intact without dropping bytes.
     let mut one_byte = client()
-        .send_stream(&Request::get(&format!("{origin}/chunked")), Redirects::Follow, None)
+        .send_stream(
+            &Request::get(&format!("{origin}/chunked")),
+            Redirects::Follow,
+            None,
+        )
         .unwrap();
     let mut collected = Vec::new();
     let mut byte = [0u8; 1];
