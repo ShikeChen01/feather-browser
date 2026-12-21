@@ -82,26 +82,31 @@ Because Feather exposes standard Chromium CDP directly, agents have full access 
 
 ## 3. Official MCP Server (`mcp/` — `v1.5.0`)
 
-Feather ships an official cross-platform stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server in [`mcp/`](../mcp/) (Node.js 22+) that drives unified Feather Browser `v1.5.0` (`feather` / `feather.exe --headless`) on **Windows, Linux, and macOS** with:
-- **37 native `feather_*` tools** (**44/44** automated checks via `npm run smoke`): compact `[Label](eN)` text outlines, same-origin iframes, clicking, hovering, dragging, typing, batch form fill, file upload, viewport resize, JS dialogs, console/exception logs, network inspection + 64 KB response body previews, cookie CRUD, live `Fetch.*` request mocking, full `Emulation.*` overrides, `set_content`, `@media print` PDF export, PNG screenshots, and multi-tab `tab_id` targeting.
-- **1-line `@playwright/mcp` drop-in compatibility** (**13/13** automated checks via `npm run smoke:compat`): pass `--compat playwright` (or `FEATHER_MCP_COMPAT=playwright`) to expose all 21 standard `browser_*` tools, or `--compat both` for all **58 tools**.
+Feather ships an official cross-platform stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server in [`mcp/`](../mcp/) (Node.js 22+) that drives unified Feather Browser `v1.5.0` (`feather` / `feather.exe --headless`) on **Windows, Linux, and macOS** with **100% core parity with BOTH `@playwright/mcp` and `chrome-devtools-mcp`** (verified by **75/75** automated end-to-end checks):
+- **46 native `feather_*` tools** (`--compat feather`, default — **49/49** checks via `npm run smoke`): compact `[Label](eN)` text outlines, same-origin iframes, clicking, hovering, dragging, coordinate mouse (`xy`/wheel), typing, batch form fill, file upload, viewport resize, JS dialogs, deterministic assertions & locator generation, untruncated console logs, network inspection + 64 KB response body previews, cookie CRUD, `localStorage`/`sessionStorage` + Playwright `storageState`, computed CSS styles, live `Fetch.*` mocking, full `Emulation.*` (including network profiles & 1–20x CPU throttling), CDP performance tracing, Core Web Vitals insights, V8 heap snapshots, `set_content`, `@media print` PDF export, PNG screenshots, and multi-tab `tab_id` targeting.
+- **1-line `@playwright/mcp` drop-in compatibility** (`--compat playwright` or `FEATHER_MCP_COMPAT=playwright` — **57 `browser_*` tools**, **17/17** checks via `npm run smoke:compat`).
+- **1-line `chrome-devtools-mcp` drop-in compatibility** (`--compat devtools` or `FEATHER_MCP_COMPAT=devtools` — **32 tools**, **9/9** checks via `npm run smoke:devtools`).
+- **Combined modes:** `--compat both` (**103 tools**: `feather` + `playwright`) and `--compat all` (**135 tools**: `feather` + `playwright` + `devtools`).
 
 ```bash
 cd mcp
 npm install
 npm run build
 
-# Register with Claude Code (37 native feather_* tools)
+# Register with Claude Code (46 native feather_* tools)
 claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/index.js
 
-# Or drop-in @playwright/mcp compatibility (21 browser_* tools)
+# Or 1-line drop-in @playwright/mcp compatibility (57 browser_* tools)
 claude mcp add --scope user playwright -- node <path-to-feather-browser>/mcp/dist/index.js --compat playwright
+
+# Or 1-line drop-in chrome-devtools-mcp compatibility (32 tools)
+claude mcp add --scope user chrome-devtools -- node <path-to-feather-browser>/mcp/dist/index.js --compat devtools
 
 # Register with Antigravity CLI
 agy mcp add feather node <path-to-feather-browser>/mcp/dist/index.js
 ```
 
-Each MCP server lazily spawns a private headless Feather process with an isolated temporary profile (or a persistent profile via `FEATHER_MCP_PROFILE_DIR`) and shuts it down cleanly on disconnect. See [`docs/MCP.md`](MCP.md) for the `@playwright/mcp` / `chrome-devtools-mcp` comparison, migration guide, architecture diagram, full 37-tool parameter reference, and production agent recipes, or [`mcp/README.md`](../mcp/README.md) for package layout and smoke test commands.
+Each MCP server lazily spawns a private headless Feather process with an isolated temporary profile (or a persistent profile via `FEATHER_MCP_PROFILE_DIR`) and shuts it down cleanly on disconnect. See [`docs/MCP.md`](MCP.md) for the `@playwright/mcp` / `chrome-devtools-mcp` comparison, drop-in migration guides, architecture diagram, complete 46-tool reference, and production agent recipes, or [`mcp/README.md`](../mcp/README.md) for package layout and smoke test commands.
 
 ---
 

@@ -1,6 +1,6 @@
-# Feather Browser `v1.5.0` — Benchmarks, Live 3D Web-Game & 60-Second Video Showcases
+# Feather Browser `v1.5.0` — Benchmarks, Live 3D Web-Game & 60-Second Side-by-Side Demos
 
-Feather Browser **`v1.5.0`** is engineered for **high-density, low-RAM AI agent workloads and everyday browsing** with 100% Chromium web platform compatibility and complete transparency across both speed/RAM wins and deliberate tuning tradeoffs. Every chart, table, and 60-second video below is captured live from `v1.5.0` release binaries and reproducible locally via zero-dependency scripts in [`tools/`](../tools/).
+Feather Browser **`v1.5.0`** is engineered for **high-density, low-RAM AI agent workloads and everyday browsing** with 100% Chromium web platform compatibility and complete transparency across both speed/RAM wins and deliberate GPU/memory tradeoffs. Every chart, table, and 60-second side-by-side video below is captured live from `v1.5.0` release binaries and reproducible locally via zero-dependency scripts in [`tools/`](../tools/).
 
 ---
 
@@ -10,58 +10,58 @@ Reproduce identically on **Windows, Linux, or macOS** (Node.js 22+, zero npm dep
 
 ```bash
 node tools/benchmark-suite.mjs --tabs 1,5,10,25 --runs 3 --out docs/results/2026-12-21-v15-benchmark.json
+node tools/bench-tradeoffs.mjs --auto --out docs/results/2026-12-21-tradeoffs.json
 python tools/generate-v15-charts.py --input docs/results/2026-12-21-v15-benchmark.json --out-dir docs/benchmarks
 python tools/record-benchmark-videos.py
 ```
 
-*Baseline environment: Windows 11 x64 (`10.0.26300`), Intel Core i5-12600KF (16 threads), 32 GB RAM, NVIDIA RTX 3070 Ti, Feather Browser `v1.5.0` (`1.05 MiB` `feather.exe`) vs. Google Chrome `159.0.8154.108` (`532.15 MiB` install). Raw JSON: [`2026-12-21-v15-benchmark.json`](results/2026-12-21-v15-benchmark.json).*
+*Baseline environment: Windows 11 x64 (`10.0.26300`), Intel Core i5-12600KF (16 threads), 32 GB RAM, NVIDIA RTX 3070 Ti, Feather Browser `v1.5.0` (`1.05 MiB` `feather.exe`) vs. Google Chrome `159.0.8154.108` (`532.15 MiB` install). Raw JSON: [`2026-12-21-v15-benchmark.json`](results/2026-12-21-v15-benchmark.json) & [`2026-12-21-tradeoffs.json`](results/2026-12-21-tradeoffs.json).*
 
-### 1A. Flagship 60-Second Live Demo (`v1.5.0` vs. Google Chrome 159)
+### 1A. Flagship 60-Second Live Side-by-Side Demo (`v1.5.0` vs. Google Chrome 159)
 
 [![Feather Browser v1.5.0 vs Google Chrome 159 — 60-Second Live Demo (click for 1080p MP4)](benchmarks/feather-vs-chrome-preview.gif)](benchmarks/feather-vs-chrome-60s-demo.mp4)
 
-- **60-second 1080p showcase:** [`feather-vs-chrome-60s-demo.mp4`](benchmarks/feather-vs-chrome-60s-demo.mp4) (1.67 MiB) — live capture of Feather Browser `v1.5.0` vs. Google Chrome 159 showing the `1.05 MiB` host, 4,805-domain shield, live MCP agent workflow (`68.2 MiB` vs. `143.4 MiB`, **2.1× less RAM**), 1 → 25 tab scaling, 1-click `/unload_others` (**36.3× less RAM**), and the `v1.5.0` scoreboard.
+- **60-second 1080p showcase:** [`feather-vs-chrome-60s-demo.mp4`](benchmarks/feather-vs-chrome-60s-demo.mp4) — continuous live side-by-side capture (Feather `v1.5.0` left, Chrome 159 middle, live telemetry docked right) demonstrating the `1.05 MiB` host, 4,805-domain shield, live MCP agent automation, 1 → 25 tab scaling, and 1-click `/unload_others` (`208.9 MiB → 9.1 MiB`, **61.2× less RAM** than Chrome's `554.4 MiB`).
 
-### 1B. AI Agent & MCP Workflow Latency (60-Second Walkthrough)
+### 1B. Live Side-by-Side AI Agent & MCP Workflow (60-Second Screen Capture)
 
-[![60s AI Agent Workflow Benchmark (click for 1080p MP4)](benchmarks/benchmark-agent-workflow-preview.gif)](benchmarks/benchmark-agent-workflow-60s.mp4)
+[![60s Live Side-by-Side AI Agent Workflow (click for 1080p MP4)](benchmarks/benchmark-agent-workflow-preview.gif)](benchmarks/benchmark-agent-workflow-60s.mp4)
 
-- **60-second 1080p showcase:** [`benchmark-agent-workflow-60s.mp4`](benchmarks/benchmark-agent-workflow-60s.mp4) (1.38 MiB)
-- **Live operations verified:** Cold start to CDP ready → cold first page load → structured `[Label](eN)` DOM outline extraction → form fill & submit → live `Fetch.*` API mock → viewport PNG screenshot → `@media print` PDF 1.4 export → `Network.getResponseBody`.
+- **60-second 1080p showcase:** [`benchmark-agent-workflow-60s.mp4`](benchmarks/benchmark-agent-workflow-60s.mp4) — Feather `v1.5.0` (left) and Chrome 159 (middle) executing the exact same agentic workflow in lockstep (`navigate` → `[e1..e5]` structured outline → field-by-field form fill & click → live `Fetch.*` API mock → PNG capture → `@media print` PDF 1.4 export) with live MCP tool stream and docked RAM/latency sidebar (`76.2 MiB` / 8p vs. `158.2 MiB` / 11p — **2.1× less RAM**).
 
 ![Feather Browser v1.5.0 Agent Operations & Cold-Start Latency](benchmarks/v15-agent-latency.png)
 
-| Operation (Median of 3 Runs, Lower = Faster) | Feather Browser `v1.5.0` | Google Chrome 159 | Speed Ratio |
+| Operation (Median of 3 Runs, Lower = Faster) | Feather Browser `v1.5.0` | Google Chrome 159 | Comparison |
 | --- | ---: | ---: | ---: |
-| **Full 7-Step Warm Agent Workflow** | **125.1 ms** | 143.6 ms | **1.15× faster** |
-| **Warm Navigation (`Page.navigate`)** | **11.4 ms** | 18.8 ms | **1.65× faster** |
-| **Live `Fetch.*` Request Intercept & Mock** | **3.6 ms** | 4.6 ms | **1.28× faster** |
-| **Viewport PNG Screenshot (`captureScreenshot`)** | **66.3 ms** | 75.1 ms | **1.13× faster** |
-| **Cold Start to First Interactive Page** | **364.5 ms** | 392.5 ms | **1.08× faster** |
-| **Cold Start to CDP Ready** | **240.7 ms** | 244.2 ms | Parity |
-| **DOM Outline Extraction** | **1.1 ms** | 0.9 ms | Parity |
-| **PDF 1.4 Export (`Page.printToPDF`)** | **39.5 ms** | 39.1 ms | Parity |
+| **Warm Navigation (`Page.navigate`)** | **12.8 ms** | 15.6 ms | **1.22× faster** |
+| **DOM Outline Extraction** | **0.6 ms** | 0.8 ms | **1.33× faster** |
+| **Cold Start to CDP Ready** | **222.7 ms** | 228.1 ms | **1.02× faster** |
+| **Cold Start to First Interactive Page** | **338.7 ms** | 336.5 ms | Parity |
+| **Full 7-Step Warm Agent Workflow** | **130.8 ms** | 122.8 ms | Parity (at 2.1× less RAM) |
+| **Live `Fetch.*` Request Intercept & Mock** | **4.1 ms** | 3.8 ms | Parity |
+| **Viewport PNG Screenshot (`captureScreenshot`)** | **70.7 ms** | 68.0 ms | Parity |
+| **PDF 1.4 Export (`Page.printToPDF`)** | **44.0 ms** | 33.1 ms | 1.33× |
 | **On-Disk Host Binary Footprint** | **1.05 MiB** | 532.15 MiB | **507× smaller** |
 
-### 1C. Fleet Density & Horizontal Multi-Tab Scaling (60-Second Walkthrough)
+### 1C. Live Multi-Tab Fleet Density & Horizontal Scaling (60-Second Screen Capture)
 
-[![60s Fleet Density & Multi-Tab Scaling Benchmark (click for 1080p MP4)](benchmarks/benchmark-fleet-scaling-preview.gif)](benchmarks/benchmark-fleet-scaling-60s.mp4)
+[![60s Live Fleet Density & Multi-Tab Scaling (click for 1080p MP4)](benchmarks/benchmark-fleet-scaling-preview.gif)](benchmarks/benchmark-fleet-scaling-60s.mp4)
 
-- **60-second 1080p showcase:** [`benchmark-fleet-scaling-60s.mp4`](benchmarks/benchmark-fleet-scaling-60s.mp4) (1.57 MiB)
+- **60-second 1080p showcase:** [`benchmark-fleet-scaling-60s.mp4`](benchmarks/benchmark-fleet-scaling-60s.mp4) — continuous live browsing tour cycling through all 5 real-world web archetypes on Feather `v1.5.0` (left) and Chrome 159 (middle) as concurrent tabs ramp `1 → 5 → 10 → 25` and trigger `/unload_others`, with live scaling graph docked on the right.
 
 ![Feather Browser v1.5.0 Fleet Density & Horizontal Tab Scaling](benchmarks/v15-fleet-scaling.png)
 
 | Concurrent Headless Tabs (`benchmark-suite.mjs`) | Feather Browser `v1.5.0` Private RAM (RSS / Procs) | Google Chrome 159 Private RAM (RSS / Procs) | Feather Advantage |
 | --- | ---: | ---: | ---: |
-| **1 Tab** | **63.48 MB** (307.2 MB RSS · 7p) | 137.07 MB (539.6 MB RSS · 11p) | **2.16× less RAM** |
-| **5 Tabs** | **133.25 MB** (561.6 MB RSS · 11p) | 185.11 MB (766.8 MB RSS · 15p) | **1.39× less RAM** |
-| **10 Tabs** | **177.42 MB** (648.3 MB RSS · **12p capped**) | 248.83 MB (1,048.8 MB RSS · 20p) | **1.40× less RAM · 1.7× fewer procs** |
-| **25 Tabs** | **284.76 MB** (760.5 MB RSS · **12p capped**) | 441.87 MB (1,896.0 MB RSS · 35p) | **1.55× less Private RAM · 2.49× less RSS · 2.9× fewer procs** |
-| **Marginal RAM / Tab & Fleet Density** | **9.22 MB/tab → ~105 tabs / GB** | 12.70 MB/tab → ~70 tabs / GB | **1.5× higher density** |
+| **1 Tab** | **66.09 MB** (308.1 MB RSS · 7p) | 136.13 MB (539.0 MB RSS · 11p) | **2.06× less RAM** |
+| **5 Tabs** | **135.71 MB** (560.1 MB RSS · 11p) | 184.64 MB (767.1 MB RSS · 15p) | **1.36× less RAM** |
+| **10 Tabs** | **179.66 MB** (646.7 MB RSS · **12p capped**) | 248.93 MB (1,048.0 MB RSS · 20p) | **1.39× less RAM · 1.7× fewer procs** |
+| **25 Tabs** | **286.63 MB** (758.0 MB RSS · **12p capped**) | 428.33 MB (1,881.1 MB RSS · 35p) | **1.49× less Private RAM · 2.48× less RSS · 2.9× fewer procs** |
+| **Marginal RAM / Tab & Fleet Density** | **9.19 MB/tab → ~105 tabs / GB** | 12.18 MB/tab → ~73 tabs / GB | **1.44× higher density** |
 
-In the interactive multi-tab control benchmark (`record-benchmark-videos.py`) with 1-click `/unload_others` enabled across 25 active tabs:
-- **Feather Browser `v1.5.0`:** `92.3 MiB (1t)` → `122.6 MiB (10t)` → **`183.9 MiB (25t)`** → **`15.8 MiB` after `/unload_others`**
-- **Google Chrome 159:** `170.6 MiB (1t)` → `334.3 MiB (10t)` → **`575.1 MiB (25t)`** (**3.13× less active RAM, 36.3× less RAM unloaded**)
+In the live interactive control benchmark (`record-benchmark-videos.py`) with 1-click `/unload_others` across 25 active tabs:
+- **Feather Browser `v1.5.0`:** `92.4 MiB (1t)` → `124.8 MiB (10t)` → **`208.9 MiB (25t)`** → **`9.1 MiB` after `/unload_others`**
+- **Google Chrome 159:** `168.4 MiB (1t)` → `324.4 MiB (10t)` → **`554.4 MiB (25t)`** (**2.65× less active RAM, 61.2× less RAM unloaded**)
 
 ### 1D. 100% Capability, CDP `v1.5`, MCP & Real-World Archetype Parity
 
@@ -71,38 +71,37 @@ In the interactive multi-tab control benchmark (`record-benchmark-videos.py`) wi
 | --- | ---: | ---: | --- |
 | **Web Platform Matrix** | **12 / 12 (100%)** | 12 / 12 (100%) | HTML5/DOM, Shadow DOM, CSS Flex/Grid, Canvas 2D, SVG, Forms, same-origin `<iframe>`, Web Storage, HTTP/DOM Cookies, `fetch()`+CORS, RFC 6455 WebSockets, ES2023+ JS |
 | **Chromium CDP `v1.5` Matrix** | **16 / 16 (100%)** | 16 / 16 (100%) | `Page`, `Runtime` (`awaitPromise`/`callFunctionOn`/exceptions), `DOM` (`describeNode`/`focus`/`setFileInputFiles`), `Network` (`getResponseBody`/cookies/headers), `Fetch` (mock/abort), `Emulation` (UA/media/TZ/locale/geo), `Input`, `printToPDF`, dialogs |
-| **5 Real-World Web Archetypes** | **100.0% text parity · 5/5 PNGs** | 100.0% baseline · 5/5 PNGs | Avg load **36.0 ms** (Feather) vs **38.6 ms** (Chrome) across Tech Docs (`82.5 ms`), News Editorial (`31.5 ms`), E-Commerce (`17.2 ms`), SPA Dashboard (`13.8 ms`), and 500-Row Table (`35.0 ms`) |
-| **Official MCP Server (`mcp/` `v1.5.0`)** | **44 / 44 native + 13 / 13 Playwright compat** | — | 37 native `feather_*` tools + 21 drop-in `@playwright/mcp` `browser_*` tools (`--compat playwright`, or 58 combined via `--compat both`) |
+| **5 Real-World Web Archetypes** | **100.0% text parity · 5/5 PNGs** | 100.0% baseline · 5/5 PNGs | Avg load **37.5 ms** (Feather) vs. **37.8 ms** (Chrome) across Tech Docs, News Editorial, E-Commerce, SPA Dashboard, and 500-Row Table |
+| **Official MCP Server (`mcp/` `v1.5.0`)** | **75 / 75 checks (100%)** | — | **46 native `feather_*` tools (`49/49`)**, **57 `@playwright/mcp` `browser_*` tools (`17/17`)**, **32 `chrome-devtools-mcp` tools (`9/9`)** — **100% core parity with both** (`--compat all` = 135 tools) |
 | **Playwright Page Test Suite (136 specs)** | **2,544 pass (98.2%)** | Baseline | Full triage in [`2026-11-24-playwright-full-triage.md`](results/2026-11-24-playwright-full-triage.md); plus `18 / 18` [`tools/cdp-probe.mjs`](../tools/cdp-probe.mjs) |
 
 ---
 
-## 2. Live Interactive 3D Web-Game & Worst-Case Rendering Tradeoffs (60-Second Video)
+## 2. Live 3D Web-Game, Heavy GPU Canvas 2D & Worst-Case Tradeoffs (60-Second Video)
 
-To stress rendering beyond static web pages, we built and played a demanding **3D WebGL Arcade Game (`NEON VELOCITY 3D`)** — featuring a 40-step volumetric raymarched tunnel shader, lit 3D meshes, laser projectiles, dynamic explosions, and automated real-time CDP keyboard controls (`ArrowLeft`/`ArrowRight`/`Space`) — side-by-side across three live runtimes, followed by 1,500-entity Canvas 2D, JS compute, and BFCache stress tests:
+To stress rendering honestly beyond static pages, we built and played an interactive **3D WebGL Arcade Game (`NEON VELOCITY 3D`)** — 40-step volumetric raymarched tunnel shader, lit 3D meshes, laser fire, explosions, and automated live CDP keyboard gameplay — alongside a **heavy GPU-composited Canvas 2D stress scene** (`130` overlapping radial-gradient glow orbs + `shadowBlur = 12` + `ctx.filter = 'blur(2px)'` + `'lighter'` additive blending, paced over real `requestAnimationFrame` frames with **zero `getImageData` readback stalls**):
 
-[![60s Live 3D Web-Game & Worst-Case Rendering Tradeoff Showcase (click for 1080p MP4)](benchmarks/tradeoff-graphics-preview.gif)](benchmarks/tradeoff-graphics-60s.mp4)
+[![60s Live 3D Web-Game & GPU-vs-Software Tradeoff Showcase (click for 1080p MP4)](benchmarks/tradeoff-graphics-preview.gif)](benchmarks/tradeoff-graphics-60s.mp4)
 
-- **60-second 3-panel 1080p showcase:** [`tradeoff-graphics-60s.mp4`](benchmarks/tradeoff-graphics-60s.mp4) (4.54 MiB)
-  - **0–28s — Live 3D WebGL Gameplay (`NEON VELOCITY 3D`):** Real captured gameplay frames replayed 1:1 across Google Chrome 159 GPU (`1,726.6 FPS`, `148.1 MiB`), Feather Browser `v1.5.0` GPU On (**`1,739.1 FPS`, `72.7 MiB` — 2.04× less RAM**), and Feather `v1.5.0` `--disable-gpu` SwiftShader CPU rasterizer (**`105.4 FPS`, `9.5 ms/frame` — 16.5× software rendering tradeoff**).
-  - **28–44s — Heavy Canvas 2D Particle & Collision Stress (1,500 dynamic glowing entities):** Real captured frames showing `369.7 FPS` at `84.3 MiB` (Feather GPU On) vs. `399.2 FPS` at `167.7 MiB` (Chrome).
-  - **44–60s — Heavy JS Compute, BFCache Back-Navigation & `v1.5.0` Tuning Guide.**
+- **60-second 3-panel 1080p showcase:** [`tradeoff-graphics-60s.mp4`](benchmarks/tradeoff-graphics-60s.mp4) (4.58 MiB)
+  - **0–30s — Live 3D WebGL Gameplay (`NEON VELOCITY 3D`):** Google Chrome 159 GPU (`0.8 ms/f` / `1,276.6` draw-FPS, `140.5 MiB`) vs. Feather Browser `v1.5.0` GPU On (**`0.6 ms/f` / `1,643.8` draw-FPS, `75.1 MiB` — 1.87× less RAM**) vs. Feather `v1.5.0` `--disable-gpu` SwiftShader (**`10.0 ms/f` / `100.3` draw-FPS — 16.4× software slowdown**, `79.7 MiB`).
+  - **30–50s — Heavy GPU Canvas 2D Stress (130 Glow Orbs + `blur(2px)` + `shadowBlur`, `rAF` paced):** Google Chrome 159 GPU (`46.5 FPS` / `21.5 ms/f`, `223.3 MiB`) vs. Feather Browser `v1.5.0` GPU On (**`41.5 FPS` / `24.1 ms/f`, `133.9 MiB` — 1.67× less RAM**) vs. Feather `v1.5.0` `--disable-gpu` (**`1.4 FPS` / `709.7 ms/f` — 29.6× software slowdown**, `149.3 MiB`).
+  - **50–60s — Heavy JS Compute, BFCache Back-Navigation & Compact `v1.5.0` Tuning Guide.**
 
-### Stress & Worst-Case Microbenchmark Matrix
+### Stress & Worst-Case Microbenchmark Matrix (`2026-12-21-tradeoffs.json`)
 
-Reproducible locally with `node tools/bench-tradeoffs.mjs --auto` and `python tools/record-benchmark-videos.py` (Windows 11 x64, NVIDIA RTX 3070 Ti; raw JSON: [`2026-12-16-tradeoffs.json`](results/2026-12-16-tradeoffs.json)):
+Reproducible locally with `node tools/bench-tradeoffs.mjs --auto --out docs/results/2026-12-21-tradeoffs.json` (Windows 11 x64, NVIDIA RTX 3070 Ti):
 
-| Workload | Google Chrome 159 (GPU On) | Feather Browser `v1.5.0` (GPU On — Default) | Feather `v1.5.0` (`--disable-gpu` + `--optimize-for-size`)* | Notes |
-| --- | ---: | ---: | ---: | --- |
-| **Live 3D WebGL Game (`NEON VELOCITY 3D`)** | **1,726.6 FPS** (`0.6 ms/f`, 148.1 MiB) | **1,739.1 FPS** (`0.6 ms/f`, **72.7 MiB — 2.04× less RAM**) | **105.4 FPS** (`9.5 ms/f`, **16.5× SW tradeoff**, 80.6 MiB) | Default GPU mode matches Chrome 3D game smoothness at half the RAM; `--disable-gpu` trades 3D GPU throughput for zero GPU process |
-| **WebGL 30-Frame Sync Shader (`gl.readPixels`)** | **16.2 ms** (1,852 FPS) | **18.0 ms** (1,667 FPS) | **122.4 ms** (245 FPS, 7.6× SW fallback) | Keep GPU on for 3D WebGL/WebGPU apps |
-| **Canvas 2D (1,500 Entities / 1,200 Rects × 15f)** | **399.2 FPS** (`167.7 MiB`) / `54.4 ms` | **369.7 FPS** (`84.3 MiB`) / **36.5 ms** | **419.3 FPS** (`82.2 MiB`) | Matches or outperforms Chrome at half the RAM |
-| **JS Prime Sieve (`n = 150,000`)** | **1.8 ms** | **1.7 ms** | **1.9 ms** | Near-identical throughput with compact V8 heaps |
-| **JSON Round-Trip (2,500 objects)** | **0.9 ms** | **0.8 ms** | **0.9 ms** | Full V8 serialization speed |
-| **DOM 3,000-Node Mutation + Reflow** | **12.9 ms** | **16.0 ms** (1.2×) | **11.9 ms** | Full Blink layout parity |
-| **Back Navigation (`history.back`)** | **9.1 ms** (BFCache on) | **22.2 ms** (BFCache off) | **9.1–13.9 ms** (BFCache off) | Disabling BFCache frees retained DOM trees in RAM at a ~10 ms re-fetch cost |
+| Workload | Chrome 159 (GPU On) | Feather `v1.5.0` (GPU On — Default) | Chrome 159 (`--disable-gpu`) | Feather `v1.5.0` (`--disable-gpu` + `--optimize-for-size`)* | Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **Heavy GPU Canvas 2D (`rAF`, 130 glow orbs + `blur(2px)`)** | **49.1 FPS** (`20.3 ms/f`) | **53.8 FPS** (`18.6 ms/f`) | **2.1 FPS** (`483.7 ms/f`) | **2.3 FPS** (`441.0 ms/f` — **23.4× SW slowdown**) | Real `rAF` compositor pacing with zero `getImageData` readback stall |
+| **WebGL 30-Frame Sync Shader (`gl.readPixels`)** | **6.8 ms** (4,412 draw-FPS) | **7.8 ms** (3,846 draw-FPS) | **191.4 ms** (157 draw-FPS) | **178.9 ms** (168 draw-FPS — **22.9× SW slowdown**) | Keep GPU on for 3D WebGL / WebGPU workloads |
+| **Live 3D WebGL Game (`NEON VELOCITY 3D`, sync draw)** | **0.8 ms/f** (`140.5 MiB`) | **0.6 ms/f** (**`75.1 MiB` — 1.9× less RAM**) | — | **10.0 ms/f** (`79.7 MiB` — **16.4× SW slowdown**) | Default GPU mode matches Chrome 3D game smoothness at ~half the RAM |
+| **JS Prime Sieve (`n = 150,000`)** | **2.0 ms** | **1.7 ms** | **2.2 ms** | **1.8 ms** | Compact V8 heaps preserve full compute throughput |
+| **JSON Round-Trip (2,500 objects)** | **0.9 ms** | **1.3 ms** | **1.2 ms** | **1.2 ms** | Near-identical V8 serialization speed |
+| **Back Navigation (`history.back`)** | **18.6 ms** | **16.8 ms** | **12.5 ms** | **10.3 ms** | Disabling BFCache frees retained background DOM trees |
 
-*\*Server/container headless profile (`--disable-gpu`, `--js-flags=--optimize-for-size`, BFCache/Prerender2/SpareRenderer disabled).*
+*\*Server/container headless profile (`--disable-gpu`, `--js-flags=--optimize-for-size`, BFCache/Prerender2/SpareRenderer disabled). Note: on a single heavy Canvas/WebGL stress tab on Windows, SwiftShader allocates its software framebuffer in CPU system RAM (adding ~5–15 MiB Private WS vs. VRAM); on Linux headless servers with no GPU, `--disable-gpu` eliminates the ~100–200 MB GPU process.*
 
 ### Performance Profiles & Tuning Knobs
 

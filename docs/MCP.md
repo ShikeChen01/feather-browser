@@ -1,8 +1,14 @@
 # Feather Official MCP Server (`feather-mcp-server` v1.5.0)
 
-Feather ships a built-in, cross-platform [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server (`v1.5.0`) with **37 native `feather_*` tools** and **1-line `@playwright/mcp` drop-in compatibility** (`--compat playwright` for 21 `browser_*` tools, or `--compat both` for all 58 tools). It drives unified **Feather Browser `v1.5.0`** (`feather` / `feather.exe --headless`) natively on **Windows, Linux, and macOS**.
+Feather ships a built-in, cross-platform [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server (`v1.5.0`) that delivers **100% core parity with BOTH `@playwright/mcp` and `chrome-devtools-mcp`** across browsing, automation, debugging, emulation, web storage, performance tracing, and V8 heap inspection workflows — running natively on unified **Feather Browser `v1.5.0`** (`feather` / `feather.exe --headless`) on **Windows, Linux, and macOS**.
 
-Agents get compact reading-order text outlines with stable inline element references (`[Sign in](e4)`), full Chromium web platform parity (3D WebGL/WebGPU, WebSockets, WebAssembly, Shadow DOM, modern Forms, iframes, and interactive web applications and games), Feather's built-in **4,805-domain ad/tracker blocker**, memory-tuned V8 flags, deterministic `Fetch.*` network mocking, browser environment emulation, PNG screenshots, and `@media print` PDF export — all in isolated ephemeral profiles.
+Choose the tool surface your agents already speak:
+- **Native Mode (`--compat feather`, default):** **46 native `feather_*` tools** (**49/49** checks via `npm run smoke`)
+- **Playwright Drop-In Mode (`--compat playwright`):** **57 `@playwright/mcp` `browser_*` tools** (**17/17** checks via `npm run smoke:compat`)
+- **Chrome DevTools Drop-In Mode (`--compat devtools`):** **32 `chrome-devtools-mcp` tools** (**9/9** checks via `npm run smoke:devtools`)
+- **Combined Modes:** `--compat both` (**103 tools**: `feather` + `playwright`) or `--compat all` (**135 tools**: `feather` + `playwright` + `devtools`)
+
+All three compatibility surfaces are verified end-to-end by **75/75 automated smoke checks** against real headless Feather Browser `v1.5.0` sessions.
 
 ---
 
@@ -12,7 +18,7 @@ Agents get compact reading-order text outlines with stable inline element refere
 - **Full Chromium web platform parity at a fraction of the RAM:** Unified Feather Browser `v1.5.0` pairs a lightweight native Rust host (`1.05 MiB` on Windows wrapping memory-tuned WebView2; `#![forbid(unsafe_code)]` Rust host on Linux/macOS wrapping memory-tuned Chromium) with a **4,805-domain ad/tracker blocker**, V8 `--optimize-for-size`, disabled BFCache/Prerender2/SpareRenderer, and automatic idle tab memory governance. Modern web apps — 3D WebGL, WebSockets, WASM, Shadow DOM, iframes, and real web games — work out of the box.
 - **Zero separate browser fleet download:** Uses the native system WebView2 runtime on Windows or existing system Chromium/Chrome/Brave/Edge on Linux and macOS — no separate ~150–400 MB Playwright browser bundle required.
 - **Isolated ephemeral profiles by default:** Each MCP server process launches a private headless Feather instance with a disposable session directory that is deleted on shutdown. It never attaches to or modifies an interactive Feather browser window.
-- **37 native tools + 1-line `@playwright/mcp` drop-in compatibility:** All **37 native `feather_*` tools** pass **44/44** automated end-to-end smoke checks (`npm run smoke`), and `--compat playwright` (21 `browser_*` tools) passes **13/13** automated compatibility checks (`npm run smoke:compat`). Pass `--compat both` to expose all **58 tools** simultaneously.
+- **One server, both industry ecosystems:** Native `feather_*` (46 tools) covers 100% of core browsing, automation, debugging, emulation, storage, tracing, and heap inspection workflows — and ships 1-line drop-in compatibility modes for both `@playwright/mcp` (57 `browser_*` tools) and `chrome-devtools-mcp` (32 tools).
 
 ---
 
@@ -25,9 +31,9 @@ Agents get compact reading-order text outlines with stable inline element refere
 | **Web platform parity** | **Full Chromium parity** (3D WebGL, WebSockets, WASM, Shadow DOM, modern Forms, iframes, real web games) | Full Chromium parity | Full Chromium parity |
 | **Profile isolation & lifecycle** | Private headless instance + ephemeral session directory by default, loopback `wsUrl`-verified orphan cleanup, never touches interactive windows | Relies on Chromium flags / `--isolated` options | Attaches to or launches Chrome profile; manual profile isolation |
 | **Page representation** | Compact reading-order `[Label](eN)` text outlines with line pagination (`offset`), search (`contains`), CSS scoping (`selector`), and same-origin `<iframe>` traversal | Accessibility tree snapshots (`ref`-based) | DOM / accessibility / DevTools inspection payloads |
-| **Tool coverage** | **37 native tools:** outlines, same-origin iframes, batch form fill, file upload, drag-and-drop, native console + network request/body inspection (`64 KB`), live `Fetch.*` network mocking & aborting, full `Emulation.*` (dark mode, reduced motion, UA/platform, timezone, locale, geolocation, JS/cache toggle), `@media print` PDF export, full cookie CRUD, and background `tab_id` targeting (up to 64 tabs) | 21 core `browser_*` tools (browsing, forms, uploads, dialogs, console/network list, screenshots, optional PDF); no built-in network mocking or full emulation/cookie CRUD toolset | DevTools debugging, traces, console/network inspection, emulation; DevTools-oriented surface without compact outline pagination |
-| **API contract compatibility** | Native `feather_*` 37-tool superset **+ `--compat playwright` drop-in mode** (21 `browser_*` tools) **+ `--compat both`** (58 tools) | `browser_*` contract only | `chrome-devtools-mcp` tool names only |
-| **Supported platforms** | Native **Windows, Linux (x64 & containers), macOS (arm64/x64)** | Windows, Linux, macOS | Windows, Linux, macOS |
+| **Core workflow coverage** | **100% core parity with BOTH** (46 native tools): outlines, iframes, batch form fill, file upload, drag-and-drop, coordinate mouse (`xy`/wheel), `localStorage`/`sessionStorage` + Playwright `storageState`, cookie CRUD, computed CSS styles, deterministic assertions & locator generation, untruncated console + network headers/body (`64 KB`), live `Fetch.*` network mocking, full `Emulation.*` (media, UA, timezone, locale, geo, JS/cache, network profiles, CPU throttling), CDP `Tracing`, Core Web Vitals insights, V8 `HeapProfiler` snapshots, `@media print` PDF, and background `tab_id` targeting (up to 64 tabs) | Core Playwright automation, vision mouse `xy`, cookies, web storage, `storageState`, network routing/offline, verify/locator assertions, tracing, PDF | Core DevTools debugging, CSS style inspection, console/network detail, network mocking, emulation/throttling, performance tracing + insights, V8 heap snapshots |
+| **API contract compatibility** | Native `feather_*` (**46 tools**) **+ `--compat playwright`** (**57 `browser_*` tools**) **+ `--compat devtools`** (**32 DevTools tools**) **+ `--compat both` (103) / `--compat all` (135)** | `browser_*` contract only | `chrome-devtools-mcp` tool names only |
+| **Automated verification** | **75/75 checks** (`49` native + `17` Playwright compat + `9` DevTools compat) | External Playwright suite | External DevTools suite |
 
 ---
 
@@ -36,9 +42,9 @@ Agents get compact reading-order text outlines with stable inline element refere
 ```mermaid
 flowchart LR
     Client["Agent Client\n(Claude Code / Antigravity / Cursor / Windsurf / Claude Desktop)"]
-    Server["feather-mcp-server v1.5.0\n(Node.js 22+ stdio MCP)\n37 native + 21 compat tools"]
+    Server["feather-mcp-server v1.5.0\n(Node.js 22+ stdio MCP)\n46 native · 57 Playwright · 32 DevTools"]
     Host["Feather Browser v1.5.0 (--headless)\nWin: 1.05 MiB Rust+Win32 + Tuned WebView2\nLinux/macOS: Rust Host + Tuned Chromium\n4,805-Domain Blocker · V8 Tuning · RAM Watchdog"]
-    Tabs["Isolated Tabs t1..t64\nFull Chromium Web Platform\n(WebGL · WASM · WebSockets · Shadow DOM · iframes)"]
+    Tabs["Isolated Tabs t1..t64\nFull Chromium Web Platform\n(WebGL · WASM · WebSockets · Shadow DOM · Tracing · HeapProfiler)"]
 
     Client <-->|"stdio JSON-RPC"| Server
     Server <-->|"Loopback CDP\n(ws://127.0.0.1:port)"| Host
@@ -78,6 +84,7 @@ Replace `<path-to-feather-browser>` with your absolute checkout path.
 #### Claude Code
 
 ```sh
+# Native mode (46 feather_* tools)
 claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/index.js
 ```
 
@@ -131,12 +138,21 @@ In unprivileged Linux containers where Chromium's user-namespace sandbox is unav
 
 ---
 
-## Drop-In Migration from `@playwright/mcp`
+## Drop-In Migration: `@playwright/mcp` & `chrome-devtools-mcp`
 
-Teams already running `@playwright/mcp` can switch to Feather Browser `v1.5.0` in **one config line** by launching `feather-mcp-server` with `--compat playwright` (or setting `FEATHER_MCP_COMPAT=playwright`). Compatibility mode preserves all **21** external `browser_*` tool names and parameter contracts (**13/13** automated checks passing via `npm run smoke:compat`) so existing prompts, agent definitions, and tool allow-lists continue working without edits. Pass `--compat both` to register all **58 tools** (37 native `feather_*` + 21 `browser_*`) simultaneously.
+Teams already running `@playwright/mcp` or `chrome-devtools-mcp` can switch to Feather Browser `v1.5.0` in **one config line** without modifying prompts, agent instructions, or tool allow-lists.
 
-### Before (`@playwright/mcp`)
+| Mode (`--compat` / `FEATHER_MCP_COMPAT`) | Tool Surface | Tools | Automated Verification |
+| --- | --- | --- | --- |
+| `feather` *(default)* | Native `feather_*` superset | **46** | `npm run smoke` (**49/49**) |
+| `playwright` | Drop-in `@playwright/mcp` (`browser_*`) | **57** | `npm run smoke:compat` (**17/17**) |
+| `devtools` | Drop-in `chrome-devtools-mcp` | **32** | `npm run smoke:devtools` (**9/9**) |
+| `both` | `feather` + `playwright` combined | **103** | Verified in `smoke:compat` |
+| `all` | `feather` + `playwright` + `devtools` combined | **135** | Verified in `smoke:devtools` |
 
+### 1. Drop-In Switch from `@playwright/mcp` (57 `browser_*` Tools)
+
+**Before (`@playwright/mcp`):**
 ```json
 {
   "mcpServers": {
@@ -148,8 +164,7 @@ Teams already running `@playwright/mcp` can switch to Feather Browser `v1.5.0` i
 }
 ```
 
-### After (`feather-mcp-server --compat playwright`)
-
+**After (`feather-mcp-server --compat playwright`):**
 ```json
 {
   "mcpServers": {
@@ -161,58 +176,75 @@ Teams already running `@playwright/mcp` can switch to Feather Browser `v1.5.0` i
 }
 ```
 
-CLI registration with Claude Code or Antigravity:
-
 ```sh
-# Claude Code (CLI flag)
+# Claude Code (CLI flag or FEATHER_MCP_COMPAT=playwright)
 claude mcp add --scope user playwright -- node <path-to-feather-browser>/mcp/dist/index.js --compat playwright
-
-# Expose all 58 tools (37 native feather_* + 21 Playwright browser_*)
-claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/index.js --compat both
-
-# Or via environment variable
-claude mcp add --scope user \
-  --env FEATHER_MCP_COMPAT=playwright \
-  playwright -- node <path-to-feather-browser>/mcp/dist/index.js
 ```
 
-### `browser_*` to Native `feather_*` Mapping
+#### All 57 `@playwright/mcp` Tools Supported (`--compat playwright`)
 
-When you are ready to adopt Feather's full **37-tool** native surface (adding live `Fetch.*` network mocking, response body inspection, full environment emulation, cookie CRUD, custom headers, direct HTML injection, and `tab_id`-addressed background tabs), map existing `browser_*` calls directly to their native `feather_*` equivalents:
-
-| `@playwright/mcp` (`--compat playwright`) | Native Feather MCP (`feather_*`) | Notes |
+| Category | Supported `browser_*` Tools | Native `feather_*` Equivalent |
 | --- | --- | --- |
-| `browser_navigate` | `feather_navigate` | Adds `new_tab`, `tab_id`, `include_snapshot`, `timeout_ms` |
-| `browser_navigate_back` | `feather_go_back` | Paired natively with `feather_go_forward` and `feather_reload` |
-| `browser_snapshot` | `feather_snapshot` | Adds `mode="controls"`, `selector`, `contains`, `offset`, `max_chars`, `response_format` |
-| `browser_click` | `feather_click` | Target by `ref`, `selector`, or visible `label`; supports `double` |
-| `browser_hover` | `feather_hover` | Target by `ref`, `selector`, or `label` |
-| `browser_drag` | `feather_drag` | Real pointer dragging + HTML5 `DataTransfer` events |
-| `browser_type` | `feather_type` | Supports `clear` and `submit`; masks password values |
-| `browser_select_option` | `feather_select_option` | Select by visible text, `value` attribute, or 0-based `index` |
-| `browser_fill_form` | `feather_fill_form` | Batch text, `<select>`, checkbox/radio, and file inputs with optional `submit` |
-| `browser_file_upload` | `feather_upload_file` | Attaches local files via CDP `DOM.setFileInputFiles` (up to 20 files, 8 MB/file, 16 MB total) |
-| `browser_press_key` | `feather_press_key` | Single keys and modifier chords (`Control+A`, `Shift+Tab`, etc.) |
-| `browser_resize` | `feather_resize` | Adds `device_scale_factor` and `reset: true`; persists across `full_page` screenshots |
-| `browser_handle_dialog` | `feather_handle_dialog` | Non-blocking dialog policy + recorded dialog history (`clear`, `response_format`) |
-| `browser_console_messages` | `feather_console_messages` | Adds `level`, `contains`, `clear`, `limit`, `offset`, `response_format` |
-| `browser_network_requests` | `feather_network_requests` | Adds `url_contains`, `status_min`/`status_max`, `failed_only`; pair with `feather_get_network_request` for headers & 64 KB body previews |
-| `browser_take_screenshot` | `feather_screenshot` | Viewport or `full_page` PNG (up to 6000 px), inline or `save_to` |
-| `browser_pdf_save` | `feather_pdf` | `@media print` PDF export with `landscape`, `print_background`, `scale`, paper size, margins, `page_ranges` |
-| `browser_evaluate` | `feather_evaluate` | Awaits promises; formats DOM nodes with usable `eN` refs |
-| `browser_wait_for` | `feather_wait_for` | Wait on `text`, `text_gone`, `selector`, or fixed `timeout_ms` |
-| `browser_tabs` | `feather_list_tabs`, `feather_new_tab`, `feather_select_tab`, `feather_close_tab` | Plus direct `tab_id` targeting on every tab tool without switching focus |
-| `browser_close` | `feather_stop` | Cleanly shuts down Feather and removes ephemeral profile data |
+| **Navigation & Tabs (5)** | `browser_navigate`, `browser_navigate_back`, `browser_tabs`, `browser_wait_for`, `browser_close` | `feather_navigate`, `feather_go_back`, `feather_*_tab`, `feather_wait_for`, `feather_stop` |
+| **Reading, Export & Eval (4)** | `browser_snapshot`, `browser_take_screenshot`, `browser_pdf_save`, `browser_evaluate` | `feather_snapshot`, `feather_screenshot`, `feather_pdf`, `feather_evaluate` |
+| **DOM Interaction & Forms (11)** | `browser_click`, `browser_hover`, `browser_drag`, `browser_type`, `browser_select_option`, `browser_fill_form`, `browser_file_upload`, `browser_press_key`, `browser_resize`, `browser_handle_dialog`, `browser_emulate_media` | `feather_click`, `feather_hover`, `feather_drag`, `feather_type`, `feather_select_option`, `feather_fill_form`, `feather_upload_file`, `feather_press_key`, `feather_resize`, `feather_handle_dialog`, `feather_emulate` |
+| **Vision Coordinate Mouse (6)** | `browser_mouse_move_xy`, `browser_mouse_click_xy`, `browser_mouse_down`, `browser_mouse_up`, `browser_mouse_drag_xy`, `browser_mouse_wheel` | `feather_mouse` (`action="move"\|"click"\|"down"\|"up"\|"drag"\|"wheel"`) |
+| **Console & Network Routing (7)** | `browser_console_messages`, `browser_network_requests`, `browser_network_request`, `browser_route`, `browser_route_list`, `browser_unroute`, `browser_network_state_set` | `feather_console_messages`, `feather_network_requests`, `feather_get_network_request`, `feather_mock_network`, `feather_emulate` (`network_conditions`) |
+| **Cookies (5)** | `browser_cookie_list`, `browser_cookie_get`, `browser_cookie_set`, `browser_cookie_delete`, `browser_cookie_clear` | `feather_get_cookies`, `feather_set_cookie`, `feather_delete_cookies`, `feather_clear_cookies` |
+| **Web Storage & State (12)** | `browser_localstorage_list`, `browser_localstorage_get`, `browser_localstorage_set`, `browser_localstorage_delete`, `browser_localstorage_clear`, `browser_sessionstorage_list`, `browser_sessionstorage_get`, `browser_sessionstorage_set`, `browser_sessionstorage_delete`, `browser_sessionstorage_clear`, `browser_storage_state`, `browser_set_storage_state` | `feather_storage` (`storage="local"\|"session"\|"state"`) |
+| **Verify & Tracing (7)** | `browser_verify_element_visible`, `browser_verify_text_visible`, `browser_verify_list_visible`, `browser_verify_value`, `browser_generate_locator`, `browser_start_tracing`, `browser_stop_tracing` | `feather_verify`, `feather_trace_start`, `feather_trace_stop` |
 
-**Additional native tools in Feather's 37-tool superset** (available beyond the 21 `browser_*` contracts): `feather_set_content`, `feather_go_forward`, `feather_reload`, `feather_scroll`, `feather_get_network_request`, `feather_set_headers`, `feather_mock_network`, `feather_emulate`, `feather_get_cookies`, `feather_set_cookie`, `feather_delete_cookies`, `feather_clear_cookies`, and `feather_status`.
+### 2. Drop-In Switch from `chrome-devtools-mcp` (32 Tools)
+
+**Before (`chrome-devtools-mcp`):**
+```json
+{
+  "mcpServers": {
+    "chrome-devtools": {
+      "command": "npx",
+      "args": ["-y", "chrome-devtools-mcp@latest", "--headless"]
+    }
+  }
+}
+```
+
+**After (`feather-mcp-server --compat devtools`):**
+```json
+{
+  "mcpServers": {
+    "chrome-devtools": {
+      "command": "node",
+      "args": ["<path-to-feather-browser>/mcp/dist/index.js", "--compat", "devtools"]
+    }
+  }
+}
+```
+
+```sh
+# Claude Code (CLI flag or FEATHER_MCP_COMPAT=devtools)
+claude mcp add --scope user chrome-devtools -- node <path-to-feather-browser>/mcp/dist/index.js --compat devtools
+
+# Or expose all 135 tools (feather + playwright + devtools) simultaneously
+claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/index.js --compat all
+```
+
+#### All 32 `chrome-devtools-mcp` Tools Supported (`--compat devtools`)
+
+| Category | Supported `chrome-devtools-mcp` Tools | Native `feather_*` Equivalent |
+| --- | --- | --- |
+| **Pages & Navigation (6)** | `list_pages`, `select_page`, `new_page`, `close_page`, `navigate_page`, `wait_for` | `feather_list_tabs`, `feather_select_tab`, `feather_new_tab`, `feather_close_tab`, `feather_navigate`, `feather_wait_for` |
+| **Input & Forms (10)** | `click`, `click_at`, `hover`, `drag`, `fill`, `fill_form`, `type_text`, `press_key`, `upload_file`, `handle_dialog` | `feather_click`, `feather_mouse`, `feather_hover`, `feather_drag`, `feather_type`, `feather_fill_form`, `feather_press_key`, `feather_upload_file`, `feather_handle_dialog` |
+| **Emulation, Snapshot & Script (5)** | `emulate`, `resize_page`, `take_snapshot`, `take_screenshot`, `evaluate_script` | `feather_emulate`, `feather_resize`, `feather_snapshot`, `feather_screenshot`, `feather_evaluate` |
+| **Console, Network & Styles (7)** | `list_console_messages`, `get_console_message`, `list_network_requests`, `get_network_request`, `get_css_styles`, `mock_network`, `remove_network_mock` | `feather_console_messages`, `feather_get_console_message`, `feather_network_requests`, `feather_get_network_request`, `feather_get_styles`, `feather_mock_network` |
+| **Tracing, Insights & Heap (4)** | `performance_start_trace`, `performance_stop_trace`, `performance_analyze_insight`, `take_heapsnapshot` | `feather_trace_start`, `feather_trace_stop`, `feather_performance_insights`, `feather_heap_snapshot` |
 
 ---
 
-## Complete 37-Tool Reference
+## Complete 46-Tool Native Reference (`--compat feather`)
 
 **Shared parameter conventions:**
 - **`tab_id`**: Optional tab identifier (e.g. `"t2"` from `feather_list_tabs`). Acts on that tab directly without changing the active tab; omit to use the active tab.
-- **Element target (`ref` / `selector` / `label`)**: Interaction tools accept exactly one of `ref` (e.g. `"e12"` from the page outline), `selector` (CSS selector, first match), or `label` (visible text, case-insensitive, exact match preferred).
+- **Element target (`ref` / `selector` / `label`)**: Interaction and inspection tools accept exactly one of `ref` (e.g. `"e12"` from the page outline), `selector` (CSS selector, first match), or `label` (visible text, case-insensitive, exact match preferred).
 - **`include_snapshot`**: Optional boolean on action tools. By default, appends the start of the page outline whenever the action navigates or loads a new document.
 - **`response_format`**: `"markdown"` (default, concise agent-readable text) or `"json"` (returns machine-readable JSON plus MCP `structuredContent`).
 
@@ -231,13 +263,14 @@ When you are ready to adopt Feather's full **37-tool** native surface (adding li
 | `feather_wait_for` | `text`, `text_gone`, `selector` *(at most one)*, `timeout_ms` (`10000`), `tab_id`, `include_snapshot` (`false`) | Wait until text appears, disappears, or a CSS selector matches (including inside same-origin iframes), or wait for `timeout_ms` when no condition is given. |
 | `feather_evaluate` | `code` *(req)*, `timeout_ms` (`10000`), `tab_id` | Evaluate JavaScript in the page and return the final expression value. Awaits returned promises and formats DOM nodes with usable `eN` refs. |
 
-### 2. Interaction, Forms & Viewport (11 Tools)
+### 2. Interaction, Forms, Coordinate Mouse & Assertions (13 Tools)
 
 | Tool | Key Parameters | Description |
 | --- | --- | --- |
 | `feather_click` | `ref` \| `selector` \| `label`, `double` (`false`), `tab_id`, `include_snapshot` | Scroll an element into view and single- or double-click it (supports same-origin iframes and verified pointer dispatch). |
 | `feather_hover` | `ref` \| `selector` \| `label`, `tab_id`, `include_snapshot` | Move the pointer onto an element without clicking, firing `mouseover`/`mouseenter`/`pointerover`/`pointerenter` and triggering `:hover` states. |
 | `feather_drag` | `source_ref` \| `source_selector` \| `source_label`, `target_ref` \| `target_selector` \| `target_label`, `tab_id`, `include_snapshot` | Drag a source element onto a target element with real pointer drag events and HTML5 `DataTransfer` (`dragstart`/`dragenter`/`dragover`/`drop`/`dragend`). |
+| `feather_mouse` | `action` *(req: `"move"` \| `"click"` \| `"down"` \| `"up"` \| `"drag"` \| `"wheel"`)*, `x`, `y`, `end_x`, `end_y`, `delta_x`, `delta_y`, `button` (`"left"` \| `"right"` \| `"middle"`), `click_count` (`1`–`3`), `modifiers`, `tab_id`, `include_snapshot` | Send coordinate-based pointer actions directly via CDP `Input.dispatchMouseEvent` for canvas apps, sliders, context menus, and exact `(x, y)` viewport coordinates. |
 | `feather_type` | `ref` \| `selector` \| `label`, `text` *(req)*, `clear` (`true`), `submit` (`false`), `tab_id`, `include_snapshot` | Enter text into a text field, search box, or textarea (passwords masked in output); optionally append (`clear=false`) or press Enter (`submit=true`). |
 | `feather_select_option` | `ref` \| `selector` \| `label`, `option` \| `index`, `tab_id`, `include_snapshot` | Select an option in a native `<select>` element by visible text, `value` attribute, or 0-based `index`. |
 | `feather_fill_form` | `fields` *(req, 1–50 `{ ref\|selector\|label, value }`)*, `submit` (`false`), `tab_id`, `include_snapshot` | Batch-fill text inputs/textareas (`string`), `<select>` menus (`string`), checkboxes/radios/switches (`boolean`), and `<input type="file">` (`string` or `string[]`) in one call. |
@@ -246,19 +279,26 @@ When you are ready to adopt Feather's full **37-tool** native surface (adding li
 | `feather_scroll` | `direction` (`"down"` \| `"up"` \| `"top"` \| `"bottom"`), `pages` (`1`), `ref` \| `selector` \| `label`, `tab_id` | Scroll the viewport using wheel input by screen multiples, to top/bottom, or to bring a specific element into view. |
 | `feather_resize` | `width` (`1`–`8192`), `height` (`1`–`8192`), `device_scale_factor` (`0.25`–`4`, default `1`), `reset` (`false`), `tab_id` | Set custom CSS viewport dimensions and DPR (persists across `feather_screenshot`, including `full_page=true`), or pass `reset=true` to restore `1024x768`. |
 | `feather_handle_dialog` | `accept`, `prompt_text` *(requires `accept=true`)*, `clear` (`false`), `tab_id`, `response_format` | Configure non-blocking answers for upcoming `alert()`/`confirm()`/`prompt()` dialogs and read or clear recorded dialog history. |
+| `feather_verify` | `check` *(req: `"element_visible"` \| `"text_visible"` \| `"list_visible"` \| `"value"` \| `"generate_locator"`)*, `ref` \| `selector` \| `label`, `role`, `accessible_name`, `text`, `items`, `expected_value`, `tab_id`, `response_format` | Run deterministic visibility/value assertions or generate a verified unique CSS selector and Playwright locator string for any element. |
 
-### 3. Debugging, Network Mocking & Emulation (6 Tools)
+### 3. Debugging, Network Mocking, Emulation & Profiling (12 Tools)
 
 | Tool | Key Parameters | Description |
 | --- | --- | --- |
 | `feather_console_messages` | `level` (`"all"` \| `"log"` \| `"info"` \| `"warn"` \| `"warning"` \| `"error"` \| `"debug"`), `contains`, `clear` (`false`), `limit` (`100`), `offset` (`0`), `tab_id`, `response_format` | Read `console.*` messages and uncaught JavaScript exceptions captured via CDP from page startup onward, with level/text filtering and buffer clearing. |
+| `feather_get_console_message` | `id` *(req)*, `tab_id`, `response_format` | Return the full untruncated console message or uncaught exception by numeric ID, including timestamp, source location, and stack trace. |
 | `feather_network_requests` | `url_contains`, `status_min`, `status_max`, `failed_only` (`false`), `clear` (`false`), `limit` (`100`), `offset` (`0`), `tab_id`, `response_format` | List HTTP/HTTPS document, API, script, stylesheet, and subresource requests captured via CDP for a tab, each with a numeric `request_id`. |
 | `feather_get_network_request` | `request_id` *(req)*, `include_body` (`true`), `max_body_chars` (`8000`), `tab_id`, `response_format` | Inspect full request/response headers, redirect final URL, timing, byte counts, and response body preview (up to `64 KB` captured for text/JSON/HTML/CSS/JS/XML). |
 | `feather_set_headers` | `headers` *(req `Record<string, string>`)*, `tab_id` | Attach custom extra HTTP headers (e.g. `Authorization`, `X-API-Key`, `Accept-Language`) to outgoing requests for a tab; pass `{}` to clear. (`Cookie`, `Host`, and `Content-Length` are browser-managed.) |
 | `feather_mock_network` | `rules` *(up to 64 `{ url_pattern, action, status?, headers?, body?, error_reason? }`)*, `clear` (`false`), `tab_id` | Intercept outgoing requests via `Fetch.*` using glob patterns (`*`, `?`): `"fulfill"` with synthetic status/headers/body, `"abort"` with an error reason, or `"continue"` with extra headers. Pass `clear=true` to disable. |
-| `feather_emulate` | `media` (`"screen"` \| `"print"` \| `""`), `color_scheme` (`"light"` \| `"dark"` \| `""`), `reduced_motion` (`"reduce"` \| `"no-preference"` \| `""`), `user_agent`, `accept_language`, `platform`, `timezone`, `locale`, `latitude` + `longitude` + `accuracy`, `clear_geolocation`, `javascript_disabled`, `cache_disabled`, `tab_id` | Configure CSS media queries, User-Agent/Accept-Language/platform, IANA timezone, BCP 47 locale, GPS geolocation, JavaScript toggle, and HTTP cache bypass in a single call. |
+| `feather_emulate` | `media` (`"screen"` \| `"print"` \| `""`), `color_scheme` (`"light"` \| `"dark"` \| `""`), `reduced_motion` (`"reduce"` \| `"no-preference"` \| `""`), `user_agent`, `accept_language`, `platform`, `timezone`, `locale`, `latitude` + `longitude` + `accuracy`, `clear_geolocation`, `javascript_disabled`, `cache_disabled`, `network_conditions` (`"online"` \| `"offline"` \| `"slow-3g"` \| `"fast-3g"` \| `"4g"`), `cpu_throttling_rate` (`1`–`20`), `tab_id` | Configure CSS media queries, User-Agent/Accept-Language/platform, IANA timezone, BCP 47 locale, GPS geolocation, JavaScript toggle, HTTP cache bypass, network throttling profiles, and 1x–20x CPU throttling in a single call. |
+| `feather_get_styles` | `ref` \| `selector` \| `label`, `properties`, `all` (`false`), `tab_id`, `response_format` | Read computed CSS styles (`window.getComputedStyle`) and bounding box geometry (`x`, `y`, `width`, `height`) for an element (curated ~50 key properties by default, custom `properties[]`, or `all=true`). |
+| `feather_trace_start` | `categories`, `reload` (`false`), `tab_id` | Start a real Chrome DevTools performance trace via CDP `Tracing.start` (optionally reloading immediately to capture the full page-load timeline). |
+| `feather_trace_stop` | `path`, `tab_id`, `response_format` | Stop the active trace via CDP `Tracing.end`, optionally save raw Chrome trace JSON to `path` (loadable in Chrome DevTools Performance panel), and summarize duration, event counts, and long tasks. |
+| `feather_performance_insights` | `tab_id`, `response_format` | Analyze runtime performance metrics and Core Web Vitals: Navigation Timing (DNS, TCP, TTFB, DCL, Load), Paint Timing (FP, FCP, LCP), CLS, slowest resources & transfer bytes, DOM node count, and V8 JS heap usage. |
+| `feather_heap_snapshot` | `path`, `tab_id`, `response_format` | Capture a full V8 JavaScript heap snapshot via CDP `HeapProfiler.takeHeapSnapshot`, write a `.heapsnapshot` file (loadable in Chrome DevTools Memory panel), and report size, node/edge counts, and JS heap memory. |
 
-### 4. Tabs, Cookies & Lifecycle (10 Tools)
+### 4. Tabs, Cookies, Web Storage & Lifecycle (11 Tools)
 
 | Tool | Key Parameters | Description |
 | --- | --- | --- |
@@ -270,6 +310,7 @@ When you are ready to adopt Feather's full **37-tool** native surface (adding li
 | `feather_set_cookie` | `name` *(req)*, `value` *(req)*, `url`, `domain`, `path`, `secure`, `http_only`, `same_site` (`"Strict"` \| `"Lax"` \| `"None"`), `expires`, `tab_id` | Set or update an individual HTTP cookie via CDP `Network.setCookie` (defaults to the active tab's URL if both `url` and `domain` are omitted). |
 | `feather_delete_cookies` | `name` *(req)*, `url`, `domain`, `path`, `tab_id` | Delete specific cookies matching `name` (and optional `url`, `domain`, or `path`) without affecting other cookies. |
 | `feather_clear_cookies` | *(none)* | Wipe all cookies across all sites in Feather's cookie jar. |
+| `feather_storage` | `storage` *(req: `"local"` \| `"session"` \| `"state"`)*, `action` *(req: `"list"` \| `"get"` \| `"set"` \| `"delete"` \| `"clear"` \| `"export"` \| `"import"`)*, `key`, `value`, `path`, `state_json`, `tab_id`, `response_format` | Full CRUD on `localStorage` and `sessionStorage`, plus Playwright-compatible `storageState` JSON export/import (cookies + origin `localStorage`, inline or file-backed). |
 | `feather_status` | `response_format` | Report running state, Feather version, PID, process-tree working set memory (browser + tabs), profile path, open tabs, and loopback CDP WebSocket endpoint. |
 | `feather_stop` | *(none)* | Close all tabs and shut down Feather cleanly, removing any temporary session profile. Restarts automatically on the next browsing call. |
 
@@ -345,12 +386,12 @@ Intercept backend API calls with synthetic JSON responses, block third-party tra
 { "tool": "feather_get_network_request", "arguments": { "request_id": 3, "include_body": true } }
 ```
 
-### 3. Device, Locale, Geo & Dark-Mode Emulation
+### 3. Device, Network, CPU, Locale, Geo & Dark-Mode Emulation
 
-Test a localized mobile dark-mode storefront from Tokyo with cache bypassed, then capture a full-page PNG:
+Test a localized mobile dark-mode storefront from Tokyo on a `fast-3g` connection with `4x` CPU throttling and cache bypassed, then capture a full-page PNG:
 
 ```json
-// 1. Configure media queries, UA, timezone, locale, geolocation, and cache bypass
+// 1. Configure media queries, UA, timezone, locale, geolocation, network, CPU, and cache
 {
   "tool": "feather_emulate",
   "arguments": {
@@ -363,6 +404,8 @@ Test a localized mobile dark-mode storefront from Tokyo with cache bypassed, the
     "latitude": 35.6762,
     "longitude": 139.6503,
     "accuracy": 20,
+    "network_conditions": "fast-3g",
+    "cpu_throttling_rate": 4,
     "cache_disabled": true
   }
 }
@@ -375,7 +418,26 @@ Test a localized mobile dark-mode storefront from Tokyo with cache bypassed, the
 { "tool": "feather_screenshot", "arguments": { "full_page": true, "save_to": "/tmp/tokyo-mobile-dark.png" } }
 ```
 
-### 4. Clean `@media print` PDF Report Generation
+### 4. Performance Tracing, Core Web Vitals & V8 Heap Audit
+
+Record a real Chrome DevTools trace across a page reload, analyze Core Web Vitals, and capture a V8 `.heapsnapshot`:
+
+```json
+// 1. Navigate to the target page
+{ "tool": "feather_navigate", "arguments": { "url": "https://app.example.com/dashboard", "include_snapshot": false } }
+
+// 2. Start a CDP trace with immediate reload to capture the full load timeline
+{ "tool": "feather_trace_start", "arguments": { "reload": true } }
+
+// 3. Stop the trace, save Chrome DevTools trace JSON, and read long-task summary
+{ "tool": "feather_trace_stop", "arguments": { "path": "/tmp/dashboard-trace.json" } }
+
+// 4. Inspect FP/FCP/LCP/CLS, resource transfer bytes, and V8 heap snapshot
+{ "tool": "feather_performance_insights", "arguments": { "response_format": "json" } }
+{ "tool": "feather_heap_snapshot", "arguments": { "path": "/tmp/dashboard.heapsnapshot" } }
+```
+
+### 5. Clean `@media print` PDF Report Generation
 
 Render a generated HTML report offline with `feather_set_content` (or navigate to a live dashboard URL) and export a clean landscape PDF file:
 
@@ -407,28 +469,15 @@ Render a generated HTML report offline with `feather_set_content` (or navigate t
 }
 ```
 
-### 5. Authenticated Multi-Tab Parallel Research
+### 6. Authenticated Multi-Tab Research & `storageState` Reuse
 
-Pre-seed a session cookie and API bearer token, open multiple research tabs, and read/query each background tab directly by `tab_id` without switching focus:
+Import a Playwright-compatible `storageState` JSON (cookies + `localStorage`) or pre-seed headers, open multiple tabs, and query each background tab directly by `tab_id`:
 
 ```json
-// 1. Open the base origin and set authentication state
+// 1. Open the base origin and restore Playwright storageState (cookies + localStorage)
 { "tool": "feather_navigate", "arguments": { "url": "https://docs.internal.example.com", "include_snapshot": false } }
-{
-  "tool": "feather_set_cookie",
-  "arguments": {
-    "name": "session_id",
-    "value": "sess_live_token",
-    "url": "https://docs.internal.example.com",
-    "secure": true,
-    "http_only": true,
-    "same_site": "Lax"
-  }
-}
-{
-  "tool": "feather_set_headers",
-  "arguments": { "headers": { "Authorization": "Bearer api_token_123" } }
-}
+{ "tool": "feather_storage", "arguments": { "storage": "state", "action": "import", "path": "/abs/path/to/auth-state.json" } }
+{ "tool": "feather_set_headers", "arguments": { "headers": { "Authorization": "Bearer api_token_123" } } }
 
 // 2. Open two additional tabs (each gets a stable ID: t2, t3)
 { "tool": "feather_new_tab", "arguments": { "url": "https://docs.internal.example.com/rfc/104", "include_snapshot": false } }
@@ -457,7 +506,7 @@ All environment variables are optional and read once at server startup (`mcp/src
 | `FEATHER_MCP_PROFILE_DIR` | unset (ephemeral) | Directory path | Persist cookies and storage across runs instead of deleting the session folder on exit. |
 | `FEATHER_MCP_DATA_ROOT` | OS data root | Directory path | Root folder for ephemeral `sessions/` and orphan-tracking `running/` records. |
 | `FEATHER_NO_SANDBOX` / `--no-sandbox` | unset | `"1"` / `"true"` (Linux / macOS) | Pass `--no-sandbox` to Feather inside restricted Linux/macOS containers. |
-| `FEATHER_MCP_COMPAT` / `--compat` | `"feather"` | `"feather"` \| `"playwright"` \| `"both"` | Select native 37-tool `feather_*` mode, 21-tool `@playwright/mcp` drop-in mode (`browser_*`), or both (58 tools). |
+| `FEATHER_MCP_COMPAT` / `--compat` | `"feather"` | `"feather"` \| `"playwright"` \| `"devtools"` \| `"both"` \| `"all"` | Select native `feather_*` (46), Playwright `browser_*` (57), DevTools (32), `both` (`feather` + `playwright`, 103), or `all` (135). |
 | `FEATHER_MCP_NAV_TIMEOUT_MS` | `45000` | `1000`–`300000` ms | Default maximum duration for page navigation and reload calls. |
 | `FEATHER_MCP_COMMAND_TIMEOUT_MS` | `20000` | `1000`–`300000` ms | Default maximum duration for individual CDP commands. |
 | `FEATHER_MCP_LAUNCH_TIMEOUT_MS` | `20000` | `1000`–`120000` ms | Maximum wait time for headless Feather startup and DevTools port binding. |
@@ -484,22 +533,20 @@ When `FEATHER_BIN` is unset, `feather-mcp-server` resolves `feather` / `feather.
 | Network response body preview | `64 KB` | Maximum response body captured per request |
 | `MAX_TABS` | `64` | Maximum concurrent open tabs per headless Feather instance |
 
-### End-to-End Verification (`npm run smoke` & `npm run smoke:compat`)
+### End-to-End Verification (75 / 75 Automated Checks)
 
-Run both automated end-to-end integration suites against a real local headless Feather Browser `v1.5.0` instance:
+Run all three automated integration suites against a real local headless Feather Browser `v1.5.0` instance:
 
 ```sh
 cd mcp
 npm ci
 npm run build
-npm run smoke          # 44/44 checks across all 37 native feather_* tools
-npm run smoke:compat   # 13/13 checks across --compat playwright (21 browser_* tools) and --compat both (58 tools)
+npm run smoke           # 49/49 checks across all 46 native feather_* tools
+npm run smoke:compat    # 17/17 checks across all 57 @playwright/mcp browser_* tools & --compat both (103 tools)
+npm run smoke:devtools  #  9/9  checks across all 32 chrome-devtools-mcp tools & --compat all (135 tools)
 ```
 
-Set `SMOKE_VERBOSE=1` to print every tool request and response during the run.
-
-- **`npm run smoke` (44 checks):** Launches `dist/index.js` over stdio MCP, serves local test fixtures on `127.0.0.1`, and verifies all **37 native tools**: tool metadata, lazy startup, reading-order outlines, pagination/search, clicks/double-clicks, wheel scrolling, typing/password masking, keyboard chords, `<select>` choices, history traversal, JS evaluation with promises, viewport/full-page screenshots, image-shifted layouts, running CSS animations, same-URL POST reloads, multi-tab isolation, full cookie CRUD, hover, HTML5 drag-and-drop, file uploads, batch form filling, viewport resizing, console logs, network capture + body preview, `Fetch.*` mocking/aborting, full environment emulation, JS dialogs, custom HTTP headers, same-origin iframes, direct HTML injection (`feather_set_content`), `@media print` PDF export, error handling, crash recovery, and clean process/profile teardown.
-- **`npm run smoke:compat` (13 checks):** Verifies `--compat playwright`, `FEATHER_MCP_COMPAT=playwright`, and `--compat both` (58 tools), exercising all **21** `browser_*` tools end-to-end (navigation, snapshots, clicks, hover, drag-and-drop, form fill, file upload, dialogs, console/network logs, screenshots, PDF save, evaluation, wait, multi-tab management, and clean shutdown).
+Set `SMOKE_VERBOSE=1` to print every tool request and response during any smoke run.
 
 ---
 

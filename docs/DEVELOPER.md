@@ -50,14 +50,15 @@ cargo test --manifest-path installer\Cargo.toml --target-dir target\installer
 
 ## 4. Official MCP Server (`mcp/` — `v1.5.0`, Node.js 22+)
 
-Builds and runs both end-to-end verification suites against headless Feather Browser `v1.5.0` on **Windows, Linux, and macOS** (see [`docs/MCP.md`](MCP.md) and [`mcp/README.md`](../mcp/README.md)):
+Builds and runs all three end-to-end verification suites (**75/75 checks**) against headless Feather Browser `v1.5.0` on **Windows, Linux, and macOS** (see [`docs/MCP.md`](MCP.md) and [`mcp/README.md`](../mcp/README.md)):
 
 ```bash
 cd mcp
 npm ci
 npm run build
-npm run smoke          # 44/44 checks across all 37 native feather_* tools
-npm run smoke:compat   # 13/13 checks across --compat playwright (21 browser_* tools) and --compat both (58 tools)
+npm run smoke           # 49/49 checks across all 46 native feather_* tools
+npm run smoke:compat    # 17/17 checks across all 57 @playwright/mcp browser_* tools & --compat both (103 tools)
+npm run smoke:devtools  #  9/9  checks across all 32 chrome-devtools-mcp tools & --compat all (135 tools)
 ```
 
 ---

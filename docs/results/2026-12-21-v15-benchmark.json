@@ -1,6 +1,6 @@
 {
   "schema_version": "1.5.0",
-  "timestamp": "2026-12-21T18:04:25.354Z",
+  "timestamp": "2026-12-21T19:05:59.755Z",
   "config": {
     "tabs": [
       1,
@@ -47,31 +47,31 @@
           {
             "id": "html5_dom",
             "ok": true,
-            "ms": 1.6,
+            "ms": 1.1,
             "detail": "items=3"
           },
           {
             "id": "shadow_dom",
             "ok": true,
-            "ms": 2.3,
+            "ms": 1.1,
             "detail": "mode=open, assigned=1"
           },
           {
             "id": "css_flex_grid",
             "ok": true,
-            "ms": 1.3,
+            "ms": 1.1,
             "detail": "flex-row + 2x2 grid geometry verified"
           },
           {
             "id": "canvas_2d",
             "ok": true,
-            "ms": 34.7,
+            "ms": 60.8,
             "detail": "rgba(225,29,72,255)"
           },
           {
             "id": "svg_inline",
             "ok": true,
-            "ms": 2.8,
+            "ms": 2.5,
             "detail": "120x60, circles=2"
           },
           {
@@ -83,19 +83,19 @@
           {
             "id": "same_origin_iframe",
             "ok": true,
-            "ms": 1.6,
+            "ms": 1.7,
             "detail": "out=frame-clicked"
           },
           {
             "id": "web_storage",
             "ok": true,
-            "ms": 1.1,
+            "ms": 1,
             "detail": "localStorage + sessionStorage CRUD ok"
           },
           {
             "id": "cookies_http_dom",
             "ok": true,
-            "ms": 42.2,
+            "ms": 36.4,
             "detail": "HTTP Set-Cookie + document.cookie ok"
           },
           {
@@ -107,7 +107,7 @@
           {
             "id": "websocket_echo",
             "ok": true,
-            "ms": 4.4,
+            "ms": 4.5,
             "detail": "echo:hello-ws-v15"
           },
           {
@@ -125,67 +125,67 @@
           {
             "id": "cdp_navigate_events",
             "ok": true,
-            "ms": 13.5,
+            "ms": 11.4,
             "detail": "Page.loadEventFired, title=\"Next Page\""
           },
           {
             "id": "cdp_set_document_content",
             "ok": true,
-            "ms": 23.8,
+            "ms": 20.8,
             "detail": "rendered \"CDP Live Content\""
           },
           {
             "id": "cdp_screenshot_png",
             "ok": true,
-            "ms": 219.6,
+            "ms": 221.3,
             "detail": "1280x840, 26.5 KB, colors>=113"
           },
           {
             "id": "cdp_print_to_pdf",
             "ok": true,
-            "ms": 42.1,
+            "ms": 42.3,
             "detail": "%PDF-1.4, 61.3 KB"
           },
           {
             "id": "cdp_runtime_await_promise",
             "ok": true,
-            "ms": 31.9,
+            "ms": 31.7,
             "detail": "resolved { ok: true, value: 42 }"
           },
           {
             "id": "cdp_runtime_call_function_on",
             "ok": true,
-            "ms": 1.7,
+            "ms": 1.5,
             "detail": "feather:42"
           },
           {
             "id": "cdp_runtime_console_exception",
             "ok": true,
-            "ms": 1.5,
+            "ms": 1.2,
             "detail": "consoleAPICalled + exceptionDetails captured"
           },
           {
             "id": "cdp_dom_describe_focus",
             "ok": true,
-            "ms": 6.3,
+            "ms": 3.1,
             "detail": "describeNode=INPUT, focused=#key-input"
           },
           {
             "id": "cdp_dom_file_upload",
             "ok": true,
-            "ms": 6.5,
+            "ms": 3.3,
             "detail": "attached bench-upload.txt"
           },
           {
             "id": "cdp_network_response_body",
             "ok": true,
-            "ms": 4.3,
-            "detail": "requestId=42316.19, service=feather-bench"
+            "ms": 3.8,
+            "detail": "requestId=52920.19, service=feather-bench"
           },
           {
             "id": "cdp_network_cookies_crud",
             "ok": true,
-            "ms": 18.9,
+            "ms": 11.9,
             "detail": "setCookie -> getCookies -> deleteCookies ok"
           },
           {
@@ -197,25 +197,25 @@
           {
             "id": "cdp_fetch_intercept_mock",
             "ok": true,
-            "ms": 7.1,
+            "ms": 6.1,
             "detail": "fulfillRequest(201 JSON) + failRequest(abort) ok"
           },
           {
             "id": "cdp_emulation_ua_media",
             "ok": true,
-            "ms": 1.8,
+            "ms": 2.4,
             "detail": "ua=FeatherBenchUA/1.5, dark=true"
           },
           {
             "id": "cdp_emulation_tz_locale_geo",
             "ok": true,
-            "ms": 5.6,
+            "ms": 6.5,
             "detail": "tz=America/New_York, locale=fr-FR, geo=(37.77,-122.42)"
           },
           {
             "id": "cdp_dialogs_and_input",
             "ok": true,
-            "ms": 76.7,
+            "ms": 72,
             "detail": "mouse+key(\"ab\") + dialogs(confirm,prompt)"
           }
         ]
@@ -232,37 +232,37 @@
           {
             "id": "html5_dom",
             "ok": true,
-            "ms": 1.1,
+            "ms": 1.4,
             "detail": "items=3"
           },
           {
             "id": "shadow_dom",
             "ok": true,
-            "ms": 1.5,
+            "ms": 1.1,
             "detail": "mode=open, assigned=1"
           },
           {
             "id": "css_flex_grid",
             "ok": true,
-            "ms": 1.7,
+            "ms": 1.1,
             "detail": "flex-row + 2x2 grid geometry verified"
           },
           {
             "id": "canvas_2d",
             "ok": true,
-            "ms": 46.8,
+            "ms": 43.7,
             "detail": "rgba(225,29,72,255)"
           },
           {
             "id": "svg_inline",
             "ok": true,
-            "ms": 4.2,
+            "ms": 1.8,
             "detail": "120x60, circles=2"
           },
           {
             "id": "forms_controls",
             "ok": true,
-            "ms": 1.8,
+            "ms": 1.5,
             "detail": "text=agent-query, select=enterprise, radio=b"
           },
           {
@@ -274,31 +274,31 @@
           {
             "id": "web_storage",
             "ok": true,
-            "ms": 1.1,
+            "ms": 1.3,
             "detail": "localStorage + sessionStorage CRUD ok"
           },
           {
             "id": "cookies_http_dom",
             "ok": true,
-            "ms": 45.3,
+            "ms": 46.7,
             "detail": "HTTP Set-Cookie + document.cookie ok"
           },
           {
             "id": "fetch_cors_json",
             "ok": true,
-            "ms": 3.6,
+            "ms": 4.1,
             "detail": "CORS=*, POST echo ok"
           },
           {
             "id": "websocket_echo",
             "ok": true,
-            "ms": 2.6,
+            "ms": 2.9,
             "detail": "echo:hello-ws-v15"
           },
           {
             "id": "es2023_js",
             "ok": true,
-            "ms": 8.4,
+            "ms": 7.6,
             "detail": "BigInt+Proxy+Intl($1,234.50)+URL+structuredClone"
           }
         ]
@@ -310,19 +310,19 @@
           {
             "id": "cdp_navigate_events",
             "ok": true,
-            "ms": 35.3,
+            "ms": 30.2,
             "detail": "Page.loadEventFired, title=\"Next Page\""
           },
           {
             "id": "cdp_set_document_content",
             "ok": true,
-            "ms": 32.2,
+            "ms": 22.7,
             "detail": "rendered \"CDP Live Content\""
           },
           {
             "id": "cdp_screenshot_png",
             "ok": true,
-            "ms": 220.3,
+            "ms": 218.8,
             "detail": "1008x673, 25.2 KB, colors>=153"
           },
           {
@@ -334,61 +334,61 @@
           {
             "id": "cdp_runtime_await_promise",
             "ok": true,
-            "ms": 31.6,
+            "ms": 31.5,
             "detail": "resolved { ok: true, value: 42 }"
           },
           {
             "id": "cdp_runtime_call_function_on",
             "ok": true,
-            "ms": 1.1,
+            "ms": 1.4,
             "detail": "feather:42"
           },
           {
             "id": "cdp_runtime_console_exception",
             "ok": true,
-            "ms": 0.9,
+            "ms": 1.1,
             "detail": "consoleAPICalled + exceptionDetails captured"
           },
           {
             "id": "cdp_dom_describe_focus",
             "ok": true,
-            "ms": 2.4,
+            "ms": 2.8,
             "detail": "describeNode=INPUT, focused=#key-input"
           },
           {
             "id": "cdp_dom_file_upload",
             "ok": true,
-            "ms": 3.5,
+            "ms": 2.8,
             "detail": "attached bench-upload.txt"
           },
           {
             "id": "cdp_network_response_body",
             "ok": true,
-            "ms": 2.8,
-            "detail": "requestId=54508.19, service=feather-bench"
+            "ms": 2.6,
+            "detail": "requestId=30576.19, service=feather-bench"
           },
           {
             "id": "cdp_network_cookies_crud",
             "ok": true,
-            "ms": 18.4,
+            "ms": 28.4,
             "detail": "setCookie -> getCookies -> deleteCookies ok"
           },
           {
             "id": "cdp_network_extra_headers",
             "ok": true,
-            "ms": 2.6,
+            "ms": 3.3,
             "detail": "X-Bench-Suite echoed by server"
           },
           {
             "id": "cdp_fetch_intercept_mock",
             "ok": true,
-            "ms": 4.8,
+            "ms": 6.5,
             "detail": "fulfillRequest(201 JSON) + failRequest(abort) ok"
           },
           {
             "id": "cdp_emulation_ua_media",
             "ok": true,
-            "ms": 2.9,
+            "ms": 1.5,
             "detail": "ua=FeatherBenchUA/1.5, dark=true"
           },
           {
@@ -400,7 +400,7 @@
           {
             "id": "cdp_dialogs_and_input",
             "ok": true,
-            "ms": 68.6,
+            "ms": 65.4,
             "detail": "mouse+key(\"ab\") + dialogs(confirm,prompt)"
           }
         ]
@@ -412,106 +412,106 @@
   "pillar2_latency": {
     "runs": 3,
     "feather": {
-      "cold_start_cdp_ready_ms": 240.7,
-      "cold_start_first_page_ms": 364.5,
-      "agent_e2e_workflow_ms": 125.1,
-      "op_navigate_ms": 11.4,
-      "op_dom_extract_ms": 1.1,
-      "op_screenshot_ms": 66.3,
-      "op_pdf_export_ms": 39.5,
-      "op_fetch_mock_ms": 3.6,
+      "cold_start_cdp_ready_ms": 222.7,
+      "cold_start_first_page_ms": 338.7,
+      "agent_e2e_workflow_ms": 130.8,
+      "op_navigate_ms": 12.8,
+      "op_dom_extract_ms": 0.6,
+      "op_screenshot_ms": 70.7,
+      "op_pdf_export_ms": 44,
+      "op_fetch_mock_ms": 4.1,
       "samples": {
         "cold_start_cdp_ready_ms": [
-          234.1,
-          254,
-          240.7
+          222.7,
+          216.2,
+          223.1
         ],
         "cold_start_first_page_ms": [
-          364.7,
-          364.5,
-          356.9
+          338.7,
+          329.9,
+          342.7
         ],
         "agent_e2e_workflow_ms": [
-          305,
-          125.1,
-          125
+          312,
+          130.1,
+          130.8
         ],
         "op_navigate_ms": [
-          13.6,
-          11.4,
-          11.1
+          20.3,
+          12.8,
+          12.3
         ],
         "op_dom_extract_ms": [
           1.1,
           0.6,
-          1.4
+          0.6
         ],
         "op_screenshot_ms": [
-          236.3,
-          66.3,
-          64.5
+          226.8,
+          60.4,
+          70.7
         ],
         "op_pdf_export_ms": [
-          44.7,
-          39,
-          39.5
+          44,
+          46.5,
+          39
         ],
         "op_fetch_mock_ms": [
-          4.8,
-          3.3,
-          3.6
+          14.1,
+          4.1,
+          3.5
         ]
       }
     },
     "chrome": {
-      "cold_start_cdp_ready_ms": 244.2,
-      "cold_start_first_page_ms": 392.5,
-      "agent_e2e_workflow_ms": 143.6,
-      "op_navigate_ms": 18.8,
-      "op_dom_extract_ms": 0.9,
-      "op_screenshot_ms": 75.1,
-      "op_pdf_export_ms": 39.1,
-      "op_fetch_mock_ms": 4.6,
+      "cold_start_cdp_ready_ms": 228.1,
+      "cold_start_first_page_ms": 336.5,
+      "agent_e2e_workflow_ms": 122.8,
+      "op_navigate_ms": 15.6,
+      "op_dom_extract_ms": 0.8,
+      "op_screenshot_ms": 68,
+      "op_pdf_export_ms": 33.1,
+      "op_fetch_mock_ms": 3.8,
       "samples": {
         "cold_start_cdp_ready_ms": [
-          226.9,
-          244.2,
-          267.7
+          249.5,
+          227.5,
+          228.1
         ],
         "cold_start_first_page_ms": [
-          675.8,
-          355.5,
-          392.5
+          353.7,
+          332.2,
+          336.5
         ],
         "agent_e2e_workflow_ms": [
-          367.7,
-          143.6,
-          141
+          329.6,
+          112.2,
+          122.8
         ],
         "op_navigate_ms": [
-          18.8,
-          17.8,
-          21.5
+          15.6,
+          16.8,
+          15.4
         ],
         "op_dom_extract_ms": [
-          2.6,
-          0.6,
-          0.9
+          1.2,
+          0.7,
+          0.8
         ],
         "op_screenshot_ms": [
-          299.3,
-          70.7,
-          75.1
+          268.2,
+          53.9,
+          68
         ],
         "op_pdf_export_ms": [
-          39.1,
-          42.9,
-          35.3
+          36.3,
+          33.1,
+          31.8
         ],
         "op_fetch_mock_ms": [
-          3.3,
-          7.1,
-          4.6
+          3.8,
+          4,
+          2.8
         ]
       }
     }
@@ -527,99 +527,99 @@
       "points": [
         {
           "tabs": 1,
-          "private_mb": 63.48,
-          "rss_mb": 307.23,
-          "private_commit_mb": 153.89,
+          "private_mb": 66.09,
+          "rss_mb": 308.06,
+          "private_commit_mb": 156.47,
           "processes": 7,
-          "open_wall_ms": 809.8
+          "open_wall_ms": 804.7
         },
         {
           "tabs": 5,
-          "private_mb": 133.25,
-          "rss_mb": 561.62,
-          "private_commit_mb": 337.44,
+          "private_mb": 135.71,
+          "rss_mb": 560.14,
+          "private_commit_mb": 340.83,
           "processes": 11,
-          "open_wall_ms": 1393.5
+          "open_wall_ms": 1389.7
         },
         {
           "tabs": 10,
-          "private_mb": 177.42,
-          "rss_mb": 648.28,
-          "private_commit_mb": 475.57,
+          "private_mb": 179.66,
+          "rss_mb": 646.65,
+          "private_commit_mb": 472.9,
           "processes": 12,
-          "open_wall_ms": 1179.2
+          "open_wall_ms": 1182
         },
         {
           "tabs": 25,
-          "private_mb": 284.76,
-          "rss_mb": 760.47,
-          "private_commit_mb": 971.53,
+          "private_mb": 286.63,
+          "rss_mb": 758.04,
+          "private_commit_mb": 967.63,
           "processes": 12,
-          "open_wall_ms": 1824.5
+          "open_wall_ms": 1818
         }
       ],
       "after_unload_others": {
         "tabs": 25,
-        "private_mb": 283.9,
-        "rss_mb": 757.21,
-        "private_commit_mb": 969.82,
+        "private_mb": 286.49,
+        "rss_mb": 756.56,
+        "private_commit_mb": 965.66,
         "processes": 12
       },
-      "marginal_mb_per_tab": 9.22,
-      "mb_per_tab_at_max": 11.39,
+      "marginal_mb_per_tab": 9.19,
+      "mb_per_tab_at_max": 11.47,
       "tabs_per_gb_ram": 105,
-      "total_wall_ms": 10149.6
+      "total_wall_ms": 10067.5
     },
     "chrome": {
       "points": [
         {
           "tabs": 1,
-          "private_mb": 137.07,
-          "rss_mb": 539.63,
-          "private_commit_mb": 287.65,
+          "private_mb": 136.13,
+          "rss_mb": 539.04,
+          "private_commit_mb": 287.57,
           "processes": 11,
-          "open_wall_ms": 806.8
+          "open_wall_ms": 804.4
         },
         {
           "tabs": 5,
-          "private_mb": 185.11,
-          "rss_mb": 766.81,
-          "private_commit_mb": 396.69,
+          "private_mb": 184.64,
+          "rss_mb": 767.07,
+          "private_commit_mb": 388.94,
           "processes": 15,
-          "open_wall_ms": 1073.7
+          "open_wall_ms": 1186.7
         },
         {
           "tabs": 10,
-          "private_mb": 248.83,
-          "rss_mb": 1048.82,
-          "private_commit_mb": 511,
+          "private_mb": 248.93,
+          "rss_mb": 1047.98,
+          "private_commit_mb": 515.73,
           "processes": 20,
-          "open_wall_ms": 1138.1
+          "open_wall_ms": 1233.3
         },
         {
           "tabs": 25,
-          "private_mb": 441.87,
-          "rss_mb": 1896.02,
-          "private_commit_mb": 835.02,
+          "private_mb": 428.33,
+          "rss_mb": 1881.13,
+          "private_commit_mb": 822.77,
           "processes": 35,
-          "open_wall_ms": 1507.2
+          "open_wall_ms": 1475.3
         }
       ],
       "after_unload_others": null,
-      "marginal_mb_per_tab": 12.7,
-      "mb_per_tab_at_max": 17.67,
-      "tabs_per_gb_ram": 70,
-      "total_wall_ms": 14370
+      "marginal_mb_per_tab": 12.18,
+      "mb_per_tab_at_max": 17.13,
+      "tabs_per_gb_ram": 73,
+      "total_wall_ms": 12172.1
     },
     "comparison": {
       "ram_savings_by_tabs": {
-        "1": 2.16,
-        "5": 1.39,
-        "10": 1.4,
-        "25": 1.55
+        "1": 2.06,
+        "5": 1.36,
+        "10": 1.39,
+        "25": 1.49
       },
-      "max_tabs_ram_ratio": 1.55,
-      "unloaded_bg_ram_ratio": 1.56,
+      "max_tabs_ram_ratio": 1.49,
+      "unloaded_bg_ram_ratio": 1.5,
       "binary_footprint_ratio": 506.81
     }
   },
@@ -629,7 +629,7 @@
         {
           "id": "tech_docs",
           "label": "Tech Docs Portal",
-          "load_ms": 82.5,
+          "load_ms": 89.8,
           "extracted_chars": 1452,
           "extracted_links": 16,
           "text_parity_pct": 100,
@@ -640,7 +640,7 @@
         {
           "id": "news_editorial",
           "label": "News Editorial",
-          "load_ms": 31.5,
+          "load_ms": 32.9,
           "extracted_chars": 1937,
           "extracted_links": 15,
           "text_parity_pct": 100,
@@ -651,7 +651,7 @@
         {
           "id": "ecommerce_catalog",
           "label": "E-Commerce Catalog",
-          "load_ms": 17.2,
+          "load_ms": 17.3,
           "extracted_chars": 2044,
           "extracted_links": 26,
           "text_parity_pct": 100,
@@ -662,7 +662,7 @@
         {
           "id": "spa_dashboard",
           "label": "SPA Analytics Dashboard",
-          "load_ms": 13.8,
+          "load_ms": 13,
           "extracted_chars": 885,
           "extracted_links": 18,
           "text_parity_pct": 100,
@@ -673,7 +673,7 @@
         {
           "id": "large_data_table",
           "label": "500-Row Financial Table",
-          "load_ms": 35,
+          "load_ms": 34.5,
           "extracted_chars": 24936,
           "extracted_links": 2,
           "text_parity_pct": 100,
@@ -682,7 +682,7 @@
           "unique_colors": 75
         }
       ],
-      "avg_load_ms": 36,
+      "avg_load_ms": 37.5,
       "screenshots_valid": 5,
       "total": 5,
       "avg_text_parity_pct": 100
@@ -692,7 +692,7 @@
         {
           "id": "tech_docs",
           "label": "Tech Docs Portal",
-          "load_ms": 92,
+          "load_ms": 85.9,
           "extracted_chars": 1452,
           "extracted_links": 16,
           "text_parity_pct": 100,
@@ -703,7 +703,7 @@
         {
           "id": "news_editorial",
           "label": "News Editorial",
-          "load_ms": 26.9,
+          "load_ms": 26.5,
           "extracted_chars": 1937,
           "extracted_links": 15,
           "text_parity_pct": 100,
@@ -714,7 +714,7 @@
         {
           "id": "ecommerce_catalog",
           "label": "E-Commerce Catalog",
-          "load_ms": 21.6,
+          "load_ms": 17.6,
           "extracted_chars": 2044,
           "extracted_links": 26,
           "text_parity_pct": 100,
@@ -725,7 +725,7 @@
         {
           "id": "spa_dashboard",
           "label": "SPA Analytics Dashboard",
-          "load_ms": 21,
+          "load_ms": 21.5,
           "extracted_chars": 885,
           "extracted_links": 18,
           "text_parity_pct": 100,
@@ -736,7 +736,7 @@
         {
           "id": "large_data_table",
           "label": "500-Row Financial Table",
-          "load_ms": 31.5,
+          "load_ms": 37.3,
           "extracted_chars": 24936,
           "extracted_links": 2,
           "text_parity_pct": 100,
@@ -745,7 +745,7 @@
           "unique_colors": 87
         }
       ],
-      "avg_load_ms": 38.6,
+      "avg_load_ms": 37.8,
       "screenshots_valid": 5,
       "total": 5,
       "avg_text_parity_pct": 100
@@ -755,19 +755,29 @@
     "ran": true,
     "passed": true,
     "exit_code": 0,
-    "tools_count": 37,
-    "checks_passed": 44,
-    "checks_total": 44,
-    "duration_ms": 33058.2,
+    "tools_count": 46,
+    "checks_passed": 49,
+    "checks_total": 49,
+    "duration_ms": 35853,
     "error": null,
     "compat": {
       "ran": true,
       "passed": true,
       "exit_code": 0,
       "tools_count": null,
-      "checks_passed": 13,
-      "checks_total": 13,
-      "duration_ms": 9354,
+      "checks_passed": 17,
+      "checks_total": 17,
+      "duration_ms": 10663,
+      "error": null
+    },
+    "devtools": {
+      "ran": true,
+      "passed": true,
+      "exit_code": 0,
+      "tools_count": null,
+      "checks_passed": 9,
+      "checks_total": 9,
+      "duration_ms": 9621.4,
       "error": null
     }
   }
