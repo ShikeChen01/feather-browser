@@ -53,6 +53,7 @@ impl DomainBlocklist {
     }
 
     /// Returns `true` if `host` or any parent domain suffix is in the blocklist.
+    #[cfg(test)]
     pub fn is_blocked(&self, host: &str) -> bool {
         let trimmed = host.trim();
         if trimmed.is_empty() {
@@ -87,11 +88,13 @@ impl DomainBlocklist {
     }
 
     /// Number of unique domains loaded in this blocklist.
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.domains.len()
     }
 
     /// Returns `true` if the blocklist contains no domains.
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.domains.is_empty()
     }
