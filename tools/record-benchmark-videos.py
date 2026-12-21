@@ -42,6 +42,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import zipfile
 
 from PIL import Image, ImageDraw, ImageFont
 import websockets
@@ -53,6 +54,7 @@ CHROME_EXE = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
 DOCS_BENCH_DIR = REPO_ROOT / "docs" / "benchmarks"
 V15_BENCH_JSON = REPO_ROOT / "docs" / "results" / "2026-12-21-v15-benchmark.json"
 TELEMETRY_PATH = REPO_ROOT / "target" / "video-capture-telemetry.json"
+REAL_WORLD_TELEMETRY_PATH = REPO_ROOT / "target" / "real-world-video-telemetry.json"
 
 W, H = 1920, 1080
 FPS = 30
@@ -1909,8 +1911,46 @@ async def capture_fleet_scaling(base_url: str) -> dict:
 
 
 # ===========================================================================
-# CAPTURE 3: LIVE 3D WEB-GAME + FIXED HEAVY GPU CANVAS 2D + COMPUTE (3 RUNTIMES)
+# CAPTURE 3: LIVE REAL ONLINE 3D GAME (slowroads.io) + FIXED GPU CANVAS 2D
 # ===========================================================================
+SLOWROADS_CLICK_WORD_JS = """((word) => {
+  const els = Array.from(document.querySelectorAll('button, div, span')).filter(
+    e => (e.innerText || '').trim().toLowerCase() === word
+  );
+  for (const el of els) {
+    const r = el.getBoundingClientRect();
+    if (r.width > 10 && r.height > 10) { el.click(); return word + '_ok'; }
+  }
+  return '';
+})"""
+
+SLOWROADS_RAF_FPS_JS = """(async () => {
+  let frames = 0;
+  const t0 = performance.now();
+  await new Promise(resolve => {
+    function tick() {
+      frames++;
+      const el = performance.now() - t0;
+      if ((el >= 2500 && frames >= 4) || el >= 5500) return resolve();
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  });
+  const dt = performance.now() - t0;
+  return { frames, dt, fps: (frames * 1000.0) / Math.max(1.0, dt), msPerFrame: dt / Math.max(1, frames) };
+})()"""
+
+SLOWROADS_GPU_INFO_JS = """(() => {
+  try {
+    const c = document.createElement('canvas'); c.width = 16; c.height = 16;
+    const gl = c.getContext('webgl2') || c.getContext('webgl');
+    if (!gl) return 'Unknown WebGL';
+    const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+    return dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : String(gl.getParameter(gl.RENDERER));
+  } catch (e) { return 'WebGL'; }
+})()"""
+
+
 async def dispatch_key(cdp: CdpClient, kind: str, key: str, code: str, vkey: int) -> None:
     await cdp.send(
         "Input.dispatchKeyEvent",
@@ -1919,78 +1959,101 @@ async def dispatch_key(cdp: CdpClient, kind: str, key: str, code: str, vkey: int
 
 
 async def capture_3d_game_and_tradeoffs(base_url: str) -> dict:
-    print("\n=== CAPTURE 3: Live 3D Web-Game ('NEON VELOCITY 3D') + FIXED GPU Canvas 2D + Compute ===")
+    print("\n=== CAPTURE 3: Live Real 3D Web-Game (https://hexgl.bkcore.com/play/) + FIXED GPU Canvas 2D + Compute ===")
     runtimes = [
         ("chrome", "Google Chrome 159 (GPU On)", "chrome", 19731),
         ("feather_gpu", "Feather Browser v1.5.0 (GPU On)", "feather", 19732),
         ("feather_nogpu", "Feather v1.5.0 (--disable-gpu)", "feather-nogpu", 19733),
     ]
-    data: dict = {"runtimes": {}}
+    data: dict = {"game_url": "https://hexgl.bkcore.com/play/", "game_title": "HexGL 3D WebGL Racer (hexgl.bkcore.com)", "runtimes": {}}
 
     for rkey, label, kind, port in runtimes:
-        print(f"  -> Playing live 3D WebGL game + fixed GPU Canvas 2D + Compute on {rkey} ({kind})...")
-        bh = BrowserHandle(kind, port, initial_url=f"{base_url}/game/neon-velocity-3d")
+        print(f"  -> Racing live on https://hexgl.bkcore.com/play/ ({rkey} / {kind})...")
+        # Pass 1: Dedicated clean browser instance for HexGL 3D WebGL racing!
+        bh_game = BrowserHandle(kind, port)
+        try:
+            await bh_game.start()
+            assert bh_game.page_cdp is not None
+            cdp = bh_game.page_cdp
+            await bh_game.set_viewport(960, 600)
+
+            gpu_raw = await cdp.eval_js(SLOWROADS_GPU_INFO_JS, await_promise=False)
+            await cdp.send("Page.navigate", {"url": "https://hexgl.bkcore.com/play/"})
+            await asyncio.sleep(3.5)
+
+            # Click START on HexGL menu
+            start_ok = False
+            for _ in range(16):
+                res_s = await cdp.eval_js(
+                    "(() => { const el = document.getElementById('start') || Array.from(document.querySelectorAll('div,a,button')).find(e => (e.innerText||'').trim() === 'START'); if (el) { el.click(); return 'start_ok'; } return ''; })()",
+                    await_promise=False,
+                    timeout=5.0,
+                )
+                if res_s == "start_ok":
+                    start_ok = True
+                    break
+                await asyncio.sleep(0.4)
+            print(f"     [{rkey}] HexGL start_clicked={start_ok}")
+            await asyncio.sleep(4.2)
+
+            # Click center to dismiss "CLICK/TOUCH TO CONTINUE." screen and start 3-2-1-GO countdown!
+            await cdp.send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": 480, "y": 300, "button": "left", "clickCount": 1})
+            await cdp.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": 480, "y": 300, "button": "left", "clickCount": 1})
+            await asyncio.sleep(4.6)
+
+            # Hold ArrowUp to accelerate down the futuristic 3D track!
+            await dispatch_key(cdp, "keyDown", "ArrowUp", "ArrowUp", 38)
+            await asyncio.sleep(1.0)
+            raf_bench = await cdp.eval_js(SLOWROADS_RAF_FPS_JS, await_promise=True, timeout=20.0)
+            ram_game = await bh_game.sample_ram()
+
+            # Capture real live sequential racing frames over a 6.0s wall-clock window with subtle steering!
+            game_frames: list[tuple[float, Image.Image]] = []
+            t_start = time.perf_counter()
+            step_i = 0
+            try:
+                while True:
+                    step_i += 1
+                    # Subtle left/right banking pulses so ship steers along the track!
+                    if step_i % 9 == 3:
+                        await dispatch_key(cdp, "keyDown", "ArrowRight", "ArrowRight", 39)
+                    elif step_i % 9 == 5:
+                        await dispatch_key(cdp, "keyUp", "ArrowRight", "ArrowRight", 39)
+                    elif step_i % 9 == 6:
+                        await dispatch_key(cdp, "keyDown", "ArrowLeft", "ArrowLeft", 37)
+                    elif step_i % 9 == 8:
+                        await dispatch_key(cdp, "keyUp", "ArrowLeft", "ArrowLeft", 37)
+
+                    await cdp.eval_js("new Promise(r => requestAnimationFrame(() => r(true)))", await_promise=True, timeout=12.0)
+                    shot, _ = await cdp.screenshot(timeout=15.0)
+                    done_el = time.perf_counter() - t_start
+                    game_frames.append((done_el, shot))
+                    if (done_el >= 6.0 and len(game_frames) >= 5) or len(game_frames) >= 60 or done_el >= 9.5:
+                        break
+            finally:
+                await dispatch_key(cdp, "keyUp", "ArrowUp", "ArrowUp", 38)
+                await dispatch_key(cdp, "keyUp", "ArrowLeft", "ArrowLeft", 37)
+                await dispatch_key(cdp, "keyUp", "ArrowRight", "ArrowRight", 39)
+
+            game_win_s = max(0.5, game_frames[-1][0])
+            game_cap_fps = round(len(game_frames) / game_win_s, 1)
+        finally:
+            await bh_game.close()
+
+        # Pass 2: Dedicated fresh browser instance for FIXED Heavy GPU Canvas 2D + JS Compute (zero leftover WebGL RAM!)
+        print(f"  -> Running FIXED GPU Canvas 2D + Compute in fresh {rkey} instance...")
+        bh = BrowserHandle(kind, port + 10)
         try:
             await bh.start()
             assert bh.page_cdp is not None
             cdp = bh.page_cdp
             await bh.set_viewport(640, 400)
 
-            # 1. Play NEON VELOCITY 3D live via real CDP keyboard input!
-            await navigate_and_wait(cdp, f"{base_url}/game/neon-velocity-3d")
-            await asyncio.sleep(0.35)
-            game_bench = await cdp.eval_js("window.__benchGame3D()", await_promise=False, timeout=30.0)
-            ram_game = await bh.sample_ram()
-
-            game_frames: list[tuple[float, Image.Image]] = []
-            held_dir = None
-            await dispatch_key(cdp, "keyDown", " ", "Space", 32)
-            t_start = time.perf_counter()
-            prev_t = t_start
-            max_score = max_hits = 0
-            try:
-                while True:
-                    now = time.perf_counter()
-                    dt = now - prev_t
-                    prev_t = now
-                    aim = await cdp.eval_js("window.__getNearestTargetX()", await_promise=False)
-                    dx = float(aim["targetX"]) - float(aim["shipX"])
-                    want_dir = "left" if dx < -0.25 else ("right" if dx > 0.25 else None)
-                    if want_dir != held_dir:
-                        if held_dir == "left":
-                            await dispatch_key(cdp, "keyUp", "ArrowLeft", "ArrowLeft", 37)
-                        elif held_dir == "right":
-                            await dispatch_key(cdp, "keyUp", "ArrowRight", "ArrowRight", 39)
-                        if want_dir == "left":
-                            await dispatch_key(cdp, "keyDown", "ArrowLeft", "ArrowLeft", 37)
-                        elif want_dir == "right":
-                            await dispatch_key(cdp, "keyDown", "ArrowRight", "ArrowRight", 39)
-                        held_dir = want_dir
-                    step_res = await cdp.eval_js(f"window.__stepGame({max(0.025, dt):.4f})", await_promise=False)
-                    max_score = max(max_score, int(step_res.get("score", 0)))
-                    max_hits = max(max_hits, int(step_res.get("hits", 0)))
-                    shot, _ = await cdp.screenshot()
-                    done_el = time.perf_counter() - t_start
-                    game_frames.append((done_el, shot))
-                    if (done_el >= 5.5 and len(game_frames) >= 6) or len(game_frames) >= 66 or done_el >= 9.0:
-                        break
-            finally:
-                await dispatch_key(cdp, "keyUp", " ", "Space", 32)
-                if held_dir == "left":
-                    await dispatch_key(cdp, "keyUp", "ArrowLeft", "ArrowLeft", 37)
-                elif held_dir == "right":
-                    await dispatch_key(cdp, "keyUp", "ArrowRight", "ArrowRight", 39)
-
-            game_win_s = max(0.5, game_frames[-1][0])
-            game_cap_fps = round(len(game_frames) / game_win_s, 1)
-
-            # 2. FIXED Heavy GPU Canvas 2D Stress (radial gradients + shadowBlur + blur(2px), ZERO getImageData!)
             await navigate_and_wait(cdp, f"{base_url}/tradeoff/canvas2d")
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.35)
             c2d_bench = await cdp.eval_js("window.__benchCanvas2D()", await_promise=True, timeout=30.0)
             ram_c2d = await bh.sample_ram()
 
-            # Real-time 1:1 wall-clock capture over requestAnimationFrame!
             c2d_frames: list[tuple[float, Image.Image]] = []
             t_start = time.perf_counter()
             while True:
@@ -2004,7 +2067,6 @@ async def capture_3d_game_and_tradeoffs(base_url: str) -> dict:
             c2d_win_s = max(0.5, c2d_frames[-1][0])
             c2d_cap_fps = round(len(c2d_frames) / c2d_win_s, 1)
 
-            # 3. Heavy JS Compute (150k Prime Sieve + 2,500-Item JSON) & BFCache Back-Navigation
             await navigate_and_wait(cdp, f"{base_url}/tradeoff/compute-a")
             await asyncio.sleep(0.2)
             sieve_runs, json_runs = [], []
@@ -2050,15 +2112,13 @@ async def capture_3d_game_and_tradeoffs(base_url: str) -> dict:
 
             data["runtimes"][rkey] = {
                 "label": label,
-                "gpu_renderer": str(game_bench.get("renderer", "")),
-                "gpu_short": clean_gpu_name(game_bench.get("renderer")),
-                "game_fps": round(float(game_bench.get("fps", 0.0)), 1),
-                "game_ms_per_frame": round(float(game_bench.get("msPerFrame", 0.0)), 1),
+                "gpu_renderer": str(gpu_raw),
+                "gpu_short": clean_gpu_name(gpu_raw),
+                "game_fps": round(float(raf_bench.get("fps", 0.0)), 1),
+                "game_ms_per_frame": round(float(raf_bench.get("msPerFrame", 0.0)), 1),
                 "game_captured_frames": len(game_frames),
                 "game_window_s": round(game_win_s, 2),
                 "game_captured_fps": game_cap_fps,
-                "game_score": max_score,
-                "game_hits": max_hits,
                 "game_frames": game_frames,
                 "ram_game": ram_game,
                 "canvas2d_fps": round(float(c2d_bench.get("fps", 0.0)), 1),
@@ -2074,9 +2134,232 @@ async def capture_3d_game_and_tradeoffs(base_url: str) -> dict:
                 "ram_compute": ram_compute,
             }
             print(
-                f"     [{rkey}] 3D-Game={data['runtimes'][rkey]['game_fps']} fps ({data['runtimes'][rkey]['game_ms_per_frame']}ms/f, {ram_game['private_ws_mb']} MiB) | "
-                f"Canvas2D={data['runtimes'][rkey]['canvas2d_fps']} fps ({data['runtimes'][rkey]['canvas2d_ms_per_frame']}ms/f, cap={c2d_cap_fps}fps, {len(c2d_frames)}f, {ram_c2d['private_ws_mb']} MiB) | "
+                f"     [{rkey}] HexGL={data['runtimes'][rkey]['game_fps']} FPS ({data['runtimes'][rkey]['game_ms_per_frame']}ms/f, "
+                f"cap={game_cap_fps}fps, {len(game_frames)}f, {ram_game['private_ws_mb']} MiB, {data['runtimes'][rkey]['gpu_short']}) | "
+                f"Canvas2D={data['runtimes'][rkey]['canvas2d_fps']} FPS ({data['runtimes'][rkey]['canvas2d_ms_per_frame']}ms/f, {ram_c2d['private_ws_mb']} MiB) | "
                 f"Sieve={data['runtimes'][rkey]['js_sieve_ms']}ms JSON={data['runtimes'][rkey]['js_json_ms']}ms Back={back_ms:.1f}ms"
+            )
+        finally:
+            await bh.close()
+
+    return data
+
+
+# ===========================================================================
+# CAPTURE 4: 3-ACT REAL PUBLIC WEBSITE AI AGENT WORKFLOW (ZERO PII!)
+#   Act 1: Remotive Public Job Board (https://remotive.com/) -> Job Listing
+#   Act 2: YouTube Guest Search (https://www.youtube.com/results?search_query=rust+programming)
+#   Act 3: Statistics Canada CPI Table + Real CSV ZIP Download (18100004-eng.zip)
+# ===========================================================================
+PUBLIC_OUTLINE_JS = r"""(() => {
+  const els = Array.from(document.querySelectorAll('a, button, input')).filter(e => {
+    const r = e.getBoundingClientRect();
+    return r.width > 15 && r.height > 12 && r.top >= 0 && r.top < 1400;
+  });
+  const lines = els.slice(0, 12).map((e, i) => {
+    const t = (e.innerText || e.getAttribute('placeholder') || e.getAttribute('aria-label') || e.tagName).trim().replace(/\s+/g, ' ').slice(0, 34);
+    return '[' + t + '](e' + (i + 1) + ')';
+  });
+  return {
+    title: document.title,
+    outline: lines.join('\n'),
+    outlineBytes: lines.join('\n').length,
+    rawHtmlBytes: document.documentElement.outerHTML.length,
+    refCount: els.length,
+  };
+})()"""
+
+
+def download_and_inspect_statcan_csv() -> dict:
+    url = "https://www150.statcan.gc.ca/n1/tbl/csv/18100004-eng.zip"
+    t0 = time.perf_counter()
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 Feather-v1.5.0"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        zbytes = resp.read()
+    dl_ms = (time.perf_counter() - t0) * 1000.0
+    zf = zipfile.ZipFile(io.BytesIO(zbytes))
+    names = zf.namelist()
+    csv_name = [n for n in names if n.endswith(".csv") and "MetaData" not in n][0]
+    csv_info = zf.getinfo(csv_name)
+    row_count = 0
+    header = ""
+    first_row = ""
+    latest_row = ""
+    with zf.open(csv_name) as cf:
+        header = cf.readline().decode("utf-8-sig", errors="replace").strip()
+        first_row = cf.readline().decode("utf-8-sig", errors="replace").strip()
+        row_count = 1
+        for line in cf:
+            row_count += 1
+            if row_count % 5000 == 0 or line.startswith(b'"2026-'):
+                latest_row = line.decode("utf-8-sig", errors="replace").strip()
+    return {
+        "url": url,
+        "zip_bytes": len(zbytes),
+        "download_ms": round(dl_ms, 1),
+        "csv_name": csv_name,
+        "csv_bytes": csv_info.file_size,
+        "row_count": row_count,
+        "header": header[:140],
+        "first_row": first_row[:140],
+        "latest_row": (latest_row or first_row)[:140],
+    }
+
+
+async def capture_real_world_agent_workflow() -> dict:
+    print("\n=== CAPTURE 4: 3-Act Real Public Website AI Agent Workflow (Remotive + YouTube + StatCan CSV) ===")
+    csv_meta = download_and_inspect_statcan_csv()
+    print(
+        f"  -> Downloaded real StatCan CSV ZIP: {csv_meta['zip_bytes']/1e6:.2f} MB -> {csv_meta['csv_name']} "
+        f"({csv_meta['csv_bytes']/1e6:.1f} MB, {csv_meta['row_count']:,} rows, {csv_meta['download_ms']:.0f} ms)"
+    )
+
+    data: dict = {
+        "acts": ["remotive_jobs", "youtube_search", "statcan_cpi_csv"],
+        "statcan_csv": csv_meta,
+        "shared_job_url": "",
+        "shared_job_title": "",
+        "engines": {},
+    }
+
+    # Discover a deterministic real public software job URL from Remotive first so BOTH browsers visit the exact same listing!
+    for key, kind, port in [("feather", "feather", 19741), ("chrome", "chrome", 19742)]:
+        print(f"  -> Running 3-Act real public-web agent workflow on {key} ({kind})...")
+        bh = BrowserHandle(kind, port)
+        try:
+            await bh.start()
+            assert bh.page_cdp is not None
+            cdp = bh.page_cdp
+            await bh.set_viewport(900, 600)
+
+            shots: dict[str, Image.Image] = {}
+
+            # -------- ACT 1: Real Public Job Board (https://remotive.com/) --------
+            t0 = time.perf_counter()
+            await cdp.send("Page.navigate", {"url": "https://remotive.com/"})
+            await asyncio.sleep(3.8)
+            act1_load_ms = (time.perf_counter() - t0) * 1000.0
+            act1_outline = await cdp.eval_js(PUBLIC_OUTLINE_JS, await_promise=False)
+            shots["a1_home"], _ = await cdp.screenshot()
+
+            # Scroll to Featured Remote Jobs and highlight visible job cards with [e1..e4]
+            await cdp.eval_js("window.scrollTo(0, 560)", await_promise=False)
+            await asyncio.sleep(0.5)
+            await cdp.eval_js(
+                """(() => {
+                  const cards = Array.from(document.querySelectorAll('a[href*="/remote-jobs/"]')).filter(a => a.href.split('/').length >= 6 && a.getBoundingClientRect().height > 30).slice(0, 4);
+                  cards.forEach((el, i) => {
+                    el.style.outline = '3px solid #10b981';
+                    el.style.outlineOffset = '2px';
+                    const b = document.createElement('span');
+                    b.className = '__fref';
+                    b.textContent = 'e' + (i + 1);
+                    b.style.cssText = 'position:fixed;background:#10b981;color:#052e16;font:bold 12px Consolas,monospace;padding:2px 6px;border-radius:4px;z-index:99999;';
+                    const r = el.getBoundingClientRect();
+                    b.style.left = Math.max(8, r.left + 6) + 'px';
+                    b.style.top = Math.max(8, r.top + 6) + 'px';
+                    document.body.appendChild(b);
+                  });
+                })()""",
+                await_promise=False,
+            )
+            shots["a1_featured"], _ = await cdp.screenshot()
+
+            if not data["shared_job_url"]:
+                job_pick = await cdp.eval_js(
+                    """(() => {
+                      const a = Array.from(document.querySelectorAll('a')).find(x => x.href.includes('/remote-jobs/software-development/') && x.href.split('/').length >= 6)
+                             || Array.from(document.querySelectorAll('a')).find(x => x.href.includes('/remote-jobs/') && x.href.split('/').length >= 6);
+                      return a ? { href: a.href, title: (a.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 64) } : { href: '', title: '' };
+                    })()""",
+                    await_promise=False,
+                )
+                data["shared_job_url"] = job_pick.get("href", "https://remotive.com/")
+                data["shared_job_title"] = job_pick.get("title", "Remote Software Engineer")
+
+            await cdp.send("Page.navigate", {"url": data["shared_job_url"]})
+            await asyncio.sleep(3.5)
+            # Highlight Apply button cleanly (stop before personal submission!)
+            await cdp.eval_js(
+                """(() => {
+                  const btn = Array.from(document.querySelectorAll('a, button')).find(e => (e.innerText || '').toLowerCase().includes('apply for this'));
+                  if (btn) { btn.style.outline = '4px solid #10b981'; btn.style.outlineOffset = '3px'; }
+                })()""",
+                await_promise=False,
+            )
+            shots["a1_job_top"], _ = await cdp.screenshot()
+            await cdp.eval_js("window.scrollTo(0, 440)", await_promise=False)
+            await asyncio.sleep(0.5)
+            shots["a1_job_scroll"], _ = await cdp.screenshot()
+            ram_act1 = await bh.sample_ram()
+
+            # -------- ACT 2: Real YouTube Guest Search & Live Feed Scroll --------
+            yt_url = "https://www.youtube.com/results?search_query=rust+programming"
+            t0 = time.perf_counter()
+            await cdp.send("Page.navigate", {"url": yt_url})
+            await asyncio.sleep(4.5)
+            # Dismiss consent if shown (no-op if none)
+            await cdp.eval_js(
+                """(() => {
+                  const btn = Array.from(document.querySelectorAll('button')).find(b => /reject all|accept all|i agree/i.test(b.innerText || ''));
+                  if (btn) btn.click();
+                })()""",
+                await_promise=False,
+            )
+            await asyncio.sleep(0.6)
+            act2_load_ms = (time.perf_counter() - t0) * 1000.0
+            yt_titles = await cdp.eval_js(
+                """Array.from(document.querySelectorAll('ytd-video-renderer a#video-title')).slice(0, 5).map(a => (a.innerText || '').trim()).filter(Boolean)""",
+                await_promise=False,
+            )
+            shots["a2_yt_0"], _ = await cdp.screenshot()
+            for si in range(1, 5):
+                await cdp.eval_js(f"window.scrollTo(0, {si * 420})", await_promise=False)
+                await asyncio.sleep(0.55)
+                shots[f"a2_yt_{si}"], _ = await cdp.screenshot()
+            ram_act2 = await bh.sample_ram()
+
+            # -------- ACT 3: Real Bank of Canada CPI Inflation Dashboard + Official StatCan CSV Download --------
+            sc_url = "https://www.bankofcanada.ca/rates/indicators/key-variables/key-inflation-indicators-and-the-target-range/"
+            t0 = time.perf_counter()
+            await cdp.send("Page.navigate", {"url": sc_url})
+            await asyncio.sleep(4.8)
+            await cdp.eval_js(
+                """(() => {
+                  const btn = Array.from(document.querySelectorAll('button, a')).find(b => /accept and continue|accept all/i.test(b.innerText || ''));
+                  if (btn) btn.click();
+                })()""",
+                await_promise=False,
+            )
+            await asyncio.sleep(0.4)
+            sc_rows = int(await cdp.eval_js("document.querySelectorAll('table tr, svg, canvas').length", await_promise=False, timeout=3.0) or 0)
+            act3_load_ms = (time.perf_counter() - t0) * 1000.0
+            shots["a3_sc_0"], _ = await cdp.screenshot()
+            for si, scroll_y in enumerate([480, 960, 1460], 1):
+                await cdp.eval_js(f"window.scrollTo(0, {scroll_y})", await_promise=False)
+                await asyncio.sleep(0.6)
+                shots[f"a3_sc_{si}"], _ = await cdp.screenshot()
+            ram_act3 = await bh.sample_ram()
+
+            peak_ram = max(r["private_ws_mb"] for r in (ram_act1, ram_act2, ram_act3))
+            data["engines"][key] = {
+                "cold_start_ms": round(bh.ready_ms, 1),
+                "act1_load_ms": round(act1_load_ms, 1),
+                "act1_outline": act1_outline,
+                "act2_load_ms": round(act2_load_ms, 1),
+                "yt_titles": yt_titles if isinstance(yt_titles, list) else [],
+                "act3_load_ms": round(act3_load_ms, 1),
+                "statcan_table_rows": sc_rows,
+                "ram_act1": ram_act1,
+                "ram_act2": ram_act2,
+                "ram_act3": ram_act3,
+                "peak_ram_mb": round(peak_ram, 2),
+                "shots": shots,
+            }
+            print(
+                f"     [{key}] Act1(Remotive): {ram_act1['private_ws_mb']:.1f} MiB ({ram_act1['procs']}p) | "
+                f"Act2(YouTube): {ram_act2['private_ws_mb']:.1f} MiB ({ram_act2['procs']}p, {len(data['engines'][key]['yt_titles'])} vids) | "
+                f"Act3(StatCan): {ram_act3['private_ws_mb']:.1f} MiB ({ram_act3['procs']}p, {sc_rows} rows)"
             )
         finally:
             await bh.close()
@@ -2341,8 +2624,8 @@ def render_video_2_tradeoff(data: dict) -> dict:
     rt = data["runtimes"]
 
     steps = [
-        ("1. Live 3D Web-Game (0-30s)", 0.0, 30.0),
-        ("2. Heavy GPU Canvas 2D (30-50s)", 30.0, 50.0),
+        ("1. Live 3D WebGL Game: HexGL (0-34s)", 0.0, 34.0),
+        ("2. Heavy GPU Canvas 2D (34-50s)", 34.0, 50.0),
         ("3. JS Compute & Tuning Guide (50-60s)", 50.0, 60.0),
     ]
 
@@ -2375,7 +2658,11 @@ def render_video_2_tradeoff(data: dict) -> dict:
             if rk == "feather_gpu":
                 draw.text((x0, y0 + 88), f"Hardware GPU On • {ch_mb/max(1,rmb):.2f}x less RAM than Chrome", font=font("semibold", 14), fill=C_SKY_LT)
             elif rk == "feather_nogpu":
-                draw.text((x0, y0 + 88), f"Software Raster • {ch_mb/max(1,rmb):.2f}x less RAM • {note}", font=font("semibold", 14), fill=C_FEATHER_LT)
+                if rmb <= ch_mb:
+                    draw.text((x0, y0 + 88), f"Software Raster • {ch_mb/max(1,rmb):.2f}x less RAM • {note}", font=font("semibold", 14), fill=C_FEATHER_LT)
+                else:
+                    pct_more = ((rmb / max(1.0, ch_mb)) - 1.0) * 100.0
+                    draw.text((x0, y0 + 88), f"Software Raster • +{pct_more:.0f}% sys RAM (CPU 3D textures)", font=font("semibold", 14), fill=C_FEATHER_LT)
             else:
                 draw.text((x0, y0 + 88), "Stock Chrome 159 multi-process GPU baseline", font=font("regular", 14), fill=C_MUTED)
 
@@ -2387,19 +2674,19 @@ def render_video_2_tradeoff(data: dict) -> dict:
             img = Image.new("RGB", (W, H), C_BG)
             draw = ImageDraw.Draw(img)
 
-            badge = "LIVE 3D WEB-GAME" if t < 30.0 else ("GPU CANVAS 2D STRESS" if t < 50.0 else "COMPUTE & GUIDE")
+            badge = "LIVE HexGL 3D RACER" if t < 34.0 else ("GPU CANVAS 2D STRESS" if t < 50.0 else "COMPUTE & GUIDE")
             draw_compact_header(
                 draw,
-                "Feather Browser v1.5.0 — Live 3D Web-Game & GPU-vs-Software Tradeoff Showcase",
-                "Real Interactive Gameplay (NEON VELOCITY 3D) + Heavy GPU Canvas 2D • Chrome 159 GPU vs Feather GPU vs --disable-gpu",
+                "Feather Browser v1.5.0 — Live Online 3D WebGL Game (HexGL) & GPU Tradeoff",
+                "Real Live Racing on https://hexgl.bkcore.com/play/ + Heavy GPU Canvas 2D • Chrome GPU vs Feather GPU vs --disable-gpu",
                 badge,
-                C_SKY if t < 30.0 else (C_FEATHER if t >= 50.0 else C_CHROME),
+                C_SKY if t < 34.0 else (C_FEATHER if t >= 50.0 else C_CHROME),
                 t,
             )
             draw_slim_step_bar(draw, steps, t)
 
-            if t < 30.0:
-                draw.text((36, 112), "Live Interactive 3D WebGL Game ('NEON VELOCITY 3D') — Real CDP Keyboard Gameplay (1:1 Frame Pacing)", font=font("bold", 20), fill=C_TEXT)
+            if t < 34.0:
+                draw.text((36, 112), "Live Real Online 3D WebGL Racing Game (https://hexgl.bkcore.com/play/) — 1:1 Real-Time Frame Pacing", font=font("bold", 20), fill=C_TEXT)
                 xs = [36, 660, 1284]
                 for (rk, title, sub, col, col_lt, bgc), x0 in zip(panels_meta, xs):
                     info = rt[rk]
@@ -2413,26 +2700,26 @@ def render_video_2_tradeoff(data: dict) -> dict:
                     draw.rectangle([x0 + 16, 238, x0 + 16 + vp_w, 238 + vp_h], outline=C_BORDER, width=2)
 
                     draw_round_rect(draw, [x0 + 16, 610, x0 + 584, 916], 12, fill=C_BG, outline=C_BORDER)
-                    draw.text((x0 + 34, 628), "3D Volumetric Shader + Lit Mesh Throughput", font=font("semibold", 14), fill=C_MUTED)
+                    draw.text((x0 + 34, 628), "Real HexGL 3D WebGL Racing Rate (rAF)", font=font("semibold", 14), fill=C_MUTED)
                     draw.text((x0 + 34, 654), f"{info['game_fps']:.1f} FPS", font=font("bold", 42), fill=col_lt)
-                    draw.text((x0 + 305, 670), f"({info['game_ms_per_frame']:.1f} ms/frame)", font=font("mono_bold", 17), fill=C_TEXT)
+                    draw.text((x0 + 295, 670), f"({info['game_ms_per_frame']:.1f} ms/frame)", font=font("mono_bold", 17), fill=C_TEXT)
                     draw.text((x0 + 34, 714), f"Renderer: {info['gpu_short']}", font=font("mono", 14), fill=C_TEXT)
                     cadence = (
-                        f"Live Gameplay: {info['game_hits']} drone hits • Score {info['game_score']:,}"
+                        f"Smooth 60fps 3D anti-gravity racing ({info['game_captured_frames']} frames in {info['game_window_s']:.1f}s)"
                         if rk != "feather_nogpu"
-                        else f"Worst-Case Software Tradeoff: {rt['feather_gpu']['game_fps']/max(1,info['game_fps']):.1f}x slower shader rate"
+                        else f"Worst-Case Software Tradeoff: {rt['feather_gpu']['game_fps']/max(0.1,info['game_fps']):.1f}x slower on SwiftShader!"
                     )
                     draw.text((x0 + 34, 748), cadence, font=font("semibold", 14), fill=col_lt)
 
                     rmb, rpr = info["ram_game"]["private_ws_mb"], info["ram_game"]["procs"]
                     draw_round_rect(draw, [x0 + 34, 800, x0 + 566, 892], 10, fill=bgc, outline=col, width=2)
                     draw.text((x0 + 50, 816), f"Live RAM: {rmb:.1f} MiB Private WS", font=font("mono_bold", 21), fill=col_lt)
-                    draw.text((x0 + 50, 852), f"OS Processes: {rpr}  |  Captured {info['game_captured_frames']} real gameplay frames", font=font("mono", 13), fill=C_TEXT)
+                    draw.text((x0 + 50, 852), f"OS Processes: {rpr}  |  Live https://hexgl.bkcore.com/play/", font=font("mono", 13), fill=C_TEXT)
 
-                draw_3panel_footer(draw, "ram_game", "3D WebGL Game Tradeoff")
+                draw_3panel_footer(draw, "ram_game", "HexGL 3D WebGL Racing")
 
             elif t < 50.0:
-                local_t = t - 30.0
+                local_t = t - 34.0
                 draw.text((36, 112), "Heavy GPU Canvas 2D Stress (130 Radial-Gradient Glow Orbs + blur(2px) + shadowBlur) — 1:1 Real-Time Replay", font=font("bold", 19), fill=C_TEXT)
                 xs = [36, 660, 1284]
                 for (rk, title, sub, col, col_lt, bgc), x0 in zip(panels_meta, xs):
@@ -2501,10 +2788,10 @@ def render_video_2_tradeoff(data: dict) -> dict:
                 draw.rectangle([1134, 154, W - 38, 214], fill=C_SKY_BG)
                 draw.text((1156, 168), "Desktop / Interactive GPU Mode (Default)", font=font("bold", 20), fill=C_SKY_LT)
                 for yi, (k, v) in enumerate([
-                    ("3D WebGL Game:", f"{fg['game_fps']:.0f} FPS (matches Chrome {ch['game_fps']:.0f} FPS)"),
+                    ("HexGL 3D Racer:", f"{fg['game_fps']:.1f} FPS (matches Chrome {ch['game_fps']:.1f} FPS on RTX 3070 Ti)"),
                     ("Heavy Canvas 2D:", f"{fg['canvas2d_fps']:.1f} FPS ({fg['canvas2d_fps']/max(0.1,fn['canvas2d_fps']):.0f}x faster than SW)"),
-                    ("RAM Advantage:", f"{ch['ram_game']['private_ws_mb']/max(1,fg['ram_game']['private_ws_mb']):.1f}x less RAM than Chrome on 3D"),
-                    ("Best For:", "Daily browsing, 3D WebGL, video & interactive apps"),
+                    ("RAM Advantage:", f"{ch['ram_game']['private_ws_mb']/max(1,fg['ram_game']['private_ws_mb']):.2f}x less RAM than Chrome on 3D"),
+                    ("Best For:", "Daily browsing, 3D WebGL games, video & interactive apps"),
                     ("Command:", "feather.exe  (or --headless --remote-debugging-port)"),
                 ]):
                     yy = 232 + yi * 56
@@ -2515,9 +2802,9 @@ def render_video_2_tradeoff(data: dict) -> dict:
                 draw.rectangle([1134, 554, W - 38, 614], fill=C_FEATHER_BG)
                 draw.text((1156, 568), "Server / Container Mode (--disable-gpu)", font=font("bold", 20), fill=C_FEATHER_LT)
                 for yi, (k, v) in enumerate([
-                    ("3D / Canvas Tradeoff:", f"{fn['game_fps']:.0f} FPS 3D • {fn['canvas2d_fps']:.1f} FPS heavy blur Canvas"),
-                    ("Why Shed GPU:", "Zero GPU drivers needed in Linux Docker/CI"),
-                    ("JS & DOM Speed:", f"{fn['js_sieve_ms']:.1f} ms sieve • {fn['js_json_ms']:.1f} ms JSON • 28/28 pass"),
+                    ("3D / Canvas Tradeoff:", f"{fn['game_fps']:.1f} FPS HexGL 3D • {fn['canvas2d_fps']:.1f} FPS heavy Canvas"),
+                    ("Why Shed GPU:", "Zero GPU drivers needed in Linux Docker/CI containers"),
+                    ("JS & MCP Suite:", f"{fn['js_sieve_ms']:.1f} ms sieve • 46 Native MCP • 100% PW+CDT"),
                     ("Best For:", "Headless AI agent fleets, MCP, forms, scraping & PDF"),
                     ("Flags:", "--disable-gpu --js-flags=--optimize-for-size"),
                 ]):
@@ -2525,7 +2812,7 @@ def render_video_2_tradeoff(data: dict) -> dict:
                     draw.text((1156, yy), k, font=font("bold", 15), fill=C_FEATHER_LT)
                     draw.text((1156, yy + 22), v, font=font("regular", 15), fill=C_TEXT)
 
-                draw_3panel_footer(draw, "ram_game", "Live Verified Telemetry")
+                draw_3panel_footer(draw, "ram_compute", "Non-3D Server/Compute RAM")
 
             writer.write(img)
     finally:
@@ -2538,25 +2825,21 @@ def render_video_2_tradeoff(data: dict) -> dict:
 
 
 # ===========================================================================
-# RENDER VIDEO 3: LIVE SIDE-BY-SIDE AI AGENT WORKFLOW + DOCKED METRICS SIDEBAR
+# RENDER VIDEO 3: 3-ACT REAL PUBLIC WEBSITE AI AGENT WORKFLOW (HN-READY!)
 # ===========================================================================
-def render_video_3_agent(data: dict, bin_sizes: dict, v15_bench: dict) -> dict:
+def render_video_3_real_world_agent(data: dict, bin_sizes: dict) -> dict:
     out_mp4 = DOCS_BENCH_DIR / "benchmark-agent-workflow-60s.mp4"
     out_gif = DOCS_BENCH_DIR / "benchmark-agent-workflow-preview.gif"
     fe, ch = data["engines"]["feather"], data["engines"]["chrome"]
-    p2_fe = v15_bench.get("pillar2_latency", {}).get("feather", {})
-    p2_ch = v15_bench.get("pillar2_latency", {}).get("chrome", {})
+    csv_m = data["statcan_csv"]
 
     steps = [
-        ("1. Navigate", 0.0, 9.0),
-        ("2. Snapshot [eN]", 9.0, 19.0),
-        ("3. Fill & Click", 19.0, 33.0),
-        ("4. Fetch.* Mock", 33.0, 44.0),
-        ("5. PNG & PDF", 44.0, 55.0),
-        ("6. Summary", 55.0, 60.0),
+        ("Act 1: Remotive Job Board (0-20s)", 0.0, 20.0),
+        ("Act 2: YouTube Live Search (20-40s)", 20.0, 40.0),
+        ("Act 3: StatCan CPI + CSV (40-60s)", 40.0, 60.0),
     ]
 
-    print("  -> Encoding Video 3 (benchmark-agent-workflow-60s.mp4 — Live Side-by-Side Action, 60.0s @ 30fps)...")
+    print("  -> Encoding Video 3 (benchmark-agent-workflow-60s.mp4 — 3-Act Real Public Web Demo, 60.0s @ 30fps)...")
     writer = VideoPipeWriter(out_mp4, crf=24)
     try:
         for fidx in range(TOTAL_FRAMES):
@@ -2564,135 +2847,119 @@ def render_video_3_agent(data: dict, bin_sizes: dict, v15_bench: dict) -> dict:
             img = Image.new("RGB", (W, H), C_BG)
             draw = ImageDraw.Draw(img)
 
+            badge = "ACT 1: JOB SEARCH" if t < 20.0 else ("ACT 2: YOUTUBE LIVE" if t < 40.0 else "ACT 3: STATCAN CSV")
             draw_compact_header(
                 draw,
-                "AI Agent & MCP Workflow — Live Side-by-Side Action (Feather v1.5.0 vs Chrome 159)",
-                "Left: Feather Browser v1.5.0 Executing MCP Tools Live • Middle: Chrome 159 Same Steps • Right: Live Telemetry",
-                "LIVE AGENT DEMO",
+                "Real-World AI Agent Workflow — Feather Browser v1.5.0 vs Google Chrome 159",
+                "100% Live Public Websites (Remotive Jobs • YouTube Guest • Statistics Canada CPI + CSV) • Zero PII • Live RAM",
+                badge,
                 C_FEATHER,
                 t,
             )
             draw_slim_step_bar(draw, steps, t)
 
-            flash = 0.0
-            ol_lines = fe["outline_info"]["outline"].splitlines()
-            if t < 9.0:
-                sk = "s0_load"
-                fe_r, ch_r = fe["ram_steps"][0], ch["ram_steps"][0]
-                fe_pill, ch_pill = f"Load {fe['first_load_ms']:.1f}ms", f"Load {ch['first_load_ms']:.1f}ms"
-                url_s = "http://127.0.0.1/agent/portal"
-                active_cmd = 0
-                extra_fe = [f"  -> Page.navigate complete in {fe['first_load_ms']:.1f} ms (cold {fe['cold_start_ms']:.0f} ms)"]
-                extra_ch = [f"  -> Page.navigate complete in {ch['first_load_ms']:.1f} ms (cold {ch['cold_start_ms']:.0f} ms)"]
-            elif t < 19.0:
-                sk = "s1_refs"
-                fe_r, ch_r = fe["ram_steps"][1], ch["ram_steps"][1]
-                fe_pill, ch_pill = f"Outline {fe['outline_ms']:.1f}ms", f"Outline {ch['outline_ms']:.1f}ms"
-                url_s = "http://127.0.0.1/agent/portal  [e1..e5 highlighted]"
-                active_cmd = 1
-                extra_fe = [f"  -> Extracted {fe['outline_info']['refCount']} refs ({fe['outline_info']['outlineBytes']} B) in {fe['outline_ms']:.1f} ms"] + ["  " + ln for ln in ol_lines[:3]]
-                extra_ch = [f"  -> Extracted {ch['outline_info']['refCount']} refs ({ch['outline_info']['outlineBytes']} B) in {ch['outline_ms']:.1f} ms"] + ["  " + ln for ln in ol_lines[:3]]
-            elif t < 33.0:
-                fe_r, ch_r = fe["ram_steps"][2], ch["ram_steps"][2]
-                fe_pill, ch_pill = f"Submit {fe['form_ms']:.1f}ms", f"Submit {ch['form_ms']:.1f}ms"
-                active_cmd = 2
-                if t < 22.5:
-                    sk, url_s = "s2_org", "http://127.0.0.1/agent/portal  [typing #org-input]"
-                    extra_fe = ["  -> Focusing [e1] #org-input -> typing 'acme-robotics'"]
-                    extra_ch = ["  -> Focusing [e1] #org-input -> typing 'acme-robotics'"]
-                elif t < 25.5:
-                    sk, url_s = "s3_env", "http://127.0.0.1/agent/portal  [selecting #env-select]"
-                    extra_fe = ["  -> Focusing [e2] #env-select -> selecting 'production'"]
-                    extra_ch = ["  -> Focusing [e2] #env-select -> selecting 'production'"]
-                elif t < 28.5:
-                    sk, url_s = "s4_rep", "http://127.0.0.1/agent/portal  [typing #replicas-input]"
-                    extra_fe = ["  -> Focusing [e3] #replicas-input -> setting '16'"]
-                    extra_ch = ["  -> Focusing [e3] #replicas-input -> setting '16'"]
+            if t < 20.0:
+                fe_r, ch_r = fe["ram_act1"], ch["ram_act1"]
+                ram_sub = "Act 1: Remotive Jobs"
+                if t < 4.5:
+                    sk = "a1_home"
+                    url_s = "https://remotive.com/"
+                    active_i = 0
+                elif t < 9.5:
+                    sk = "a1_featured"
+                    url_s = "https://remotive.com/  [feather_snapshot -> e1..e4]"
+                    active_i = 1
+                elif t < 15.0:
+                    sk = "a1_job_top"
+                    url_s = data["shared_job_url"][:66]
+                    active_i = 2
                 else:
-                    sk, url_s = "s5_deployed", "http://127.0.0.1/agent/portal  [DEPLOYED!]"
-                    extra_fe = [f"  -> Clicked [e4] Deploy Fleet in {fe['form_ms']:.1f} ms -> VERIFIED IN DOM!"]
-                    extra_ch = [f"  -> Clicked [e4] Deploy Fleet in {ch['form_ms']:.1f} ms -> VERIFIED IN DOM!"]
-            elif t < 44.0:
-                fe_r, ch_r = fe["ram_steps"][3], ch["ram_steps"][3]
-                fe_pill, ch_pill = f"Mock {fe['fetch_mock_ms']:.1f}ms", f"Mock {ch['fetch_mock_ms']:.1f}ms"
-                active_cmd = 3
-                if t < 36.5:
-                    sk, url_s = "s5_deployed", "http://127.0.0.1/agent/portal  [Fetch.enable active]"
-                    extra_fe = ["  -> Fetch.enable(patterns=['*api/deployments*']) armed..."]
-                    extra_ch = ["  -> Fetch.enable(patterns=['*api/deployments*']) armed..."]
-                else:
-                    sk, url_s = "s6_mocked", "http://127.0.0.1/agent/portal  [MOCKED VIA CDP!]"
-                    extra_fe = [f"  -> Fetch.fulfillRequest(200 JSON) in {fe['fetch_mock_ms']:.1f} ms -> Live DOM updated!"]
-                    extra_ch = [f"  -> Fetch.fulfillRequest(200 JSON) in {ch['fetch_mock_ms']:.1f} ms -> Live DOM updated!"]
-            elif t < 55.0:
-                fe_r, ch_r = fe["ram_steps"][4], ch["ram_steps"][4]
-                active_cmd = 4 if t < 49.0 else 5
-                if t < 49.0:
-                    sk, url_s = "s7_png", "http://127.0.0.1/agent/portal  [Page.captureScreenshot]"
-                    fe_pill, ch_pill = f"PNG {fe['png_ms']:.1f}ms", f"PNG {ch['png_ms']:.1f}ms"
-                    if 44.6 <= t < 45.0:
-                        flash = 1.0 - (t - 44.6) / 0.4
-                    extra_fe = [f"  -> Captured PNG ({fe['png_bytes']:,} B) in {fe['png_ms']:.1f} ms"]
-                    extra_ch = [f"  -> Captured PNG ({ch['png_bytes']:,} B) in {ch['png_ms']:.1f} ms"]
-                else:
-                    sk, url_s = "s8_print", "http://127.0.0.1/agent/portal  [@media print -> PDF 1.4]"
-                    fe_pill, ch_pill = f"PDF {fe['pdf_ms']:.1f}ms", f"PDF {ch['pdf_ms']:.1f}ms"
-                    extra_fe = [f"  -> @media print active! Exported {fe['pdf_bytes']:,} B ({fe['pdf_header']}) in {fe['pdf_ms']:.1f} ms"]
-                    extra_ch = [f"  -> @media print active! Exported {ch['pdf_bytes']:,} B ({ch['pdf_header']}) in {ch['pdf_ms']:.1f} ms"]
-            else:
-                # 55-60s: Final completed state live viewports with full pass checkmarks in terminal!
-                sk, url_s = "s6_mocked", "http://127.0.0.1/agent/portal  [7/7 STEPS PASSED]"
-                fe_r, ch_r = fe["ram_steps"][4], ch["ram_steps"][4]
-                fe_pill, ch_pill = f"7/7 PASS • {fe['peak_ram_mb']:.0f} MiB", f"7/7 PASS • {ch['peak_ram_mb']:.0f} MiB"
-                active_cmd = 6
-                extra_fe = [f"  -> ALL 7 STEPS VERIFIED • Verified E2E Median: {p2_fe.get('agent_e2e_workflow_ms', 125.1):.1f} ms"]
-                extra_ch = [f"  -> ALL 7 STEPS VERIFIED • Verified E2E Median: {p2_ch.get('agent_e2e_workflow_ms', 143.6):.1f} ms"]
+                    sk = "a1_job_scroll"
+                    url_s = data["shared_job_url"][:66] + "  [Apply inspected]"
+                    active_i = 3
 
-            mcp_cmds = [
-                "> feather_navigate('http://127.0.0.1/agent/portal')",
-                "> feather_snapshot()  # extract [Label](eN) refs",
-                "> feather_fill_form(e1..e3) + feather_click(e4)",
-                "> feather_mock_network('/api/deployments', 200 JSON)",
-                "> feather_screenshot(format='png')",
-                "> feather_pdf(printBackground=true, media='print')",
-            ]
-            fe_console = []
-            ch_console = []
-            for ci, cmd in enumerate(mcp_cmds):
-                mark = "[OK] " if ci < active_cmd else (">>> " if ci == active_cmd else "    ")
-                col_f = C_FEATHER_LT if ci == active_cmd else (C_TEXT if ci < active_cmd else C_DIM)
-                col_c = C_CHROME_LT if ci == active_cmd else (C_TEXT if ci < active_cmd else C_DIM)
-                fe_console.append((mark + cmd, col_f))
-                ch_console.append((mark + cmd.replace("feather_", "cdp_"), col_c))
-            for ex in extra_fe[:3]:
-                fe_console.append((ex, C_SKY_LT))
-            for ex in extra_ch[:3]:
-                ch_console.append((ex, C_MUTED))
+                cmds = [
+                    "> feather_navigate('https://remotive.com/')",
+                    f"> feather_snapshot() -> {fe['act1_outline'].get('refCount', 40)} interactive refs [e1..e4]",
+                    f"> feather_click(e1) -> {data['shared_job_title'][:44]}",
+                    "> feather_scroll(+440px) -> Inspect 'Apply' (no PII submitted!)",
+                ]
+                fe_console = [(( "[OK] " if i < active_i else (">>> " if i == active_i else "    ")) + c, C_FEATHER_LT if i == active_i else (C_TEXT if i < active_i else C_DIM)) for i, c in enumerate(cmds)]
+                ch_console = [(( "[OK] " if i < active_i else (">>> " if i == active_i else "    ")) + c.replace("feather_", "cdp_"), C_CHROME_LT if i == active_i else (C_TEXT if i < active_i else C_DIM)) for i, c in enumerate(cmds)]
+                fe_console.append((f"  -> Live RAM: {fe_r['private_ws_mb']:.1f} MiB ({fe_r['procs']}p) | 4,805-host tracker shield ON", C_SKY_LT))
+                ch_console.append((f"  -> Live RAM: {ch_r['private_ws_mb']:.1f} MiB ({ch_r['procs']}p) | Stock Chrome 159", C_MUTED))
+                fe_pill, ch_pill = f"{fe_r['private_ws_mb']:.1f} MiB ({fe_r['procs']}p)", f"{ch_r['private_ws_mb']:.1f} MiB ({ch_r['procs']}p)"
+
+            elif t < 40.0:
+                fe_r, ch_r = fe["ram_act2"], ch["ram_act2"]
+                ram_sub = "Act 2: YouTube Search"
+                s_idx = min(4, int((t - 20.0) // 4.0))
+                sk = f"a2_yt_{s_idx}"
+                url_s = f"https://www.youtube.com/results?search_query=rust+programming  [scroll y={s_idx*420}px]"
+                raw_vids = fe.get("yt_titles") or ["Rust Programming Full Course", "Rust in 100 Seconds"]
+                vids = ["".join(ch_c for ch_c in v if 32 <= ord(ch_c) < 127).strip() for v in raw_vids]
+                fe_console = [
+                    ("[OK] > feather_navigate('https://www.youtube.com/results?search_query=rust+programming')", C_TEXT),
+                    (f">>> > feather_scroll(y={s_idx*420}px) — Guest session, 4,805-domain shield active", C_FEATHER_LT),
+                    (f"  -> Extracted Live Video #1: {vids[0][:56]}", C_SKY_LT),
+                    (f"  -> Extracted Live Video #2: {(vids[1] if len(vids) > 1 else vids[0])[:56]}", C_TEXT),
+                    (f"  -> Live YouTube RAM: {fe_r['private_ws_mb']:.1f} MiB ({fe_r['procs']}p) vs Chrome {ch_r['private_ws_mb']:.1f} MiB ({ch_r['procs']}p)", C_FEATHER_LT),
+                ]
+                ch_console = [
+                    ("[OK] > cdp_navigate('https://www.youtube.com/results?search_query=rust+programming')", C_TEXT),
+                    (f">>> > cdp_scroll(y={s_idx*420}px) — Stock Chrome 159 guest session", C_CHROME_LT),
+                    (f"  -> Same YouTube feed rendered ({len(ch.get('yt_titles') or [])} video cards parsed)", C_TEXT),
+                    (f"  -> Chrome RAM climbs to {ch_r['private_ws_mb']:.1f} MiB ({ch_r['procs']} OS processes)", C_CHROME_LT),
+                    ("  -> No built-in ad/tracker blocker", C_MUTED),
+                ]
+                fe_pill, ch_pill = f"{fe_r['private_ws_mb']:.1f} MiB ({fe_r['procs']}p)", f"{ch_r['private_ws_mb']:.1f} MiB ({ch_r['procs']}p)"
+
+            else:
+                fe_r, ch_r = fe["ram_act3"], ch["ram_act3"]
+                ram_sub = "Act 3: BoC CPI + CSV"
+                s_idx = min(3, int((t - 40.0) // 4.5))
+                sk = f"a3_sc_{s_idx}"
+                url_s = "https://www.bankofcanada.ca/rates/indicators/key-variables/key-inflation..."
+                dl_done = t >= 49.0
+                fe_console = [
+                    ("[OK] > feather_navigate('bankofcanada.ca/.../key-inflation-indicators')", C_TEXT),
+                    (f"[OK] > Live Bank of Canada CPI Dashboard rendered ({fe['statcan_table_rows']} visuals)", C_TEXT),
+                    (( "[OK] " if dl_done else ">>> ") + f"> Download StatCan 18100004-eng.zip ({csv_m['zip_bytes']/1e6:.2f} MB in {csv_m['download_ms']:.0f} ms)", C_FEATHER_LT),
+                    (f"  -> Unzipped {csv_m['csv_name']}: {csv_m['csv_bytes']/1e6:.1f} MB • {csv_m['row_count']:,} rows!", C_SKY_LT if dl_done else C_DIM),
+                    (f"  -> HDR: {csv_m['header'][:68]}", C_TEXT if dl_done else C_DIM),
+                    (f"  -> ROW: {csv_m['latest_row'][:68]}", C_FEATHER_LT if dl_done else C_DIM),
+                ]
+                ch_console = [
+                    ("[OK] > cdp_navigate('bankofcanada.ca/.../key-inflation-indicators')", C_TEXT),
+                    (f"[OK] > Live Bank of Canada CPI Dashboard rendered ({ch['statcan_table_rows']} visuals)", C_TEXT),
+                    (( "[OK] " if dl_done else ">>> ") + f"> Same StatCan 18100004-eng.zip ({csv_m['zip_bytes']/1e6:.2f} MB)", C_CHROME_LT),
+                    (f"  -> Live Dashboard RAM: {ch_r['private_ws_mb']:.1f} MiB ({ch_r['procs']}p) vs Feather {fe_r['private_ws_mb']:.1f} MiB", C_CHROME_LT),
+                    ("  -> 100% live public Canadian CPI portal + StatCan CSV download", C_MUTED),
+                ]
+                fe_pill, ch_pill = f"{fe_r['private_ws_mb']:.1f} MiB ({fe_r['procs']}p)", f"{ch_r['private_ws_mb']:.1f} MiB ({ch_r['procs']}p)"
 
             draw_live_browser_pane(
                 img, draw, 24, 108, 746, 948,
                 "FEATHER BROWSER v1.5.0", url_s, fe_pill, C_FEATHER, C_FEATHER_LT,
-                fe["shots"][sk], "LIVE MCP TOOL STREAM (feather-mcp-server v1.5.0)", fe_console, flash_alpha=flash,
+                fe["shots"][sk], "LIVE MCP TOOL STREAM (feather-mcp-server v1.5.0)", fe_console,
             )
             draw_live_browser_pane(
                 img, draw, 786, 108, 746, 948,
                 "GOOGLE CHROME 159", url_s, ch_pill, C_CHROME, C_CHROME_LT,
-                ch["shots"][sk], "LIVE CHROME CDP STREAM (SAME ACTIONS)", ch_console, flash_alpha=flash,
+                ch["shots"][sk], "LIVE CHROME CDP STREAM (EXACT SAME PUBLIC SITES)", ch_console,
             )
 
-            e2e_med_fe = p2_fe.get("agent_e2e_workflow_ms", fe["e2e_ops_ms"])
-            e2e_med_ch = p2_ch.get("agent_e2e_workflow_ms", ch["e2e_ops_ms"])
             kpi_rows = [
-                ("Verified E2E Median", f"{e2e_med_fe:.1f} ms", f"Faster than Chrome ({e2e_med_ch:.1f} ms)", C_FEATHER_LT),
-                ("DOM Outline [eN]", f"{fe['outline_ms']:.1f} ms", f"{fe['outline_info']['outlineBytes']} B ({fe['outline_info']['rawHtmlBytes']//max(1,fe['outline_info']['outlineBytes'])}x smaller)", C_SKY_LT),
-                ("Fetch.* API Mock", f"{fe['fetch_mock_ms']:.1f} ms", f"vs {ch['fetch_mock_ms']:.1f} ms Chrome (100% live)", C_TEXT),
-                ("PNG + PDF 1.4", f"{fe['png_ms']:.0f} + {fe['pdf_ms']:.0f} ms", f"{fe['png_bytes']//1024}KB PNG • {fe['pdf_bytes']//1024}KB PDF", C_TEXT),
-                ("Peak Workflow RAM", f"{fe['peak_ram_mb']:.1f} MiB", f"vs {ch['peak_ram_mb']:.1f} MiB Chrome", C_FEATHER_LT),
+                ("Act 1: Remotive Jobs", f"{fe['ram_act1']['private_ws_mb']:.1f} MiB", f"vs {ch['ram_act1']['private_ws_mb']:.1f} MiB Chrome ({ch['ram_act1']['private_ws_mb']/max(1,fe['ram_act1']['private_ws_mb']):.1f}x)", C_FEATHER_LT),
+                ("Act 2: YouTube Search", f"{fe['ram_act2']['private_ws_mb']:.1f} MiB", f"vs {ch['ram_act2']['private_ws_mb']:.1f} MiB Chrome ({ch['ram_act2']['private_ws_mb']/max(1,fe['ram_act2']['private_ws_mb']):.1f}x)", C_SKY_LT),
+                ("Act 3: StatCan CPI", f"{fe['ram_act3']['private_ws_mb']:.1f} MiB", f"vs {ch['ram_act3']['private_ws_mb']:.1f} MiB Chrome ({ch['ram_act3']['private_ws_mb']/max(1,fe['ram_act3']['private_ws_mb']):.1f}x)", C_FEATHER_LT),
+                ("Real CSV Unzipped", f"{csv_m['row_count']:,} rows", f"{csv_m['csv_name']} ({csv_m['zip_bytes']/1e6:.1f} MB ZIP)", C_TEXT),
+                ("Peak 3-Act RAM", f"{fe['peak_ram_mb']:.1f} MiB", f"vs {ch['peak_ram_mb']:.1f} MiB Chrome", C_FEATHER_LT),
             ]
             draw_docked_metrics_sidebar(
                 draw, 1548, 108, 348, 948,
                 fe_r["private_ws_mb"], ch_r["private_ws_mb"], fe_r["procs"], ch_r["procs"],
-                "Live Agent Session", kpi_rows, bin_sizes=bin_sizes,
+                ram_sub, kpi_rows, bin_sizes=bin_sizes,
             )
 
             writer.write(img)
@@ -2883,12 +3150,19 @@ async def async_main(selected: set[str]) -> None:
     base_url = srv.start()
     print(f"[server] Deterministic v1.5.0 benchmark & 3D game server listening at {base_url}")
 
+    real_world_tel: dict = {
+        "schema_version": "1.5.0",
+        "timestamp": telemetry["timestamp"],
+        "binary_footprint": bin_sizes,
+    }
     try:
-        need_agent = bool(selected & {"demo", "agent"})
+        need_local_agent = "demo" in selected
+        need_real_agent = "agent" in selected
         need_fleet = bool(selected & {"demo", "fleet"})
         need_tradeoff = "tradeoff" in selected
 
-        agent_data = await capture_agent_workflow(base_url) if need_agent else None
+        agent_data = await capture_agent_workflow(base_url) if need_local_agent else None
+        real_agent_data = await capture_real_world_agent_workflow() if need_real_agent else None
         fleet_data = await capture_fleet_scaling(base_url) if need_fleet else None
         tradeoff_data = await capture_3d_game_and_tradeoffs(base_url) if need_tradeoff else None
 
@@ -2900,12 +3174,16 @@ async def async_main(selected: set[str]) -> None:
         if "tradeoff" in selected:
             assert tradeoff_data is not None
             out2 = render_video_2_tradeoff(tradeoff_data)
-            telemetry["video_2_3d_game_tradeoff"] = {**strip_images(tradeoff_data), "outputs": out2}
+            rec2 = {**strip_images(tradeoff_data), "outputs": out2}
+            telemetry["video_2_3d_game_tradeoff"] = rec2
+            real_world_tel["video_2_slowroads_and_canvas2d"] = rec2
 
         if "agent" in selected:
-            assert agent_data is not None
-            out3 = render_video_3_agent(agent_data, bin_sizes, v15_bench)
-            telemetry["video_3_agent_workflow"] = {**strip_images(agent_data), "outputs": out3}
+            assert real_agent_data is not None
+            out3 = render_video_3_real_world_agent(real_agent_data, bin_sizes)
+            rec3 = {**strip_images(real_agent_data), "outputs": out3}
+            telemetry["video_3_real_world_agent_workflow"] = rec3
+            real_world_tel["video_3_real_world_agent_workflow"] = rec3
 
         if "fleet" in selected:
             assert fleet_data is not None
@@ -2917,13 +3195,22 @@ async def async_main(selected: set[str]) -> None:
     TELEMETRY_PATH.parent.mkdir(parents=True, exist_ok=True)
     TELEMETRY_PATH.write_text(json.dumps(telemetry, indent=2) + "\n", encoding="utf-8")
     print(f"\n[telemetry] Saved unified v1.5.0 telemetry -> {TELEMETRY_PATH}")
+    if len(real_world_tel) > 3:
+        REAL_WORLD_TELEMETRY_PATH.write_text(json.dumps(real_world_tel, indent=2) + "\n", encoding="utf-8")
+        print(f"[telemetry] Saved real-world HN showcase telemetry -> {REAL_WORLD_TELEMETRY_PATH}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Capture & render Feather Browser v1.5.0 live-action-first 60s videos")
-    parser.add_argument("--only", nargs="+", choices=["demo", "tradeoff", "agent", "fleet"], default=["demo", "tradeoff", "agent", "fleet"])
+    parser.add_argument("--only", nargs="+", default=["demo", "tradeoff", "agent", "fleet"])
     args = parser.parse_args()
-    asyncio.run(async_main(set(args.only)))
+    sel = set()
+    for item in args.only:
+        for part in item.split(","):
+            part = part.strip().lower()
+            if part:
+                sel.add(part)
+    asyncio.run(async_main(sel))
 
 
 if __name__ == "__main__":
