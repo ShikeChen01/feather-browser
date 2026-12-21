@@ -1192,9 +1192,9 @@ CFRef<CTLineRef> create_ct_line(const FgFont* font, const std::vector<uint32_t>&
 
     CFRef<CFStringRef> str(CFStringCreateWithCharacters(kCFAllocatorDefault, u16.data(),
                                                         static_cast<CFIndex>(u16.size())));
-    const void* keys[1] = {kCTFontAttributeName};
-    const void* vals[1] = {font->ct_font};
-    CFRef<CFDictionaryRef> attrs(CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
+    const void* keys[2] = {kCTFontAttributeName, kCTForegroundColorFromContextAttributeName};
+    const void* vals[2] = {font->ct_font, kCFBooleanTrue};
+    CFRef<CFDictionaryRef> attrs(CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 2,
                                                     &kCFTypeDictionaryKeyCallBacks,
                                                     &kCFTypeDictionaryValueCallBacks));
     CFRef<CFAttributedStringRef> astr(CFAttributedStringCreate(kCFAllocatorDefault, str.get(), attrs.get()));
