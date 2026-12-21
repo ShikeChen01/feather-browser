@@ -1,6 +1,6 @@
 # Feather MCP Server (`feather-mcp-server` v1.5.0)
 
-Feather includes a cross-platform [Model Context Protocol (MCP)](https://modelcontextprotocol.io) stdio server (`v1.5.0`) backed by headless Feather Browser (`feather` / `feather.exe --headless`) on **Windows, Linux, and macOS**. Feather wraps the OS-provided WebView2 runtime on Windows (`1.05 MiB` Rust host with a native Win32 toolbar) and system Chromium on Linux/macOS to keep full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, process caps, a `4,805`-domain tracker blocker, and idle-tab suspension.
+Feather includes a cross-platform [Model Context Protocol (MCP)](https://modelcontextprotocol.io) stdio server (`v1.5.0`) backed by headless Feather Browser (`feather` / `feather.exe --headless`) on **Linux, macOS, and Windows**. Built primarily for Linux servers, Docker containers, headless agent pools, and workstations (`#![forbid(unsafe_code)]` Rust host wrapping system Chromium, with `FEATHER_NO_SANDBOX=1` / `--no-sandbox` container support), Feather also supports macOS (system Chromium) and Windows (`1.05 MiB` Rust + Win32 host wrapping OS-provided WebView2) — keeping full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, process caps, a `4,805`-domain tracker blocker, and idle-tab suspension/discarding.
 
 Supported tool schemas:
 - **Native mode (`--compat feather`, default):** **46** native `feather_*` tools (**49/49** checks via `npm run smoke`)
@@ -15,8 +15,8 @@ All three schemas are verified end-to-end by **75/75** automated smoke checks ag
 ## Architecture & Capabilities
 
 - **Structured `[Label](eN)` text outlines:** Pages are serialized as compact reading-order outlines (headings as `#`, list items as `-`, tables as `| cell |`, landmarks as `--- navigation ---`, and same-origin `<iframe>` sections inline) with interactive links, buttons, and form controls tagged as `[label](eN)` or `[textbox: Email = "a@b.c"](e7)`. Agents can page with `offset`, filter with `contains`, scope with CSS `selector`, or list only controls with `mode="controls"`.
-- **System WebView2 / Chromium engine with memory controls:** Feather wraps system WebView2 on Windows (`1.05 MiB` Rust + Win32 host with `native/toolbar_host.cpp`) and system Chromium on Linux/macOS (`#![forbid(unsafe_code)]` Rust host), applying a **4,805-domain** tracker blocker (flat-arena C++ table on Windows; `O(1)` loopback PAC script on Linux/macOS), V8 `--optimize-for-size`, disabled `BackForwardCache`/`Prerender2`/`SpareRendererForSitePerProcess`, renderer process capping (`--renderer-process-limit=6`), and WebView2 `TrySuspend` + `EmptyWorkingSet` (`SetProcessWorkingSetSize`) with idle tab discarding. WebGL (`60.2 FPS` on HexGL), WebSockets, WASM, Shadow DOM, and iframes run on the underlying Chromium engine.
-- **Reuses the system browser runtime:** Uses the OS-provided WebView2 runtime on Windows or an existing Chromium/Chrome/Brave/Edge install on Linux and macOS instead of downloading a separate Playwright browser bundle.
+- **System Chromium / WebView2 engine with memory controls:** Feather wraps system Chromium on Linux and macOS (`#![forbid(unsafe_code)]` Rust host in `src/unix_host.rs` with an `O(1)` loopback PAC `4,805`-domain blocker + HTTP `403` sink, `/proc/<pid>/smaps_rollup` RAM watchdog on Linux and `ps` on macOS, `--renderer-limit`, `--memory-budget-mb`, and `--no-sandbox` for containers) and system WebView2 on Windows (`1.05 MiB` Rust + Win32 host with `native/toolbar_host.cpp`, a flat-arena C++ domain blocker, and WebView2 `TrySuspend` + `EmptyWorkingSet`). Across all platforms it applies V8 `--optimize-for-size`, disabled `BackForwardCache`/`Prerender2`/`SpareRendererForSitePerProcess`, and renderer process capping (`--renderer-process-limit=6`). WebGL (`60.2 FPS` on HexGL), WebSockets, WASM, Shadow DOM, and iframes run directly on the underlying Chromium engine.
+- **Reuses the system browser runtime:** Uses an existing system Chromium/Chrome/Brave/Edge install on Linux and macOS (or OS-provided WebView2 on Windows) instead of downloading a separate Playwright browser bundle.
 - **Isolated ephemeral profiles by default:** Each MCP server process launches a private headless Feather instance with a disposable session directory that is deleted on shutdown. It never attaches to or modifies an interactive Feather browser window.
 - **Multiple tool schemas from one server:** Exposes `46` native `feather_*` tools by default, plus `--compat playwright` (`57` `browser_*` tools) and `--compat devtools` (`32` DevTools tools) schemas over the same CDP engine.
 
@@ -26,8 +26,8 @@ All three schemas are verified end-to-end by **75/75** automated smoke checks ag
 
 | Capability | Feather MCP (`feather-mcp-server` v1.5.0) | `@playwright/mcp` (Microsoft) | `chrome-devtools-mcp` (Google) |
 | --- | --- | --- | --- |
-| **Runtime & memory controls** | System WebView2 (Win, `1.05 MiB` Rust host) or system Chromium (Linux/macOS) with `4,805`-domain blocker, V8 `--optimize-for-size`, disabled BFCache/Prerender2/SpareRenderer, capped renderers, and idle suspension/discarding | Playwright-managed Chromium with default Chromium flags | Local Chrome/Chromium instance with default flags |
-| **Browser binary** | Uses system WebView2 (Win) or system Chromium/Chrome (Linux/macOS) | Requires ~150–400 MB Playwright Chromium download | Requires installed Chrome / Chromium binary |
+| **Runtime & memory controls** | System Chromium (Linux/macOS, `#![forbid(unsafe_code)]` Rust host) or system WebView2 (Windows, `1.05 MiB` Rust host) with `4,805`-domain blocker, V8 `--optimize-for-size`, disabled BFCache/Prerender2/SpareRenderer, capped renderers, and idle discarding/suspension | Playwright-managed Chromium with default Chromium flags | Local Chrome/Chromium instance with default flags |
+| **Browser binary** | Uses system Chromium/Chrome (Linux/macOS) or system WebView2 (Windows) | Requires ~150–400 MB Playwright Chromium download | Requires installed Chrome / Chromium binary |
 | **Web platform** | Chromium (WebGL, WebSockets, WASM, Shadow DOM, Forms, iframes) | Chromium | Chromium |
 | **Profile isolation & lifecycle** | Private headless instance + ephemeral session directory by default, loopback `wsUrl`-verified orphan cleanup, separate from interactive windows | Managed browser context / `--isolated` option | Attaches to or launches Chrome profile |
 | **Page representation** | Reading-order `[Label](eN)` text outlines with line pagination (`offset`), search (`contains`), CSS scoping (`selector`), and same-origin `<iframe>` traversal | Accessibility tree snapshots (`ref`-based) | DOM / accessibility / DevTools inspection payloads |
@@ -43,7 +43,7 @@ All three schemas are verified end-to-end by **75/75** automated smoke checks ag
 flowchart LR
     Client["Agent Client\n(Claude Code / Antigravity / Cursor / Windsurf / Claude Desktop)"]
     Server["feather-mcp-server v1.5.0\n(Node.js 22+ stdio MCP)\n46 native · 57 Playwright · 32 DevTools"]
-    Host["Feather Browser v1.5.0 (--headless)\nWin: 1.05 MiB Rust+Win32 + System WebView2\nLinux/macOS: Rust Host + System Chromium\n4,805-Domain Blocker · V8 Tuning · Idle Suspend/Discard"]
+    Host["Feather Browser v1.5.0 (--headless)\nLinux/macOS: Rust Host + System Chromium\nWindows: 1.05 MiB Rust+Win32 + System WebView2\n4,805-Domain Blocker · V8 Tuning · Idle Discard/Suspend"]
     Tabs["Isolated Tabs t1..t64\nChromium Web Platform\n(WebGL · WASM · WebSockets · Shadow DOM · Tracing · HeapProfiler)"]
 
     Client <-->|"stdio JSON-RPC"| Server
@@ -57,9 +57,9 @@ flowchart LR
 - **Serialized per-server command queue:** Tool calls within a server process execute strictly in arrival order so multi-step tab mutations never race. Up to **64 concurrent tabs** can be open simultaneously inside a single headless Feather instance.
 - **Ephemeral vs. persistent profiles:**
   - **Default (ephemeral):** Every launch creates a unique session directory `<dataRoot>/sessions/<pid>-<rand>` that is deleted on exit:
-    - **Windows:** `%LOCALAPPDATA%\FeatherMCP\sessions\<run-id>` (falls back to `~/.feather-mcp` if `LOCALAPPDATA` is unset)
-    - **macOS:** `~/Library/Application Support/FeatherMCP/sessions/<run-id>`
     - **Linux:** `$XDG_DATA_HOME/feather-mcp/sessions/<run-id>` (defaults to `~/.local/share/feather-mcp/sessions/<run-id>`)
+    - **macOS:** `~/Library/Application Support/FeatherMCP/sessions/<run-id>`
+    - **Windows:** `%LOCALAPPDATA%\FeatherMCP\sessions\<run-id>` (falls back to `~/.feather-mcp` if `LOCALAPPDATA` is unset)
   - **Persistent (`FEATHER_MCP_PROFILE_DIR`):** Point `FEATHER_MCP_PROFILE_DIR` at a dedicated directory to retain cookies and storage across runs. Run one MCP server process per persistent profile directory.
 - **Automatic orphan cleanup:** While active, the server writes a run record at `<dataRoot>/running/<run-id>.json` storing `serverPid`, `featherPid`, the random loopback DevTools `wsUrl`, `dataDir`, and `temporary` flag. If a server terminates abruptly, the next startup detects the dead `serverPid`, verifies the exact headless instance by connecting to its recorded loopback `wsUrl` (avoiding PID-reuse collisions with interactive Feather windows), issues `Browser.close`, terminates the process tree if needed, and removes the stale temporary session folder.
 
@@ -69,7 +69,7 @@ flowchart LR
 
 ### 1. Prerequisites & Build
 
-Requires **Node.js 22+** and **Feather Browser `v1.5.0`** from [GitHub Releases](https://github.com/ShikeChen01/feather-browser/releases/latest) or a local `cargo build --release` checkout (uses system WebView2 on Windows or system Chromium/Chrome on Linux and macOS).
+Requires **Node.js 22+** and **Feather Browser `v1.5.0`** from [GitHub Releases](https://github.com/ShikeChen01/feather-browser/releases/latest) or a local `cargo build --release` checkout (uses system Chromium/Chrome on Linux and macOS, or system WebView2 on Windows).
 
 ```sh
 cd mcp
@@ -107,17 +107,9 @@ agy mcp add feather node <path-to-feather-browser>/mcp/dist/index.js
 }
 ```
 
-### 3. Persistent Profile & Container Configurations
+### 3. Container & Persistent Profile Configurations
 
-#### Persistent Profile (retain cookies and session storage across runs)
-
-```sh
-claude mcp add --scope user \
-  --env FEATHER_MCP_PROFILE_DIR=/path/to/feather-agent-profile \
-  feather -- node <path-to-feather-browser>/mcp/dist/index.js
-```
-
-#### Linux / macOS Containers (`FEATHER_NO_SANDBOX=1` or `--no-sandbox`)
+#### Linux Containers / Docker (`FEATHER_NO_SANDBOX=1` or `--no-sandbox`)
 
 In unprivileged Linux containers where Chromium's user-namespace sandbox is unavailable, pass `FEATHER_NO_SANDBOX=1` (or append `--no-sandbox` to `args`):
 
@@ -134,6 +126,14 @@ In unprivileged Linux containers where Chromium's user-namespace sandbox is unav
     }
   }
 }
+```
+
+#### Persistent Profile (retain cookies and session storage across runs)
+
+```sh
+claude mcp add --scope user \
+  --env FEATHER_MCP_PROFILE_DIR=/path/to/feather-agent-profile \
+  feather -- node <path-to-feather-browser>/mcp/dist/index.js
 ```
 
 ---
@@ -516,9 +516,9 @@ All environment variables are optional and read once at server startup (`mcp/src
 When `FEATHER_BIN` is unset, `feather-mcp-server` resolves `feather` / `feather.exe` in order:
 1. Repository-local build (`../target/release/feather[.exe]`, then `../target/debug/feather[.exe]`) inside a `feather-browser` checkout.
 2. Platform install paths:
-   - **Windows:** `%LOCALAPPDATA%\Programs\Feather`, `%ProgramFiles%\Feather`, `%ProgramFiles(x86)%\Feather`
-   - **macOS:** `/Applications/Feather.app/Contents/MacOS/feather`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`
    - **Linux:** `/usr/local/bin`, `/usr/bin`, `~/.local/bin`, `~/.cargo/bin`
+   - **macOS:** `/Applications/Feather.app/Contents/MacOS/feather`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`
+   - **Windows:** `%LOCALAPPDATA%\Programs\Feather`, `%ProgramFiles%\Feather`, `%ProgramFiles(x86)%\Feather`
 3. System `PATH`.
 
 ### Built-in Safety & Payload Limits
@@ -553,6 +553,6 @@ Set `SMOKE_VERBOSE=1` to print every tool request and response during any smoke 
 ## Related Documentation
 
 - [`mcp/README.md`](../mcp/README.md) — Package layout and quick reference inside `mcp/`.
-- [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) — Feather Browser `v1.5.0` architecture across Windows, Linux, and macOS.
+- [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) — Feather Browser `v1.5.0` architecture across Linux, macOS, and Windows.
 - [`docs/USER_GUIDE.md`](USER_GUIDE.md) — Installing Feather, CLI flags, Playwright/Puppeteer CDP connections, and the loopback HTTP control API.
 - [`docs/DEVELOPER.md`](DEVELOPER.md) — Building, testing, and releasing Feather Browser `v1.5.0` and `feather-mcp-server`.

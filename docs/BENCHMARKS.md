@@ -1,15 +1,14 @@
 # Feather Browser `v1.5.0` — Benchmarks, 30 FPS Desktop Recordings & Tradeoffs
 
-Feather Browser `v1.5.0` is a `1.05 MiB` (Windows) Rust host wrapping system WebView2 (Windows) and system Chromium (Linux/macOS) with explicit memory controls, a 4,805-domain blocker, and an MCP server. Every measurement and 30 FPS recording below is reproducible locally via scripts in [`tools/`](../tools/).
+Feather Browser `v1.5.0` is a lightweight Rust host built primarily for **Linux** servers, containers, and agent workloads (with native macOS and Windows builds), wrapping system Chromium (Linux/macOS) or OS WebView2 (Windows) with explicit memory controls, a 4,805-domain blocker, and an MCP server. Every measurement and 30 FPS recording below is reproducible locally via scripts in [`tools/`](../tools/).
 
-*Test hardware: Windows 11 x64 (`10.0.26300`), Intel Core i5-12600KF (16 threads), 32 GB RAM, NVIDIA GeForce RTX 3070 Ti (`2560x1440`), Feather Browser `v1.5.0` (`target/release/feather.exe`, `1.05 MiB`) vs. Google Chrome `159.0.8154.108`.*
+*Cross-platform benchmark scripts (`tools/benchmark-suite.mjs`, `tools/bench-tradeoffs.mjs`) run natively on Linux, macOS, and Windows. The reference 30 FPS desktop captures and telemetry below were collected on a dedicated GPU workstation (Intel Core i5-12600KF, 32 GB RAM, NVIDIA RTX 3070 Ti, Windows 11 x64 `10.0.26300`) comparing Feather Browser `v1.5.0` vs. Google Chrome `159.0.8154.108`.*
 
 ```bash
-# Reproducible local runners (Node.js 22+ and Python 3, zero npm dependencies for benchmarks)
+# Reproducible local runners on Linux, macOS, or Windows (Node.js 22+ and Python 3)
 node tools/benchmark-suite.mjs --tabs 1,5,10,25 --runs 3 --out docs/results/2026-12-21-v15-benchmark.json
 node tools/bench-tradeoffs.mjs --auto --out docs/results/2026-12-21-tradeoffs.json
-python tools/generate-v15-charts.py --input docs/results/2026-12-21-v15-benchmark.json --out-dir docs/benchmarks
-python tools/record-desktop-30fps.py
+python3 tools/generate-v15-charts.py --input docs/results/2026-12-21-v15-benchmark.json --out-dir docs/benchmarks
 ```
 
 ---

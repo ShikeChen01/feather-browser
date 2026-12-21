@@ -1,20 +1,15 @@
 # Feather Browser `v1.5.0` — CLI & Agent User Guide
 
-Feather Browser `v1.5.0` is a native Rust host (`1.05 MiB` on Windows) that wraps the OS-provided WebView2 runtime on Windows and system Chromium on Linux/macOS to keep full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, process caps, tracker blocking, and idle-tab suspension. It exposes standard Chrome DevTools Protocol (CDP), a loopback HTTP control API, and a stdio MCP server across **Windows, Linux, and macOS**.
+Feather Browser `v1.5.0` is a native Rust host built primarily for **Linux** servers, Docker containers, headless agent pools, and Linux workstations — with full support for **macOS** and **Windows**. It wraps system Chromium on Linux and macOS (`#![forbid(unsafe_code)]` Rust host) and the OS-provided WebView2 runtime on Windows (`1.05 MiB` Rust + Win32 host) to keep full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, process caps, tracker blocking, and idle-tab suspension/discarding over standard Chrome DevTools Protocol (CDP), a loopback HTTP control API, and stdio MCP.
 
 Platform implementation:
-- **Windows:** A `1.05 MiB` Rust host with a native Win32 toolbar (`native/toolbar_host.cpp`) instead of an HTML/Electron chrome process, wrapping system Microsoft Edge WebView2 with a **4,805-domain** flat-arena C++ blocker, V8 `--optimize-for-size`, disabled BFCache/Prerender2/SpareRenderer, WebView2 `TrySuspend` (`TrySuspendAsync`) + `EmptyWorkingSet` (`SetProcessWorkingSetSize`), scroll-preserving background tab discarding, `--headless` CDP, and a loopback HTTP control API.
-- **Linux & macOS:** A `#![forbid(unsafe_code)]` Rust host wrapping system Chromium/Chrome/Brave/Edge with the same **4,805-domain** blocklist via an `O(1)` loopback PAC script + HTTP `403` sink, V8 `--optimize-for-size`, `--renderer-limit` process capping, a `--memory-budget-mb` idle-tab discarding watchdog, `--headless` CDP, and the loopback HTTP control API.
-- **Web Platform Compatibility:** 3D WebGL/WebGPU (`60.2 FPS` on HexGL), WebSockets, WebAssembly (WASM), Shadow DOM, modern Forms, iframes, and Service Workers run directly on the underlying WebView2/Chromium engine.
+- **Linux & macOS:** A `#![forbid(unsafe_code)]` Rust host (`src/unix_host.rs`) wrapping system Chromium/Chrome/Brave/Edge with a **4,805-domain** blocklist via an `O(1)` loopback PAC script + HTTP `403` sink, V8 `--optimize-for-size`, disabled BFCache/Prerender2/SpareRenderer, `--renderer-limit` process capping, a `--memory-budget-mb` watchdog (`/proc/<pid>/smaps_rollup` on Linux, `ps` on macOS) for idle tab discarding, `--no-sandbox` container support, `--headless` CDP, and the loopback HTTP control API.
+- **Windows:** A `1.05 MiB` Rust host with a native Win32 toolbar (`native/toolbar_host.cpp`) instead of an HTML/Electron chrome process, wrapping system Microsoft Edge WebView2 with the same **4,805-domain** blocklist as a flat-arena C++ table, V8 `--optimize-for-size`, WebView2 `TrySuspend` (`TrySuspendAsync`) + `EmptyWorkingSet` (`SetProcessWorkingSetSize`), scroll-preserving background tab discarding, `--headless` CDP, and the loopback HTTP control API.
+- **Web Platform Compatibility:** 3D WebGL/WebGPU (`60.2 FPS` on HexGL), WebSockets, WebAssembly (WASM), Shadow DOM, modern Forms, iframes, and Service Workers run directly on the underlying Chromium / WebView2 engine.
 
 ---
 
 ## 1. Install
-
-### Windows 10/11 (x64)
-- **[Download `FeatherSetup.exe`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/FeatherSetup.exe)** (per-user install, no admin rights required) or **[`Feather-win64.zip`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/Feather-win64.zip)**.
-- Ships the `1.05 MiB` `feather.exe` Rust + Win32 host wrapping the OS-provided Microsoft Edge WebView2 runtime (pre-installed on Windows 10/11).
-- Silent/CI install: `FeatherSetup.exe --silent` · uninstall: `FeatherSetup.exe --uninstall --silent`.
 
 ### Linux (x64) — Servers, CI & Docker
 Download the native binary archive (pairs automatically with system Chromium, Chrome, Brave, Edge, or Playwright Chromium):
@@ -24,7 +19,7 @@ curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/downlo
 ./feather-linux-x64/feather --version
 ```
 
-**Docker / Container tip:** Inside unprivileged Linux containers where Chromium's user-namespace sandbox is unavailable, pass `--no-sandbox`:
+**Docker / Container usage:** Inside unprivileged Linux containers where Chromium's user-namespace sandbox is unavailable, pass `--no-sandbox`:
 
 ```bash
 ./feather-linux-x64/feather \
@@ -41,6 +36,11 @@ curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/downlo
 curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-macos-arm64.tar.gz | tar -xz
 ./feather-macos-arm64/feather --version
 ```
+
+### Windows 10/11 (x64)
+- **[Download `FeatherSetup.exe`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/FeatherSetup.exe)** (per-user install, no admin rights required) or **[`Feather-win64.zip`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/Feather-win64.zip)**.
+- Ships the `1.05 MiB` `feather.exe` Rust + Win32 host wrapping the OS-provided Microsoft Edge WebView2 runtime (pre-installed on Windows 10/11).
+- Silent/CI install: `FeatherSetup.exe --silent` · uninstall: `FeatherSetup.exe --uninstall --silent`.
 
 ---
 
@@ -82,7 +82,7 @@ Because Feather exposes standard Chromium CDP directly, agents have full access 
 
 ## 3. MCP Server (`mcp/` — `v1.5.0`)
 
-Feather includes a cross-platform stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server in [`mcp/`](../mcp/) (Node.js 22+) that drives headless Feather Browser `v1.5.0` (`feather` / `feather.exe --headless`) on **Windows, Linux, and macOS** over loopback CDP, verified by **75/75** automated end-to-end checks:
+Feather includes a cross-platform stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server in [`mcp/`](../mcp/) (Node.js 22+) that drives headless Feather Browser `v1.5.0` (`feather` / `feather.exe --headless`) on **Linux, macOS, and Windows** over loopback CDP, verified by **75/75** automated end-to-end checks:
 - **46 native `feather_*` tools** (`--compat feather`, default — **49/49** checks via `npm run smoke`): compact `[Label](eN)` text outlines, same-origin iframes, clicking, hovering, dragging, coordinate mouse (`xy`/wheel), typing, batch form fill, file upload, viewport resize, JS dialogs, deterministic assertions and locator generation, untruncated console logs, network inspection + `64 KB` response body previews, cookie CRUD, `localStorage`/`sessionStorage` + Playwright `storageState`, computed CSS styles, live `Fetch.*` mocking, `Emulation.*` overrides (including network profiles and `1–20x` CPU throttling), CDP performance tracing, Core Web Vitals insights, V8 heap snapshots, `set_content`, `@media print` PDF export, PNG screenshots, and multi-tab `tab_id` targeting.
 - **`@playwright/mcp` compatibility schema** (`--compat playwright` or `FEATHER_MCP_COMPAT=playwright` — **57 `browser_*` tools**, **17/17** checks via `npm run smoke:compat`).
 - **`chrome-devtools-mcp` compatibility schema** (`--compat devtools` or `FEATHER_MCP_COMPAT=devtools` — **32 tools**, **9/9** checks via `npm run smoke:devtools`).
@@ -114,13 +114,13 @@ Each MCP server lazily spawns a private headless Feather process with an isolate
 
 | Flag | Default | Platforms | Purpose |
 | --- | --- | --- | --- |
-| `--headless` | off | Win, Linux, macOS | Run headless for servers, Docker containers, CI, and automated sessions. |
-| `--remote-debugging-port <PORT>` | `9222` (Unix) / off (Win) | Win, Linux, macOS | Expose CDP on `127.0.0.1:<PORT>` (`0` selects an ephemeral port). |
-| `--remote-allow-origins <LIST>` | loopback only | Win, Linux, macOS | Comma-separated allowed WebSocket `Origin` values (e.g. `*` or `http://localhost:3000`). |
-| `--control-port <PORT>` | off | Win, Linux, macOS | Enable loopback HTTP JSON control API (`127.0.0.1:<PORT>`). |
-| `--data-dir` / `--user-data-dir <PATH>` | isolated | Win, Linux, macOS | Profile directory (or set `FEATHER_DATA_DIR`). |
-| `--no-blocker` | blocker on | Win, Linux, macOS | Disable Feather's built-in 4,805-domain ad/tracker blocker. |
-| `--close-after-ms <MS>` | off | Win, Linux, macOS | Exit cleanly after `<MS>` ms (useful for bounded jobs and CI smoke checks). |
+| `--headless` | off | Linux, macOS, Win | Run headless for servers, Docker containers, CI, and automated sessions. |
+| `--remote-debugging-port <PORT>` | `9222` (Unix) / off (Win) | Linux, macOS, Win | Expose CDP on `127.0.0.1:<PORT>` (`0` selects an ephemeral port). |
+| `--remote-allow-origins <LIST>` | loopback only | Linux, macOS, Win | Comma-separated allowed WebSocket `Origin` values (e.g. `*` or `http://localhost:3000`). |
+| `--control-port <PORT>` | off | Linux, macOS, Win | Enable loopback HTTP JSON control API (`127.0.0.1:<PORT>`). |
+| `--data-dir` / `--user-data-dir <PATH>` | isolated | Linux, macOS, Win | Profile directory (or set `FEATHER_DATA_DIR`). |
+| `--no-blocker` | blocker on | Linux, macOS, Win | Disable Feather's built-in 4,805-domain ad/tracker blocker. |
+| `--close-after-ms <MS>` | off | Linux, macOS, Win | Exit cleanly after `<MS>` ms (useful for bounded jobs and CI smoke checks). |
 | `--memory-budget-mb <MB>` | `1200` | Linux, macOS | Automatically discard/close oldest idle background tabs above budget. |
 | `--discard-after-secs <SECS>` | `600` | Linux, macOS | Automatically discard/close idle background tabs after `<SECS>`. |
 | `--renderer-limit <N>` | `6` | Linux, macOS | Cap Chromium renderer process count. |
@@ -135,5 +135,5 @@ All control endpoints bind strictly to `127.0.0.1`:
 - `GET /memory` — live private RAM across the entire process tree
 - `GET /open?url=<encoded>` — open a new tab
 - `GET /select?index=<N>` / `GET /close?index=<N>` — activate or close a tab
-- `GET /unload_others` — discard background tabs to free renderer memory (tabs retain their URL and reload on demand when reactivated; on Unix/headless targets, excess background pages are closed)
+- `GET /unload_others` — release background tab memory (on Linux/macOS/headless sessions, closes excess background pages; on interactive Windows sessions, discards background tabs while retaining their URL to reload on demand)
 - `GET /quit` — shut down cleanly and release all child processes

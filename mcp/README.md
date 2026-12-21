@@ -1,6 +1,6 @@
 # Feather MCP Server (`feather-mcp-server` v1.5.0)
 
-Stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for [Feather Browser `v1.5.0`](https://github.com/ShikeChen01/feather-browser) (`feather` / `feather.exe --headless`). Feather wraps the OS-provided WebView2 runtime on Windows (`1.05 MiB` Rust host with a native Win32 toolbar) and system Chromium on Linux/macOS to keep full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, renderer process caps, a `4,805`-domain tracker blocker, and idle-tab suspension.
+Stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for [Feather Browser `v1.5.0`](https://github.com/ShikeChen01/feather-browser) (`feather` / `feather.exe --headless`). Built primarily for Linux servers, containers, and workstations (`#![forbid(unsafe_code)]` Rust host wrapping system Chromium, with `FEATHER_NO_SANDBOX=1` container support), Feather also supports macOS (system Chromium) and Windows (`1.05 MiB` Rust + Win32 host wrapping OS-provided WebView2) — keeping full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, renderer process caps, a `4,805`-domain tracker blocker, and idle-tab discarding/suspension.
 
 - **Native mode (`--compat feather`, default):** **46** native `feather_*` tools (**49/49** `npm run smoke` checks)
 - **Playwright schema mode (`--compat playwright`):** **57** `@playwright/mcp` `browser_*` tools (**17/17** `npm run smoke:compat` checks)
@@ -12,15 +12,15 @@ Stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for
 ## Requirements & Supported Platforms
 
 - **Node.js 22** or later.
-- **Windows, Linux, and macOS:** Native **Feather Browser `v1.5.0`** (`feather` / `feather.exe`) installed from [GitHub Releases](https://github.com/ShikeChen01/feather-browser/releases/latest) or built locally from this repository (pairs with system WebView2 on Windows or system Chromium/Chrome on Linux and macOS).
+- **Linux, macOS, and Windows:** Native **Feather Browser `v1.5.0`** (`feather` / `feather.exe`) installed from [GitHub Releases](https://github.com/ShikeChen01/feather-browser/releases/latest) or built locally from this repository (pairs with system Chromium/Chrome on Linux and macOS, or system WebView2 on Windows).
 
 Executable lookup order:
 1. `FEATHER_BIN` environment variable (if set).
 2. Repository-local build (`../target/release/feather[.exe]`, then `../target/debug/feather[.exe]`) when run inside a `feather-browser` checkout.
 3. Platform install paths:
-   - **Windows:** `%LOCALAPPDATA%\Programs\Feather`, `%ProgramFiles%\Feather`, `%ProgramFiles(x86)%\Feather`
-   - **macOS:** `/Applications/Feather.app/Contents/MacOS/feather`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`
    - **Linux:** `/usr/local/bin`, `/usr/bin`, `~/.local/bin`, `~/.cargo/bin`
+   - **macOS:** `/Applications/Feather.app/Contents/MacOS/feather`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`
+   - **Windows:** `%LOCALAPPDATA%\Programs\Feather`, `%ProgramFiles%\Feather`, `%ProgramFiles(x86)%\Feather`
 4. `PATH`.
 
 ## Install & Register
@@ -133,9 +133,9 @@ agy mcp remove feather
 
 - **One private headless Feather per MCP server process.** Started lazily on the first browsing call and shut down cleanly when the client disconnects. Never attaches to or shares state with an interactive Feather browser window.
 - **Temporary profile by default.** Cookies and storage live under a per-session folder inside the platform data root and are deleted on exit:
-  - **Windows:** `%LOCALAPPDATA%\FeatherMCP\sessions\<id>`
-  - **macOS:** `~/Library/Application Support/FeatherMCP/sessions/<id>`
   - **Linux:** `$XDG_DATA_HOME/feather-mcp/sessions/<id>` (or `~/.local/share/feather-mcp/sessions/<id>`)
+  - **macOS:** `~/Library/Application Support/FeatherMCP/sessions/<id>`
+  - **Windows:** `%LOCALAPPDATA%\FeatherMCP\sessions\<id>`
   Set `FEATHER_MCP_PROFILE_DIR` to persist a profile across runs (use one server process per profile directory).
 - **Orphan cleanup.** If the server process terminates abruptly, Feather and its child processes exit with it; any leftover session directory or orphaned headless process identified by its recorded DevTools endpoint is cleaned up on the next startup.
 
