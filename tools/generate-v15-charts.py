@@ -451,15 +451,20 @@ def plot_capability_scorecard(report: dict[str, Any], out_path: Path) -> None:
         ("Archetype PNGs\n(5 Sites)", f4["screenshots_valid"], f4["total"], c4["screenshots_valid"] if c4 else None, c4["total"] if c4 else None, "browser"),
     ]
     if mcp.get("ran"):
-        t_cnt = mcp.get("tools_count", 37)
+        t_cnt = mcp.get("tools_count", 46)
         c_pass = mcp.get("checks_passed", 0)
         c_tot = mcp.get("checks_total", max(c_pass, 1))
-        rows.append((f"MCP Server\n({t_cnt} Tools)", c_pass, c_tot, None, None, "mcp"))
+        rows.append((f"MCP Native\n({t_cnt} Tools)", c_pass, c_tot, None, None, "mcp"))
         compat = mcp.get("compat") or {}
         if compat.get("ran"):
             cm_pass = compat.get("checks_passed", 0)
             cm_tot = compat.get("checks_total", max(cm_pass, 1))
-            rows.append(("MCP Compat\n(Playwright)", cm_pass, cm_tot, None, None, "mcp"))
+            rows.append(("MCP Playwright\n(57 Tools)", cm_pass, cm_tot, None, None, "mcp"))
+        devtools = mcp.get("devtools") or {}
+        if devtools.get("ran"):
+            dt_pass = devtools.get("checks_passed", 0)
+            dt_tot = devtools.get("checks_total", max(dt_pass, 1))
+            rows.append(("MCP DevTools\n(32 Tools)", dt_pass, dt_tot, None, None, "mcp"))
 
     y = np.arange(len(rows))[::-1]
     h = 0.34

@@ -3129,7 +3129,7 @@ function runMcpSmoke(featherBin) {
   }
   console.log('\n[MCP Smoke] Running mcp/ smoke suite...');
   const mainSmoke = execMcpScript(mcpDir, 'scripts/smoke.ts', 'smoke', featherBin);
-  const toolsCount = mainSmoke.tools_count ?? 37;
+  const toolsCount = mainSmoke.tools_count ?? 46;
   console.log(
     `  MCP Smoke: ${mainSmoke.passed ? 'PASS' : 'FAIL'} (${toolsCount} tools, ${mainSmoke.checks_passed}/${mainSmoke.checks_total} checks, ${mainSmoke.duration_ms} ms)`,
   );
@@ -3143,9 +3143,18 @@ function runMcpSmoke(featherBin) {
     );
   }
 
+  let devtools = { ran: false, reason: 'scripts/smoke-devtools.ts not found' };
+  if (fs.existsSync(path.join(mcpDir, 'scripts', 'smoke-devtools.ts'))) {
+    console.log('[MCP Smoke] Running mcp/ smoke:devtools suite...');
+    devtools = execMcpScript(mcpDir, 'scripts/smoke-devtools.ts', 'smoke:devtools', featherBin);
+    console.log(
+      `  MCP DevTools: ${devtools.passed ? 'PASS' : 'FAIL'} (${devtools.checks_passed}/${devtools.checks_total} checks, ${devtools.duration_ms} ms)`,
+    );
+  }
+
   return {
     ran: true,
-    passed: mainSmoke.passed && (!compat.ran || compat.passed),
+    passed: mainSmoke.passed && (!compat.ran || compat.passed) && (!devtools.ran || devtools.passed),
     exit_code: mainSmoke.exit_code,
     tools_count: toolsCount,
     checks_passed: mainSmoke.checks_passed,
@@ -3153,6 +3162,7 @@ function runMcpSmoke(featherBin) {
     duration_ms: mainSmoke.duration_ms,
     error: mainSmoke.error,
     compat,
+    devtools,
   };
 }
 

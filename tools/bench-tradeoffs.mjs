@@ -1,18 +1,19 @@
-// Honest Memory-vs-Performance Tradeoff Benchmark for Feather Browser.
+// Honest Memory-vs-Performance Tradeoff Benchmark for Feather Browser v1.5.0.
 //
-// Measures workloads where stock Chrome is expected to be faster than Feather's
-// memory-tuned Compatibility Host or pure-Rust `--engine feather` runtime:
-//   1. Heavy JS compute (prime sieve + large JSON round-trip)
+// Measures real GPU-on vs --disable-gpu software tradeoffs across Chrome 159 and
+// unified Feather Browser v1.5.0:
+//   1. Heavy JS compute (150k prime sieve + 2,500-item JSON round-trip)
 //   2. DOM mutation + forced layout reflow (3,000 nodes)
-//   3. Canvas 2D sustained drawing (1,200 rects/frame x 15 frames)
-//   4. WebGL shader draw throughput (GPU acceleration vs software / unsupported)
+//   3. Canvas 2D sustained composited rendering (130 radial-gradient glowing orbs +
+//      shadowBlur + blur filter + 'lighter' blending paced by requestAnimationFrame — zero getImageData!)
+//   4. WebGL shader draw throughput (hardware GPU vs SwiftShader software)
 //   5. Back/Forward navigation latency (BFCache on vs off)
 //
 // Usage (Node 22+, zero npm dependencies):
-//   node tools/bench-tradeoffs.mjs --auto [--out docs/results/2026-12-16-tradeoffs.json]
+//   node tools/bench-tradeoffs.mjs --auto [--out docs/results/2026-12-21-tradeoffs.json]
 //   node tools/bench-tradeoffs.mjs --cdp http://127.0.0.1:9222 --label "Custom"
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -46,8 +47,8 @@ function findChrome() {
 function findFeather() {
   const candidates = [
     process.env.FEATHER_BIN,
-    join(REPO_ROOT, 'dist', 'Feather', 'feather.exe'),
     join(REPO_ROOT, 'target', 'release', 'feather.exe'),
+    join(REPO_ROOT, 'dist', 'Feather', 'feather.exe'),
     join(REPO_ROOT, 'target', 'release', 'feather'),
   ].filter(Boolean);
   return candidates.find((p) => existsSync(p)) ?? null;
@@ -99,7 +100,7 @@ function connectCdp(wsUrl) {
         async evalJson(expression, timeoutMs = 45_000) {
           const reply = await this.send(
             'Runtime.evaluate',
-            { expression: `JSON.stringify((function(){ ${expression} })())`, awaitPromise: true, returnByValue: true },
+            { expression: `(async function(){ ${expression} })().then(v => JSON.stringify(v))`, awaitPromise: true, returnByValue: true },
             timeoutMs,
           );
           if (reply.exceptionDetails) {
@@ -260,21 +261,50 @@ async function runSuite(cdpBaseUrl, label, fixtureUrl) {
       domRuns.push(res.ms);
     }
 
-    // 3. Canvas 2D Sustained Drawing (1,200 rects + paths x 15 frames)
+    // 3. Canvas 2D Heavy GPU Fill-Rate & Filter Stress (130 radial-gradient glowing orbs
+    //    + shadowBlur + blur(2px) + 'lighter' compositing over real requestAnimationFrame — zero getImageData!)
     const canvas2d = await cdp.evalJson(`
       var c = document.getElementById('c2d');
       var ctx = c && c.getContext ? c.getContext('2d') : null;
       if (!ctx) return { supported: false };
-      var frames = 15;
+      var grads = ['#10b981', '#38bdf8', '#f59e0b', '#a78bfa', '#f472b6'].map(function(col) {
+        var g = ctx.createRadialGradient(0, 0, 1, 0, 0, 26);
+        g.addColorStop(0, col);
+        g.addColorStop(1, 'rgba(0,0,0,0)');
+        return g;
+      });
+      var frames = 0;
       var t0 = performance.now();
-      for (var f = 0; f < frames; f++) {
-        ctx.fillStyle = '#0f172a';
-        ctx.fillRect(0, 0, 640, 360);
-        for (var i = 0; i < 1200; i++) {
-          ctx.fillStyle = (i & 1) ? '#38bdf8' : '#22c55e';
-          ctx.fillRect((i * 17 + f * 5) % 620, (i * 31 + f * 3) % 340, 18, 12);
+      await new Promise(function(resolve) {
+        function tick() {
+          ctx.globalCompositeOperation = 'source-over';
+          ctx.filter = 'none';
+          ctx.shadowBlur = 0;
+          ctx.fillStyle = '#070d1c';
+          ctx.fillRect(0, 0, 640, 360);
+          ctx.globalCompositeOperation = 'lighter';
+          ctx.filter = 'blur(2px)';
+          ctx.shadowBlur = 12;
+          ctx.shadowColor = '#38bdf8';
+          for (var i = 0; i < 130; i++) {
+            var a = i * 0.21 + frames * 0.08;
+            var r = 20 + (i * 7.3) % 165;
+            var x = 320 + Math.cos(a) * r * 1.45;
+            var y = 180 + Math.sin(a) * r * 0.85;
+            ctx.save();
+            ctx.translate(x, y);
+            ctx.fillStyle = grads[i % grads.length];
+            ctx.beginPath();
+            ctx.arc(0, 0, 24, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          }
+          frames++;
+          if ((performance.now() - t0 >= 1500 && frames >= 6) || frames >= 120) return resolve();
+          requestAnimationFrame(tick);
         }
-      }
+        requestAnimationFrame(tick);
+      });
       var totalMs = performance.now() - t0;
       return { supported: true, frames: frames, totalMs: totalMs, msPerFrame: totalMs / frames, fps: (frames * 1000) / totalMs };
     `);
@@ -345,8 +375,9 @@ async function runSuite(cdpBaseUrl, label, fixtureUrl) {
       js_sieve_150k_ms: round1(median(jsSieveRuns)),
       js_json_2500_ms: round1(median(jsonRuns)),
       dom_3000_reflow_ms: round1(median(domRuns)),
-      canvas2d_15f_ms: canvas2d.supported ? round1(canvas2d.totalMs) : null,
+      canvas2d_ms_per_frame: canvas2d.supported ? round1(canvas2d.msPerFrame) : null,
       canvas2d_fps: canvas2d.supported ? round1(canvas2d.fps) : null,
+      canvas2d_frames: canvas2d.supported ? canvas2d.frames : null,
       webgl_supported: Boolean(webgl.supported),
       webgl_renderer: webgl.renderer ?? null,
       webgl_30f_ms: webgl.supported ? round1(webgl.totalMs) : null,
@@ -374,9 +405,13 @@ async function runManaged({ label, exe, args, env = {}, port, fixtureUrl }) {
     return { label, error: `${err.message}${stderr ? ` | stderr: ${stderr.slice(0, 300)}` : ''}` };
   } finally {
     try {
-      child.kill();
+      if (process.platform === 'win32' && child.pid) {
+        spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore' });
+      } else {
+        child.kill();
+      }
     } catch {}
-    await sleep(400);
+    await sleep(450);
   }
 }
 
@@ -424,11 +459,12 @@ async function main() {
         tempDirs.push(d2);
         results.push(
           await runManaged({
-            label: 'Chrome (headless, --disable-gpu + --optimize-for-size)',
+            label: 'Chrome 159 (headless, --disable-gpu + --optimize-for-size)',
             exe: chrome,
             args: [
               '--headless=new',
               '--disable-gpu',
+              '--enable-unsafe-swiftshader',
               '--js-flags=--optimize-for-size',
               '--disable-features=BackForwardCache,SpareRendererForSitePerProcess,Prerender2',
               '--remote-debugging-port=19402',
@@ -447,27 +483,30 @@ async function main() {
 
       if (feather) {
         if (process.platform === 'win32') {
-          const d3 = mkdtempSync(join(tmpdir(), 'feather-bench-wv2-'));
+          const d3 = mkdtempSync(join(tmpdir(), 'feather-bench-v15-gpu-'));
           tempDirs.push(d3);
           results.push(
             await runManaged({
-              label: 'Feather Compatibility Host (WebView2)',
+              label: 'Feather Browser v1.5.0 (headless, GPU on — Default)',
               exe: feather,
-              args: ['--remote-debugging-port', '19403', `${fixture.url}/`],
+              args: ['--headless', '--remote-debugging-port', '19403', '--data-dir', d3],
               env: { FEATHER_DATA_DIR: d3 },
               port: 19403,
               fixtureUrl: fixture.url,
             }),
           );
 
-          const d4 = mkdtempSync(join(tmpdir(), 'feather-bench-rust-'));
+          const d4 = mkdtempSync(join(tmpdir(), 'feather-bench-v15-nogpu-'));
           tempDirs.push(d4);
           results.push(
             await runManaged({
-              label: 'Feather Pure-Rust Engine (--engine feather --headless)',
+              label: 'Feather Browser v1.5.0 (headless, --disable-gpu + --optimize-for-size)',
               exe: feather,
-              args: ['--engine', 'feather', '--headless', '--remote-debugging-port', '19404'],
-              env: { FEATHER_DATA_DIR: d4 },
+              args: ['--headless', '--remote-debugging-port', '19404', '--data-dir', d4],
+              env: {
+                FEATHER_DATA_DIR: d4,
+                WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--disable-gpu --enable-unsafe-swiftshader --js-flags=--optimize-for-size',
+              },
               port: 19404,
               fixtureUrl: fixture.url,
             }),
@@ -477,7 +516,7 @@ async function main() {
           tempDirs.push(d3);
           results.push(
             await runManaged({
-              label: 'Feather Compatibility Host (Unix headless)',
+              label: 'Feather Browser v1.5.0 (Unix headless)',
               exe: feather,
               args: ['--headless', '--remote-debugging-port', '19403', '--data-dir', d3],
               port: 19403,
