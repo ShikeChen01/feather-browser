@@ -1,152 +1,85 @@
-# Feather Browser — Developer & Release Guide
+# Feather Browser `v1.5.0` — Developer & Release Guide
 
-Build, test, and release Feather Browser across **Linux, macOS, and Windows**. Before opening a pull request, read [`CONTRIBUTING.md`](../CONTRIBUTING.md) for our contributor quickstart, atomic commit style, sandbox security invariants, and testing standards.
+Build, test, and release unified **Feather Browser `v1.5.0`** across **Windows, Linux, and macOS**. Before opening a pull request, read [`CONTRIBUTING.md`](../CONTRIBUTING.md) for our contributor quickstart, atomic commit style, security invariants, and testing standards.
 
 ---
 
-## 1. Building & Testing on Linux and macOS
+## 1. Prerequisites
 
-### Prerequisites
-- **Rust 1.88+ (Edition 2024)** with `rustfmt` and `clippy`.
-- **Linux**: C++20 toolchain (`g++` or `clang++`) and standard runtime libraries for `dlopen` backends (`libicu-dev`, `libcurl4`, `libcairo2`, `libfreetype6`, `libfontconfig1`, `libharfbuzz0b`, `libjpeg-turbo8`, `libwebp7`, `fonts-dejavu-core`).
-- **macOS**: Xcode Command Line Tools (all OS frameworks and libraries are pre-installed).
-- **Node.js 22+** for `mcp/`.
+- **Rust 1.88+ (Edition 2024)** with `rustfmt` and `clippy` (`rustup component add rustfmt clippy`).
+- **Windows x64:** Visual Studio 2022 C++20 Build Tools (compiles `native/` C++20 helpers for Win32 UI, process-tree memory accounting, and the flat-arena blocker).
+- **Linux & macOS:** Standard Rust toolchain only (the Unix host in `src/unix_host.rs` is `#![forbid(unsafe_code)]` with `serde_json` as its only Cargo dependency; runtime requires system Chromium/Chrome/Brave/Edge).
+- **Node.js 22+:** For the official MCP server in `mcp/`.
 
-### Root Shell (`src/unix_host.rs`) — Compatibility Host + Native `--engine feather`
+---
+
+## 2. Building & Testing on Linux and macOS
+
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test -- --nocapture
 cargo build --release
 
-# Run pure-Rust headless engine over CDP
-./target/release/feather --engine feather --headless --remote-debugging-port 9222
-
-# Or run Compatibility Host mode
-./target/release/feather --headless --remote-debugging-port 9222
-```
-
-### Pure-Rust Engine Workspace (`engine/`) — All 28 Crates
-All 11 zero-OS-dependency core crates, all 9 safe-Rust layered crates, and all 8 native OS-leaf crates build and pass tests natively on Linux and macOS:
-
-```bash
-cd engine
-cargo clippy --no-deps --all-targets \
-  -p feather-wincrypto -p feather-encoding -p feather-icu -p feather-net \
-  -p feather-fetch -p feather-cdp -p feather-security -p feather-media \
-  -p feather-gfx -p feather-canvas -p feather-svg -p feather-sandbox \
-  -p feather-runtime -p feather-viewer -- -D warnings
-
-# 11 pure-Rust core crates (self-contained unit & integration tests)
-cargo test \
-  -p feather-bigint -p feather-date -p feather-dom -p feather-forms \
-  -p feather-regexp -p feather-style -p feather-webcore -p feather-xml
-cargo test -p feather-css --lib --test robustness --test selectors
-cargo test -p feather-html --lib --test parsing
-cargo test -p feather-url --lib
-
-# Native OS-leaf, sandbox, runtime, and viewer crates
-cargo build -p feather-sandbox --example sandbox_probe
-cargo test \
-  -p feather-wincrypto -p feather-icu -p feather-net -p feather-fetch \
-  -p feather-cdp -p feather-security -p feather-media -p feather-svg \
-  -p feather-sandbox -p feather-runtime -p feather-viewer
-cargo test -p feather-encoding --lib
-cargo test -p feather-canvas --lib --test canvas_suite
-cargo test -p feather-gfx --lib --test deferred --test l5b --test layers --test pixels --test scaled
-
-# Release headless engine binary
-cargo build --release -p feather-viewer
-```
-
-### Official 37-Tool MCP Server (`mcp/`, Node.js 22+)
-Builds and runs all **44 end-to-end smoke checks** across all 37 tools on **Linux, macOS, and Windows** (see [`docs/MCP.md`](MCP.md) and [`mcp/README.md`](../mcp/README.md)):
-
-```bash
-cd mcp
-npm ci
-npm run build
-npm run smoke
+# Launch headless Feather v1.5.0 over CDP
+./target/release/feather --headless --remote-debugging-port 9222 --memory-budget-mb 800
 ```
 
 ---
 
-## 2. Building & Testing on Windows x64
-
-Requires **Rust 1.88+ (Edition 2024)** and **Visual Studio 2022 C++20 Build Tools**.
+## 3. Building & Testing on Windows x64
 
 ```powershell
-# 1. Pure-Rust engine workspace (all 28 crates)
-Push-Location engine
-cargo clippy --no-deps -p feather-runtime -p feather-viewer --all-targets -- -D warnings
-cargo test -p feather-runtime
-cargo test -p feather-viewer
-cargo build --release -p feather-viewer --target-dir target\viewer
-Pop-Location
-
-# 2. Browser shell (use --test-threads=1 on Windows because process-tree
-#    memory tests inspect child processes of the test runner)
+# 1. Browser host + native C++20 helpers
+#    Use --test-threads=1 on Windows because process-tree memory tests inspect
+#    child processes of the test runner.
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test -- --test-threads=1
 cargo build --release
 
-# 3. Full release package (feather-viewer.exe, feather.exe, FeatherSetup.exe, Feather-win64.zip, SHA256SUMS.txt)
-.\tools\pack-release.ps1 -Build
-
-# 4. Native Windows installer (when touching installer/)
+# 2. Native Windows installer (FeatherSetup.exe + uninstaller)
 cargo clippy --manifest-path installer\Cargo.toml --target-dir target\installer --all-targets -- -D warnings
 cargo test --manifest-path installer\Cargo.toml --target-dir target\installer
 
-# 5. Official 37-tool MCP Server (+ Playwright compat) end-to-end smoke tests against headless Feather
-Push-Location mcp
-npm ci
-npm run build
-npm run smoke        # 44 native feather_* checks
-npm run smoke:compat # 13 @playwright/mcp drop-in compat checks
-Pop-Location
+# 3. Full release package (1.05 MiB feather.exe, FeatherSetup.exe, Feather-win64.zip, SHA256SUMS.txt)
+.\tools\pack-release.ps1 -Build
 ```
-
-> **Note:** On Windows, `discover_worker_exe` prefers `engine/target/viewer/release/feather-viewer.exe` over debug builds. Whenever you modify `engine/`, rebuild the release `feather-viewer` binary before running root integration tests or `mcp` smoke tests.
 
 ---
 
-## 3. Running Engine Conformance Suites
+## 4. Official MCP Server (`mcp/` — `v1.5.0`, Node.js 22+)
 
-Conformance suites (`test262`, `html5lib-tests`, `css-parsing-tests`, `wpt-*`, `Ahem.ttf`) are pinned at fixed commits in `engine/conformance/suites.json` and treated as read-only:
+Builds and runs both end-to-end verification suites against headless Feather Browser `v1.5.0` on **Windows, Linux, and macOS** (see [`docs/MCP.md`](MCP.md) and [`mcp/README.md`](../mcp/README.md)):
 
 ```bash
-cd engine
-node conformance/fetch.mjs
+cd mcp
+npm ci
+npm run build
+npm run smoke          # 44/44 checks across all 37 native feather_* tools
+npm run smoke:compat   # 13/13 checks across --compat playwright (21 browser_* tools) and --compat both (58 tools)
 ```
-
-See each crate's `engine/crates/<crate>/README.md` for its exact conformance command (for example `cargo run -p feather-js --release --example test262 -- --engine interp`).
 
 ---
 
-## 4. Reproducing `v1.5` Benchmarks, Charts & 60-Second Showcase Videos
+## 5. Reproducing Benchmarks & Demo Videos (Windows)
+
+Benchmark harnesses and chart generators live in [`tools/`](../tools/):
 
 ```powershell
-# Cross-platform v1.5 benchmark suite (Windows, Linux, macOS — zero npm dependencies)
-node tools\benchmark-suite.mjs --tabs 1,5,10,25 --runs 3 --out docs\results\2026-12-21-v15-benchmark.json
-python tools\generate-v15-charts.py --input docs\results\2026-12-21-v15-benchmark.json --out-dir docs\benchmarks
-
-# 60-second 1080p showcase videos + inline preview GIFs
-python tools\build-60s-demo.py              # 60s desktop 10-site demo + preview GIF
-python tools\record-benchmark-videos.py     # 60s Agent Workflow, Fleet Scaling & Graphics Tradeoff videos + GIFs
-
-# Compatibility Host 10-site memory capture + charts (Windows)
-python tools\record-2way-demo.py
-python tools\generate-2way-charts.py
+python tools\record-2way-demo.py       # Isolated Feather vs Chrome 10-site benchmark run + JSON/CSV
+python tools\generate-v15-charts.py    # Regenerate v1.5.0 benchmark charts in docs/benchmarks/
+python tools\build-60s-demo.py         # Build 60-second v1.5.0 demo video
 ```
 
 ---
 
-## 5. Automated CI & Multi-OS Releases
+## 6. Automated CI & Multi-OS Releases
 
-- **Pull Requests ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)):** Runs three jobs on every PR:
-  1. **`linux-engine-and-shell` (`ubuntu-latest`):** Installs native runtime libraries (`libicu`, `libcurl4`, `libcairo2`, `libfreetype6`, `libfontconfig1`, `libharfbuzz0b`, `libjpeg-turbo8`, `libwebp7`, `fonts-dejavu-core`), runs root shell `fmt`/`clippy`/`test`, strict engine `clippy -D warnings`, tests across all 11 pure crates and 14 native/core engine crates (including `feather-sandbox`, `feather-runtime`, `feather-viewer`, `feather-gfx`, `feather-canvas`, `feather-svg`), and builds release `feather-viewer` and `feather`.
-  2. **`macos-engine-and-shell` (`macos-latest`):** Runs root shell `fmt`/`clippy`/`test`, `cargo check -p feather-viewer`, and native macOS engine crate tests (`wincrypto`, `encoding`, `icu`, `net`, `media`, `gfx`, `sandbox`, `viewer`).
-  3. **`mcp-build` (`ubuntu-latest`):** Runs `npm ci && npm run build` on the official 37-tool MCP server in `mcp/`.
-- **Automatic Release Updates on `main` ([`.github/workflows/release.yml`](../.github/workflows/release.yml)):** Every code push to `main` (ignoring doc-only changes) automatically rebuilds **Windows x64** (`FeatherSetup.exe`, `Feather-win64.zip`), **Linux x64** (`feather-linux-x64.tar.gz`), and **macOS arm64 + x64** (`feather-macos-*.tar.gz`), regenerates `SHA256SUMS.txt`, and publishes/updates the GitHub Release matching `Cargo.toml`'s version.
-- **Cutting a new version:** Bump `version` in both `Cargo.toml` and `installer/Cargo.toml` together and merge into `main` (or push a matching `vX.Y.Z` tag).
+- **Pull Requests & Branch Pushes ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)):** Runs four jobs:
+  1. **`linux-ci` (`ubuntu-latest`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test -- --nocapture`, and `cargo build --release`.
+  2. **`macos-ci` (`macos-latest`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test -- --nocapture`, and `cargo build --release`.
+  3. **`windows-ci` (`windows-latest`):** Root `fmt`/`clippy`/`test -- --test-threads=1`/`build --release` plus `installer/` `clippy` and `test`.
+  4. **`mcp-build` (`ubuntu-latest`, Node.js 22):** `npm ci && npm run build` on the official `v1.5.0` MCP server in `mcp/`.
+- **Automatic Release Updates on `main` ([`.github/workflows/release.yml`](../.github/workflows/release.yml)):** Every code push to `main` (skipping doc-only changes) automatically rebuilds **Windows x64** (`FeatherSetup.exe`, `Feather-win64.zip` + automated install/SHA-256/repair/headless/uninstall smoke test), **Linux x64** (`feather-linux-x64.tar.gz`), and **macOS arm64 + x64** (`feather-macos-*.tar.gz`), regenerates `SHA256SUMS.txt`, and publishes/updates the GitHub Release matching `Cargo.toml`'s version.
+- **Cutting a new version:** Bump `version` in `Cargo.toml`, `installer/Cargo.toml`, and `mcp/package.json` (`mcp/src/config.ts`) together and merge into `main` (or push a matching `vX.Y.Z` tag).

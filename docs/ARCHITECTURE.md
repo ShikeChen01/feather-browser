@@ -1,64 +1,66 @@
-# Feather Browser — Architecture
+# Feather Browser `v1.5.0` — Architecture
 
-Feather is a **low-RAM browser built specifically for AI agent workloads** (Playwright, Puppeteer, Browser-Use, MCP, Claude Code, and multi-agent web swarms) that stays **compatible with Chrome** via the Chrome DevTools Protocol (CDP). It delivers this across **Linux, macOS, and Windows** through **two complementary modes** behind one CLI:
+Feather Browser `v1.5.0` is a **unified, low-RAM browser runtime built for AI agents and modern web workloads** across **Windows, Linux, and macOS**. It combines a compact native Rust host, a built-in **4,805-domain ad/tracker blocker**, aggressive V8 and tab memory governance, standard **Chrome DevTools Protocol (CDP)**, a loopback HTTP fleet control API, and an official **MCP Server (`mcp/`)** — delivering **100% Chromium web platform parity** (3D WebGL/WebGPU, WebSockets, WebAssembly, Shadow DOM, modern Forms, iframes, Service Workers, and real web games) at a fraction of stock Chrome's RAM footprint.
 
 ```mermaid
 flowchart LR
-    AGENT["AI Agent / Automation Client<br/>(Playwright · Puppeteer · Browser-Use · MCP)"]
+    AGENT["AI Agent / Automation Client\n(Claude Code · Antigravity · Cursor · Playwright · Puppeteer · Browser-Use)"]
+    MCP["Official MCP Server (mcp/ v1.5.0)\n37 native feather_* tools · 21 browser_* compat tools\nCompact [Label](eN) Outlines · Fetch Mocking · PDF & PNG"]
 
-    AGENT -->|"Mode 1: Pure-Rust Headless Engine<br/>(--engine feather --headless + mcp/)"| ENGINE_HOST
-    AGENT -->|"Mode 2: Compatibility Host<br/>(default on Linux / macOS / Windows)"| COMPAT_HOST
+    AGENT -->|"stdio MCP"| MCP
+    MCP -->|"Loopback CDP"| FEATHER
+    AGENT -->|"Direct CDP / Fleet HTTP API"| FEATHER
 
-    subgraph ENGINE_HOST["Mode 1: Pure-Rust Agent Engine (~15 MB / tab · Win / Linux / macOS)"]
-        MCP["Official MCP Server (mcp/)<br/>37 tools · text outlines · PDF & PNG"]
-        BRK["Trusted Broker + Chromium-Aligned CDP Server<br/>(feather-viewer · feather-cdp · feather-fetch)"]
-        WKR["OS-Sandboxed Content Worker<br/>(HTML5 · DOM · CSS · Layout · JS 98.25% test262)<br/>Win: AppContainer + ACG · Linux: seccomp-bpf + memfd · macOS: Seatbelt"]
-        MCP --> BRK
-        BRK <-->|"Framed IPC + Shared Framebuffer"| WKR
+    subgraph FEATHER["Unified Feather Browser v1.5.0 (feather / feather.exe)"]
+        WIN["Windows Host (1.05 MiB Rust + Win32 UI)\nFlat-Arena 4,805-Domain C++ Blocker\nLazy WebView2 · Auto-Hibernate · EmptyWorkingSet"]
+        UNIX["Linux & macOS Host (#![forbid(unsafe_code)] Rust)\nO(1) Loopback PAC 4,805-Domain Blocker + 403 Sink\nRAM Budget Watchdog · Idle Tab Reaping"]
+        TUN["Shared Memory-Tuned Runtime Policy\nV8 --optimize-for-size · No BFCache/Prerender2/SpareRenderer\n--renderer-process-limit=6 · Full --headless CDP"]
+        WIN --- TUN
+        UNIX --- TUN
     end
 
-    subgraph COMPAT_HOST["Mode 2: Compatibility Host (2x–20x less RAM than stock Chrome)"]
-        BLK["4,805-Domain Ad & Tracker Blocker<br/>Linux/macOS: Loopback PAC + 403 Sink | Win: Flat-Arena C++"]
-        MEM["Process-Tree RAM Watchdog & Idle Tab Reaping<br/>Linux: /proc | macOS: ps | Win: EX2 + EmptyWorkingSet"]
-        TUN["Memory-Tuned Runtime Launch<br/>V8 --optimize-for-size · No BFCache/Prerender2 · Cap Renderers"]
-        BLK --- MEM --- TUN
-        TUN --> CHROM["Linux & macOS: System Chromium / Chrome<br/>Windows: Tuned WebView2"]
-    end
+    TUN --> WEB["Full Chromium Web Platform\n(Win: Tuned WebView2 · Linux/macOS: Tuned Chromium)\nWebGL · WASM · WebSockets · Shadow DOM · iframes"]
 ```
 
 ---
 
-## Mode 1: Pure-Rust Headless Engine (`--engine feather --headless`) & 37-Tool MCP Server (`mcp/`)
+## 1. Windows Host (`src/win_main.rs` + `native/`)
 
-Feather's core is a **28-crate clean-room Rust browser engine** in [`engine/`](../engine/) paired with an official **37-tool** cross-platform stdio MCP server in [`mcp/`](../mcp/).
+Feather for Windows compiles into a **`1.05 MiB`** native Rust + Win32 executable that eliminates Chromium's heavy browser-chrome overhead while retaining full Edge WebView2 web compatibility:
 
-- **Purpose-built for AI agent workloads:**
-  - **Bytecode JS interpreter (JIT-free):** `feather-js` runs a NaN-boxed register-bytecode interpreter with lazy function compilation, inline caches, and incremental mark-sweep GC (**52,860 / 53,801 = 98.25% `test262`**, 0 crashes). Staying JIT-free keeps per-tab memory small and lets the OS sandbox enforce strict W^X / **Arbitrary Code Guard (ACG)** unconditionally.
-  - **Lightweight 2D rendering & zero-dependency PDF:** `feather-layout`, `feather-gfx`, `feather-canvas`, `feather-svg`, and `feather-viewer`'s pure-Rust PDF 1.4 writer render CSS/Flex/Grid, SVG, Canvas 2D, PNG/JPEG screenshots, and paginated PDFs (`Page.printToPDF`) off-screen without spawning a GPU compositor process.
-  - **Chromium-aligned CDP:** Supports standard `Runtime.*` events (`consoleAPICalled`, `exceptionThrown`), RemoteObject registry (`awaitPromise`, `returnByValue`, `callFunctionOn`, `getProperties`, `releaseObject`), `Page.*` (`setDocumentContent`, `printToPDF`, `captureScreenshot`, JS dialog events), `Network.*` (`getResponseBody`, cookie CRUD, cache control), `Emulation.*` (User-Agent, media features, script toggle, timezone, locale, geolocation), `DOM.*` (`describeNode`, `focus`, `resolveNode`, `requestNode`, broker-validated `setFileInputFiles`), and `Fetch.*` request interception (`enable`/`requestPaused`/`continueRequest`/`fulfillRequest`/`failRequest`).
-  - **Minimal attack surface & dependencies:** **20 of the 28 engine crates are `#![forbid(unsafe_code)]`**, and the entire engine workspace uses only **one** external runtime crate (`unicode-id-start`). Crypto, ICU, TLS/HTTP, 2D graphics, and OS sandboxing delegate directly to 8 thin OS-leaf crates.
-  - **Rule-of-2 content isolation:** Web parsing, DOM, layout, and JS run inside an unprivileged content worker process (`feather-viewer --content-worker`) with zero direct network or filesystem access; all HTTP fetches, cookies, file uploads, and framebuffers cross an explicit trusted broker.
-- **Native cross-platform execution:**
-  - **Windows:** AppContainer + Low-IL + ACG + Job Object, WinHTTP, CNG, System32 `icu.dll`, Direct2D/DirectWrite/WIC, WMF/WASAPI.
-  - **Linux:** `seccomp-bpf` + namespaces + `PR_SET_PDEATHSIG` + `memfd_create`, `dlopen` `libcurl`, `libcrypto` + `getrandom`, `libicu`, POSIX `iconv`, `dlopen` Cairo/FreeType/Fontconfig/HarfBuzz/libjpeg/libwebp, `/proc` memory accounting.
-  - **macOS:** Seatbelt (`sandbox_init`) + POSIX shm, `dlopen` `libcurl`, CommonCrypto, `libicucore`, POSIX `iconv`, CoreGraphics/CoreText/ImageIO, `proc_pidinfo`/Mach memory accounting.
-
-For full crate-by-crate internals, pipeline diagrams, and conformance numbers, see [`engine/docs/ARCHITECTURE.md`](../engine/docs/ARCHITECTURE.md) and [`docs/LINUX_PORT.md`](LINUX_PORT.md).
+- **Native Win32 Toolbar & Lazy WebView2 (`native/toolbar_host.cpp`, `src/native_ui.rs`):** Zero WebView2 renderer processes start on cold idle (**2.7 MB**), avoiding Chromium's ~140 MB UI overhead. A start page lives directly inside the native UI until the user or agent opens a URL.
+- **Flat-Arena C++ Blocker (`native/blocker.cpp`):** Open-addressed FNV-1a hash table over a single contiguous byte buffer holding **4,805 ad and tracker domains** (< 0.5 MB total, zero per-entry heap allocations). Ad and tracker requests are dropped before extra third-party frames and renderer processes ever spawn.
+- **Memory-Tuned Chromium Flags (`src/win_main.rs`):** Launches every WebView2 environment with `--js-flags=--optimize-for-size`, `--renderer-process-limit=6`, and disabled `BackForwardCache`, `SpareRendererForSitePerProcess`, `Prerender2`, `OptimizationHints`, `MediaRouter`, `Translate`, and `CalculateNativeWinOcclusion`.
+- **Automatic Hibernation, Trimming & Scroll-Preserving Unload (`native/memstat.cpp`, `src/view.rs`):** Background tabs enter low-memory mode immediately, freeze after idle (`TrySuspend` + `EmptyWorkingSet`), and unload cleanly while preserving URL and scroll position when idle limits or RAM budgets are reached.
+- **Headless CDP & Isolated Automation:** `--headless` and `--remote-debugging-port` run cleanly without visible windows, and when remote debugging is active, automation sessions run inside dedicated `--data-dir` profiles isolated from any interactive browsing window.
 
 ---
 
-## Mode 2: Compatibility Host (Linux, macOS, Windows)
+## 2. Linux & macOS Host (`src/unix_host.rs`)
 
-For workloads requiring full desktop browser APIs (WebAssembly, WebGL/WebGPU, WebRTC, IndexedDB, Service Workers), Feather's default Compatibility Host runs system Chromium or WebView2 under strict memory governance — **without forking Chromium's source tree**:
+Feather for Linux and macOS is a zero-unsafe (**`#![forbid(unsafe_code)]`**) native Rust host that compiles cleanly on `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-apple-darwin`:
 
-### Linux & macOS (`src/unix_host.rs`)
-- **Zero-Unsafe Native Rust Host (`#![forbid(unsafe_code)]`):** Compiles cleanly on `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-apple-darwin`, hosting both `--engine feather --headless` and the Chromium Compatibility Host behind one CLI.
-- **Auto-Discovery + Tuned Launch:** Discovers system Chromium / Chrome / Brave / Edge / Playwright Chromium and launches it with `--js-flags=--optimize-for-size`, disabled BFCache/SpareRenderer/Prerender2/MediaRouter/OptimizationHints, `--renderer-process-limit=6`, and `--headless=new` (plus `--no-sandbox` for Linux Docker containers).
-- **Zero-Interference 4,805-Domain Blocker:** Serves an O(1) `Object.create(null)` PAC script on loopback (`--proxy-pac-url`) that blackholes ad/tracker domains via a local 403 sink while routing real sites `"DIRECT"` — keeping the CDP WebSocket completely untouched for Playwright/Puppeteer.
-- **Process-Tree RAM Watchdog:** Reads full process-tree memory via `/proc/<pid>/smaps_rollup` on Linux and `ps` on macOS, automatically closing stale background tabs when `--memory-budget-mb` or `--discard-after-secs` is exceeded.
+- **Auto-Discovery + Tuned Launch:** Discovers system Chromium, Chrome, Brave, Edge, or Playwright Chromium (or uses `--browser-bin` / `FEATHER_BROWSER_BIN`) and launches it with `--js-flags=--optimize-for-size`, disabled BFCache/SpareRenderer/Prerender2/MediaRouter/OptimizationHints, `--renderer-process-limit=6`, and `--headless=new` (plus `--no-sandbox` for unprivileged Linux containers).
+- **Zero-Interference 4,805-Domain Blocker (`src/blocklist.rs`):** Serves an O(1) `Object.create(null)` PAC script on loopback (`--proxy-pac-url`) that blackholes ad and tracker domains to a local HTTP 403 sink while routing real sites `"DIRECT"` — keeping the CDP WebSocket completely untouched for MCP, Playwright, and Puppeteer. Supports custom blocklists via `--extra-blocklist`.
+- **Process-Tree RAM Watchdog:** Measures full process-tree memory via `/proc/<pid>/smaps_rollup` on Linux and `ps` on macOS, automatically closing excess idle background tabs when `--memory-budget-mb` or `--discard-after-secs` is exceeded.
+- **Loopback Fleet Control API (`--control-port`):** Exposes lightweight JSON endpoints strictly on `127.0.0.1` (`/state`, `/memory`, `/open`, `/select`, `/close`, `/unload_others`, `/quit`) for orchestrators managing multi-agent browser fleets.
 
-### Windows (`src/win_main.rs` + `native/`)
-- **Native Win32 Toolbar & Lazy WebView2 (`native/toolbar_host.cpp`):** Zero WebView2 processes start on cold idle (**2.7 MB**), avoiding Chromium's ~140 MB UI overhead.
-- **Flat-Arena C++ Blocker (`native/blocker.cpp`):** Open-addressed FNV-1a hash table over a single contiguous byte buffer holding **4,805 ad/tracker domains** (< 0.5 MB, zero per-entry heap allocations) dropping ad requests before extra renderer processes spawn.
-- **Memory Trimming & Scroll-Preserving Unload (`native/memstat.cpp`, `src/view.rs`):** Background tabs enter low-memory mode immediately, freeze after 30 s (`TrySuspend` + `EmptyWorkingSet`), and unload cleanly while saving scroll position.
-- **Isolated Automation:** When `--remote-debugging-port` is active, browser chrome runs in an isolated profile so AI agents never inspect or script UI surfaces.
+---
+
+## 3. Official MCP Server (`mcp/` — `v1.5.0`)
+
+Feather's cross-platform Node.js 22+ stdio MCP server drives unified Feather Browser `v1.5.0` (`--headless --remote-debugging-port 0 --data-dir <session>`) over loopback CDP:
+
+- **37 Native `feather_*` Tools (44/44 smoke checks):** Compact reading-order `[Label](eN)` text outlines with pagination/search/CSS scoping, same-origin `<iframe>` traversal, batch form fill, file upload, drag-and-drop, viewport resize, JS dialog handling, CDP console and network inspection (with up to 64 KB response body previews), live `Fetch.*` network mocking/aborting, full `Emulation.*` overrides, `@media print` PDF export, PNG screenshots, cookie CRUD, and background `tab_id` targeting across up to 64 tabs.
+- **1-Line `@playwright/mcp` Drop-In Compatibility (13/13 compat checks):** `--compat playwright` (or `FEATHER_MCP_COMPAT=playwright`) exposes all 21 standard `browser_*` tools with identical external contracts, and `--compat both` exposes all 58 tools simultaneously.
+- **Ephemeral Isolation & Orphan Cleanup:** Every server spawns its own private headless Feather process with a temporary session directory (or persistent `FEATHER_MCP_PROFILE_DIR`) and tracks active runs via loopback `wsUrl` records so crashed sessions are cleaned up safely without touching interactive Feather windows.
+
+See [`docs/MCP.md`](MCP.md) for full MCP tool documentation, comparison tables, and production recipes.
+
+---
+
+## 4. Security & Isolation Invariants
+
+- **Loopback-Only Control & Debugging:** Both CDP (`--remote-debugging-port`) and the fleet HTTP API (`--control-port`) bind exclusively to `127.0.0.1`.
+- **Isolated Profiles:** Automation and MCP sessions use dedicated per-session `--data-dir` profiles separate from interactive user sessions, with ephemeral session directories removed on exit.
+- **Minimal Native Surface:** The Linux/macOS host is `#![forbid(unsafe_code)]` with only `serde_json` as a Cargo dependency. On Windows, C++20 native helpers (`native/`) use RAII handles, contiguous flat-arena buffers, and bounds-checked FFI boundaries.
