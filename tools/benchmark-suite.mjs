@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 /**
- * Feather Browser v1.5 — Comprehensive Cross-Platform Benchmark & Verification Suite
+ * Feather Browser v1.5.0 — Comprehensive Cross-Platform Benchmark & Verification Suite
  *
  * Zero third-party dependencies: uses Node.js 22+ built-ins only (`node:http`,
  * `node:net`, `node:crypto`, `node:zlib`, `node:fs`, `node:os`, `node:path`,
  * `node:child_process`, native `WebSocket` and `fetch`).
  *
- * Four-pillar evaluation (Feather Pure-Rust vs Headless Chrome/Chromium):
+ * Four-pillar evaluation (Feather Browser v1.5.0 vs Google Chrome):
  *   Pillar 1 — Functional & Browser Capability Matrix (12 Web Platform + 16 CDP v1.5)
  *   Pillar 2 — AI Agent End-to-End Workflow & Cold-Start Latency (median of --runs)
  *   Pillar 3 — Fleet Density & Horizontal Tab Scaling (OS process-tree RAM + binary size)
  *   Pillar 4 — Real-World Web Archetype Parity & Performance (5 deterministic archetypes)
- *   + Optional MCP Server smoke test integration (37 tools / 44 checks)
+ *   + Optional MCP Server smoke test integration (`smoke` + `smoke:compat`)
  *
  * Usage:
  *   node tools/benchmark-suite.mjs [options]
@@ -21,8 +21,8 @@
  *     --chrome-bin <path>   Path to Chrome/Chromium binary (auto-detected; optional)
  *     --tabs <csv>          Tab counts for scaling bench (default: 1,5,10,25; max 50)
  *     --runs <n>            Latency median runs (default: 3)
- *     --skip-mcp            Skip mcp/ npm run smoke integration
- *     --no-sandbox          Forward --no-sandbox to Chrome (and Feather on Unix)
+ *     --skip-mcp            Skip mcp/ smoke suite integration
+ *     --no-sandbox          Forward --no-sandbox to Chrome (and Feather on Linux/macOS)
  */
 
 import { spawn, spawnSync } from 'node:child_process';
@@ -131,18 +131,6 @@ function detectFeatherBin(explicit) {
   return candidates.find((p) => fs.existsSync(p)) ?? null;
 }
 
-function detectWorkerBin(featherBin) {
-  const isWin = process.platform === 'win32';
-  const name = isWin ? 'feather-viewer.exe' : 'feather-viewer';
-  const candidates = [
-    featherBin ? path.join(path.dirname(featherBin), name) : null,
-    path.join(REPO_ROOT, 'engine', 'target', 'viewer', 'release', name),
-    path.join(REPO_ROOT, 'target', 'release', name),
-    path.join(REPO_ROOT, 'dist', 'Feather', name),
-  ].filter(Boolean);
-  return candidates.find((p) => fs.existsSync(p)) ?? null;
-}
-
 function detectChromeBin(explicit) {
   if (explicit) return fs.existsSync(explicit) ? explicit : null;
   const candidates = [process.env.CHROME_BIN];
@@ -197,15 +185,15 @@ function getDirSizeBytes(dirPath, maxDepth = 5) {
 }
 
 function measureBinaryFootprint(featherBin, chromeBin) {
-  const workerBin = detectWorkerBin(featherBin);
   const featherBytes = featherBin && fs.existsSync(featherBin) ? fs.statSync(featherBin).size : 0;
-  const workerBytes = workerBin && fs.existsSync(workerBin) ? fs.statSync(workerBin).size : 0;
   const feather = {
     feather_bin_path: featherBin,
     feather_bin_mb: toMB(featherBytes),
-    worker_bin_path: workerBin,
-    worker_bin_mb: workerBin ? toMB(workerBytes) : null,
-    total_mb: toMB(featherBytes + workerBytes),
+    total_mb: toMB(featherBytes),
+    runtime_note:
+      process.platform === 'win32'
+        ? 'Single native Win32 binary; uses OS pre-installed WebView2 Runtime'
+        : 'Lightweight native host driving system Chromium runtime',
   };
 
   let chrome = null;
@@ -351,7 +339,6 @@ function inspectPngBuffer(buf) {
   const stride = 1 + rowBytes;
 
   if (raw.length < stride * height) {
-    // Still count distinct bytes as fallback if interlaced
     const sampleSet = new Set();
     const step = Math.max(1, Math.floor(raw.length / 4000));
     for (let i = 0; i < raw.length; i += step) sampleSet.add(raw[i]);
@@ -391,12 +378,9 @@ function inspectPngBuffer(buf) {
     if (y % yStep === 0 && bitDepth === 8) {
       for (let x = 0; x < width; x += xStep) {
         const p = x * bpp;
-        let key;
-        if (channels >= 3) {
-          key = (curRow[p] << 16) | (curRow[p + 1] << 8) | curRow[p + 2];
-        } else {
-          key = curRow[p];
-        }
+        const key = channels >= 3
+          ? (curRow[p] << 16) | (curRow[p + 1] << 8) | curRow[p + 2]
+          : curRow[p];
         colors.add(key);
         if (colors.size >= 512) break;
       }
@@ -439,7 +423,7 @@ function buildCapabilityPageHtml() {
 </head>
 <body>
   <header>
-    <h1 id="page-title" style="margin:0;font-size:18px;">Feather v1.5 Capability Fixture</h1>
+    <h1 id="page-title" style="margin:0;font-size:18px;">Feather Browser v1.5.0 Capability Fixture</h1>
     <nav><a id="next-link" href="/next" style="color:#38bdf8;">Next Page</a></nav>
   </header>
 
@@ -564,7 +548,7 @@ function buildAgentWorkflowHtml() {
       <h1 style="margin:0 0 4px 0;font-size:20px;">Agent Ops Portal</h1>
       <p style="margin:0;color:#94a3b8;">Deterministic 7-step AI browser agent benchmark fixture</p>
     </div>
-    <span class="badge">v1.5 Live</span>
+    <span class="badge">v1.5.0 Live</span>
   </div>
   <nav class="card" style="display:flex;gap:14px;">
     <a href="/archetype/tech_docs">Docs</a>
@@ -592,7 +576,7 @@ function buildAgentWorkflowHtml() {
       <tbody>
         <tr><td>SKU-101</td><td>Edge Compute Node</td><td>42</td><td>Ready</td></tr>
         <tr><td>SKU-102</td><td>Low-RAM Browser Pod</td><td>250</td><td>Active</td></tr>
-        <tr><td>SKU-103</td><td>Rust Sandbox Worker</td><td>1000</td><td>Verified</td></tr>
+        <tr><td>SKU-103</td><td>Feather Agent Host</td><td>1000</td><td>Verified</td></tr>
       </tbody>
     </table>
   </section>
@@ -675,8 +659,8 @@ function buildBenchTabHtml(tabIndex) {
 
 function buildArchetypeTechDocs() {
   const navLinks = [
-    'Getting Started', 'Architecture', 'Pure-Rust Engine', 'CDP Protocol', 'Fetch Interception',
-    'PDF Printing', 'Emulation API', 'Security Sandbox', 'Memory Tuning', 'MCP Integration',
+    'Getting Started', 'Architecture', 'Memory Tuning', 'CDP Protocol', 'Fetch Interception',
+    'PDF Printing', 'Emulation API', 'Tracker Blocker', 'Auto-Hibernate', 'MCP Integration',
     'CLI Reference', 'Troubleshooting', 'Release Notes', 'Migration Guide',
   ];
   return `<!doctype html>
@@ -704,14 +688,14 @@ function buildArchetypeTechDocs() {
     </nav>
   </aside>
   <main>
-    <h1>Feather Browser v1.5 Engine Reference</h1>
-    <p>Feather pairs a native sandboxed pure-Rust rendering engine with full Chromium DevTools Protocol parity for autonomous AI agent fleets.</p>
+    <h1>Feather Browser v1.5.0 Reference</h1>
+    <p>Feather pairs a native Win32/Unix low-RAM browser host with 100% Chromium web compatibility, built-in 4,805-host tracker blocking, and full CDP parity for desktop users and AI agents.</p>
     <div class="callout">
-      <strong>Performance Note:</strong> Each background tab is automatically compacted after layout, allowing hundreds of concurrent headless agent tabs per gigabyte of RAM.
+      <strong>Performance Note:</strong> Feather ships as a ~1 MB native executable, enforces strict memory tuning and auto-hibernation, and eliminates background telemetry bloat.
     </div>
     <h2 id="sec-0">1. Quick Start Headless Session</h2>
-    <p>Launch Feather in pure-Rust headless mode on any loopback port and attach via CDP or the official Model Context Protocol server.</p>
-    <pre><code>feather --engine feather --headless --remote-debugging-port 9222
+    <p>Launch Feather in headless mode on any loopback port and attach via CDP or the official Model Context Protocol server.</p>
+    <pre><code>feather --headless --remote-debugging-port 9222
 curl http://127.0.0.1:9222/json/version</code></pre>
     <h2 id="sec-3">2. Network Interception &amp; Mocking</h2>
     <p>Use the CDP Fetch domain to intercept requests before they hit the network, inject synthetic JSON responses, or simulate offline failures deterministically.</p>
@@ -731,13 +715,13 @@ await cdp.send('Fetch.fulfillRequest', {
 
 function buildArchetypeNewsEditorial() {
   const articles = [
-    ['Systems', 'Pure-Rust Browsers Cut Agent Fleet RAM by an Order of Magnitude', 'Engineering teams running parallel LLM workflows report steep reductions in memory pressure.'],
+    ['Systems', 'Memory-Tuned Native Browser Hosts Cut RAM Without Sacrificing Web Compat', 'Engineering teams running parallel LLM workflows and daily browsing report steep reductions in memory pressure.'],
     ['AI Agents', 'Structured Snapshots Replace Fragile Pixel-Only Web Automation', 'Semantic DOM outlines paired with targeted screenshots reduce token spend across multi-step tasks.'],
-    ['Security', 'AppContainer and Seccomp Isolation for Untrusted Web Content', 'Sandboxed renderer workers ensure untrusted markup never touches host filesystem paths.'],
-    ['Protocols', 'CDP v1.5 Brings Fetch Interception and Emulation Parity', 'Developers can now mock APIs, emulate dark mode, and override timezones across engines.'],
+    ['Privacy', 'Built-In 4,805-Host Ad & Tracker Blocking Cuts Network Overhead', 'Blocking tracking pixels and ad scripts before execution speeds up page loads and lowers heap usage.'],
+    ['Protocols', 'CDP v1.5 Brings Full Fetch Interception and Emulation Support', 'Developers can mock APIs, emulate dark mode, and override timezones across desktop and headless sessions.'],
     ['Benchmarks', 'Measuring Marginal RAM per Tab Across 25 Concurrent Workloads', 'Full OS process-tree accounting reveals hidden helper process overhead in multi-process browsers.'],
-    ['Standards', 'CSS Grid and Flexbox Layout Fidelity in Lightweight Engines', 'Modern layout primitives enable faithful rendering of editorial grids and application shells.'],
-    ['Cloud', 'High-Density Browser Containers on 2 GB Edge Instances', 'Compact binary footprints under 20 MB eliminate multi-hundred-megabyte Chromium layers.'],
+    ['Standards', '100% HTML5, Shadow DOM, WebSocket, and CSS Grid Compatibility', 'Full standards compliance ensures enterprise dashboards, SPAs, and modern web apps work out of the box.'],
+    ['Cloud', 'High-Density Browser Fleets on Compact Edge Instances', 'A 1 MB native launcher and aggressive tab hibernation unlock higher concurrency per gigabyte of RAM.'],
     ['Tooling', 'Zero-Dependency Verification Suites Eliminate CI Flake', 'Self-hosted loopback fixtures keep regression tests deterministic across Windows, Linux, and macOS.'],
     ['Open Source', 'Cross-Platform MCP Servers Standardize Browser Control', 'Thirty-seven typed tools let coding agents inspect console logs, network bodies, and PDFs.'],
   ];
@@ -767,7 +751,7 @@ function buildArchetypeNewsEditorial() {
       <a href="#top">Front Page</a>
       <a href="#systems">Systems</a>
       <a href="#ai">AI Agents</a>
-      <a href="#security">Security</a>
+      <a href="#privacy">Privacy</a>
       <a href="#benchmarks">Benchmarks</a>
     </nav>
   </header>
@@ -775,8 +759,8 @@ function buildArchetypeNewsEditorial() {
     <section class="hero" id="top">
       <div>
         <span class="kicker">Special Report</span>
-        <h1 style="margin:6px 0 10px 0;">Inside the Next Generation of Lightweight Headless Engines</h1>
-        <p>As autonomous software agents scale from single-tab scripts to persistent multi-tab fleets, browser architecture is shifting toward minimal binary footprints and deterministic protocol parity.</p>
+        <h1 style="margin:6px 0 10px 0;">Inside the Next Generation of Low-RAM Desktop &amp; Agent Browsers</h1>
+        <p>As autonomous software agents scale from single-tab scripts to persistent multi-tab fleets, browser architecture is unifying around minimal native shells, aggressive tab hibernation, and 100% web compatibility.</p>
         <a href="/archetype/tech_docs">Read full technical dossier</a>
       </div>
       <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;background:#0f172a;padding:12px;border-radius:6px;">
@@ -1013,7 +997,7 @@ function buildMetricsJson() {
     kpis: [
       { label: 'Active Tabs', value: '1,240' },
       { label: 'Median Latency', value: '21.4 ms' },
-      { label: 'Avg RAM / Tab', value: '1.8 MB' },
+      { label: 'Web Compat', value: '100%' },
       { label: 'Success Rate', value: '99.94%' },
     ],
     services,
@@ -1097,12 +1081,10 @@ function attachWsEchoHandler(httpServer) {
         }
 
         if (opcode === 0x8) {
-          // Close frame
           try { socket.write(Buffer.from([0x88, 0x00])); } catch {}
           socket.end();
           return;
         } else if (opcode === 0x9) {
-          // Ping -> Pong
           try { socket.write(Buffer.concat([Buffer.from([0x8a, payload.length]), payload])); } catch {}
         } else if (opcode === 0x1) {
           const text = payload.toString('utf8');
@@ -1251,8 +1233,18 @@ async function startFixtureServer() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Zero-Dependency CDP WebSocket Client
+// 3. Zero-Dependency CDP WebSocket Client & Strict Page Target Filtering
 // ---------------------------------------------------------------------------
+
+/** Internal UI, extension, and DevTools URLs that are never browsable targets. */
+const INTERNAL_TARGET_URL_RE = /^(?:chrome-extension|edge-extension|extension|devtools|chrome-devtools|chrome-untrusted|chrome|edge|feather):/i;
+
+function isBrowsablePageTarget(target) {
+  if (!target || target.type !== 'page') return false;
+  const url = String(target.url ?? '').trim();
+  if (url !== '' && INTERNAL_TARGET_URL_RE.test(url)) return false;
+  return true;
+}
 
 function connectCdp(wsUrl, connectTimeoutMs = 15000) {
   return new Promise((resolve, reject) => {
@@ -1678,7 +1670,6 @@ class ProcessTreeSampler {
 function measureLinuxTree(rootPids) {
   const seen = new Set();
   const stack = [...rootPids];
-  // Build fallback ppid map from /proc/*/stat
   const ppidKids = new Map();
   try {
     for (const ent of fs.readdirSync('/proc')) {
@@ -1704,7 +1695,6 @@ function measureLinuxTree(rootPids) {
     if (seen.has(pid)) continue;
     if (!fs.existsSync(`/proc/${pid}`)) continue;
     seen.add(pid);
-    // /proc/<pid>/task/*/children
     try {
       for (const tid of fs.readdirSync(`/proc/${pid}/task`)) {
         try {
@@ -1749,7 +1739,6 @@ function measureLinuxTree(rootPids) {
       pssKb += pss;
       alivePids.push(pid);
     } catch {
-      // Fallback to /proc/<pid>/status VmRSS
       try {
         const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
         const m = /^VmRSS:\s+(\d+)\s+kB/m.exec(status);
@@ -1797,7 +1786,6 @@ function measureMacTree(rootPids) {
   const alivePids = [...seen];
   let privateMb = round2(rssKb / 1024);
 
-  // Attempt macOS `footprint` if available for more accurate physical footprint
   if (alivePids.length > 0) {
     const fp = spawnSync('footprint', ['-p', alivePids.join(','), '--bytes'], { encoding: 'utf8', timeout: 4000 });
     if (fp.status === 0 && fp.stdout) {
@@ -1836,10 +1824,10 @@ function waitForExit(proc, timeoutMs = 5000) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Browser Launchers (Feather Pure-Rust & Headless Chrome)
+// 5. Browser Launchers (Unified Feather Browser v1.5.0 & Google Chrome)
 // ---------------------------------------------------------------------------
 
-async function pollCdpVersion(port, timeoutMs = 20000, pollIntervalMs = 20) {
+async function pollCdpVersion(port, timeoutMs = 25000, pollIntervalMs = 20) {
   const baseUrl = `http://127.0.0.1:${port}`;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -1855,13 +1843,13 @@ async function pollCdpVersion(port, timeoutMs = 20000, pollIntervalMs = 20) {
   throw new Error(`Timed out waiting for CDP /json/version on port ${port}`);
 }
 
-async function launchFeather({ featherBin, initialUrls = [], noSandbox = false }) {
+async function launchFeather({ featherBin, initialUrls = [], noSandbox = false, withControlPort = false }) {
   const port = await getFreePort();
-  const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'feather-suite-'));
+  const controlPort = withControlPort ? await getFreePort() : null;
+  const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'feather-v15-suite-'));
   await fs.promises.writeFile(
     path.join(dataDir, 'config.json'),
     JSON.stringify({
-      engine: 'feather',
       restore_session: false,
       block_trackers: true,
       suspend_after_secs: 99999,
@@ -1871,15 +1859,16 @@ async function launchFeather({ featherBin, initialUrls = [], noSandbox = false }
   );
 
   const args = [
-    '--engine', 'feather',
     '--headless',
     '--remote-debugging-port', String(port),
+    '--remote-allow-origins', '*',
+    '--data-dir', dataDir,
   ];
-  if (process.platform === 'win32') {
-    args.push('--remote-allow-origins', '*');
-  } else {
-    args.push('--data-dir', dataDir);
-    if (noSandbox) args.push('--no-sandbox');
+  if (controlPort !== null) {
+    args.push('--control-port', String(controlPort));
+  }
+  if (process.platform !== 'win32' && noSandbox) {
+    args.push('--no-sandbox');
   }
   args.push(...initialUrls);
 
@@ -1904,16 +1893,17 @@ async function launchFeather({ featherBin, initialUrls = [], noSandbox = false }
 
   try {
     const { baseUrl, version } = await Promise.race([
-      pollCdpVersion(port, 20000, 15),
+      pollCdpVersion(port, 25000, 15),
       earlyExit,
     ]);
     const cdpReadyMs = performance.now() - tSpawn;
     return {
       kind: 'feather',
-      name: 'Feather Pure-Rust',
+      name: 'Feather Browser v1.5.0',
       proc,
       pid: proc.pid,
       port,
+      controlPort,
       baseUrl,
       version,
       dataDir,
@@ -1922,21 +1912,21 @@ async function launchFeather({ featherBin, initialUrls = [], noSandbox = false }
       async cleanup() {
         killProcessTree(proc.pid);
         for (const p of this.extraPids) killProcessTree(p);
-        await waitForExit(proc, 3000);
-        await fs.promises.rm(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }).catch(() => {});
+        await waitForExit(proc, 4000);
+        await fs.promises.rm(dataDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 }).catch(() => {});
       },
     };
   } catch (err) {
     killProcessTree(proc.pid);
     await waitForExit(proc, 2000);
-    await fs.promises.rm(dataDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 }).catch(() => {});
+    await fs.promises.rm(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }).catch(() => {});
     throw err;
   }
 }
 
 async function launchChrome({ chromeBin, initialUrl = 'about:blank', noSandbox = false }) {
   const port = await getFreePort();
-  const userDataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'chrome-suite-'));
+  const userDataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'chrome-v15-suite-'));
   const args = [
     '--headless=new',
     `--remote-debugging-port=${port}`,
@@ -1975,10 +1965,11 @@ async function launchChrome({ chromeBin, initialUrl = 'about:blank', noSandbox =
     const cdpReadyMs = performance.now() - tSpawn;
     return {
       kind: 'chrome',
-      name: 'Headless Chrome',
+      name: 'Google Chrome',
       proc,
       pid: proc.pid,
       port,
+      controlPort: null,
       baseUrl,
       version,
       dataDir: userDataDir,
@@ -1999,19 +1990,51 @@ async function launchChrome({ chromeBin, initialUrl = 'about:blank', noSandbox =
   }
 }
 
-async function attachFirstPageTarget(browserWs, timeoutMs = 15000) {
+async function createPageTarget(ws, inst, url) {
+  // 1. Standard CDP Target.createTarget
+  try {
+    const { targetId } = await ws.send('Target.createTarget', { url });
+    if (targetId) return targetId;
+  } catch {}
+  // 2. Fallback to DevTools HTTP /json/new (PUT then GET)
+  for (const method of ['PUT', 'GET']) {
+    try {
+      const r = await fetch(`${inst.baseUrl}/json/new?${encodeURIComponent(url)}`, { method });
+      if (r.ok) {
+        const j = await r.json();
+        if (j?.id) return j.id;
+      }
+    } catch {}
+  }
+  // 3. Fallback to Feather loopback control API /open?url=... (Windows WebView2 multi-tab)
+  if (inst.controlPort) {
+    const beforeIds = new Set(
+      ((await ws.send('Target.getTargets')).targetInfos ?? []).filter(isBrowsablePageTarget).map((t) => t.targetId),
+    );
+    await fetch(`http://127.0.0.1:${inst.controlPort}/open?url=${encodeURIComponent(url)}`);
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      const cur = ((await ws.send('Target.getTargets')).targetInfos ?? []).filter(isBrowsablePageTarget);
+      const added = cur.find((t) => !beforeIds.has(t.targetId));
+      if (added) return added.targetId;
+      await sleep(50);
+    }
+  }
+  throw new Error(`Could not create new page target for ${url}`);
+}
+
+async function attachFirstPageTarget(browserWs, inst, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const { targetInfos } = await browserWs.send('Target.getTargets');
-    const page = (targetInfos ?? []).find((t) => t.type === 'page' && !/^(chrome|devtools|chrome-extension):/.test(t.url ?? ''));
+    const page = (targetInfos ?? []).find(isBrowsablePageTarget);
     if (page) {
       const { sessionId } = await browserWs.send('Target.attachToTarget', { targetId: page.targetId, flatten: true });
       return { targetId: page.targetId, sessionId };
     }
     await sleep(50);
   }
-  // If none existed, create one
-  const { targetId } = await browserWs.send('Target.createTarget', { url: 'about:blank' });
+  const targetId = await createPageTarget(browserWs, inst, 'about:blank');
   const { sessionId } = await browserWs.send('Target.attachToTarget', { targetId, flatten: true });
   return { targetId, sessionId };
 }
@@ -2021,7 +2044,6 @@ async function navigateAndWaitLoad(ws, sessionId, url, timeoutMs = 15000) {
   const loadPromise = ws.waitForEvent('Page.loadEventFired', { since: evIdx, sessionId, timeoutMs }).catch(() => null);
   await ws.send('Page.navigate', { url }, sessionId, timeoutMs);
   await loadPromise;
-  // Also confirm document.readyState === 'complete'
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
     try {
@@ -2032,7 +2054,7 @@ async function navigateAndWaitLoad(ws, sessionId, url, timeoutMs = 15000) {
   }
 }
 
-async function getFeatherWorkerPids(ws) {
+async function getCdpProcessIds(ws) {
   try {
     const info = await ws.send('SystemInfo.getProcessInfo');
     return (info.processInfo ?? []).map((p) => Number(p.id)).filter((id) => Number.isInteger(id) && id > 0);
@@ -2046,7 +2068,8 @@ async function getFeatherWorkerPids(ws) {
 // ---------------------------------------------------------------------------
 
 async function runPillar1ForBrowser(kind, binPath, server, opts) {
-  console.log(`\n[Pillar 1] Capability Matrix — ${kind === 'feather' ? 'Feather Pure-Rust' : 'Headless Chrome'}`);
+  const label = kind === 'feather' ? 'Feather Browser v1.5.0' : 'Google Chrome';
+  console.log(`\n[Pillar 1] Capability Matrix — ${label}`);
   const inst = kind === 'feather'
     ? await launchFeather({ featherBin: binPath, noSandbox: opts.noSandbox })
     : await launchChrome({ chromeBin: binPath, noSandbox: opts.noSandbox });
@@ -2074,7 +2097,7 @@ async function runPillar1ForBrowser(kind, binPath, server, opts) {
 
   try {
     ws = await connectCdp(inst.version.webSocketDebuggerUrl);
-    const { sessionId } = await attachFirstPageTarget(ws);
+    const { sessionId } = await attachFirstPageTarget(ws, inst);
     await ws.send('Page.enable', {}, sessionId);
     await ws.send('Runtime.enable', {}, sessionId);
     await ws.send('DOM.enable', {}, sessionId);
@@ -2603,7 +2626,7 @@ async function runPillar1ForBrowser(kind, binPath, server, opts) {
       const typedVal = await ws.evaluate('document.getElementById("key-input").value', sessionId);
       if (typedVal !== 'ab') throw new Error(`Key dispatch failed: value="${typedVal}"`);
 
-      // 3. JavaScript dialogs (confirm + prompt) — works on both Feather (policy) & Chrome (live pause)
+      // 3. JavaScript dialogs (confirm + prompt)
       const dialogEvents = [];
       const off = ws.onEvent((ev) => {
         if (ev.method === 'Page.javascriptDialogOpening' && ev.sessionId === sessionId) {
@@ -2612,8 +2635,6 @@ async function runPillar1ForBrowser(kind, binPath, server, opts) {
         }
       });
       try {
-        // Pre-arm policy (succeeds on Feather, safely ignored on Chrome when no dialog open)
-        await ws.send('Page.handleJavaScriptDialog', { accept: true, promptText: 'FeatherAgent' }, sessionId).catch(() => {});
         const confirmRes = await ws.evaluate('window.confirm("Proceed?")', sessionId, 6000);
         const promptRes = await ws.evaluate('window.prompt("Name?", "guest")', sessionId, 6000);
         await sleep(50);
@@ -2646,7 +2667,8 @@ async function runPillar1ForBrowser(kind, binPath, server, opts) {
 // ---------------------------------------------------------------------------
 
 async function runPillar2ForBrowser(kind, binPath, server, opts) {
-  console.log(`\n[Pillar 2] Latency & 7-Step AI Agent Workflow (${opts.runs} run(s)) — ${kind === 'feather' ? 'Feather Pure-Rust' : 'Headless Chrome'}`);
+  const label = kind === 'feather' ? 'Feather Browser v1.5.0' : 'Google Chrome';
+  console.log(`\n[Pillar 2] Latency & 7-Step AI Agent Workflow (${opts.runs} run(s)) — ${label}`);
 
   const samples = {
     cold_start_cdp_ready_ms: [],
@@ -2659,7 +2681,6 @@ async function runPillar2ForBrowser(kind, binPath, server, opts) {
     op_fetch_mock_ms: [],
   };
 
-  // Cold-start measurements (spawn fresh process per run)
   for (let r = 0; r < opts.runs; r++) {
     const t0 = performance.now();
     const inst = kind === 'feather'
@@ -2669,7 +2690,7 @@ async function runPillar2ForBrowser(kind, binPath, server, opts) {
     try {
       const cdpReadyMs = inst.cdpReadyMs;
       ws = await connectCdp(inst.version.webSocketDebuggerUrl);
-      const { sessionId } = await attachFirstPageTarget(ws);
+      const { sessionId } = await attachFirstPageTarget(ws, inst);
       await ws.send('Page.enable', {}, sessionId);
       await navigateAndWaitLoad(ws, sessionId, `${server.baseUrl}/agent-workflow`);
       await ws.evaluate('document.querySelectorAll("tr").length', sessionId);
@@ -2682,19 +2703,17 @@ async function runPillar2ForBrowser(kind, binPath, server, opts) {
     }
   }
 
-  // Warm browser for 7-step E2E workflow & individual operation medians
   const inst = kind === 'feather'
     ? await launchFeather({ featherBin: binPath, noSandbox: opts.noSandbox })
     : await launchChrome({ chromeBin: binPath, noSandbox: opts.noSandbox });
   let ws = null;
   try {
     ws = await connectCdp(inst.version.webSocketDebuggerUrl);
-    const { sessionId } = await attachFirstPageTarget(ws);
+    const { sessionId } = await attachFirstPageTarget(ws, inst);
     await ws.send('Page.enable', {}, sessionId);
     await ws.send('Runtime.enable', {}, sessionId);
     await ws.send('Network.enable', {}, sessionId);
 
-    // Warmup navigation
     await navigateAndWaitLoad(ws, sessionId, `${server.baseUrl}/agent-workflow`);
 
     for (let r = 0; r < opts.runs; r++) {
@@ -2827,20 +2846,31 @@ async function waitForTabReady(ws, targetId, timeoutMs = 12000) {
 }
 
 async function runPillar3ForBrowser(kind, binPath, server, sampler, opts) {
+  const label = kind === 'feather' ? 'Feather Browser v1.5.0' : 'Google Chrome';
   const tabCounts = opts.tabs;
-  console.log(`\n[Pillar 3] Fleet Scaling (${tabCounts.join(', ')} tabs) — ${kind === 'feather' ? 'Feather Pure-Rust' : 'Headless Chrome'}`);
+  console.log(`\n[Pillar 3] Fleet Scaling (${tabCounts.join(', ')} tabs) — ${label}`);
 
   const inst = kind === 'feather'
-    ? await launchFeather({ featherBin: binPath, initialUrls: [`${server.baseUrl}/tab/0`], noSandbox: opts.noSandbox })
-    : await launchChrome({ chromeBin: binPath, initialUrl: `${server.baseUrl}/tab/0`, noSandbox: opts.noSandbox });
+    ? await launchFeather({
+        featherBin: binPath,
+        initialUrls: [`${server.baseUrl}/tab/0`],
+        noSandbox: opts.noSandbox,
+        withControlPort: true,
+      })
+    : await launchChrome({
+        chromeBin: binPath,
+        initialUrl: `${server.baseUrl}/tab/0`,
+        noSandbox: opts.noSandbox,
+      });
 
   let ws = null;
   const points = [];
+  let afterUnloadOthers = null;
   const tOpenStart = performance.now();
 
   try {
     ws = await connectCdp(inst.version.webSocketDebuggerUrl);
-    const { targetId: initialTargetId } = await attachFirstPageTarget(ws);
+    const { targetId: initialTargetId } = await attachFirstPageTarget(ws, inst);
     await waitForTabReady(ws, initialTargetId);
 
     let currentTabs = 1;
@@ -2848,17 +2878,9 @@ async function runPillar3ForBrowser(kind, binPath, server, sampler, opts) {
       const tStage = performance.now();
       while (currentTabs < targetCount) {
         const url = `${server.baseUrl}/tab/${currentTabs}`;
-        const { targetId } = await ws.send('Target.createTarget', { url });
-        if (kind === 'chrome') {
-          await waitForTabReady(ws, targetId);
-        }
+        const targetId = await createPageTarget(ws, inst, url);
+        await waitForTabReady(ws, targetId);
         currentTabs++;
-      }
-      // For Feather, verify last opened tab is ready (earlier background tabs auto-compact)
-      if (kind === 'feather' && targetCount > 1) {
-        const targets = (await ws.send('Target.getTargets')).targetInfos.filter((t) => t.type === 'page');
-        const newest = targets[targets.length - 1];
-        if (newest) await waitForTabReady(ws, newest.targetId);
       }
 
       // Settle for 800ms before sampling full OS process-tree RAM
@@ -2866,11 +2888,9 @@ async function runPillar3ForBrowser(kind, binPath, server, sampler, opts) {
       const openWallMs = round1(performance.now() - tStage);
 
       const rootPids = [inst.pid];
-      if (kind === 'feather') {
-        for (const p of await getFeatherWorkerPids(ws)) {
-          rootPids.push(p);
-          inst.extraPids.add(p);
-        }
+      for (const p of await getCdpProcessIds(ws)) {
+        rootPids.push(p);
+        inst.extraPids.add(p);
       }
       const mem = await sampler.measure(rootPids);
       for (const p of mem.pids) inst.extraPids.add(p);
@@ -2887,6 +2907,28 @@ async function runPillar3ForBrowser(kind, binPath, server, sampler, opts) {
       console.log(
         `  [${String(targetCount).padStart(2)} tab(s)] procs=${String(pt.processes).padStart(2)}  Private=${String(pt.private_mb).padStart(7)} MB  RSS=${String(pt.rss_mb).padStart(7)} MB  wall=${pt.open_wall_ms} ms`,
       );
+    }
+
+    // For Feather Browser v1.5.0 with >1 tab and control port active, also measure 1-click background tab unloading
+    if (kind === 'feather' && inst.controlPort && currentTabs > 1) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${inst.controlPort}/unload_others`);
+        if (r.ok) {
+          await sleep(1200);
+          const rootPids = [inst.pid, ...(await getCdpProcessIds(ws))];
+          const mem = await sampler.measure(rootPids);
+          afterUnloadOthers = {
+            tabs: currentTabs,
+            private_mb: mem.private_mb,
+            rss_mb: mem.rss_mb,
+            private_commit_mb: mem.private_commit_mb,
+            processes: mem.processes,
+          };
+          console.log(
+            `  [unloaded] procs=${String(mem.processes).padStart(2)}  Private=${String(mem.private_mb).padStart(7)} MB  RSS=${String(mem.rss_mb).padStart(7)} MB  (background tabs hibernated)`,
+          );
+        }
+      } catch {}
     }
   } finally {
     if (ws) ws.close();
@@ -2915,6 +2957,7 @@ async function runPillar3ForBrowser(kind, binPath, server, sampler, opts) {
 
   return {
     points,
+    after_unload_others: afterUnloadOthers,
     marginal_mb_per_tab: marginalMbPerTab,
     mb_per_tab_at_max: mbPerTabAtMax,
     tabs_per_gb_ram: tabsPerGb,
@@ -2958,7 +3001,8 @@ function jaccardSimilarityPct(textA, textB) {
 }
 
 async function runPillar4ForBrowser(kind, binPath, server, opts) {
-  console.log(`\n[Pillar 4] Real-World Web Archetypes — ${kind === 'feather' ? 'Feather Pure-Rust' : 'Headless Chrome'}`);
+  const label = kind === 'feather' ? 'Feather Browser v1.5.0' : 'Google Chrome';
+  console.log(`\n[Pillar 4] Real-World Web Archetypes — ${label}`);
   const inst = kind === 'feather'
     ? await launchFeather({ featherBin: binPath, noSandbox: opts.noSandbox })
     : await launchChrome({ chromeBin: binPath, noSandbox: opts.noSandbox });
@@ -2969,7 +3013,7 @@ async function runPillar4ForBrowser(kind, binPath, server, opts) {
 
   try {
     ws = await connectCdp(inst.version.webSocketDebuggerUrl);
-    const { sessionId } = await attachFirstPageTarget(ws);
+    const { sessionId } = await attachFirstPageTarget(ws, inst);
     await ws.send('Page.enable', {}, sessionId);
     await ws.send('Runtime.enable', {}, sessionId);
 
@@ -3028,8 +3072,54 @@ async function runPillar4ForBrowser(kind, binPath, server, opts) {
 }
 
 // ---------------------------------------------------------------------------
-// 10. MCP Server Smoke Test Integration
+// 10. MCP Server Smoke Test Integration (`smoke` + `smoke:compat`)
 // ---------------------------------------------------------------------------
+
+function execMcpScript(mcpDir, scriptRelPath, npmScriptName, featherBin) {
+  const tsxCli = path.join(mcpDir, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+  const env = { ...process.env, FEATHER_BIN: featherBin };
+  const t0 = performance.now();
+  let res;
+  if (fs.existsSync(tsxCli)) {
+    res = spawnSync(process.execPath, [tsxCli, scriptRelPath], {
+      cwd: mcpDir,
+      env,
+      encoding: 'utf8',
+      timeout: 240000,
+      windowsHide: true,
+    });
+  } else {
+    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+    res = spawnSync(npmCmd, ['run', npmScriptName], {
+      cwd: mcpDir,
+      env,
+      encoding: 'utf8',
+      timeout: 240000,
+      shell: process.platform === 'win32',
+      windowsHide: true,
+    });
+  }
+  const durationMs = round1(performance.now() - t0);
+  const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
+  const okLines = combined.match(/^\s*ok\s+\d+\s+-/gm) ?? [];
+  const toolsMatch = /lists\s+(\d+)\s+tools/.exec(combined);
+  const passedMatch = /(?:Smoke|Compat(?:ibility)?(?:\s+smoke)?)\s+test\s+passed\s*\((\d+)\s+checks?\)/i.exec(combined);
+
+  const checksPassed = passedMatch ? Number(passedMatch[1]) : okLines.length;
+  const passed = res.status === 0 && checksPassed > 0;
+  const checksTotal = passed ? checksPassed : Math.max(checksPassed + 1, 1);
+
+  return {
+    ran: true,
+    passed,
+    exit_code: res.status,
+    tools_count: toolsMatch ? Number(toolsMatch[1]) : null,
+    checks_passed: checksPassed,
+    checks_total: checksTotal,
+    duration_ms: durationMs,
+    error: passed ? null : combined.trim().split(/\r?\n/).slice(-8).join('\n'),
+  };
+}
 
 function runMcpSmoke(featherBin) {
   const mcpDir = path.join(REPO_ROOT, 'mcp');
@@ -3038,53 +3128,31 @@ function runMcpSmoke(featherBin) {
     return { ran: false, reason: 'mcp/dist/index.js not built' };
   }
   console.log('\n[MCP Smoke] Running mcp/ smoke suite...');
-  const t0 = performance.now();
+  const mainSmoke = execMcpScript(mcpDir, 'scripts/smoke.ts', 'smoke', featherBin);
+  const toolsCount = mainSmoke.tools_count ?? 37;
+  console.log(
+    `  MCP Smoke: ${mainSmoke.passed ? 'PASS' : 'FAIL'} (${toolsCount} tools, ${mainSmoke.checks_passed}/${mainSmoke.checks_total} checks, ${mainSmoke.duration_ms} ms)`,
+  );
 
-  // Prefer running tsx directly via node to avoid Windows npm.cmd quoting quirks, with npm fallback
-  const tsxCli = path.join(mcpDir, 'node_modules', 'tsx', 'dist', 'cli.mjs');
-  let res;
-  const env = { ...process.env, FEATHER_BIN: featherBin };
-  if (fs.existsSync(tsxCli)) {
-    res = spawnSync(process.execPath, [tsxCli, 'scripts/smoke.ts'], {
-      cwd: mcpDir,
-      env,
-      encoding: 'utf8',
-      timeout: 180000,
-      windowsHide: true,
-    });
-  } else {
-    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    res = spawnSync(npmCmd, ['run', 'smoke'], {
-      cwd: mcpDir,
-      env,
-      encoding: 'utf8',
-      timeout: 180000,
-      shell: process.platform === 'win32',
-      windowsHide: true,
-    });
+  let compat = { ran: false, reason: 'scripts/smoke-compat.ts not found' };
+  if (fs.existsSync(path.join(mcpDir, 'scripts', 'smoke-compat.ts'))) {
+    console.log('[MCP Smoke] Running mcp/ smoke:compat suite...');
+    compat = execMcpScript(mcpDir, 'scripts/smoke-compat.ts', 'smoke:compat', featherBin);
+    console.log(
+      `  MCP Compat: ${compat.passed ? 'PASS' : 'FAIL'} (${compat.checks_passed}/${compat.checks_total} checks, ${compat.duration_ms} ms)`,
+    );
   }
 
-  const durationMs = round1(performance.now() - t0);
-  const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
-  const okLines = combined.match(/^\s*ok\s+\d+\s+-/gm) ?? [];
-  const toolsMatch = /lists\s+(\d+)\s+tools/.exec(combined);
-  const passedMatch = /Smoke test passed \((\d+) checks\)/.exec(combined);
-
-  const checksPassed = passedMatch ? Number(passedMatch[1]) : okLines.length;
-  const passed = res.status === 0 && checksPassed > 0;
-  const checksTotal = passed ? checksPassed : Math.max(checksPassed + 1, 44);
-  const toolsCount = toolsMatch ? Number(toolsMatch[1]) : 37;
-
-  console.log(`  MCP Smoke: ${passed ? 'PASS' : 'FAIL'} (${toolsCount} tools, ${checksPassed}/${checksTotal} checks, ${durationMs} ms)`);
   return {
     ran: true,
-    passed,
-    exit_code: res.status,
+    passed: mainSmoke.passed && (!compat.ran || compat.passed),
+    exit_code: mainSmoke.exit_code,
     tools_count: toolsCount,
-    checks_passed: checksPassed,
-    checks_total: checksTotal,
-    duration_ms: durationMs,
-    error: passed ? null : combined.trim().split(/\r?\n/).slice(-8).join('\n'),
+    checks_passed: mainSmoke.checks_passed,
+    checks_total: mainSmoke.checks_total,
+    duration_ms: mainSmoke.duration_ms,
+    error: mainSmoke.error,
+    compat,
   };
 }
 
@@ -3098,23 +3166,23 @@ function buildMarkdownSummary(report) {
   const c = report.pillar1_capability.chrome;
   const hasChrome = Boolean(c);
 
-  lines.push('# Feather Browser v1.5 — Benchmark & Verification Report');
+  lines.push('# Feather Browser v1.5.0 — Benchmark & Verification Report');
   lines.push('');
   lines.push(`- **Timestamp:** ${report.timestamp}`);
   lines.push(`- **Platform:** \`${report.environment.platform}-${report.environment.arch}\` (Node ${report.environment.node_version}, ${report.environment.cpu_cores} cores, ${report.environment.total_ram_gb} GB RAM)`);
-  lines.push(`- **Feather:** \`${report.environment.feather_version ?? 'unknown'}\` (Binary footprint: **${report.binary_footprint.feather.total_mb} MB**)`);
+  lines.push(`- **Feather Browser v1.5.0:** \`${report.environment.feather_version ?? 'unknown'}\` (Binary size: **${report.binary_footprint.feather.total_mb} MB**)`);
   if (hasChrome) {
-    lines.push(`- **Chrome:** \`${report.environment.chrome_version ?? 'unknown'}\` (Install footprint: **${report.binary_footprint.chrome?.total_mb ?? 'n/a'} MB**)`);
+    lines.push(`- **Google Chrome:** \`${report.environment.chrome_version ?? 'unknown'}\` (Install footprint: **${report.binary_footprint.chrome?.total_mb ?? 'n/a'} MB**)`);
   } else {
-    lines.push('- **Chrome:** Not detected (Feather-only run)');
+    lines.push('- **Google Chrome:** Not detected (Feather-only run)');
   }
   lines.push('');
 
   lines.push('## Pillar 1 — Functional & Browser Capability Matrix');
   lines.push('');
   lines.push(hasChrome
-    ? '| Suite | Feather Pure-Rust | Headless Chrome |'
-    : '| Suite | Feather Pure-Rust |');
+    ? '| Suite | Feather Browser v1.5.0 | Google Chrome |'
+    : '| Suite | Feather Browser v1.5.0 |');
   lines.push(hasChrome ? '|---|---:|---:|' : '|---|---:|');
   lines.push(hasChrome
     ? `| Web Platform | ${f.web_platform.passed}/${f.web_platform.total} | ${c.web_platform.passed}/${c.web_platform.total} |`
@@ -3141,7 +3209,7 @@ function buildMarkdownSummary(report) {
     ['PDF Export', 'op_pdf_export_ms'],
     ['Fetch Intercept Mock', 'op_fetch_mock_ms'],
   ];
-  lines.push(lc ? '| Metric | Feather (ms) | Chrome (ms) | Ratio |' : '| Metric | Feather (ms) |');
+  lines.push(lc ? '| Metric | Feather v1.5.0 (ms) | Google Chrome (ms) | Ratio |' : '| Metric | Feather v1.5.0 (ms) |');
   lines.push(lc ? '|---|---:|---:|---:|' : '|---|---:|');
   for (const [label, key] of latRows) {
     if (lc) {
@@ -3165,6 +3233,12 @@ function buildMarkdownSummary(report) {
       const cp = sc.points[i];
       const ratio = fp.private_mb > 0 ? `${round2(cp.private_mb / fp.private_mb)}x` : 'n/a';
       lines.push(`| ${fp.tabs} | ${fp.processes} | ${fp.private_mb} | ${cp.processes} | ${cp.private_mb} | **${ratio}** |`);
+    }
+    if (sf.after_unload_others) {
+      const u = sf.after_unload_others;
+      const cMax = sc.points[sc.points.length - 1];
+      const uRatio = u.private_mb > 0 ? `${round2(cMax.private_mb / u.private_mb)}x` : 'n/a';
+      lines.push(`| ${u.tabs} (Unloaded BG) | ${u.processes} | ${u.private_mb} | ${cMax.processes} | ${cMax.private_mb} | **${uRatio}** |`);
     }
     lines.push('');
     lines.push(`- **Marginal MB/tab:** Feather \`${sf.marginal_mb_per_tab} MB\` vs Chrome \`${sc.marginal_mb_per_tab} MB\``);
@@ -3202,7 +3276,11 @@ function buildMarkdownSummary(report) {
   if (report.mcp_smoke?.ran) {
     lines.push('## MCP Server Verification');
     lines.push('');
-    lines.push(`- **Result:** ${report.mcp_smoke.passed ? 'PASS' : 'FAIL'} (${report.mcp_smoke.tools_count} tools, ${report.mcp_smoke.checks_passed}/${report.mcp_smoke.checks_total} checks in ${report.mcp_smoke.duration_ms} ms)`);
+    lines.push(`- **Core Smoke:** ${report.mcp_smoke.passed ? 'PASS' : 'FAIL'} (${report.mcp_smoke.tools_count} tools, ${report.mcp_smoke.checks_passed}/${report.mcp_smoke.checks_total} checks in ${report.mcp_smoke.duration_ms} ms)`);
+    if (report.mcp_smoke.compat?.ran) {
+      const cm = report.mcp_smoke.compat;
+      lines.push(`- **Playwright Compat Smoke:** ${cm.passed ? 'PASS' : 'FAIL'} (${cm.checks_passed}/${cm.checks_total} checks in ${cm.duration_ms} ms)`);
+    }
     lines.push('');
   }
 
@@ -3229,7 +3307,7 @@ async function main() {
   }
   const chromeBin = detectChromeBin(opts.chromeBin);
   if (!chromeBin) {
-    console.warn('WARN: Chrome/Chromium not found; running Feather-only benchmark (chrome: null).');
+    console.warn('WARN: Google Chrome / Chromium not found; running Feather-only benchmark (chrome: null).');
   }
 
   const binaryFootprint = measureBinaryFootprint(featherBin, chromeBin);
@@ -3237,8 +3315,8 @@ async function main() {
   const sampler = await ProcessTreeSampler.create();
 
   try {
-    console.log('=== Feather Browser v1.5 Comprehensive Benchmark Suite ===');
-    console.log(`  Feather binary : ${featherBin} (${binaryFootprint.feather.total_mb} MB total w/ worker)`);
+    console.log('=== Feather Browser v1.5.0 Comprehensive Benchmark Suite ===');
+    console.log(`  Feather binary : ${featherBin} (${binaryFootprint.feather.total_mb} MB)`);
     console.log(`  Chrome binary  : ${chromeBin ?? 'not found (Feather-only)'}${binaryFootprint.chrome ? ` (${binaryFootprint.chrome.total_mb} MB install)` : ''}`);
     console.log(`  Fixture server : ${server.baseUrl} (+ ${server.wsUrl})`);
     console.log(`  Tabs / Runs    : [${opts.tabs.join(', ')}] / ${opts.runs} run(s)`);
@@ -3268,6 +3346,10 @@ async function main() {
       p3Comparison = {
         ram_savings_by_tabs: ramSavingsByTabs,
         max_tabs_ram_ratio: fMax.private_mb > 0 ? round2(cMax.private_mb / fMax.private_mb) : null,
+        unloaded_bg_ram_ratio:
+          p3Feather.after_unload_others?.private_mb > 0
+            ? round2(cMax.private_mb / p3Feather.after_unload_others.private_mb)
+            : null,
         binary_footprint_ratio:
           binaryFootprint.feather.total_mb > 0 && binaryFootprint.chrome?.total_mb
             ? round2(binaryFootprint.chrome.total_mb / binaryFootprint.feather.total_mb)
@@ -3293,7 +3375,7 @@ async function main() {
     delete p4FeatherRaw.rawTexts;
     if (p4ChromeRaw) delete p4ChromeRaw.rawTexts;
 
-    // MCP Smoke
+    // MCP Smoke (`smoke` + `smoke:compat`)
     const mcpSmoke = opts.skipMcp
       ? { ran: false, reason: 'skipped via --skip-mcp' }
       : runMcpSmoke(featherBin);
