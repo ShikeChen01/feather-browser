@@ -1,6 +1,8 @@
 name: CI (Linux Engine, macOS Build & MCP Checks)
 
 on:
+  push:
+    branches: [main, v1.5]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -148,17 +150,44 @@ jobs:
         working-directory: engine
         run: |
           set -euo pipefail
-          cargo check -p feather-viewer
+          cargo clippy --no-deps --all-targets \
+            -p feather-wincrypto \
+            -p feather-encoding \
+            -p feather-icu \
+            -p feather-net \
+            -p feather-fetch \
+            -p feather-cdp \
+            -p feather-security \
+            -p feather-media \
+            -p feather-gfx \
+            -p feather-canvas \
+            -p feather-svg \
+            -p feather-sandbox \
+            -p feather-runtime \
+            -p feather-viewer \
+            -- -D warnings
           cargo build -p feather-sandbox --example sandbox_probe
           cargo test \
             -p feather-wincrypto \
             -p feather-icu \
             -p feather-net \
+            -p feather-fetch \
+            -p feather-cdp \
+            -p feather-security \
             -p feather-media \
+            -p feather-svg \
             -p feather-sandbox \
+            -p feather-runtime \
             -p feather-viewer
           cargo test -p feather-encoding --lib
+          cargo test -p feather-canvas --lib --test canvas_suite
           cargo test -p feather-gfx --lib --test deferred --test l5b --test layers --test pixels --test scaled
+
+      - name: Build release feather-viewer and feather binaries (macOS)
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path engine/Cargo.toml -p feather-viewer
+          cargo build --release
 
   mcp-build:
     name: Official MCP Server (TypeScript Build)
