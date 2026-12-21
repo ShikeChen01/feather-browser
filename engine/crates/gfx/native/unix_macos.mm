@@ -1479,12 +1479,15 @@ extern "C" FgStatus fg_image_probe(FgContext* ctx, const uint8_t* bytes, size_t 
         FG_ON_THREAD(ctx);
         *width = *height = 0;
         if (len == 0) return fail(FG_ERR_UNSUPPORTED_IMAGE, kHrFail);
+        if (fg_unix::is_bmp_signature(bytes, len)) {
+            const FgStatus bs = fg_unix::probe_bmp(bytes, len, width, height);
+            return bs == FG_OK ? FG_OK : fail(bs, bs == FG_ERR_TOO_LARGE ? kHrInvalidArg : kHrFail);
+        }
         {
-            // Check container headers first so oversized image bombs (e.g., 20000x20000 BMP)
-            // report FG_ERR_TOO_LARGE deterministically even if ImageIO rejects them as corrupt.
+            // Check PNG/GIF headers before ImageIO so oversized image bombs
+            // report FG_ERR_TOO_LARGE deterministically even if ImageIO rejects them.
             uint32_t hw = 0, hh = 0;
             if (fg_unix::probe_png(bytes, len, &hw, &hh) == FG_ERR_TOO_LARGE ||
-                fg_unix::probe_bmp(bytes, len, &hw, &hh) == FG_ERR_TOO_LARGE ||
                 fg_unix::probe_gif(bytes, len, &hw, &hh) == FG_ERR_TOO_LARGE) {
                 return fail(FG_ERR_TOO_LARGE, kHrInvalidArg);
             }
@@ -1493,11 +1496,6 @@ extern "C" FgStatus fg_image_probe(FgContext* ctx, const uint8_t* bytes, size_t 
                                                           static_cast<CFIndex>(len), kCFAllocatorNull));
         CFRef<CGImageSourceRef> src(CGImageSourceCreateWithData(data.get(), nullptr));
         if (!src || CGImageSourceGetCount(src.get()) == 0) {
-            if (fg_unix::is_bmp_signature(bytes, len)) {
-                const FgStatus bs = fg_unix::probe_bmp(bytes, len, width, height);
-                if (bs == FG_OK) return FG_OK;
-                return fail(bs, kHrFail);
-            }
             return fail(FG_ERR_UNSUPPORTED_IMAGE, kHrFail);
         }
         CFRef<CFDictionaryRef> props(CGImageSourceCopyPropertiesAtIndex(src.get(), 0, nullptr));
