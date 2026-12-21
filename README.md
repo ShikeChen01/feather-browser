@@ -12,7 +12,7 @@ Feather Browser **`v1.5.0`** is a single unified browser built for **AI agent fl
 - **100% Modern Web & CDP Compatibility:** **28 / 28 (100%)** across Web Platform & CDP `v1.5` (3D WebGL, Canvas 2D, WebAssembly, WebSockets, Shadow DOM, iframes, `Fetch.*` interception, `Emulation.*`, `@media print` PDF export) and **2,544** passing Playwright page tests.
 - **100% `@playwright/mcp` & `chrome-devtools-mcp` Parity:** **46 native `feather_*` tools** covering **100% of core Playwright MCP and Chrome DevTools MCP workflows**, plus 1-line drop-in compatibility modes for both (`--compat playwright` = 57 `browser_*` tools, `--compat devtools` = 32 DevTools tools, `--compat all` = 135 tools), verified by **75 / 75** automated end-to-end checks.
 - **2×–20×+ Lower RAM & 507× Smaller Binary:** **`1.05 MiB`** Windows host binary (vs. `532 MiB` Chrome install), **2.1× less RAM** on 1 headless tab (`66.1 MB` vs. `136.1 MB`), **12 capped OS processes vs. 35** at 25 tabs, and **20×–61× RAM reduction** after idle hibernation and background tab unloading.
-- **Full Hardware GPU Parity:** Matches Google Chrome 159 on demanding **3D WebGL web games** (`0.6 ms/frame` shader throughput on RTX 3070 Ti) and **heavy GPU Canvas 2D** (`41.5–53.8 FPS` vs. `1.4–2.3 FPS` with `--disable-gpu`) while using **1.7×–2.0× less RAM**.
+- **Full Hardware GPU Parity:** Races a real online **3D WebGL game (`HexGL`)** at a locked **`60.2 FPS`** (`16.6 ms/f`, matching Chrome's `60.3 FPS`) using **`1.47×` less RAM** (`198.1 MiB` vs. `290.5 MiB`), and runs **heavy GPU Canvas 2D** at **`60.7 FPS`** (vs. `2.0 FPS` with `--disable-gpu`) using **`1.61×` less RAM**.
 
 [![Feather Browser v1.5.0 vs Google Chrome 159 — 60-Second Live Demo (click for 1080p MP4)](docs/benchmarks/feather-vs-chrome-preview.gif)](docs/benchmarks/feather-vs-chrome-60s-demo.mp4)
 
@@ -111,11 +111,11 @@ Fleet control endpoints on `127.0.0.1:9333`: `GET /state` · `GET /memory` · `G
 
 Every benchmark below is reproducible locally on **Windows, Linux, and macOS** with zero npm dependencies via `node tools/benchmark-suite.mjs --tabs 1,5,10,25 --runs 3` and `node tools/bench-tradeoffs.mjs --auto` (raw JSON: [`2026-12-21-v15-benchmark.json`](docs/results/2026-12-21-v15-benchmark.json) & [`2026-12-21-tradeoffs.json`](docs/results/2026-12-21-tradeoffs.json); full methodology in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**).
 
-### 1. Live Side-by-Side AI Agent & MCP Workflow (60-Second Screen Capture)
+### 1. Live Real-Website 3-Act AI Agent Workflow (60-Second Screen Capture)
 
-[![60s Live Side-by-Side AI Agent Workflow (click for 1080p MP4)](docs/benchmarks/benchmark-agent-workflow-preview.gif)](docs/benchmarks/benchmark-agent-workflow-60s.mp4)
+[![60s Real-Website 3-Act AI Agent Workflow (click for 1080p MP4)](docs/benchmarks/benchmark-agent-workflow-preview.gif)](docs/benchmarks/benchmark-agent-workflow-60s.mp4)
 
-*60-second live capture ([1080p MP4](docs/benchmarks/benchmark-agent-workflow-60s.mp4)) — Feather Browser `v1.5.0` (left) vs. Google Chrome 159 (middle) executing the exact same agent steps live (`navigate` → `[e1..e5]` outline → form typing & click → `Fetch.*` API mock → PNG capture → `@media print` PDF export) with live RAM & latency docked on the right.*
+*60-second live capture ([1080p MP4](docs/benchmarks/benchmark-agent-workflow-60s.mp4)) — Feather Browser `v1.5.0` (left) vs. Google Chrome 159 (middle) executing a 3-act real public-website workflow in lockstep (zero personal PII): **Act 1:** live job search & listing extraction on `remotive.com` (`133.2 MiB` / 7p vs. `228.0 MiB` / 12p — **1.71× less RAM**), **Act 2:** live YouTube guest search & feed scroll (`476.4 MiB` vs. `584.4 MiB`), and **Act 3:** live Bank of Canada CPI portal + downloading & unzipping the official **Statistics Canada `18100004-eng.zip`** (`161.9 MB` CSV, `1,158,928` rows).*
 
 ![Feather Browser v1.5.0 Agent Operations & Cold-Start Latency](docs/benchmarks/v15-agent-latency.png)
 
@@ -152,26 +152,26 @@ Every benchmark below is reproducible locally on **Windows, Linux, and macOS** w
 
 ---
 
-## Live 3D Web-Game Rendering & Engineered GPU/Memory Tradeoffs (60-Second Video)
+## Live Online 3D Web-Game (`HexGL`) & Engineered GPU/Memory Tradeoffs (60-Second Video)
 
-Feather delivers **2×–20×+ RAM reduction** via explicit, tunable controls (`--optimize-for-size`, no BFCache/Prerender2/SpareRenderer, renderer cap, auto-hibernation, and optional headless `--disable-gpu`). To show both real-world 3D gaming throughput **and** our exact worst-case tradeoffs, we recorded a 60-second 3-panel live showcase playing an interactive **3D WebGL Arcade Game (`NEON VELOCITY 3D`)** plus a **heavy GPU-filtered Canvas 2D stress scene** (`130` radial-gradient glow orbs + `shadowBlur` + `blur(2px)`, paced via real `requestAnimationFrame` with zero readback stalls):
+Feather delivers **2×–20×+ RAM reduction** via explicit, tunable controls (`--optimize-for-size`, no BFCache/Prerender2/SpareRenderer, renderer cap, auto-hibernation, and optional headless `--disable-gpu`). To show both real-world 3D gaming throughput **and** our exact worst-case tradeoffs, we recorded a 60-second 3-panel live showcase racing the popular online **3D WebGL game [`HexGL`](https://hexgl.bkcore.com/play/)** via automated keyboard controls alongside a **heavy GPU-filtered Canvas 2D stress scene** (`130` radial-gradient glow orbs + `shadowBlur` + `blur(2px)`, paced via real `requestAnimationFrame` with zero readback stalls):
 
-[![60s Live 3D Web-Game & GPU-vs-Software Tradeoff Showcase (click for 1080p MP4)](docs/benchmarks/tradeoff-graphics-preview.gif)](docs/benchmarks/tradeoff-graphics-60s.mp4)
+[![60s Live Online 3D Web-Game (HexGL) & GPU Tradeoff Showcase (click for 1080p MP4)](docs/benchmarks/tradeoff-graphics-preview.gif)](docs/benchmarks/tradeoff-graphics-60s.mp4)
 
-*60-second 3-panel live capture ([1080p MP4](docs/benchmarks/tradeoff-graphics-60s.mp4)) — Google Chrome 159 (GPU On) vs. Feather Browser `v1.5.0` (GPU On) vs. Feather Browser `v1.5.0` (`--disable-gpu` server/container profile) running live 3D WebGL gameplay, heavy GPU Canvas 2D, JS compute, and BFCache races.*
+*60-second 3-panel live capture ([1080p MP4](docs/benchmarks/tradeoff-graphics-60s.mp4)) — Google Chrome 159 (GPU On) vs. Feather Browser `v1.5.0` (GPU On) vs. Feather Browser `v1.5.0` (`--disable-gpu` server/container profile) racing live on `https://hexgl.bkcore.com/play/`, plus heavy GPU Canvas 2D, JS compute, and BFCache races.*
 
-### Live 3D Web-Game, GPU Canvas 2D & Worst-Case Stress Matrix
+### Live Online 3D Web-Game, GPU Canvas 2D & Worst-Case Stress Matrix
 
-| Workload (Real Gameplay & Stress Tests, RTX 3070 Ti) | Google Chrome 159 (GPU On) | Feather Browser `v1.5.0` (GPU On — Default) | Feather `v1.5.0` (`--disable-gpu` + `--optimize-for-size`)* | Architectural Tradeoff & Tuning |
+| Workload (Live Gameplay & Stress Tests, RTX 3070 Ti) | Google Chrome 159 (GPU On) | Feather Browser `v1.5.0` (GPU On — Default) | Feather `v1.5.0` (`--disable-gpu` + `--optimize-for-size`)* | Architectural Tradeoff & Tuning |
 | --- | ---: | ---: | ---: | --- |
-| **Live 3D WebGL Game (`NEON VELOCITY 3D`, sync draw)** | **0.8 ms/f** (`1,277` draw-FPS, 140.5 MiB) | **0.6 ms/f** (`1,644` draw-FPS, **75.1 MiB — 1.9× less RAM**) | **10.0 ms/f** (`100` draw-FPS, **16.4× SW tradeoff**, 79.7 MiB) | Default GPU mode matches Chrome 3D game smoothness at ~half the RAM; `--disable-gpu` falls back to SwiftShader CPU rasterization |
-| **Heavy GPU Canvas 2D (`rAF`, 130 glow orbs + `blur(2px)`)** | **49.1 FPS** (`20.3 ms/f` suite; `46.5 FPS` / 223.3 MiB live) | **53.8 FPS** (`18.6 ms/f` suite; `41.5 FPS` / **133.9 MiB — 1.7× less RAM** live) | **2.3 FPS** (`441 ms/f` suite; `1.4 FPS` live — **23×–30× SW tradeoff**) | Keep GPU enabled for heavy Canvas/WebGL; `--disable-gpu` is designed strictly for DOM/API/form server containers without a GPU |
-| **WebGL 30-Frame Sync Shader (`gl.readPixels`)** | **6.8 ms** (4,412 draw-FPS) | **7.8 ms** (3,846 draw-FPS) | **178.9 ms** (168 draw-FPS, **22.9× SW fallback**) | Hardware GPU executes fragment shaders ~23× faster than SwiftShader CPU fallback |
-| **JS Prime Sieve (`n = 150,000`) & JSON (2,500 objs)** | **2.0 ms / 0.9 ms** | **1.7 ms / 1.3 ms** | **1.8 ms / 1.2 ms** | Compact V8 heap tuning preserves compute speed while shrinking multi-tab JS heaps |
-| **Back Navigation (`history.back`)** | **18.6 ms** | **16.8 ms** (BFCache off) | **10.3–12.5 ms** (BFCache off) | Disabling BFCache frees retained background DOM trees at a small re-fetch cost on back nav |
+| **Live Online 3D WebGL Game (`hexgl.bkcore.com/play/`, `rAF`)** | **60.3 FPS** (`16.6 ms/f`, 290.5 MiB) | **60.2 FPS** (`16.6 ms/f`, **198.1 MiB — 1.47× less RAM**) | **14.2 FPS** (`70.5 ms/f`, **4.2× SW tradeoff**, 332.1 MiB) | Default GPU mode matches Chrome at locked 60 FPS with 1.47× less RAM; `--disable-gpu` drops to SwiftShader CPU rasterization & moves 3D textures to system RAM |
+| **Heavy GPU Canvas 2D (`rAF`, 130 glow orbs + `blur(2px)`)** | **61.1 FPS** (`16.4 ms/f`, 201.0 MiB) | **60.7 FPS** (`16.5 ms/f`, **124.8 MiB — 1.61× less RAM**) | **2.0 FPS** (`503.0 ms/f`, **30.4× SW tradeoff**, 126.5 MiB) | Keep GPU enabled for heavy Canvas/WebGL; `--disable-gpu` is designed for DOM/API/form server containers without a GPU |
+| **WebGL 30-Frame Sync Shader (`gl.readPixels`, `bench-tradeoffs`)** | **6.8 ms** (4,412 draw-FPS) | **7.8 ms** (3,846 draw-FPS) | **178.9 ms** (168 draw-FPS, **22.9× SW fallback**) | Hardware GPU executes fragment shaders ~23× faster than SwiftShader CPU fallback |
+| **JS Prime Sieve (`n = 150,000`) & JSON (2,500 objs)** | **1.9 ms / 0.7 ms** (214.5 MiB) | **2.0 ms / 0.8 ms** (**150.1 MiB — 1.43× less RAM**) | **1.7 ms / 0.9 ms** (**134.2 MiB — 1.60× less RAM**) | Compact V8 heap tuning preserves compute speed while shrinking multi-tab JS heaps |
+| **Back Navigation (`history.back`)** | **8.3 ms** (BFCache on) | **9.7 ms** (BFCache off) | **12.6 ms** (BFCache off) | Disabling BFCache frees retained background DOM trees at a ~1–4 ms re-fetch cost |
 | **Idle Tab Wake-Up (Auto-Freeze / Auto-Unload)** | Instant (keeps 1.3 GB in RAM) | Brief thaw (frozen) or reload w/ scroll restore (unloaded) | Configurable (`--memory-budget-mb 0 --discard-after-secs 0` to disable) | Cuts **92%–95%** idle RAM; fully configurable per workload |
 
-*\*Server/container headless profile (`--disable-gpu`, `--js-flags=--optimize-for-size`, BFCache/Prerender2/SpareRenderer disabled). Note: on a single heavy GPU-stress tab on Windows, SwiftShader allocates its software framebuffer in CPU system RAM (~5–15 MiB overhead vs. VRAM); on Linux headless servers with no GPU, `--disable-gpu` eliminates the ~100–200 MB GPU process.*
+*\*Server/container headless profile (`--disable-gpu`, `--js-flags=--optimize-for-size`, BFCache/Prerender2/SpareRenderer disabled). Note: on heavy 3D WebGL scenes like HexGL, SwiftShader stores 3D textures in CPU system RAM instead of GPU VRAM (+14% sys RAM on 3D scenes), whereas on standard DOM/JS workloads (`134.2 MiB` vs. `150.1 MiB`) and GPU-less Linux servers, `--disable-gpu` saves system RAM by eliminating the dedicated GPU process.*
 
 ---
 
