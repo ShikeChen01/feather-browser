@@ -60,7 +60,7 @@ cargo build --release -p feather-viewer
 ```
 
 ### Official 37-Tool MCP Server (`mcp/`, Node.js 22+)
-Builds and runs end-to-end smoke checks on **Linux, macOS, and Windows**:
+Builds and runs all **44 end-to-end smoke checks** across all 37 tools on **Linux, macOS, and Windows** (see [`docs/MCP.md`](MCP.md) and [`mcp/README.md`](../mcp/README.md)):
 
 ```bash
 cd mcp
@@ -98,11 +98,12 @@ cargo build --release
 cargo clippy --manifest-path installer\Cargo.toml --target-dir target\installer --all-targets -- -D warnings
 cargo test --manifest-path installer\Cargo.toml --target-dir target\installer
 
-# 5. Official 37-tool MCP Server end-to-end smoke tests against headless Feather
+# 5. Official 37-tool MCP Server (+ Playwright compat) end-to-end smoke tests against headless Feather
 Push-Location mcp
 npm ci
 npm run build
-npm run smoke
+npm run smoke        # 44 native feather_* checks
+npm run smoke:compat # 13 @playwright/mcp drop-in compat checks
 Pop-Location
 ```
 
@@ -123,12 +124,20 @@ See each crate's `engine/crates/<crate>/README.md` for its exact conformance com
 
 ---
 
-## 4. Reproducing Benchmarks & 15-Second Demo (Windows)
+## 4. Reproducing `v1.5` Benchmarks, Charts & 60-Second Showcase Videos
 
 ```powershell
-python tools\record-2way-demo.py     # Isolated Feather vs Chrome 10-site run + 78s MP4 + JSON/CSV
-python tools\build-15s-demo.py       # 15-second 1080p MP4 + 920px auto-playing README GIF
-python tools\generate-2way-charts.py # Regenerate all 4 charts in docs/benchmarks/
+# Cross-platform v1.5 benchmark suite (Windows, Linux, macOS — zero npm dependencies)
+node tools\benchmark-suite.mjs --tabs 1,5,10,25 --runs 3 --out docs\results\2026-12-21-v15-benchmark.json
+python tools\generate-v15-charts.py --input docs\results\2026-12-21-v15-benchmark.json --out-dir docs\benchmarks
+
+# 60-second 1080p showcase videos + inline preview GIFs
+python tools\build-60s-demo.py              # 60s desktop 10-site demo + preview GIF
+python tools\record-benchmark-videos.py     # 60s Agent Workflow, Fleet Scaling & Graphics Tradeoff videos + GIFs
+
+# Compatibility Host 10-site memory capture + charts (Windows)
+python tools\record-2way-demo.py
+python tools\generate-2way-charts.py
 ```
 
 ---

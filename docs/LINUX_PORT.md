@@ -1,6 +1,6 @@
 # Linux & macOS Native Engine Architecture (`--engine feather`)
 
-Feather's 28-crate pure-Rust headless browser engine (`--engine feather --headless`) and official **37-tool** MCP server (`mcp/`) run natively across **Linux (x64 / arm64), Docker containers, macOS (arm64 / x64), and Windows** at ~15 MB/tab with zero Chromium dependency and zero added third-party Cargo runtime crates.
+Feather's 28-crate pure-Rust headless browser engine (`--engine feather --headless`) and official **37-tool** MCP server ([`docs/MCP.md`](MCP.md) / [`mcp/`](../mcp/), verified by 44 automated smoke checks) run natively across **Linux (x64 / arm64), Docker containers, macOS (arm64 / x64), and Windows** at ~15 MB/tab with zero Chromium dependency and zero added third-party Cargo runtime crates.
 
 ---
 
@@ -102,4 +102,4 @@ cargo test -p feather-canvas --lib --test canvas_suite
 cargo test -p feather-gfx --lib --test deferred --test l5b --test layers --test pixels --test scaled
 ```
 
-See [`CONTRIBUTING.md`](../CONTRIBUTING.md) for commit, testing, and Rule-of-2 security guidelines.
+See [`docs/MCP.md`](MCP.md) for the official 37-tool MCP server guide, and [`CONTRIBUTING.md`](../CONTRIBUTING.md) for commit, testing, and Rule-of-2 security guidelines.

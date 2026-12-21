@@ -4,6 +4,8 @@ The official [Model Context Protocol (MCP)](https://modelcontextprotocol.io) ser
 
 Agents read pages as structured text outlines where every link, button, and form field carries a stable ref (`[Sign in](e4)`), and interact using those refs, visible labels, or CSS selectors. Viewport and full-page PNG screenshots and PDF 1.4 exports are built in.
 
+> **Full Guide:** See [`docs/MCP.md`](../docs/MCP.md) for the side-by-side comparison with `@playwright/mcp` and `chrome-devtools-mcp`, one-line `--compat playwright` migration, architecture diagram, complete parameter reference for all 37 tools, and 5 copy-pasteable production agent recipes.
+
 ## Requirements & Supported Platforms
 
 - **Node.js 22** or later.

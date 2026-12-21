@@ -119,7 +119,7 @@ claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/i
 agy mcp add feather node <path-to-feather-browser>/mcp/dist/index.js
 ```
 
-Each MCP server lazily spawns a private headless Feather process with an isolated temporary profile (or a persistent profile via `FEATHER_MCP_PROFILE_DIR`) and shuts it down cleanly on disconnect. See [`mcp/README.md`](../mcp/README.md) for the complete 37-tool catalog, environment variables, and smoke test instructions (`npm run smoke`).
+Each MCP server lazily spawns a private headless Feather process with an isolated temporary profile (or a persistent profile via `FEATHER_MCP_PROFILE_DIR`) and shuts it down cleanly on disconnect. Teams migrating from `@playwright/mcp` can pass `--compat playwright` (or `FEATHER_MCP_COMPAT=playwright`) to keep existing `browser_*` tool contracts unchanged. See [`docs/MCP.md`](MCP.md) for the `@playwright/mcp` / `chrome-devtools-mcp` comparison, migration guide, architecture diagram, full 37-tool parameter reference, and production agent recipes, or [`mcp/README.md`](../mcp/README.md) for package layout and verification via `npm run smoke` (44 automated end-to-end checks).
 
 ---
 
@@ -132,7 +132,7 @@ Each MCP server lazily spawns a private headless Feather process with an isolate
 | `--remote-allow-origins <LIST>` | loopback only | Comma-separated allowed WebSocket `Origin` values (e.g. `*` or `http://localhost:3000`). |
 | `--headless` | off | Run headless for Linux servers, Docker containers, CI, and background agent swarms. |
 | `--worker-exe <PATH>` | auto | Override the `feather-viewer` content worker path (or set `FEATHER_VIEWER_EXE`). |
-| `--no-sandbox` | off | Pass `--no-sandbox` to Chromium on Linux containers where user namespaces are restricted. |
+| `--no-sandbox` | off | Pass `--no-sandbox` in restricted Linux/macOS containers where OS sandbox or user-namespace policies are unavailable. |
 | `--control-port <PORT>` | off | Enable loopback HTTP JSON fleet control API (`127.0.0.1:<PORT>`). |
 | `--memory-budget-mb <MB>` | `1200` | Automatically unload/reap oldest idle background tabs above budget. |
 | `--discard-after-secs <SECS>` | `600` | Automatically unload/reap idle background tabs after `<SECS>`. |
