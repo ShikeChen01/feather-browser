@@ -16,7 +16,7 @@ export const MAX_INLINE_IMAGE_BYTES = 3_500_000;
 
 export const RELEASES_URL = "https://github.com/ShikeChen01/feather-browser/releases/latest";
 
-export type CompatMode = "feather" | "playwright" | "both";
+export type CompatMode = "feather" | "playwright" | "devtools" | "both" | "all";
 
 export interface Config {
   /** Explicit path to the Feather executable (FEATHER_BIN), if set. */
@@ -31,7 +31,7 @@ export interface Config {
   commandTimeoutMs: number;
   /** Longest to wait for Feather to start. */
   launchTimeoutMs: number;
-  /** Tool surface compatibility mode: default "feather", or "playwright" / "both". */
+  /** Tool surface compatibility mode: default "feather", or "playwright" / "devtools" / "both" / "all". */
   compat: CompatMode;
   /** Pass --no-sandbox to Feather on Linux/macOS (FEATHER_NO_SANDBOX=1 or --no-sandbox). */
   noSandbox: boolean;
@@ -77,7 +77,7 @@ function parseCompatMode(argv: readonly string[]): CompatMode {
         raw = next;
         i++;
       } else {
-        console.error(`${SERVER_NAME}: --compat requires a value (feather, playwright, or both); using feather`);
+        console.error(`${SERVER_NAME}: --compat requires a value (feather, playwright, devtools, both, or all); using feather`);
       }
     } else if (arg?.startsWith("--compat=")) {
       raw = arg.slice("--compat=".length);
@@ -86,8 +86,10 @@ function parseCompatMode(argv: readonly string[]): CompatMode {
   const source = raw !== undefined ? "--compat" : "FEATHER_MCP_COMPAT";
   const candidate = (raw ?? nonEmpty(process.env.FEATHER_MCP_COMPAT))?.trim().toLowerCase();
   if (!candidate) return "feather";
-  if (candidate === "feather" || candidate === "playwright" || candidate === "both") return candidate;
-  console.error(`${SERVER_NAME}: ignoring ${source}=${candidate} (expected feather, playwright, or both); using feather`);
+  if (candidate === "feather" || candidate === "playwright" || candidate === "devtools" || candidate === "both" || candidate === "all") {
+    return candidate;
+  }
+  console.error(`${SERVER_NAME}: ignoring ${source}=${candidate} (expected feather, playwright, devtools, both, or all); using feather`);
   return "feather";
 }
 

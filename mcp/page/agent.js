@@ -11,7 +11,7 @@
  * real hover (see probe) before dispatching pointer clicks.
  */
 (function () {
-  var VERSION = 12;
+  var VERSION = 13;
   if (window.__fmcp && window.__fmcp.v === VERSION) return "ok";
 
   var S = {
@@ -1173,10 +1173,358 @@
     return { ok: true };
   }
 
-  var API = { snapshot: snapshot, info: pageInfo, locate: locate, probe: probe, jsClick: jsClick, jsHover: jsHover, jsDrag: jsDrag, setFiles: setFiles, describeControl: describeControl, setChecked: setChecked, prepareInput: prepareInput, finishInput: finishInput, selectOption: selectOption, waitCheck: waitCheck, signature: signature, evaluate: evaluate, settled: settled, abandon: abandon };
+  var DEFAULT_STYLE_PROPS = [
+    "display", "position", "visibility", "opacity", "z-index",
+    "width", "height", "min-width", "max-width", "min-height", "max-height",
+    "margin-top", "margin-right", "margin-bottom", "margin-left",
+    "padding-top", "padding-right", "padding-bottom", "padding-left",
+    "border-top-width", "border-top-style", "border-top-color", "border-radius",
+    "box-sizing", "overflow", "overflow-x", "overflow-y",
+    "flex-direction", "justify-content", "align-items", "gap", "grid-template-columns",
+    "color", "background-color", "font-family", "font-size", "font-weight",
+    "line-height", "text-align", "text-decoration-line",
+    "cursor", "pointer-events", "transform", "top", "right", "bottom", "left",
+    "box-shadow", "white-space", "user-select"
+  ];
+
+  function toKebab(name) {
+    return String(name).replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase();
+  }
+
+  function getStyles(args) {
+    var res = resolve(args);
+    if (res.error) return res;
+    var el = res.el;
+    var w = ownerWin(el);
+    var cs = w && w.getComputedStyle ? w.getComputedStyle(el) : (window.getComputedStyle ? window.getComputedStyle(el) : null);
+    if (!cs) return { error: "no_styles", message: "Computed styles are not available for this element." };
+    var styles = {};
+    var requested = Array.isArray(args.properties) && args.properties.length > 0 ? args.properties : null;
+    if (requested) {
+      for (var i = 0; i < requested.length; i++) {
+        var rawProp = String(requested[i]).trim();
+        if (!rawProp) continue;
+        var prop = toKebab(rawProp);
+        styles[prop] = cs.getPropertyValue(prop);
+      }
+    } else if (args.all) {
+      for (var j = 0; j < cs.length; j++) {
+        var p = cs[j];
+        var val = cs.getPropertyValue(p);
+        if (val !== "") styles[p] = val;
+      }
+    } else {
+      for (var k = 0; k < DEFAULT_STYLE_PROPS.length; k++) {
+        var dp = DEFAULT_STYLE_PROPS[k];
+        var dv = cs.getPropertyValue(dp);
+        if (dv !== "") styles[dp] = dv;
+      }
+    }
+    var r = boxOf(el);
+    return {
+      desc: summary(describe(el)),
+      ref: refFor(el),
+      tag: tagOf(el).toLowerCase(),
+      rect: {
+        x: Math.round(r.left * 100) / 100,
+        y: Math.round(r.top * 100) / 100,
+        width: Math.round(r.width * 100) / 100,
+        height: Math.round(r.height * 100) / 100
+      },
+      styles: styles,
+      totalProperties: cs.length || Object.keys(styles).length
+    };
+  }
+
+  function cssEscapeIdent(str) {
+    if (window.CSS && typeof window.CSS.escape === "function") return window.CSS.escape(str);
+    return String(str).replace(/([^\w-])/g, "\\$1");
+  }
+
+  function cssEscapeAttr(str) {
+    return String(str).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  }
+
+  function isUniqueSelector(doc, sel, el) {
+    try {
+      var list = doc.querySelectorAll(sel);
+      return list.length === 1 && list[0] === el;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function buildCssSelector(el) {
+    var doc = (el && el.ownerDocument) || document;
+    var id = attr(el, "id");
+    if (id) {
+      var byId = "#" + cssEscapeIdent(id);
+      if (isUniqueSelector(doc, byId, el)) return byId;
+    }
+    var testId = attr(el, "data-testid") || attr(el, "data-test") || attr(el, "data-cy");
+    if (testId) {
+      var testAttr = attr(el, "data-testid") ? "data-testid" : attr(el, "data-test") ? "data-test" : "data-cy";
+      var byTest = "[" + testAttr + '="' + cssEscapeAttr(testId) + '"]';
+      if (isUniqueSelector(doc, byTest, el)) return byTest;
+    }
+    var tag = tagOf(el).toLowerCase();
+    var name = attr(el, "name");
+    if (name) {
+      var byName = tag + '[name="' + cssEscapeAttr(name) + '"]';
+      if (isUniqueSelector(doc, byName, el)) return byName;
+    }
+    var aria = norm(attr(el, "aria-label"));
+    if (aria) {
+      var byAria = tag + '[aria-label="' + cssEscapeAttr(aria) + '"]';
+      if (isUniqueSelector(doc, byAria, el)) return byAria;
+    }
+    var parts = [];
+    var cur = el;
+    while (cur && cur.nodeType === 1 && tagOf(cur) !== "HTML") {
+      var ctag = tagOf(cur).toLowerCase();
+      var cid = attr(cur, "id");
+      if (cid) {
+        var idSeg = "#" + cssEscapeIdent(cid);
+        parts.unshift(idSeg);
+        var joined = parts.join(" > ");
+        if (isUniqueSelector(doc, joined, el)) return joined;
+        break;
+      }
+      var idx = 1, sib = cur.previousElementSibling;
+      while (sib) {
+        if (tagOf(sib).toLowerCase() === ctag) idx++;
+        sib = sib.previousElementSibling;
+      }
+      var sameTag = false;
+      var nextSib = cur.nextElementSibling;
+      while (nextSib) {
+        if (tagOf(nextSib).toLowerCase() === ctag) { sameTag = true; break; }
+        nextSib = nextSib.nextElementSibling;
+      }
+      parts.unshift(idx > 1 || sameTag ? ctag + ":nth-of-type(" + idx + ")" : ctag);
+      var candidate = parts.join(" > ");
+      if (isUniqueSelector(doc, candidate, el)) return candidate;
+      cur = cur.parentElement;
+    }
+    return parts.join(" > ") || tag;
+  }
+
+  function buildPlaywrightLocator(el, cssSel) {
+    var tag = tagOf(el), kind = kindOf(el, tag);
+    var label = labelFor(el, tag, kind);
+    var testId = attr(el, "data-testid");
+    if (testId) return "getByTestId(" + JSON.stringify(testId) + ")";
+    var roleMap = {
+      button: "button", link: "link", textbox: "textbox", searchbox: "searchbox",
+      checkbox: "checkbox", radio: "radio", "switch": "switch", select: "combobox",
+      combobox: "combobox", slider: "slider", tab: "tab", menuitem: "menuitem", option: "option"
+    };
+    var role = attr(el, "role").toLowerCase() || roleMap[kind] || (/^H[1-6]$/.test(tag) ? "heading" : "");
+    if (role && label) return "getByRole(" + JSON.stringify(role) + ", { name: " + JSON.stringify(label) + " })";
+    if (label && (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT")) return "getByLabel(" + JSON.stringify(label) + ")";
+    var placeholder = norm(attr(el, "placeholder"));
+    if (placeholder) return "getByPlaceholder(" + JSON.stringify(placeholder) + ")";
+    return "locator(" + JSON.stringify(cssSel) + ")";
+  }
+
+  function isElementVisible(el) {
+    if (!el || !isAttached(el)) return false;
+    var cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (isHidden(cur, tagOf(cur))) return false;
+      try {
+        var w = ownerWin(cur);
+        var cs = w && w.getComputedStyle ? w.getComputedStyle(cur) : null;
+        if (cs && cs.opacity === "0") return false;
+      } catch (e) { /* ignore */ }
+      cur = cur.parentElement;
+    }
+    var r = boxOf(el);
+    return r.width > 0 && r.height > 0;
+  }
+
+  function elementRole(el) {
+    var role = attr(el, "role").toLowerCase().trim();
+    if (role) return role;
+    var tag = tagOf(el);
+    if (/^H[1-6]$/.test(tag)) return "heading";
+    if (tag === "UL" || tag === "OL") return "list";
+    if (tag === "LI") return "listitem";
+    if (tag === "TABLE") return "table";
+    if (tag === "IMG") return "img";
+    if (tag === "NAV") return "navigation";
+    if (tag === "MAIN") return "main";
+    if (tag === "FORM") return "form";
+    if (tag === "DIALOG") return "dialog";
+    var k = kindOf(el, tag);
+    if (k === "select") return "combobox";
+    return k;
+  }
+
+  function verifyElement(args) {
+    var el = null;
+    if (args.ref || args.selector || args.label) {
+      var res = resolve(args);
+      if (res.error) return { passed: false, detail: res.message || res.error };
+      el = res.el;
+    } else if (args.role || args.accessibleName) {
+      var wantRole = norm(args.role || "").toLowerCase();
+      var wantName = norm(args.accessibleName || "").toLowerCase();
+      var scopes = [{ doc: document, frame: null }].concat(sameOriginFrames());
+      var matched = null;
+      for (var si = 0; si < scopes.length && !matched; si++) {
+        var sc = scopes[si], all = [];
+        try { all = sc.doc.querySelectorAll("*"); } catch (e) { all = []; }
+        for (var i = 0; i < all.length; i++) {
+          var cand = all[i], ctag = tagOf(cand);
+          if (SKIP[ctag]) continue;
+          if (wantRole && elementRole(cand) !== wantRole) continue;
+          if (wantName) {
+            var cname = (labelFor(cand, ctag, kindOf(cand, ctag)) || norm(cand.textContent)).toLowerCase();
+            if (cname !== wantName && cname.indexOf(wantName) < 0) continue;
+          }
+          if (sc.frame) setFrameOwner(cand, sc.frame);
+          if (isElementVisible(cand)) { matched = cand; break; }
+          if (!el) el = cand;
+        }
+      }
+      if (matched) el = matched;
+      if (!el) {
+        return {
+          passed: false,
+          detail: "No element matching" + (wantRole ? ' role="' + wantRole + '"' : "") + (wantName ? ' name="' + args.accessibleName + '"' : "") + " was found."
+        };
+      }
+    } else {
+      return { error: "no_target", message: "Give ref, selector, label, or role/accessibleName to verify." };
+    }
+    var visible = isElementVisible(el);
+    var cssSel = buildCssSelector(el);
+    var desc = summary(describe(el));
+    var ref = refFor(el);
+    return {
+      passed: visible,
+      ref: ref,
+      desc: desc,
+      cssSelector: cssSel,
+      detail: visible ? desc + " (" + ref + ") is visible." : desc + " (" + ref + ") exists but is not visible."
+    };
+  }
+
+  function visibleTextIn(rootEl) {
+    var root = rootEl || document.body || document.documentElement;
+    if (!root) return "";
+    var parts = [], stack = [root];
+    while (stack.length) {
+      var node = stack.pop();
+      if (node.nodeType === 3) { parts.push(String(node.nodeValue || "")); continue; }
+      if (node.nodeType !== 1) continue;
+      var tag = tagOf(node);
+      if (SKIP[tag] || isHidden(node, tag)) continue;
+      if (tag === "IFRAME" || tag === "FRAME") {
+        var fdoc = safeFrameDoc(node);
+        if (fdoc && (fdoc.body || fdoc.documentElement)) stack.push(fdoc.body || fdoc.documentElement);
+        continue;
+      }
+      if (BLOCK[tag]) parts.push(" ");
+      var kids = node.childNodes;
+      if (kids) for (var i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
+    return norm(parts.join("")).toLowerCase();
+  }
+
+  function verifyText(args) {
+    var wanted = norm(args.text || "");
+    if (!wanted) return { error: "no_target", message: "Provide non-empty text to verify." };
+    var hay = visibleText();
+    var ok = hay.indexOf(wanted.toLowerCase()) >= 0;
+    return {
+      passed: ok,
+      detail: ok ? 'Text "' + wanted + '" is visible on the page.' : 'Text "' + wanted + '" is NOT visible on the page.'
+    };
+  }
+
+  function verifyList(args) {
+    var items = Array.isArray(args.items) ? args.items : [];
+    if (items.length === 0) return { error: "no_target", message: "Provide at least one item in items to verify." };
+    var root = document.body || document.documentElement;
+    if (args.ref || args.selector || args.label) {
+      var res = resolve(args);
+      if (res.error) return { passed: false, found: [], missing: items, detail: res.message || res.error };
+      if (!isElementVisible(res.el)) return { passed: false, found: [], missing: items, detail: summary(describe(res.el)) + " is not visible." };
+      root = res.el;
+    }
+    var hay = visibleTextIn(root);
+    var found = [], missing = [];
+    for (var i = 0; i < items.length; i++) {
+      var item = norm(items[i]);
+      if (item && hay.indexOf(item.toLowerCase()) >= 0) found.push(items[i]);
+      else missing.push(items[i]);
+    }
+    var ok = missing.length === 0;
+    return {
+      passed: ok,
+      found: found,
+      missing: missing,
+      detail: ok
+        ? "All " + found.length + " list item(s) are visible."
+        : "Missing " + missing.length + " of " + items.length + " list item(s): " + missing.join(", ")
+    };
+  }
+
+  function verifyValue(args) {
+    var res = resolve(args);
+    if (res.error) return { passed: false, actual: "", expected: String(args.expectedValue || ""), detail: res.message || res.error };
+    var el = res.el, tag = tagOf(el), kind = kindOf(el, tag);
+    var expected = String(args.expectedValue === undefined || args.expectedValue === null ? "" : args.expectedValue);
+    var actual = "";
+    var passed = false;
+    if (TOGGLE[kind] || args.type === "checkbox" || args.type === "radio") {
+      actual = String(isChecked(el));
+      passed = actual === expected.trim().toLowerCase();
+    } else if (tag === "SELECT") {
+      var rawVal = String(el.value || "");
+      var selText = currentValue(el, tag);
+      actual = rawVal;
+      passed = rawVal === expected || selText === expected || selText.toLowerCase() === expected.toLowerCase();
+      if (!passed && selText && selText !== rawVal) actual = rawVal + ' ("' + selText + '")';
+    } else {
+      actual = rawValue(el);
+      passed = actual === expected;
+    }
+    var desc = summary(describe(el));
+    var ref = refFor(el);
+    return {
+      passed: passed,
+      ref: ref,
+      desc: desc,
+      actual: actual,
+      expected: expected,
+      detail: passed
+        ? desc + ' (' + ref + ') has expected value "' + expected + '".'
+        : desc + ' (' + ref + ') has value "' + actual + '", expected "' + expected + '".'
+    };
+  }
+
+  function generateLocator(args) {
+    var res = resolve(args);
+    if (res.error) return res;
+    var el = res.el;
+    var cssSel = buildCssSelector(el);
+    var pw = buildPlaywrightLocator(el, cssSel);
+    return {
+      passed: true,
+      ref: refFor(el),
+      desc: summary(describe(el)),
+      cssSelector: cssSel,
+      playwrightLocator: pw
+    };
+  }
+
+  var API = { snapshot: snapshot, info: pageInfo, locate: locate, probe: probe, jsClick: jsClick, jsHover: jsHover, jsDrag: jsDrag, setFiles: setFiles, describeControl: describeControl, setChecked: setChecked, prepareInput: prepareInput, finishInput: finishInput, selectOption: selectOption, waitCheck: waitCheck, signature: signature, evaluate: evaluate, settled: settled, abandon: abandon, getStyles: getStyles, verifyElement: verifyElement, verifyText: verifyText, verifyList: verifyList, verifyValue: verifyValue, generateLocator: generateLocator };
 
   /* Helpers that read styles or geometry and run none of the page's own code. */
-  var MEASURES = { snapshot: 1, info: 1, locate: 1, describeControl: 1, prepareInput: 1, finishInput: 1, selectOption: 1, waitCheck: 1 };
+  var MEASURES = { snapshot: 1, info: 1, locate: 1, describeControl: 1, prepareInput: 1, finishInput: 1, selectOption: 1, waitCheck: 1, getStyles: 1, verifyElement: 1, verifyText: 1, verifyList: 1, verifyValue: 1, generateLocator: 1 };
 
   S.call = function (name, args) {
     var out, held = null;

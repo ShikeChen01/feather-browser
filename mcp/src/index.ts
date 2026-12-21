@@ -9,6 +9,7 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 
+import { DEVTOOLS_COMPAT_INSTRUCTIONS, registerDevtoolsCompatTools } from "./compat-devtools.js";
 import { PLAYWRIGHT_COMPAT_INSTRUCTIONS, registerPlaywrightCompatTools } from "./compat-playwright.js";
 import { loadConfig, SERVER_NAME, SERVER_VERSION } from "./config.js";
 import { Engine } from "./engine.js";
@@ -35,19 +36,17 @@ const config = loadConfig();
 const engine = new Engine(config);
 
 function createServer(): McpServer {
-  const instructions =
-    config.compat === "playwright"
-      ? PLAYWRIGHT_COMPAT_INSTRUCTIONS
-      : config.compat === "both"
-        ? `${INSTRUCTIONS}\n\n${PLAYWRIGHT_COMPAT_INSTRUCTIONS}`
-        : INSTRUCTIONS;
-  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions });
-  if (config.compat === "feather" || config.compat === "both") {
-    registerTools(server, engine);
-  }
-  if (config.compat === "playwright" || config.compat === "both") {
-    registerPlaywrightCompatTools(server, engine);
-  }
+  const parts: string[] = [];
+  const includeFeather = config.compat === "feather" || config.compat === "both" || config.compat === "all";
+  const includePlaywright = config.compat === "playwright" || config.compat === "both" || config.compat === "all";
+  const includeDevtools = config.compat === "devtools" || config.compat === "all";
+  if (includeFeather) parts.push(INSTRUCTIONS);
+  if (includePlaywright) parts.push(PLAYWRIGHT_COMPAT_INSTRUCTIONS);
+  if (includeDevtools) parts.push(DEVTOOLS_COMPAT_INSTRUCTIONS);
+  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions: parts.join("\n\n") });
+  if (includeFeather) registerTools(server, engine);
+  if (includePlaywright) registerPlaywrightCompatTools(server, engine);
+  if (includeDevtools) registerDevtoolsCompatTools(server, engine);
   return server;
 }
 

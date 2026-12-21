@@ -155,6 +155,25 @@ export interface BrowserCookie {
   path: string;
   secure: boolean;
   httpOnly: boolean;
+  expires?: number;
+  sameSite?: "Strict" | "Lax" | "None";
+}
+
+export interface StorageState {
+  cookies: Array<{
+    name: string;
+    value: string;
+    domain: string;
+    path: string;
+    expires: number;
+    httpOnly: boolean;
+    secure: boolean;
+    sameSite: "Strict" | "Lax" | "None";
+  }>;
+  origins: Array<{
+    origin: string;
+    localStorage: Array<{ name: string; value: string }>;
+  }>;
 }
 
 interface ProcessTable {
@@ -968,6 +987,83 @@ export class Engine {
     if (filter.domain !== undefined) params.domain = filter.domain;
     if (filter.path !== undefined) params.path = filter.path;
     await run.conn.send("Network.deleteCookies", params);
+  }
+
+  /** Exports cookies + current-origin localStorage in Playwright storageState JSON format. */
+  async exportStorageState(tab?: Tab): Promise<StorageState> {
+    const rawCookies = await this.getCookies();
+    const cookies = rawCookies.map(c => ({
+      name: c.name,
+      value: c.value,
+      domain: c.domain,
+      path: c.path,
+      expires: typeof c.expires === "number" ? c.expires : -1,
+      httpOnly: Boolean(c.httpOnly),
+      secure: Boolean(c.secure),
+      sameSite: (c.sameSite === "Strict" || c.sameSite === "None" ? c.sameSite : "Lax") as "Strict" | "Lax" | "None"
+    }));
+    const origins: StorageState["origins"] = [];
+    const targetTab = tab ?? this.anyOpenTab();
+    if (targetTab) {
+      try {
+        const info = await targetTab.refresh();
+        if (/^https?:\/\//i.test(info.url)) {
+          const origin = new URL(info.url).origin;
+          const entries = await targetTab.storageList("local");
+          const localStorage = Object.entries(entries).map(([name, value]) => ({ name, value }));
+          origins.push({ origin, localStorage });
+        }
+      } catch {
+        // Tab may be blank or opaque origin.
+      }
+    }
+    return { cookies, origins };
+  }
+
+  /** Restores cookies + matching-origin localStorage from a Playwright storageState object. */
+  async importStorageState(
+    state: StorageState,
+    tab?: Tab
+  ): Promise<{ cookiesSet: number; originsRestored: number; keysSet: number }> {
+    const targetTab = tab ?? (await this.tab());
+    let cookiesSet = 0;
+    for (const cookie of state.cookies ?? []) {
+      const expires = typeof cookie.expires === "number" && cookie.expires > 0 ? cookie.expires : undefined;
+      await targetTab.setCookie({
+        name: cookie.name,
+        value: cookie.value,
+        domain: cookie.domain,
+        path: cookie.path || "/",
+        secure: cookie.secure,
+        httpOnly: cookie.httpOnly,
+        sameSite: cookie.sameSite,
+        expires
+      });
+      cookiesSet++;
+    }
+    let originsRestored = 0;
+    let keysSet = 0;
+    const entries = state.origins ?? [];
+    if (entries.length > 0) {
+      let currentOrigin: string | undefined;
+      try {
+        const info = await targetTab.refresh();
+        if (/^https?:\/\//i.test(info.url)) currentOrigin = new URL(info.url).origin;
+      } catch {
+        // Ignore.
+      }
+      for (const entry of entries) {
+        if (!entry.origin || !Array.isArray(entry.localStorage)) continue;
+        if (currentOrigin === entry.origin) {
+          for (const kv of entry.localStorage) {
+            await targetTab.storageSet("local", kv.name, kv.value);
+            keysSet++;
+          }
+          originsRestored++;
+        }
+      }
+    }
+    return { cookiesSet, originsRestored, keysSet };
   }
 
   /** Sums working-set / RSS memory across the root Feather PID, its entire OS descendant tree, and CDP process info. */

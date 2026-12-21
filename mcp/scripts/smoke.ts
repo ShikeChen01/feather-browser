@@ -27,18 +27,23 @@ const EXPECTED_TOOLS = [
   "feather_emulate",
   "feather_evaluate",
   "feather_fill_form",
+  "feather_get_console_message",
   "feather_get_cookies",
   "feather_get_network_request",
+  "feather_get_styles",
   "feather_go_back",
   "feather_go_forward",
   "feather_handle_dialog",
+  "feather_heap_snapshot",
   "feather_hover",
   "feather_list_tabs",
   "feather_mock_network",
+  "feather_mouse",
   "feather_navigate",
   "feather_network_requests",
   "feather_new_tab",
   "feather_pdf",
+  "feather_performance_insights",
   "feather_press_key",
   "feather_reload",
   "feather_resize",
@@ -52,8 +57,12 @@ const EXPECTED_TOOLS = [
   "feather_snapshot",
   "feather_status",
   "feather_stop",
+  "feather_storage",
+  "feather_trace_start",
+  "feather_trace_stop",
   "feather_type",
   "feather_upload_file",
+  "feather_verify",
   "feather_wait_for"
 ];
 
@@ -729,10 +738,17 @@ try {
   await ok("feather_wait_for", { timeout_ms: 400 });
 
   const consoleAll = await ok("feather_console_messages", { response_format: "json" });
-  const cMsgs = (consoleAll.structured?.messages ?? []) as Array<{ level: string; text: string }>;
-  assert.ok(cMsgs.some(m => m.level === "log" && m.text.includes("startup-log 42")), `expected startup-log in ${JSON.stringify(cMsgs)}`);
+  const cMsgs = (consoleAll.structured?.messages ?? []) as Array<{ id: number; level: string; text: string }>;
+  const logMsg = cMsgs.find(m => m.level === "log" && m.text.includes("startup-log 42"));
+  assert.ok(logMsg, `expected startup-log in ${JSON.stringify(cMsgs)}`);
   assert.ok(cMsgs.some(m => m.level === "warning" && m.text.includes("startup-warn")), `expected startup-warn in ${JSON.stringify(cMsgs)}`);
   assert.ok(cMsgs.some(m => m.level === "error" && m.text.includes("startup-err")), `expected startup-err in ${JSON.stringify(cMsgs)}`);
+  const singleByTool = await ok("feather_get_console_message", { id: logMsg.id });
+  assert.match(singleByTool.text, /Console message #\d+ \[log\]/);
+  assert.match(singleByTool.text, /startup-log 42/);
+  const singleByParam = await ok("feather_console_messages", { id: logMsg.id });
+  assert.match(singleByParam.text, /startup-log 42/);
+  await fails("feather_get_console_message", { id: 999999 }, /No console message with id 999999/);
   const consoleWarnAlias = await ok("feather_console_messages", { level: "warn" });
   assert.match(consoleWarnAlias.text, /\[warning\] startup-warn/);
   const consoleErrOnly = await ok("feather_console_messages", { level: "error" });
@@ -740,7 +756,7 @@ try {
   assert.ok(!consoleErrOnly.text.includes("startup-warn"), "level=error excludes warnings");
   await ok("feather_console_messages", { clear: true });
   assert.match((await ok("feather_console_messages")).text, /No console messages recorded/);
-  passed("console_messages captures startup logs, filters by level, and clears");
+  passed("console_messages and get_console_message capture startup logs, inspect by id, filter, and clear");
 
   const netAll = await ok("feather_network_requests", { response_format: "json" });
   const reqs = (netAll.structured?.requests ?? []) as Array<{ id: number; url: string; status: number }>;
@@ -901,10 +917,125 @@ try {
   await ok("feather_emulate", { javascript_disabled: false, color_scheme: "light", timezone: "", cache_disabled: false });
   assert.equal((await ok("feather_evaluate", { code: "window.matchMedia('(prefers-color-scheme: dark)').matches" })).text, "false");
   await ok("feather_emulate", { color_scheme: "" });
+  // Network & CPU throttling in feather_emulate
+  const throttled = await ok("feather_emulate", { network_conditions: "offline", cpu_throttling_rate: 4 });
+  assert.match(throttled.text, /network_conditions=offline/);
+  assert.match(throttled.text, /cpu_throttling_rate=4x/);
+  const offlineFetch = (
+    await ok("feather_evaluate", {
+      code: "fetch('/api').then(function(){ return 'unexpected-online'; }, function(){ return 'offline-failed'; })"
+    })
+  ).text;
+  assert.equal(offlineFetch, "offline-failed");
+  await ok("feather_emulate", { network_conditions: "slow-3g", cpu_throttling_rate: 1 });
+  await ok("feather_emulate", { network_conditions: "online" });
+  assert.equal((await ok("feather_evaluate", { code: "fetch('/api').then(function(r){ return r.text(); })" })).text, "fetched from api");
   await fails("feather_emulate", { latitude: 10 }, /both latitude and longitude/);
   await fails("feather_emulate", {}, /at least one emulation setting/);
   await ok("feather_close_tab");
-  passed("emulate configures dark mode, UA/platform, timezone, locale, geolocation, JS toggle, and cache");
+  passed("emulate configures dark mode, UA/platform, timezone, locale, geolocation, JS/cache, network offline/3G, and CPU throttling");
+
+  // ---- Coordinate mouse (feather_mouse) ----
+  await ok("feather_new_tab", { url: base, include_snapshot: false });
+  const counterRect = JSON.parse(
+    (await ok("feather_evaluate", { code: "var r=document.getElementById('counter').getBoundingClientRect(); ({x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)})" })).text
+  ) as { x: number; y: number };
+  await ok("feather_mouse", { action: "move", x: counterRect.x, y: counterRect.y });
+  await ok("feather_mouse", { action: "click", x: counterRect.x, y: counterRect.y });
+  assert.match((await ok("feather_snapshot", { contains: "Count 1" })).text, /Count 1/);
+  await ok("feather_mouse", { action: "down", x: counterRect.x, y: counterRect.y });
+  await ok("feather_mouse", { action: "up", x: counterRect.x, y: counterRect.y });
+  assert.match((await ok("feather_snapshot", { contains: "Count 2" })).text, /Count 2/);
+  await ok("feather_mouse", { action: "drag", x: 10, y: 10, end_x: 60, end_y: 60 });
+  await ok("feather_mouse", { action: "wheel", delta_y: 300 });
+  passed("feather_mouse handles move, click, down, up, drag, and wheel by coordinates");
+
+  // ---- Storage (localStorage, sessionStorage, Playwright storageState) ----
+  await ok("feather_storage", { storage: "local", action: "set", key: "theme", value: "dark" });
+  assert.equal((await ok("feather_storage", { storage: "local", action: "get", key: "theme" })).text, "dark");
+  assert.match((await ok("feather_storage", { storage: "local", action: "list" })).text, /theme = dark/);
+  await ok("feather_storage", { storage: "session", action: "set", key: "step", value: "3" });
+  assert.equal((await ok("feather_storage", { storage: "session", action: "get", key: "step" })).text, "3");
+  await ok("feather_storage", { storage: "session", action: "delete", key: "step" });
+  assert.match((await ok("feather_storage", { storage: "session", action: "get", key: "step" })).text, /has no key/);
+  await ok("feather_storage", { storage: "session", action: "clear" });
+
+  await ok("feather_set_cookie", { name: "state_cookie", value: "saved-v15", url: base });
+  const statePath = path.join(dataRoot, "storage-state.json");
+  const exported = await ok("feather_storage", { storage: "state", action: "export", path: statePath });
+  assert.match(exported.text, /Exported storage state/);
+  assert.ok(existsSync(statePath), "storage state file must be written");
+  await ok("feather_clear_cookies");
+  await ok("feather_storage", { storage: "local", action: "clear" });
+  assert.match((await ok("feather_storage", { storage: "local", action: "list" })).text, /empty/);
+  const imported = await ok("feather_storage", { storage: "state", action: "import", path: statePath });
+  assert.match(imported.text, /Imported storage state/);
+  assert.equal((await ok("feather_storage", { storage: "local", action: "get", key: "theme" })).text, "dark");
+  const restoredCookies = await ok("feather_get_cookies", { include_values: true, response_format: "json" });
+  assert.equal(
+    (restoredCookies.structured?.cookies as Array<{ name: string; value: string }>).find(c => c.name === "state_cookie")?.value,
+    "saved-v15"
+  );
+  passed("feather_storage manages localStorage, sessionStorage, and Playwright storageState export/import");
+
+  // ---- Computed CSS styles (feather_get_styles) ----
+  const styles = await ok("feather_get_styles", {
+    selector: "#go",
+    properties: ["display", "cursor", "font-size"],
+    response_format: "json"
+  });
+  const styleMap = styles.structured?.styles as Record<string, string>;
+  assert.ok(styleMap && typeof styleMap["display"] === "string" && styleMap["display"].length > 0, "display style returned");
+  assert.ok(typeof styleMap["font-size"] === "string" && styleMap["font-size"].endsWith("px"), "font-size returned");
+  const defaultStyles = await ok("feather_get_styles", { selector: "h1" });
+  assert.match(defaultStyles.text, /Box: x=.*width=.*height=/);
+  passed("feather_get_styles returns filtered & default computed CSS styles plus bounding box");
+
+  // ---- Deterministic assertions & locator generation (feather_verify) ----
+  const vEl = await ok("feather_verify", { check: "element_visible", selector: "#go" });
+  assert.match(vEl.text, /^PASS:/);
+  const vRole = await ok("feather_verify", { check: "element_visible", role: "button", accessible_name: "Go" });
+  assert.match(vRole.text, /^PASS:/);
+  const vTxtOk = await ok("feather_verify", { check: "text_visible", text: "Test shop" });
+  assert.match(vTxtOk.text, /^PASS:/);
+  const vTxtHidden = await ok("feather_verify", { check: "text_visible", text: "SECRET HIDDEN TEXT" });
+  assert.match(vTxtHidden.text, /^FAIL:/);
+  const vList = await ok("feather_verify", { check: "list_visible", selector: "nav", items: ["Second page", "Cookie page"] });
+  assert.match(vList.text, /^PASS:/);
+  await ok("feather_type", { selector: "#q", text: "verify-me" });
+  const vVal = await ok("feather_verify", { check: "value", selector: "#q", expected_value: "verify-me" });
+  assert.match(vVal.text, /^PASS:/);
+  const vLoc = await ok("feather_verify", { check: "generate_locator", selector: "#go" });
+  assert.match(vLoc.text, /CSS selector: #go/);
+  assert.match(vLoc.text, /Playwright locator: getByRole\("button"/);
+  passed("feather_verify checks element/text/list visibility, values, and generates stable locators");
+
+  // ---- Performance tracing, Web Vitals insights & V8 heap snapshot ----
+  const tracePath = path.join(dataRoot, "feather-trace.json");
+  const trStart = await ok("feather_trace_start", { reload: true });
+  assert.match(trStart.text, /Started performance trace.*reloaded/);
+  const trStop = await ok("feather_trace_stop", { path: tracePath, response_format: "json" });
+  assert.ok(Number(trStop.structured?.eventCount) > 0, `expected trace events, got ${JSON.stringify(trStop.structured)}`);
+  const traceJson = JSON.parse(readFileSync(tracePath, "utf8")) as { traceEvents: unknown[] };
+  assert.ok(Array.isArray(traceJson.traceEvents) && traceJson.traceEvents.length > 0, "saved trace JSON contains traceEvents");
+
+  const insights = await ok("feather_performance_insights", { response_format: "json" });
+  const domStats = insights.structured?.dom as { nodeCount: number } | undefined;
+  assert.ok(domStats && domStats.nodeCount > 10, "performance_insights reports DOM node count");
+  assert.ok(insights.structured?.lastTrace, "performance_insights includes last trace summary");
+  const insightsMd = await ok("feather_performance_insights");
+  assert.match(insightsMd.text, /Navigation:/);
+  assert.match(insightsMd.text, /JS Heap:/);
+  assert.match(insightsMd.text, /Insights:/);
+
+  const heapPath = path.join(dataRoot, "feather.heapsnapshot");
+  const heap = await ok("feather_heap_snapshot", { path: heapPath, response_format: "json" });
+  assert.ok(existsSync(heapPath) && statSync(heapPath).size > 10_000, "heap snapshot file written");
+  assert.ok(Number(heap.structured?.nodeCount) > 100, "heap snapshot reports V8 nodeCount");
+  const heapRaw = readFileSync(heapPath, "utf8");
+  assert.ok(heapRaw.includes('"snapshot"') && heapRaw.includes('"nodes"'), "valid V8 heapsnapshot JSON");
+  await ok("feather_close_tab");
+  passed("trace_start/trace_stop, performance_insights, and heap_snapshot work end-to-end");
 
   // ---- Direct HTML injection (set_content) ----
   const injected = await ok("feather_set_content", {

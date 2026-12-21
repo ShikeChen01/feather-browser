@@ -1,12 +1,14 @@
 /**
  * Optional @playwright/mcp drop-in compatibility layer (`--compat playwright` /
- * `FEATHER_MCP_COMPAT=playwright` / `--compat both`).
+ * `FEATHER_MCP_COMPAT=playwright` / `--compat both` / `--compat all`).
  *
- * Exposes the familiar 21 `browser_*` tools backed by Feather Browser v1.5.0
- * (lightweight, low-RAM, Chromium/CDP-compatible) and its compact `[label](eN)` page outline.
+ * Exposes all 57 `@playwright/mcp` `browser_*` tools (core + vision/mouse +
+ * cookies/storage + routing/network + testing/verify + tracing + pdf) backed by
+ * Feather Browser v1.5.0 (lightweight, low-RAM, Chromium/CDP-compatible) and
+ * its compact `[label](eN)` page outline.
  */
 import { randomBytes } from "node:crypto";
-import { existsSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -14,13 +16,15 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
 
 import { ACTION_OUTLINE_CHARS, CHARACTER_LIMIT, MAX_FULL_PAGE_HEIGHT, MAX_INLINE_IMAGE_BYTES } from "./config.js";
-import type { Engine } from "./engine.js";
+import type { Engine, StorageState } from "./engine.js";
 import { type FillField, type NetworkEntry, type PageMark, type Tab, type Target, ToolError } from "./tab.js";
 import {
   clip,
   formatConsoleLine,
   formatDialogLine,
+  formatNetworkDetail,
   formatNetworkLine,
+  formatTraceSummary,
   formatValue,
   megabytes,
   normalizeUrl,
@@ -958,6 +962,800 @@ export function registerPlaywrightCompatTools(server: McpServer, engine: Engine)
         const wasRunning = await engine.stop();
         engine.takeNotices();
         return text(wasRunning ? "Closed the browser." : "Browser was not running.");
+      })
+  );
+
+  // 22. browser_network_request
+  server.registerTool(
+    "browser_network_request",
+    {
+      title: "Inspect a network request",
+      description:
+        "Return full details for a single recorded network request by numeric id (from browser_network_requests): URL, status, timing, request/response headers, and response body preview.",
+      inputSchema: z.object({
+        requestId: z.number().int().min(1).describe("Numeric request id from browser_network_requests (e.g. 1)."),
+        includeBody: z.boolean().default(true).describe("Include response body preview when available.")
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ requestId, includeBody }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const detail = await tab.networkRequest(requestId);
+        if (!detail) {
+          throw new ToolError(`No network request with id ${requestId}. Call browser_network_requests to see recorded ids.`);
+        }
+        return text(...engine.takeNotices(), ...formatNetworkDetail(detail, includeBody, 8_000));
+      })
+  );
+
+  // 23. browser_emulate_media
+  server.registerTool(
+    "browser_emulate_media",
+    {
+      title: "Emulate CSS media features",
+      description:
+        'Emulate CSS media type ("screen", "print", or "" to reset), colorScheme ("light", "dark", or ""), and reducedMotion ("reduce", "no-preference", or "") on the active page.',
+      inputSchema: z.object({
+        media: z.enum(["screen", "print", ""]).optional().describe('CSS media type ("screen", "print", or "" to reset).'),
+        colorScheme: z.enum(["light", "dark", ""]).optional().describe('Emulate prefers-color-scheme ("light", "dark", or "" to reset).'),
+        reducedMotion: z.enum(["reduce", "no-preference", ""]).optional().describe('Emulate prefers-reduced-motion ("reduce", "no-preference", or "" to reset).')
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ media, colorScheme, reducedMotion }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const applied = await tab.emulate({ media, colorScheme, reducedMotion });
+        if (applied.length === 0) {
+          throw new ToolError("Specify at least one of media, colorScheme, or reducedMotion.");
+        }
+        return text(...engine.takeNotices(), `Emulated media: ${applied.join(", ")}.`);
+      })
+  );
+
+  // 24. browser_route
+  server.registerTool(
+    "browser_route",
+    {
+      title: "Mock or intercept network requests",
+      description:
+        'Register a network interception route matching pattern (glob with * and ?). Supply status/body/headers/contentType to fulfill, abort=true to fail the request, or omit both to continue (optionally with extra headers).',
+      inputSchema: z.object({
+        pattern: z.string().min(1).max(1000).describe('Glob URL pattern to intercept, e.g. "*/api/*" or "*analytics*".'),
+        status: z.number().int().min(100).max(599).optional().describe("HTTP status code to return when fulfilling (default 200 when body/contentType is set)."),
+        body: z.string().max(2_000_000).optional().describe("UTF-8 response body to return when fulfilling the route."),
+        contentType: z.string().min(1).max(200).optional().describe('Shortcut for the Content-Type response header, e.g. "application/json".'),
+        headers: z.record(z.string().min(1).max(200), z.string().max(8000)).optional().describe("Response headers (for fulfill) or request headers (for continue)."),
+        abort: z.boolean().default(false).describe("Abort matching requests instead of fulfilling or continuing them.")
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ pattern, status, body, contentType, headers, abort }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const mergedHeaders = { ...(headers ?? {}), ...(contentType ? { "Content-Type": contentType } : {}) };
+        const action: "fulfill" | "abort" | "continue" = abort
+          ? "abort"
+          : status !== undefined || body !== undefined || contentType !== undefined
+            ? "fulfill"
+            : "continue";
+        const active = await tab.addMockRule({
+          urlPattern: pattern,
+          action,
+          status: action === "fulfill" ? (status ?? 200) : undefined,
+          headers: Object.keys(mergedHeaders).length > 0 ? mergedHeaders : undefined,
+          body: action === "fulfill" ? (body ?? "") : undefined
+        });
+        return text(
+          ...engine.takeNotices(),
+          `Added route (${action}) for "${pattern}". Active routes: ${active.length}.`
+        );
+      })
+  );
+
+  // 25. browser_route_list
+  server.registerTool(
+    "browser_route_list",
+    {
+      title: "List active network routes",
+      description: "List all active network interception routes registered on the active tab via browser_route.",
+      inputSchema: z.object({}),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    () =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const rules = tab.listMockRules();
+        if (rules.length === 0) return text(...engine.takeNotices(), "No active network routes.");
+        return text(
+          ...engine.takeNotices(),
+          `Active network routes (${rules.length}):`,
+          ...rules.map((r, i) => `${i + 1}. ${r.action} ${r.urlPattern}${r.action === "fulfill" ? ` (status ${r.status ?? 200})` : ""}`)
+        );
+      })
+  );
+
+  // 26. browser_unroute
+  server.registerTool(
+    "browser_unroute",
+    {
+      title: "Remove network routes",
+      description: "Remove a previously registered network route by pattern, or remove all active routes when pattern is omitted.",
+      inputSchema: z.object({
+        pattern: z.string().min(1).max(1000).optional().describe("Exact URL pattern to remove. Omit to clear all routes.")
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ pattern }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const removed = await tab.removeMockRules(pattern);
+        if (removed === 0) {
+          return text(...engine.takeNotices(), pattern ? `No active route matched "${pattern}".` : "No active routes to remove.");
+        }
+        return text(
+          ...engine.takeNotices(),
+          `Removed ${plural(removed, "route")}${pattern ? ` matching "${pattern}"` : ""}. Remaining routes: ${tab.listMockRules().length}.`
+        );
+      })
+  );
+
+  // 27. browser_network_state_set
+  server.registerTool(
+    "browser_network_state_set",
+    {
+      title: "Set browser network online or offline state",
+      description: 'Switch the active tab between "online" and "offline" network connectivity using CDP Network.emulateNetworkConditions.',
+      inputSchema: z.object({
+        state: z.enum(["online", "offline"]).describe('Network connectivity state: "online" or "offline".')
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ state }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        await tab.emulate({ networkConditions: state });
+        return text(...engine.takeNotices(), `Set network state to ${state}.`);
+      })
+  );
+
+  // 28. browser_mouse_move_xy
+  server.registerTool(
+    "browser_mouse_move_xy",
+    {
+      title: "Move mouse to coordinates",
+      description: "Move the mouse pointer to the specified viewport (x, y) coordinates in CSS pixels.",
+      inputSchema: z.object({
+        element: z.string().min(1).max(300).optional().describe("Optional human-readable description of the target area."),
+        x: z.number().finite().describe("Viewport X coordinate in CSS pixels."),
+        y: z.number().finite().describe("Viewport Y coordinate in CSS pixels.")
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }
+    },
+    ({ x, y }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        await tab.mouse({ action: "move", x, y });
+        return text(...engine.takeNotices(), `Moved mouse to (${x}, ${y}).`);
+      })
+  );
+
+  // 29. browser_mouse_click_xy
+  server.registerTool(
+    "browser_mouse_click_xy",
+    {
+      title: "Click mouse at coordinates",
+      description: "Click the mouse at the specified viewport (x, y) coordinates in CSS pixels and return the updated page outline.",
+      inputSchema: z.object({
+        element: z.string().min(1).max(300).optional().describe("Optional human-readable description of what is being clicked."),
+        x: z.number().finite().describe("Viewport X coordinate in CSS pixels."),
+        y: z.number().finite().describe("Viewport Y coordinate in CSS pixels."),
+        button: z.enum(["left", "right", "middle"]).optional().describe('Mouse button ("left", "right", or "middle").'),
+        clickCount: z.number().int().min(1).max(3).optional().describe("Click count (default 1; 2 for double-click).")
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
+    },
+    ({ x, y, button, clickCount }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const before = tab.mark();
+        await tab.mouse({ action: "click", x, y, button, clickCount });
+        return report(tab, [`Clicked at (${x}, ${y}).`], { before, snapshot: true });
+      })
+  );
+
+  // 30. browser_mouse_down
+  server.registerTool(
+    "browser_mouse_down",
+    {
+      title: "Press mouse button down",
+      description: "Press and hold a mouse button at the current pointer coordinates (or optional x, y coordinates).",
+      inputSchema: z.object({
+        button: z.enum(["left", "right", "middle"]).default("left").describe('Mouse button to press ("left", "right", or "middle").'),
+        x: z.number().finite().optional().describe("Optional X coordinate (defaults to current pointer X)."),
+        y: z.number().finite().optional().describe("Optional Y coordinate (defaults to current pointer Y).")
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
+    },
+    ({ button, x, y }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const res = await tab.mouse({ action: "down", x, y, button });
+        return text(...engine.takeNotices(), `Pressed ${button} mouse button at (${res.x}, ${res.y}).`);
+      })
+  );
+
+  // 31. browser_mouse_up
+  server.registerTool(
+    "browser_mouse_up",
+    {
+      title: "Release mouse button",
+      description: "Release a previously pressed mouse button at the current pointer coordinates (or optional x, y coordinates).",
+      inputSchema: z.object({
+        button: z.enum(["left", "right", "middle"]).default("left").describe('Mouse button to release ("left", "right", or "middle").'),
+        x: z.number().finite().optional().describe("Optional X coordinate (defaults to current pointer X)."),
+        y: z.number().finite().optional().describe("Optional Y coordinate (defaults to current pointer Y).")
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
+    },
+    ({ button, x, y }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const res = await tab.mouse({ action: "up", x, y, button });
+        return text(...engine.takeNotices(), `Released ${button} mouse button at (${res.x}, ${res.y}).`);
+      })
+  );
+
+  // 32. browser_mouse_drag_xy
+  server.registerTool(
+    "browser_mouse_drag_xy",
+    {
+      title: "Drag mouse between coordinates",
+      description: "Press the left mouse button at (startX, startY), drag to (endX, endY), and release.",
+      inputSchema: z.object({
+        element: z.string().min(1).max(300).optional().describe("Optional description of the drag action."),
+        startX: z.number().finite().describe("Start X coordinate in CSS pixels."),
+        startY: z.number().finite().describe("Start Y coordinate in CSS pixels."),
+        endX: z.number().finite().describe("Destination X coordinate in CSS pixels."),
+        endY: z.number().finite().describe("Destination Y coordinate in CSS pixels.")
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
+    },
+    ({ startX, startY, endX, endY }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const before = tab.mark();
+        await tab.mouse({ action: "drag", x: startX, y: startY, endX, endY });
+        return report(tab, [`Dragged mouse from (${startX}, ${startY}) to (${endX}, ${endY}).`], { before, snapshot: true });
+      })
+  );
+
+  // 33. browser_mouse_wheel
+  server.registerTool(
+    "browser_mouse_wheel",
+    {
+      title: "Scroll mouse wheel",
+      description: "Dispatch a mouse wheel scroll event by (deltaX, deltaY) pixels at the current pointer position.",
+      inputSchema: z.object({
+        deltaX: z.number().finite().default(0).describe("Horizontal scroll delta in pixels."),
+        deltaY: z.number().finite().default(0).describe("Vertical scroll delta in pixels.")
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
+    },
+    ({ deltaX, deltaY }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const res = await tab.mouse({ action: "wheel", deltaX, deltaY });
+        const info = await tab.refresh();
+        return text(...engine.takeNotices(), `Scrolled mouse wheel by (${deltaX}, ${deltaY}) at (${res.x}, ${res.y}).`, pageHeader(tab, info));
+      })
+  );
+
+  // 34. browser_cookie_list
+  server.registerTool(
+    "browser_cookie_list",
+    {
+      title: "List browser cookies",
+      description: "List cookies stored in the browser context, optionally filtered by domain or path.",
+      inputSchema: z.object({
+        domain: z.string().min(1).max(255).optional().describe("Only include cookies whose domain contains this text."),
+        path: z.string().min(1).max(1000).optional().describe("Only include cookies matching this path prefix.")
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ domain, path: pathPrefix }) =>
+      engine.exclusive(async () => {
+        if (!engine.isRunning) return text("No cookies (browser is not running).");
+        const all = await engine.getCookies();
+        const filtered = all.filter(c => {
+          if (domain && !c.domain.toLowerCase().includes(domain.toLowerCase())) return false;
+          if (pathPrefix && !c.path.startsWith(pathPrefix)) return false;
+          return true;
+        });
+        if (filtered.length === 0) return text("No matching cookies.");
+        return text(
+          `${plural(filtered.length, "cookie")}:`,
+          ...filtered.map(c => `- ${c.name}=${clip(c.value, 200)} (${c.domain}${c.path}${c.httpOnly ? ", httpOnly" : ""}${c.secure ? ", secure" : ""})`)
+        );
+      })
+  );
+
+  // 35. browser_cookie_get
+  server.registerTool(
+    "browser_cookie_get",
+    {
+      title: "Get a cookie by name",
+      description: "Get the value and metadata of a specific browser cookie by its exact name.",
+      inputSchema: z.object({
+        name: z.string().min(1).max(200).describe("Exact cookie name to look up.")
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ name }) =>
+      engine.exclusive(async () => {
+        if (!engine.isRunning) return text(`Cookie "${name}" not found (browser is not running).`);
+        const all = await engine.getCookies();
+        const found = all.find(c => c.name === name);
+        if (!found) return text(`Cookie "${name}" not found.`);
+        return text(JSON.stringify(found, null, 2));
+      })
+  );
+
+  // 36. browser_cookie_set
+  server.registerTool(
+    "browser_cookie_set",
+    {
+      title: "Set a browser cookie",
+      description: "Set a cookie in the browser context with name, value, and optional domain/url/path/expires/httpOnly/secure/sameSite.",
+      inputSchema: z.object({
+        name: z.string().min(1).max(200).describe("Cookie name."),
+        value: z.string().max(8000).describe("Cookie value."),
+        url: z.string().min(1).max(2000).optional().describe("URL associated with the cookie."),
+        domain: z.string().min(1).max(255).optional().describe("Cookie domain."),
+        path: z.string().min(1).max(1000).optional().describe('Cookie path (default "/").'),
+        expires: z.number().finite().optional().describe("Expiration Unix timestamp in seconds."),
+        httpOnly: z.boolean().optional().describe("HttpOnly flag."),
+        secure: z.boolean().optional().describe("Secure flag."),
+        sameSite: z.enum(["Strict", "Lax", "None"]).optional().describe("SameSite attribute.")
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ name, value, url, domain, path: cookiePath, expires, httpOnly, secure, sameSite }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        let effectiveUrl = url;
+        if (effectiveUrl === undefined && domain === undefined && /^https?:\/\//i.test(tab.url)) {
+          effectiveUrl = tab.url;
+        }
+        await tab.setCookie({ name, value, url: effectiveUrl, domain, path: cookiePath, expires, httpOnly, secure, sameSite });
+        return text(...engine.takeNotices(), `Set cookie "${name}".`);
+      })
+  );
+
+  // 37. browser_cookie_delete
+  server.registerTool(
+    "browser_cookie_delete",
+    {
+      title: "Delete a cookie by name",
+      description: "Delete a specific cookie by name (and optional domain/url/path) from the browser context.",
+      inputSchema: z.object({
+        name: z.string().min(1).max(200).describe("Cookie name to delete."),
+        domain: z.string().min(1).max(255).optional().describe("Optional domain filter."),
+        url: z.string().min(1).max(2000).optional().describe("Optional URL filter."),
+        path: z.string().min(1).max(1000).optional().describe("Optional path filter.")
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
+    },
+    ({ name, domain, url, path: cookiePath }) =>
+      engine.exclusive(async () => {
+        if (!engine.isRunning) return text("No cookies to delete (browser is not running).");
+        await engine.deleteCookies({ name, domain, url, path: cookiePath });
+        return text(...engine.takeNotices(), `Deleted cookie "${name}".`);
+      })
+  );
+
+  // 38. browser_cookie_clear
+  server.registerTool(
+    "browser_cookie_clear",
+    {
+      title: "Clear all browser cookies",
+      description: "Delete every cookie stored in the browser context across all domains.",
+      inputSchema: z.object({}),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
+    },
+    () =>
+      engine.exclusive(async () => {
+        if (!engine.isRunning) return text("No cookies to clear (browser is not running).");
+        await engine.clearCookies();
+        return text(...engine.takeNotices(), "Cleared all cookies.");
+      })
+  );
+
+  // 39-43. browser_localstorage_*
+  server.registerTool(
+    "browser_localstorage_list",
+    {
+      title: "List localStorage entries",
+      description: "List all key/value pairs currently stored in window.localStorage for the active page's origin.",
+      inputSchema: z.object({}),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    () =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const items = await tab.storageList("local");
+        const keys = Object.keys(items);
+        if (keys.length === 0) return text("localStorage is empty.");
+        return text(`localStorage (${keys.length}):`, ...keys.map(k => `- ${k} = ${clip(items[k] ?? "", 300)}`));
+      })
+  );
+
+  server.registerTool(
+    "browser_localstorage_get",
+    {
+      title: "Get a localStorage value",
+      description: "Read a single value from window.localStorage by key for the active page's origin.",
+      inputSchema: z.object({ key: z.string().min(1).max(1000).describe("The localStorage key to read.") }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ key }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const val = await tab.storageGet("local", key);
+        return text(val === null ? `localStorage key "${key}" not found.` : val);
+      })
+  );
+
+  server.registerTool(
+    "browser_localstorage_set",
+    {
+      title: "Set a localStorage value",
+      description: "Write a key/value pair into window.localStorage for the active page's origin.",
+      inputSchema: z.object({
+        key: z.string().min(1).max(1000).describe("The localStorage key to set."),
+        value: z.string().max(500_000).describe("The string value to store.")
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ key, value }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        await tab.storageSet("local", key, value);
+        return text(`Set localStorage["${key}"].`);
+      })
+  );
+
+  server.registerTool(
+    "browser_localstorage_delete",
+    {
+      title: "Delete a localStorage key",
+      description: "Remove a single key from window.localStorage for the active page's origin.",
+      inputSchema: z.object({ key: z.string().min(1).max(1000).describe("The localStorage key to delete.") }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
+    },
+    ({ key }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const existed = await tab.storageDelete("local", key);
+        return text(existed ? `Deleted localStorage["${key}"].` : `localStorage key "${key}" did not exist.`);
+      })
+  );
+
+  server.registerTool(
+    "browser_localstorage_clear",
+    {
+      title: "Clear localStorage",
+      description: "Remove all keys from window.localStorage for the active page's origin.",
+      inputSchema: z.object({}),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
+    },
+    () =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        await tab.storageClear("local");
+        return text("Cleared localStorage.");
+      })
+  );
+
+  // 44-48. browser_sessionstorage_*
+  server.registerTool(
+    "browser_sessionstorage_list",
+    {
+      title: "List sessionStorage entries",
+      description: "List all key/value pairs currently stored in window.sessionStorage for the active page's origin.",
+      inputSchema: z.object({}),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    () =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const items = await tab.storageList("session");
+        const keys = Object.keys(items);
+        if (keys.length === 0) return text("sessionStorage is empty.");
+        return text(`sessionStorage (${keys.length}):`, ...keys.map(k => `- ${k} = ${clip(items[k] ?? "", 300)}`));
+      })
+  );
+
+  server.registerTool(
+    "browser_sessionstorage_get",
+    {
+      title: "Get a sessionStorage value",
+      description: "Read a single value from window.sessionStorage by key for the active page's origin.",
+      inputSchema: z.object({ key: z.string().min(1).max(1000).describe("The sessionStorage key to read.") }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ key }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const val = await tab.storageGet("session", key);
+        return text(val === null ? `sessionStorage key "${key}" not found.` : val);
+      })
+  );
+
+  server.registerTool(
+    "browser_sessionstorage_set",
+    {
+      title: "Set a sessionStorage value",
+      description: "Write a key/value pair into window.sessionStorage for the active page's origin.",
+      inputSchema: z.object({
+        key: z.string().min(1).max(1000).describe("The sessionStorage key to set."),
+        value: z.string().max(500_000).describe("The string value to store.")
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ key, value }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        await tab.storageSet("session", key, value);
+        return text(`Set sessionStorage["${key}"].`);
+      })
+  );
+
+  server.registerTool(
+    "browser_sessionstorage_delete",
+    {
+      title: "Delete a sessionStorage key",
+      description: "Remove a single key from window.sessionStorage for the active page's origin.",
+      inputSchema: z.object({ key: z.string().min(1).max(1000).describe("The sessionStorage key to delete.") }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
+    },
+    ({ key }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const existed = await tab.storageDelete("session", key);
+        return text(existed ? `Deleted sessionStorage["${key}"].` : `sessionStorage key "${key}" did not exist.`);
+      })
+  );
+
+  server.registerTool(
+    "browser_sessionstorage_clear",
+    {
+      title: "Clear sessionStorage",
+      description: "Remove all keys from window.sessionStorage for the active page's origin.",
+      inputSchema: z.object({}),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
+    },
+    () =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        await tab.storageClear("session");
+        return text("Cleared sessionStorage.");
+      })
+  );
+
+  // 49. browser_storage_state
+  server.registerTool(
+    "browser_storage_state",
+    {
+      title: "Export browser storage state",
+      description:
+        "Save cookies and current-origin localStorage in Playwright storageState JSON format to filename (or return the JSON directly if filename is omitted).",
+      inputSchema: z.object({
+        filename: z.string().min(1).max(1000).optional().describe("Optional path to write the storageState JSON file.")
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ filename }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const state = await engine.exportStorageState(tab);
+        if (filename !== undefined) {
+          const targetPath = path.resolve(filename);
+          ensureParentFolder(targetPath);
+          writeFileSync(targetPath, JSON.stringify(state, null, 2), "utf8");
+          return text(
+            ...engine.takeNotices(),
+            `Saved storage state (${plural(state.cookies.length, "cookie")}, ${plural(state.origins.length, "origin")}) to ${targetPath}.`
+          );
+        }
+        return text(...engine.takeNotices(), JSON.stringify(state, null, 2));
+      })
+  );
+
+  // 50. browser_set_storage_state
+  server.registerTool(
+    "browser_set_storage_state",
+    {
+      title: "Restore browser storage state",
+      description:
+        "Restore cookies and current-origin localStorage from a Playwright storageState JSON file (filename) or inline JSON string (state).",
+      inputSchema: z.object({
+        filename: z.string().min(1).max(1000).optional().describe("Path to a Playwright storageState JSON file to load."),
+        state: z.string().max(2_000_000).optional().describe("Inline Playwright storageState JSON string (alternative to filename).")
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ filename, state }) =>
+      engine.exclusive(async () => {
+        let raw = state;
+        if (raw === undefined && filename !== undefined) {
+          const targetPath = path.resolve(filename);
+          if (!existsSync(targetPath)) throw new ToolError(`Storage state file not found: ${targetPath}`);
+          raw = readFileSync(targetPath, "utf8");
+        }
+        if (!raw) throw new ToolError("Provide either filename or state JSON.");
+        let parsed: StorageState;
+        try {
+          parsed = JSON.parse(raw) as StorageState;
+        } catch (error) {
+          throw new ToolError(`Invalid storageState JSON: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        const tab = await engine.tab();
+        const res = await engine.importStorageState(parsed, tab);
+        return text(
+          ...engine.takeNotices(),
+          `Restored storage state: ${plural(res.cookiesSet, "cookie")} and ${plural(res.keysSet, "localStorage key")} across ${plural(res.originsRestored, "origin")}.`
+        );
+      })
+  );
+
+  // 51. browser_verify_element_visible
+  server.registerTool(
+    "browser_verify_element_visible",
+    {
+      title: "Verify element is visible",
+      description:
+        "Verify that an element matching role and accessibleName (or ref / element label) is visibly rendered on the page.",
+      inputSchema: z.object({
+        role: z.string().min(1).max(100).optional().describe('ARIA or implicit HTML role, e.g. "button", "link", "heading".'),
+        accessibleName: z.string().min(1).max(300).optional().describe("Accessible name or visible text of the element."),
+        ref: z.string().min(1).max(64).optional().describe("Optional element ref from browser_snapshot."),
+        element: z.string().min(1).max(300).optional().describe("Optional visible element label.")
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ role, accessibleName, ref, element }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const target = ref?.trim() ? { ref: ref.trim() } : element?.trim() ? { label: element.trim() } : undefined;
+        const res = await tab.verifyElement({ target, role, accessibleName });
+        return text(...engine.takeNotices(), `${res.passed ? "PASS" : "FAIL"}: ${res.detail}`);
+      })
+  );
+
+  // 52. browser_verify_text_visible
+  server.registerTool(
+    "browser_verify_text_visible",
+    {
+      title: "Verify text is visible",
+      description: "Verify that the specified text string is visibly rendered on the current page (ignoring hidden DOM nodes).",
+      inputSchema: z.object({
+        text: z.string().min(1).max(1000).describe("The text to verify is visible on the page.")
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ text: want }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const res = await tab.verifyText(want);
+        return text(...engine.takeNotices(), `${res.passed ? "PASS" : "FAIL"}: ${res.detail}`);
+      })
+  );
+
+  // 53. browser_verify_list_visible
+  server.registerTool(
+    "browser_verify_list_visible",
+    {
+      title: "Verify list items are visible",
+      description: "Verify that every item in items[] is visibly rendered on the page (optionally scoped to a container ref or element).",
+      inputSchema: z.object({
+        element: z.string().min(1).max(300).optional().describe("Optional container element description/label."),
+        ref: z.string().min(1).max(64).optional().describe("Optional container element ref from browser_snapshot."),
+        items: z.array(z.string().min(1).max(500)).min(1).max(100).describe("List of visible text items to verify.")
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ element, ref, items }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const target = ref?.trim() ? { ref: ref.trim() } : element?.trim() ? { label: element.trim() } : undefined;
+        const res = await tab.verifyList(items, target);
+        return text(...engine.takeNotices(), `${res.passed ? "PASS" : "FAIL"}: ${res.detail}`);
+      })
+  );
+
+  // 54. browser_verify_value
+  server.registerTool(
+    "browser_verify_value",
+    {
+      title: "Verify form field value",
+      description: 'Verify that a form control (textbox, checkbox, radio, combobox, or slider) identified by ref or element has the expected value.',
+      inputSchema: z.object({
+        type: z.enum(["textbox", "checkbox", "radio", "combobox", "slider"]).optional().describe("Control type."),
+        element: z.string().min(1).max(300).optional().describe("Human-readable element label (fallback if ref is omitted)."),
+        ref: z.string().min(1).max(64).optional().describe("Element ref from browser_snapshot."),
+        value: z.string().max(20_000).describe('Expected value ("true"/"false" for checkboxes/radios).')
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ type, element, ref, value }) =>
+      engine.exclusive(async () => {
+        const target = compatTarget(ref, element, "verify value for");
+        const tab = await engine.tab();
+        const res = await tab.verifyValue(target, value, type);
+        return text(...engine.takeNotices(), `${res.passed ? "PASS" : "FAIL"}: ${res.detail}`);
+      })
+  );
+
+  // 55. browser_generate_locator
+  server.registerTool(
+    "browser_generate_locator",
+    {
+      title: "Generate stable locator for element",
+      description: "Generate both a verified unique CSS selector and a Playwright locator expression for an element identified by ref or element label.",
+      inputSchema: z.object({
+        element: z.string().min(1).max(300).optional().describe("Human-readable element description/label (fallback if ref is omitted)."),
+        ref: z.string().min(1).max(64).optional().describe("Element ref from browser_snapshot.")
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ element, ref }) =>
+      engine.exclusive(async () => {
+        const target = compatTarget(ref, element, "generate locator for");
+        const tab = await engine.tab();
+        const loc = await tab.generateLocator(target);
+        return text(
+          ...engine.takeNotices(),
+          `Playwright locator: ${loc.playwrightLocator}`,
+          `CSS selector: ${loc.cssSelector}`
+        );
+      })
+  );
+
+  // 56. browser_start_tracing
+  server.registerTool(
+    "browser_start_tracing",
+    {
+      title: "Start performance tracing",
+      description: "Start recording a Chrome DevTools performance trace on the active tab via CDP Tracing.start.",
+      inputSchema: z.object({}),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+    },
+    () =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const started = await tab.traceStart({});
+        return text(...engine.takeNotices(), `Started tracing (categories: ${started.categories}). Call browser_stop_tracing to finish.`);
+      })
+  );
+
+  // 57. browser_stop_tracing
+  server.registerTool(
+    "browser_stop_tracing",
+    {
+      title: "Stop performance tracing",
+      description: "Stop the active performance trace, optionally save the raw Chrome trace JSON to filename, and return summary metrics.",
+      inputSchema: z.object({
+        filename: z.string().min(1).max(1000).optional().describe("Optional path to write the raw Chrome trace JSON file.")
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+    },
+    ({ filename }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab();
+        const summary = await tab.traceStop(filename);
+        return text(...engine.takeNotices(), ...formatTraceSummary(summary));
       })
   );
 }

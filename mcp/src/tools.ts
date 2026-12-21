@@ -1,26 +1,31 @@
 /** The tools this server offers, and how their results are worded for a model. */
-import { existsSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import type { McpServer } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
 
 import { ACTION_OUTLINE_CHARS, CHARACTER_LIMIT, MAX_FULL_PAGE_HEIGHT, MAX_INLINE_IMAGE_BYTES } from "./config.js";
-import type { Engine, EngineStatus } from "./engine.js";
+import type { Engine, EngineStatus, StorageState } from "./engine.js";
 import {
+  type ComputedStylesResult,
   type ConsoleEntry,
   type Control,
   type DialogEntry,
   type EncodedValue,
   type FillField,
+  type HeapSnapshotResult,
   type NetworkEntry,
+  type NetworkEntryDetail,
   type NetworkMockRule,
   type Outline,
   type PageInfo,
   type PageMark,
+  type PerformanceInsights,
   type Tab,
   type Target,
-  ToolError
+  ToolError,
+  type TraceSummary
 } from "./tab.js";
 
 export type Content = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
@@ -227,6 +232,145 @@ export function formatValue(value: EncodedValue): string {
 
 export function formatConsoleLine(entry: ConsoleEntry): string {
   return `#${entry.id} [${entry.level}] ${clip(entry.text, 600)}`;
+}
+
+export function formatConsoleDetail(entry: ConsoleEntry): string[] {
+  const loc = entry.lineNumber !== undefined ? `:${entry.lineNumber}${entry.columnNumber !== undefined ? `:${entry.columnNumber}` : ""}` : "";
+  const lines = [
+    `Console message #${entry.id} [${entry.level}]`,
+    `Time: ${new Date(entry.timestampMs).toISOString()} (${entry.timestampMs})`,
+    `Location: ${entry.url}${loc}`,
+    "",
+    entry.text
+  ];
+  if (entry.stackTrace) {
+    lines.push("", "Stack trace:", entry.stackTrace);
+  }
+  return lines;
+}
+
+export function formatNetworkDetail(detail: NetworkEntryDetail, includeBody: boolean, maxBodyChars: number): string[] {
+  const rawBody = includeBody ? detail.bodyPreview : undefined;
+  const bodyTruncated = rawBody !== undefined && rawBody.length > maxBodyChars;
+  const body = rawBody !== undefined ? rawBody.slice(0, maxBodyChars) : undefined;
+  const lines = [
+    `Request #${detail.id}: ${detail.method} ${detail.url}`,
+    detail.finalUrl !== detail.url ? `Final URL: ${detail.finalUrl}` : undefined,
+    `Status: ${detail.blocked ? "BLOCKED" : `${detail.status} ${detail.statusText}`.trim()} · ${detail.durationMs} ms · req ${detail.requestBytes} B / res ${detail.responseBytes} B${detail.contentType ? ` · ${detail.contentType}` : ""}`,
+    detail.error ? `Error: ${detail.error}` : undefined,
+    "",
+    `Request headers (${detail.requestHeaders.length}):`,
+    ...(detail.requestHeaders.length ? detail.requestHeaders.map(h => `  ${h.name}: ${clip(h.value, 300)}`) : ["  (none)"]),
+    "",
+    `Response headers (${detail.responseHeaders.length}):`,
+    ...(detail.responseHeaders.length ? detail.responseHeaders.map(h => `  ${h.name}: ${clip(h.value, 300)}`) : ["  (none)"])
+  ].filter((line): line is string => typeof line === "string");
+  if (includeBody) {
+    lines.push("");
+    if (body === undefined) {
+      lines.push("Response body preview: (unavailable — binary or empty response)");
+    } else {
+      lines.push(`Response body preview${bodyTruncated ? ` (first ${maxBodyChars} of ${rawBody?.length} chars)` : ""}:`, body);
+    }
+  }
+  return lines;
+}
+
+export function formatStylesResult(res: ComputedStylesResult): string[] {
+  const lines = [
+    `Styles for ${res.desc} (${res.ref}, <${res.tag}>)`,
+    `Box: x=${res.rect.x}, y=${res.rect.y}, width=${res.rect.width}, height=${res.rect.height} px`,
+    `Showing ${Object.keys(res.styles).length} of ${res.totalProperties} computed properties:`,
+    ...Object.entries(res.styles).map(([k, v]) => `  ${k}: ${v}`)
+  ];
+  return lines;
+}
+
+export function formatTraceSummary(summary: TraceSummary): string[] {
+  const lines = [
+    `Stopped performance trace: ${summary.eventCount} events over ${summary.durationMs} ms.`,
+    `Categories: ${summary.categories}`,
+    `Long tasks (>50 ms): ${summary.longTasks}${summary.dataLossOccurred ? " (buffer data loss occurred)" : ""}`
+  ];
+  if (summary.savedPath) lines.push(`Saved trace JSON to ${summary.savedPath}.`);
+  if (summary.topEvents.length > 0) {
+    lines.push("Top trace events:");
+    for (const ev of summary.topEvents) {
+      lines.push(`  - ${ev.name}: ${ev.count} calls (${ev.totalMs} ms)`);
+    }
+  }
+  return lines;
+}
+
+export function formatPerformanceInsights(perf: PerformanceInsights): string[] {
+  const lines = [`Performance insights for ${clip(perf.url, 200)}`];
+  const navParts: string[] = [];
+  if (perf.navigation.dnsMs !== undefined) navParts.push(`DNS ${perf.navigation.dnsMs} ms`);
+  if (perf.navigation.tcpMs !== undefined) navParts.push(`TCP ${perf.navigation.tcpMs} ms`);
+  if (perf.navigation.ttfbMs !== undefined) navParts.push(`TTFB ${perf.navigation.ttfbMs} ms`);
+  if (perf.navigation.domInteractiveMs !== undefined) navParts.push(`DOMInteractive ${perf.navigation.domInteractiveMs} ms`);
+  if (perf.navigation.domContentLoadedMs !== undefined) navParts.push(`DCL ${perf.navigation.domContentLoadedMs} ms`);
+  if (perf.navigation.loadEventMs !== undefined) navParts.push(`Load ${perf.navigation.loadEventMs} ms`);
+  if (navParts.length > 0) lines.push(`Navigation: ${navParts.join(" · ")}`);
+
+  const paintParts: string[] = [];
+  if (perf.paint.firstPaintMs !== undefined) paintParts.push(`FP ${perf.paint.firstPaintMs} ms`);
+  if (perf.paint.firstContentfulPaintMs !== undefined) paintParts.push(`FCP ${perf.paint.firstContentfulPaintMs} ms`);
+  if (perf.paint.largestContentfulPaintMs !== undefined) paintParts.push(`LCP ${perf.paint.largestContentfulPaintMs} ms`);
+  if (perf.paint.cls !== undefined) paintParts.push(`CLS ${perf.paint.cls}`);
+  if (paintParts.length > 0) lines.push(`Paint & Vitals: ${paintParts.join(" · ")}`);
+
+  lines.push(
+    `DOM: ${perf.dom.nodeCount} nodes (${perf.dom.scripts} scripts, ${perf.dom.stylesheets} stylesheets, ${perf.dom.images} images)`
+  );
+  lines.push(
+    `Resources: ${perf.resources.totalCount} loaded, ${(perf.resources.totalTransferBytes / 1024).toFixed(1)} KB transferred`
+  );
+  if (perf.heap.usedBytes !== undefined) {
+    lines.push(
+      `JS Heap: ${megabytes(perf.heap.usedBytes)} used${perf.heap.totalBytes !== undefined ? ` / ${megabytes(perf.heap.totalBytes)} total` : ""}`
+    );
+  }
+  if (perf.resources.slowest.length > 0) {
+    lines.push("Slowest resources:");
+    for (const r of perf.resources.slowest.slice(0, 5)) {
+      lines.push(`  - [${r.initiatorType}] ${clip(r.name, 140)} (${r.durationMs} ms, ${(r.transferSize / 1024).toFixed(1)} KB)`);
+    }
+  }
+  if (perf.lastTrace) {
+    lines.push(`Last trace: ${perf.lastTrace.eventCount} events in ${perf.lastTrace.durationMs} ms (${perf.lastTrace.longTasks} long tasks)`);
+  }
+  lines.push("Insights:", ...perf.insights.map(i => `  - ${i}`));
+  return lines;
+}
+
+export function formatHeapSnapshot(snap: HeapSnapshotResult): string[] {
+  const lines = [
+    `Saved V8 heap snapshot to ${snap.path} (${megabytes(snap.sizeBytes)}).`
+  ];
+  if (snap.nodeCount !== undefined || snap.edgeCount !== undefined) {
+    lines.push(`Graph: ${snap.nodeCount ?? "?"} nodes, ${snap.edgeCount ?? "?"} edges.`);
+  }
+  if (snap.usedHeapBytes !== undefined) {
+    lines.push(`JS Heap usage: ${megabytes(snap.usedHeapBytes)} used${snap.totalHeapBytes !== undefined ? ` / ${megabytes(snap.totalHeapBytes)} total` : ""}.`);
+  }
+  return lines;
+}
+
+const TOOL_MODIFIER_BITS: Record<string, number> = {
+  alt: 1,
+  control: 2,
+  ctrl: 2,
+  meta: 4,
+  shift: 8,
+  controlormeta: process.platform === "darwin" ? 4 : 2
+};
+
+export function encodeModifiers(modifiers: readonly string[] | undefined): number {
+  if (!modifiers || modifiers.length === 0) return 0;
+  let mask = 0;
+  for (const mod of modifiers) mask |= TOOL_MODIFIER_BITS[mod.toLowerCase()] ?? 0;
+  return mask;
 }
 
 export function formatDialogLine(entry: DialogEntry): string {
@@ -1105,8 +1249,9 @@ Feather handles JavaScript dialogs without blocking the tab: by default confirm(
       title: "Read console messages",
       description: `Read console.log, console.info, console.warn, console.error, console.debug messages and uncaught JavaScript errors captured via CDP for this tab.
 
-Captures messages from page startup (inline and external scripts) as well as later interactions and feather_evaluate calls. Filter by level or substring, or pass clear=true to empty the buffer after reading.`,
+Captures messages from page startup (inline and external scripts) as well as later interactions and feather_evaluate calls. Filter by level or substring, pass id to inspect one message in full detail, or pass clear=true to empty the buffer after reading.`,
       inputSchema: z.strictObject({
+        id: z.number().int().min(1).optional().describe("Optional message id to retrieve full untruncated details (including stack trace) for a single message."),
         level: z.enum(["all", "log", "info", "warn", "warning", "error", "debug"]).default("all").describe('Filter by console level, or "all" (default). "warn" and "warning" are treated identically.'),
         contains: z.string().min(1).max(200).optional().describe("Only include messages containing this text (case-insensitive)."),
         clear: z.boolean().default(false).describe("Clear the tab's console log buffer after reading."),
@@ -1117,9 +1262,17 @@ Captures messages from page startup (inline and external scripts) as well as lat
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
     },
-    ({ level, contains, clear, limit, offset, tab_id, response_format }) =>
+    ({ id, level, contains, clear, limit, offset, tab_id, response_format }) =>
       engine.exclusive(async () => {
         const tab = await engine.tab(tab_id);
+        if (id !== undefined) {
+          const entry = await tab.consoleMessage(id);
+          if (!entry) {
+            throw new ToolError(`No console message with id ${id} exists in tab ${tab.id}. Call feather_console_messages to see available ids.`);
+          }
+          if (response_format === "json") return json({ tab: tab.id, message: entry });
+          return text(...engine.takeNotices(), ...formatConsoleDetail(entry));
+        }
         const all = await tab.consoleMessages(clear);
         const needle = contains?.toLowerCase();
         const wantLevel = level === "warn" ? "warning" : level;
@@ -1161,6 +1314,32 @@ Captures messages from page startup (inline and external scripts) as well as lat
           ...shown.map(formatConsoleLine),
           hasMore ? `More: call again with offset=${next}.` : undefined
         );
+      })
+  );
+
+  server.registerTool(
+    "feather_get_console_message",
+    {
+      title: "Inspect a console message",
+      description: `Return the full untruncated details of a single console message or uncaught exception captured in this tab, including its id, severity level, timestamp, source location, message text, and stack trace when available.
+
+Get message id values from feather_console_messages.`,
+      inputSchema: z.strictObject({
+        id: z.number().int().min(1).describe("Numeric console message id from feather_console_messages (e.g. 1)."),
+        tab_id: tabId,
+        response_format: ResponseFormat
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ id, tab_id, response_format }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab(tab_id);
+        const entry = await tab.consoleMessage(id);
+        if (!entry) {
+          throw new ToolError(`No console message with id ${id} exists in tab ${tab.id}. Call feather_console_messages to see available ids.`);
+        }
+        if (response_format === "json") return json({ tab: tab.id, ...entry });
+        return text(...engine.takeNotices(), ...formatConsoleDetail(entry));
       })
   );
 
@@ -1395,10 +1574,10 @@ Each rule specifies a glob url_pattern (supporting * and ?, e.g. "*/api/user*" o
   server.registerTool(
     "feather_emulate",
     {
-      title: "Emulate media, locale, UA, timezone, or geolocation",
-      description: `Configure browser environment emulation for this tab in a single call: CSS media type and user preferences (dark mode, reduced motion), User-Agent / Accept-Language / platform, IANA timezone, BCP 47 locale, GPS geolocation, JavaScript execution toggle, and HTTP cache bypass.
+      title: "Emulate media, network, CPU, locale, UA, timezone, or geolocation",
+      description: `Configure browser environment emulation for this tab in a single call: CSS media type and user preferences (dark mode, reduced motion), User-Agent / Accept-Language / platform, IANA timezone, BCP 47 locale, GPS geolocation, JavaScript execution toggle, HTTP cache bypass, network throttling ("online", "offline", "slow-3g", "fast-3g", "4g"), and CPU throttling (1x to 20x slowdown).
 
-Only the parameters you supply are changed; pass "" to reset string overrides (media, color_scheme, reduced_motion, user_agent, timezone, locale) or clear_geolocation=true to clear geolocation.`,
+Only the parameters you supply are changed; pass "" to reset string overrides (media, color_scheme, reduced_motion, user_agent, timezone, locale), clear_geolocation=true to clear geolocation, network_conditions="online" for normal network, or cpu_throttling_rate=1 for normal CPU.`,
       inputSchema: z.strictObject({
         media: z.enum(["screen", "print", ""]).optional().describe('Emulated CSS media type: "screen", "print", or "" to reset.'),
         color_scheme: z.enum(["light", "dark", ""]).optional().describe('Emulate prefers-color-scheme: "light", "dark", or "" to reset.'),
@@ -1414,6 +1593,11 @@ Only the parameters you supply are changed; pass "" to reset string overrides (m
         clear_geolocation: z.boolean().optional().describe("Set true to remove any active geolocation override."),
         javascript_disabled: z.boolean().optional().describe("Disable (true) or re-enable (false) JavaScript execution in this tab."),
         cache_disabled: z.boolean().optional().describe("Disable (true) or re-enable (false) the HTTP response cache for this tab."),
+        network_conditions: z
+          .enum(["online", "offline", "slow-3g", "fast-3g", "4g"])
+          .optional()
+          .describe('Emulated network profile: "online" (normal), "offline", "slow-3g", "fast-3g", or "4g".'),
+        cpu_throttling_rate: z.number().min(1).max(20).optional().describe("CPU throttling slowdown factor: 1 = normal (disabled), 2-20 = Nx slowdown."),
         tab_id: tabId
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
@@ -1433,6 +1617,8 @@ Only the parameters you supply are changed; pass "" to reset string overrides (m
       clear_geolocation,
       javascript_disabled,
       cache_disabled,
+      network_conditions,
+      cpu_throttling_rate,
       tab_id
     }) =>
       engine.exclusive(async () => {
@@ -1457,14 +1643,353 @@ Only the parameters you supply are changed; pass "" to reset string overrides (m
           accuracy,
           clearGeolocation: clear_geolocation,
           javascriptDisabled: javascript_disabled,
-          cacheDisabled: cache_disabled
+          cacheDisabled: cache_disabled,
+          networkConditions: network_conditions,
+          cpuThrottlingRate: cpu_throttling_rate
         });
         if (applied.length === 0) {
           throw new ToolError(
-            "Give at least one emulation setting to apply (media, color_scheme, reduced_motion, user_agent, accept_language, platform, timezone, locale, latitude/longitude, clear_geolocation, javascript_disabled, or cache_disabled)."
+            "Give at least one emulation setting to apply (media, color_scheme, reduced_motion, user_agent, accept_language, platform, timezone, locale, latitude/longitude, clear_geolocation, javascript_disabled, cache_disabled, network_conditions, or cpu_throttling_rate)."
           );
         }
         return text(...engine.takeNotices(), `Updated emulation for tab ${tab.id}: ${applied.join(", ")}.`);
+      })
+  );
+
+  // ---- Coordinate mouse, storage, styles, verify, tracing, profiling --------
+
+  server.registerTool(
+    "feather_mouse",
+    {
+      title: "Control mouse pointer by coordinates",
+      description: `Send coordinate-based pointer actions directly to the page via CDP Input.dispatchMouseEvent: move, click, down, up, drag, or wheel.
+
+Useful for canvas apps, custom drag sliders, context menus, or clicking exact viewport pixel coordinates (x, y) when DOM refs are not applicable.`,
+      inputSchema: z.strictObject({
+        action: z.enum(["move", "click", "down", "up", "drag", "wheel"]).describe('Mouse action: "move", "click", "down", "up", "drag", or "wheel".'),
+        x: z.number().finite().optional().describe("Viewport X coordinate in CSS pixels (defaults to last pointer X)."),
+        y: z.number().finite().optional().describe("Viewport Y coordinate in CSS pixels (defaults to last pointer Y)."),
+        end_x: z.number().finite().optional().describe('Destination X coordinate for action="drag".'),
+        end_y: z.number().finite().optional().describe('Destination Y coordinate for action="drag".'),
+        delta_x: z.number().finite().optional().describe('Horizontal wheel delta in pixels for action="wheel".'),
+        delta_y: z.number().finite().optional().describe('Vertical wheel delta in pixels for action="wheel".'),
+        button: z.enum(["left", "right", "middle"]).optional().describe('Mouse button: "left" (default), "right", or "middle".'),
+        click_count: z.number().int().min(1).max(3).optional().describe("Number of clicks for action='click' (default 1; 2 for double-click)."),
+        modifiers: z
+          .array(z.enum(["Alt", "Control", "ControlOrMeta", "Meta", "Shift"]))
+          .optional()
+          .describe("Modifier keys to hold during the pointer action."),
+        tab_id: tabId,
+        include_snapshot: includeSnapshot
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
+    },
+    ({ action, x, y, end_x, end_y, delta_x, delta_y, button, click_count, modifiers, tab_id, include_snapshot }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab(tab_id);
+        const before = tab.mark();
+        const res = await tab.mouse({
+          action,
+          x,
+          y,
+          endX: end_x,
+          endY: end_y,
+          deltaX: delta_x,
+          deltaY: delta_y,
+          button,
+          clickCount: click_count,
+          modifiers: encodeModifiers(modifiers)
+        });
+        const desc =
+          res.action === "drag"
+            ? `Dragged pointer from (${res.x}, ${res.y}) to (${res.endX}, ${res.endY}).`
+            : res.action === "wheel"
+              ? `Scrolled mouse wheel by (${res.deltaX ?? 0}, ${res.deltaY ?? 0}) at (${res.x}, ${res.y}).`
+              : `Mouse ${res.action} at (${res.x}, ${res.y})${res.button ? ` (${res.button} button)` : ""}.`;
+        return report(tab, [desc], { before, snapshot: include_snapshot });
+      })
+  );
+
+  server.registerTool(
+    "feather_storage",
+    {
+      title: "Manage localStorage, sessionStorage, and storage state",
+      description: `Read, write, delete, or clear web storage (localStorage or sessionStorage) for the active tab's origin, OR export/import full Playwright-compatible storageState JSON (cookies + current-origin localStorage).
+
+Use storage="local" or "session" with action="list"|"get"|"set"|"delete"|"clear", or storage="state" with action="export"|"import" (optionally saving/loading a JSON file via path).`,
+      inputSchema: z.strictObject({
+        storage: z.enum(["local", "session", "state"]).describe('"local" for localStorage, "session" for sessionStorage, or "state" for Playwright storageState export/import.'),
+        action: z
+          .enum(["list", "get", "set", "delete", "clear", "export", "import"])
+          .describe('Action: "list"|"get"|"set"|"delete"|"clear" for local/session storage, or "export"|"import" for storage="state".'),
+        key: z.string().min(1).max(1000).optional().describe('Storage key for action="get"|"set"|"delete".'),
+        value: z.string().max(500_000).optional().describe('Storage value for action="set".'),
+        path: z.string().min(1).max(1000).optional().describe('Optional file path to save (action="export") or read (action="import") storageState JSON.'),
+        state_json: z.string().max(2_000_000).optional().describe('Inline Playwright storageState JSON string for action="import" (alternative to path).'),
+        tab_id: tabId,
+        response_format: ResponseFormat
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+    },
+    ({ storage, action, key, value, path: filePath, state_json, tab_id, response_format }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab(tab_id);
+        if (storage === "state") {
+          if (action === "export") {
+            const state = await engine.exportStorageState(tab);
+            if (filePath !== undefined) {
+              const resolved = path.resolve(filePath);
+              const folder = path.dirname(resolved);
+              if (!existsSync(folder) || !statSync(folder).isDirectory()) {
+                throw new ToolError(`The folder ${folder} does not exist. Create it first or choose another path.`);
+              }
+              writeFileSync(resolved, JSON.stringify(state, null, 2), "utf8");
+              if (response_format === "json") return json({ saved_to: resolved, ...state });
+              return text(
+                ...engine.takeNotices(),
+                `Exported storage state (${plural(state.cookies.length, "cookie")}, ${plural(state.origins.length, "origin")}) to ${resolved}.`
+              );
+            }
+            if (response_format === "json") return json({ ...state });
+            return text(...engine.takeNotices(), JSON.stringify(state, null, 2));
+          }
+          if (action === "import") {
+            let rawJson = state_json;
+            if (rawJson === undefined && filePath !== undefined) {
+              const resolved = path.resolve(filePath);
+              if (!existsSync(resolved)) throw new ToolError(`Storage state file does not exist: ${resolved}`);
+              rawJson = readFileSync(resolved, "utf8");
+            }
+            if (!rawJson) throw new ToolError('Provide either path or state_json when importing storage="state".');
+            let parsed: StorageState;
+            try {
+              parsed = JSON.parse(rawJson) as StorageState;
+            } catch (error) {
+              throw new ToolError(`Invalid storageState JSON: ${error instanceof Error ? error.message : String(error)}`);
+            }
+            const res = await engine.importStorageState(parsed, tab);
+            if (response_format === "json") return json({ ...res });
+            return text(
+              ...engine.takeNotices(),
+              `Imported storage state: set ${plural(res.cookiesSet, "cookie")} and ${plural(res.keysSet, "localStorage key")} across ${plural(res.originsRestored, "matching origin")}.`
+            );
+          }
+          throw new ToolError('storage="state" supports only action="export" or action="import".');
+        }
+
+        if (action === "list") {
+          const items = await tab.storageList(storage);
+          const keys = Object.keys(items);
+          if (response_format === "json") return json({ storage, count: keys.length, items });
+          if (keys.length === 0) return text(...engine.takeNotices(), `${storage}Storage is empty.`);
+          return text(
+            ...engine.takeNotices(),
+            `${storage}Storage (${plural(keys.length, "entry", "entries")}):`,
+            ...keys.map(k => `- ${k} = ${clip(items[k] ?? "", 300)}`)
+          );
+        }
+        if (action === "get") {
+          if (key === undefined) throw new ToolError('Provide key for action="get".');
+          const found = await tab.storageGet(storage, key);
+          if (response_format === "json") return json({ storage, key, found: found !== null, value: found });
+          return text(...engine.takeNotices(), found === null ? `${storage}Storage has no key "${key}".` : found);
+        }
+        if (action === "set") {
+          if (key === undefined || value === undefined) throw new ToolError('Provide both key and value for action="set".');
+          await tab.storageSet(storage, key, value);
+          return text(...engine.takeNotices(), `Set ${storage}Storage["${key}"].`);
+        }
+        if (action === "delete") {
+          if (key === undefined) throw new ToolError('Provide key for action="delete".');
+          const existed = await tab.storageDelete(storage, key);
+          return text(...engine.takeNotices(), existed ? `Deleted ${storage}Storage["${key}"].` : `${storage}Storage had no key "${key}".`);
+        }
+        if (action === "clear") {
+          await tab.storageClear(storage);
+          return text(...engine.takeNotices(), `Cleared ${storage}Storage.`);
+        }
+        throw new ToolError(`Unsupported action "${action}" for storage="${storage}".`);
+      })
+  );
+
+  server.registerTool(
+    "feather_get_styles",
+    {
+      title: "Inspect computed CSS styles",
+      description: `Read computed CSS styles (from window.getComputedStyle) and bounding box dimensions (x, y, width, height) for a target element identified by ref, selector, or label.
+
+Pass properties (e.g. ["color", "display", "font-size"]) to inspect specific CSS properties, or omit it for a curated set of ~50 key layout, typography, and visual properties (set all=true for every computed property).`,
+      inputSchema: z.strictObject({
+        ...targetFields,
+        properties: z.array(z.string().min(1).max(100)).max(200).optional().describe('Optional list of CSS property names to read (kebab-case or camelCase), e.g. ["color", "display"].'),
+        all: z.boolean().default(false).describe("Return every non-empty computed CSS property when properties is omitted."),
+        tab_id: tabId,
+        response_format: ResponseFormat
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ ref, selector, label, properties, all, tab_id, response_format }) =>
+      engine.exclusive(async () => {
+        const target = oneTarget({ ref, selector, label }, "inspect styles for");
+        const tab = await engine.tab(tab_id);
+        const res = await tab.getStyles(target, properties, all);
+        if (response_format === "json") return json({ tab: tab.id, ...res });
+        return text(...engine.takeNotices(), ...formatStylesResult(res));
+      })
+  );
+
+  server.registerTool(
+    "feather_verify",
+    {
+      title: "Verify visibility, value, or generate locator",
+      description: `Run deterministic page assertions or generate a stable unique CSS & Playwright locator for an element.
+
+Supported checks:
+- "element_visible": verify an element (by ref/selector/label or role+accessible_name) is visible.
+- "text_visible": verify text is visibly rendered on the page.
+- "list_visible": verify all items in items[] are visible (optionally scoped to ref/selector/label).
+- "value": verify an input/checkbox/select element matches expected_value.
+- "generate_locator": return a verified unique CSS selector and Playwright locator string for an element.`,
+      inputSchema: z.strictObject({
+        check: z
+          .enum(["element_visible", "text_visible", "list_visible", "value", "generate_locator"])
+          .describe('Assertion or helper to run: "element_visible", "text_visible", "list_visible", "value", or "generate_locator".'),
+        ...targetFields,
+        role: z.string().min(1).max(100).optional().describe('Optional ARIA/implicit role for check="element_visible", e.g. "button" or "heading".'),
+        accessible_name: z.string().min(1).max(300).optional().describe('Optional accessible name for check="element_visible".'),
+        text: z.string().min(1).max(1000).optional().describe('Text to verify for check="text_visible".'),
+        items: z.array(z.string().min(1).max(500)).min(1).max(100).optional().describe('List of visible items to verify for check="list_visible".'),
+        expected_value: z.string().max(20_000).optional().describe('Expected value string for check="value" (use "true"/"false" for checkboxes).'),
+        tab_id: tabId,
+        response_format: ResponseFormat
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ check, ref, selector, label, role, accessible_name, text: wantText, items, expected_value, tab_id, response_format }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab(tab_id);
+        const optTarget = optionalTarget({ ref, selector, label });
+        if (check === "generate_locator") {
+          const target = oneTarget({ ref, selector, label }, "generate a locator for");
+          const loc = await tab.generateLocator(target);
+          if (response_format === "json") return json({ check, ...loc });
+          return text(
+            ...engine.takeNotices(),
+            `PASS: Generated locator for ${loc.desc} (${loc.ref})`,
+            `CSS selector: ${loc.cssSelector}`,
+            `Playwright locator: ${loc.playwrightLocator}`
+          );
+        }
+        let res;
+        if (check === "element_visible") {
+          res = await tab.verifyElement({ target: optTarget, role, accessibleName: accessible_name });
+        } else if (check === "text_visible") {
+          if (!wantText) throw new ToolError('Provide text for check="text_visible".');
+          res = await tab.verifyText(wantText);
+        } else if (check === "list_visible") {
+          if (!items || items.length === 0) throw new ToolError('Provide items[] for check="list_visible".');
+          res = await tab.verifyList(items, optTarget);
+        } else {
+          const target = oneTarget({ ref, selector, label }, "verify value for");
+          if (expected_value === undefined) throw new ToolError('Provide expected_value for check="value".');
+          res = await tab.verifyValue(target, expected_value);
+        }
+        if (response_format === "json") return json({ check, ...res });
+        const lines = [
+          ...engine.takeNotices(),
+          `${res.passed ? "PASS" : "FAIL"}: ${res.detail}`
+        ];
+        if (res.cssSelector) lines.push(`CSS selector: ${res.cssSelector}`);
+        return text(...lines);
+      })
+  );
+
+  server.registerTool(
+    "feather_trace_start",
+    {
+      title: "Start a Chrome DevTools performance trace",
+      description: `Start recording a real Chrome DevTools performance trace via CDP Tracing.start (default categories: devtools.timeline, loading, blink.user_timing, v8.execute).
+
+Optionally pass reload=true to immediately reload the page and capture the full page-load timeline. Call feather_trace_stop when done to collect events and metrics.`,
+      inputSchema: z.strictObject({
+        categories: z.string().min(1).max(2000).optional().describe("Comma-separated Chrome trace categories (defaults to devtools.timeline, loading, blink.user_timing, v8.execute)."),
+        reload: z.boolean().default(false).describe("Reload the active page immediately after starting the trace to record page load performance."),
+        tab_id: tabId
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+    },
+    ({ categories, reload, tab_id }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab(tab_id);
+        const started = await tab.traceStart({ categories, reload });
+        return text(
+          ...engine.takeNotices(),
+          `Started performance trace on tab ${tab.id}${started.reloaded ? " and reloaded the page" : ""}.`,
+          `Categories: ${started.categories}`,
+          "Call feather_trace_stop when ready to collect trace events and summary metrics."
+        );
+      })
+  );
+
+  server.registerTool(
+    "feather_trace_stop",
+    {
+      title: "Stop the performance trace and summarize",
+      description: `Stop the active Chrome DevTools performance trace via CDP Tracing.end, collect all emitted trace events, optionally save the raw Chrome trace JSON file to path (loadable in Chrome DevTools Performance panel), and return duration, event count, long tasks, and top event breakdown.`,
+      inputSchema: z.strictObject({
+        path: z.string().min(1).max(1000).optional().describe('Optional file path to save the raw Chrome trace JSON (e.g. "/tmp/trace.json"). The parent folder must exist.'),
+        tab_id: tabId,
+        response_format: ResponseFormat
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+    },
+    ({ path: savePath, tab_id, response_format }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab(tab_id);
+        const summary = await tab.traceStop(savePath);
+        if (response_format === "json") return json({ tab: tab.id, ...summary });
+        return text(...engine.takeNotices(), ...formatTraceSummary(summary));
+      })
+  );
+
+  server.registerTool(
+    "feather_performance_insights",
+    {
+      title: "Analyze page performance & Web Vitals",
+      description: `Analyze the active page's runtime performance metrics and actionable insights: Navigation Timing (DNS, TCP, TTFB, DOMInteractive, DCL, Load), Paint Timing (FP, FCP, LCP), Cumulative Layout Shift (CLS), resource timings (slowest resources & total transfer bytes), DOM node counts, V8 JS heap usage, and any recently captured trace summary.`,
+      inputSchema: z.strictObject({
+        tab_id: tabId,
+        response_format: ResponseFormat
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    ({ tab_id, response_format }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab(tab_id);
+        const perf = await tab.performanceInsights();
+        if (response_format === "json") return json({ tab: tab.id, ...perf });
+        return text(...engine.takeNotices(), ...formatPerformanceInsights(perf));
+      })
+  );
+
+  server.registerTool(
+    "feather_heap_snapshot",
+    {
+      title: "Capture a V8 heap snapshot",
+      description: `Capture a full V8 JavaScript heap snapshot for the active tab via CDP HeapProfiler.takeHeapSnapshot, save it as a .heapsnapshot file (loadable in Chrome DevTools Memory panel) at path or a temporary file, and report its file size, node/edge counts, and JS heap memory usage.`,
+      inputSchema: z.strictObject({
+        path: z.string().min(1).max(1000).optional().describe('Optional file path to write the .heapsnapshot file. Defaults to a unique file in the system temporary directory.'),
+        tab_id: tabId,
+        response_format: ResponseFormat
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+    },
+    ({ path: savePath, tab_id, response_format }) =>
+      engine.exclusive(async () => {
+        const tab = await engine.tab(tab_id);
+        const snap = await tab.heapSnapshot(savePath);
+        if (response_format === "json") return json({ tab: tab.id, ...snap });
+        return text(...engine.takeNotices(), ...formatHeapSnapshot(snap));
       })
   );
 

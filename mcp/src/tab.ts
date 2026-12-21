@@ -3,7 +3,9 @@
  * standard Chrome DevTools Protocol (CDP) over Feather Browser v1.5.0
  * (memory-tuned WebView2 on Windows, memory-tuned Chromium on Linux/macOS).
  */
-import { readFileSync, statSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { CdpClosedError, CdpConnection, CdpError, type CdpEvent, CdpTimeoutError } from "./cdp.js";
@@ -194,6 +196,9 @@ export interface ConsoleEntry {
   text: string;
   url: string;
   timestampMs: number;
+  lineNumber?: number;
+  columnNumber?: number;
+  stackTrace?: string;
 }
 
 export interface DialogEntry {
@@ -270,6 +275,8 @@ export interface NetworkMockRule {
   errorReason?: string | undefined;
 }
 
+export type NetworkConditionPreset = "online" | "offline" | "slow-3g" | "fast-3g" | "4g";
+
 export interface EmulateOptions {
   media?: "screen" | "print" | "" | undefined;
   colorScheme?: "light" | "dark" | "" | undefined;
@@ -285,7 +292,152 @@ export interface EmulateOptions {
   clearGeolocation?: boolean | undefined;
   javascriptDisabled?: boolean | undefined;
   cacheDisabled?: boolean | undefined;
+  networkConditions?: NetworkConditionPreset | undefined;
+  cpuThrottlingRate?: number | undefined;
 }
+
+export interface MouseAction {
+  action: "move" | "click" | "down" | "up" | "drag" | "wheel";
+  x?: number | undefined;
+  y?: number | undefined;
+  endX?: number | undefined;
+  endY?: number | undefined;
+  deltaX?: number | undefined;
+  deltaY?: number | undefined;
+  button?: "left" | "right" | "middle" | undefined;
+  clickCount?: number | undefined;
+  modifiers?: number | undefined;
+}
+
+export interface MouseResult {
+  action: MouseAction["action"];
+  x: number;
+  y: number;
+  endX?: number;
+  endY?: number;
+  deltaX?: number;
+  deltaY?: number;
+  button?: string;
+}
+
+export interface ComputedStylesResult {
+  desc: string;
+  ref: string;
+  tag: string;
+  rect: { x: number; y: number; width: number; height: number };
+  styles: Record<string, string>;
+  totalProperties: number;
+}
+
+export interface VerifyResult {
+  passed: boolean;
+  detail: string;
+  ref?: string;
+  desc?: string;
+  cssSelector?: string;
+  actual?: string;
+  expected?: string;
+  found?: string[];
+  missing?: string[];
+}
+
+export interface LocatorResult {
+  passed: boolean;
+  ref: string;
+  desc: string;
+  cssSelector: string;
+  playwrightLocator: string;
+}
+
+export interface TraceSummary {
+  durationMs: number;
+  eventCount: number;
+  categories: string;
+  savedPath?: string;
+  topEvents: Array<{ name: string; count: number; totalMs: number }>;
+  longTasks: number;
+  dataLossOccurred: boolean;
+}
+
+export interface PerformanceInsights {
+  url: string;
+  navigation: {
+    dnsMs?: number;
+    tcpMs?: number;
+    ttfbMs?: number;
+    domInteractiveMs?: number;
+    domContentLoadedMs?: number;
+    loadEventMs?: number;
+    transferSize?: number;
+    encodedBodySize?: number;
+    decodedBodySize?: number;
+  };
+  paint: {
+    firstPaintMs?: number;
+    firstContentfulPaintMs?: number;
+    largestContentfulPaintMs?: number;
+    cls?: number;
+  };
+  dom: {
+    nodeCount: number;
+    scripts: number;
+    stylesheets: number;
+    images: number;
+  };
+  resources: {
+    totalCount: number;
+    totalTransferBytes: number;
+    slowest: Array<{ name: string; initiatorType: string; durationMs: number; transferSize: number }>;
+  };
+  heap: {
+    usedBytes?: number;
+    totalBytes?: number;
+    limitBytes?: number;
+  };
+  lastTrace?: TraceSummary;
+  insights: string[];
+}
+
+export interface HeapSnapshotResult {
+  path: string;
+  sizeBytes: number;
+  nodeCount?: number;
+  edgeCount?: number;
+  usedHeapBytes?: number;
+  totalHeapBytes?: number;
+}
+
+const DEFAULT_TRACE_CATEGORIES =
+  "devtools.timeline,disabled-by-default-devtools.timeline,loading,blink.user_timing,v8.execute";
+
+const NETWORK_CONDITION_PRESETS: Record<
+  NetworkConditionPreset,
+  { offline: boolean; latency: number; downloadThroughput: number; uploadThroughput: number; connectionType?: string }
+> = {
+  online: { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 },
+  offline: { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 },
+  "slow-3g": {
+    offline: false,
+    latency: 400,
+    downloadThroughput: Math.floor((500 * 1024) / 8),
+    uploadThroughput: Math.floor((500 * 1024) / 8),
+    connectionType: "cellular3g"
+  },
+  "fast-3g": {
+    offline: false,
+    latency: 150,
+    downloadThroughput: Math.floor((1.6 * 1024 * 1024) / 8),
+    uploadThroughput: Math.floor((750 * 1024) / 8),
+    connectionType: "cellular3g"
+  },
+  "4g": {
+    offline: false,
+    latency: 20,
+    downloadThroughput: Math.floor((4 * 1024 * 1024) / 8),
+    uploadThroughput: Math.floor((3 * 1024 * 1024) / 8),
+    connectionType: "cellular4g"
+  }
+};
 
 const MAX_UPLOAD_FILE_BYTES = 8 * 1024 * 1024;
 const MAX_UPLOAD_TOTAL_BYTES = 16 * 1024 * 1024;
@@ -544,6 +696,12 @@ export class Tab {
   private emulatedColorScheme: string | undefined;
   private emulatedReducedMotion: string | undefined;
   private emulatedUserAgent = "";
+  private mouseX = 0;
+  private mouseY = 0;
+  private traceActive:
+    | { startedAt: number; categories: string; viaBrowser: boolean; events: unknown[]; unsub: () => void }
+    | undefined;
+  private lastTraceSummary: TraceSummary | undefined;
   /** Last known address and title, for listings that must not touch the page. */
   url = "about:blank";
   title = "";
@@ -559,6 +717,8 @@ export class Tab {
   dispose(): void {
     this.unsubEvents?.();
     this.unsubEvents = undefined;
+    this.traceActive?.unsub();
+    this.traceActive = undefined;
     this.eventConsole = [];
     this.eventDialogs = [];
     this.pendingDialog = undefined;
@@ -641,13 +801,41 @@ export class Tab {
         }
         const timestampMs =
           typeof params.timestamp === "number" && params.timestamp > 1e11 ? Math.round(params.timestamp) : Date.now();
-        this.eventConsole.push({ id: this.nextConsoleId++, level, text: parts.join(" "), url: this.url, timestampMs });
+        const st = params.stackTrace as
+          | { callFrames?: Array<{ functionName?: string; url?: string; lineNumber?: number; columnNumber?: number }> }
+          | undefined;
+        const frames = Array.isArray(st?.callFrames) ? st.callFrames : [];
+        const top = frames[0];
+        const stackTrace = frames.length
+          ? frames
+              .slice(0, 12)
+              .map(f => `  at ${f.functionName || "(anonymous)"} (${f.url || this.url}:${(f.lineNumber ?? 0) + 1}:${(f.columnNumber ?? 0) + 1})`)
+              .join("\n")
+          : undefined;
+        const entry: ConsoleEntry = {
+          id: this.nextConsoleId++,
+          level,
+          text: parts.join(" "),
+          url: top?.url || this.url,
+          timestampMs,
+          ...(typeof top?.lineNumber === "number" ? { lineNumber: top.lineNumber + 1 } : {}),
+          ...(typeof top?.columnNumber === "number" ? { columnNumber: top.columnNumber + 1 } : {}),
+          ...(stackTrace !== undefined ? { stackTrace } : {})
+        };
+        this.eventConsole.push(entry);
         if (this.eventConsole.length > MAX_EVENT_LOG_ENTRIES) this.eventConsole.shift();
         break;
       }
       case "Runtime.exceptionThrown": {
         const details = params.exceptionDetails as
-          | { text?: string; url?: string; exception?: { description?: string; value?: unknown } }
+          | {
+              text?: string;
+              url?: string;
+              lineNumber?: number;
+              columnNumber?: number;
+              exception?: { description?: string; value?: unknown };
+              stackTrace?: { callFrames?: Array<{ functionName?: string; url?: string; lineNumber?: number; columnNumber?: number }> };
+            }
           | undefined;
         const text =
           details?.exception?.description ??
@@ -657,7 +845,24 @@ export class Tab {
         const url = typeof details?.url === "string" && details.url ? details.url : this.url;
         const timestampMs =
           typeof params.timestamp === "number" && params.timestamp > 1e11 ? Math.round(params.timestamp) : Date.now();
-        this.eventConsole.push({ id: this.nextConsoleId++, level: "error", text, url, timestampMs });
+        const frames = Array.isArray(details?.stackTrace?.callFrames) ? details.stackTrace.callFrames : [];
+        const stackTrace = frames.length
+          ? frames
+              .slice(0, 12)
+              .map(f => `  at ${f.functionName || "(anonymous)"} (${f.url || url}:${(f.lineNumber ?? 0) + 1}:${(f.columnNumber ?? 0) + 1})`)
+              .join("\n")
+          : undefined;
+        const entry: ConsoleEntry = {
+          id: this.nextConsoleId++,
+          level: "error",
+          text,
+          url,
+          timestampMs,
+          ...(typeof details?.lineNumber === "number" ? { lineNumber: details.lineNumber + 1 } : {}),
+          ...(typeof details?.columnNumber === "number" ? { columnNumber: details.columnNumber + 1 } : {}),
+          ...(stackTrace !== undefined ? { stackTrace } : {})
+        };
+        this.eventConsole.push(entry);
         if (this.eventConsole.length > MAX_EVENT_LOG_ENTRIES) this.eventConsole.shift();
         break;
       }
@@ -815,6 +1020,29 @@ export class Tab {
         }
         if (typeof params.timestamp === "number" && record.startTs > 0) {
           record.durationMs = Math.max(0, Math.round((params.timestamp - record.startTs) * 1000));
+        }
+        // Eagerly capture small text/JSON response previews before subsequent navigations evict Chromium's buffer.
+        const ct = (record.contentType ?? "").toLowerCase();
+        const isTextual =
+          ct.startsWith("text/") ||
+          ct.includes("json") ||
+          ct.includes("xml") ||
+          ct.includes("javascript") ||
+          ct.includes("ecmascript") ||
+          ct.includes("x-www-form-urlencoded");
+        if (this.sessionId && isTextual && record.responseBytes <= 65_536 && record.bodyPreview === undefined) {
+          void this.conn
+            .send<{ body?: string; base64Encoded?: boolean }>(
+              "Network.getResponseBody",
+              { requestId: cdpRequestId },
+              { sessionId: this.sessionId, timeoutMs: 3000 }
+            )
+            .then(body => {
+              if (typeof body.body === "string" && !body.base64Encoded) {
+                record.bodyPreview = body.body.slice(0, 65_536);
+              }
+            })
+            .catch(() => undefined);
         }
         break;
       }
@@ -1647,6 +1875,11 @@ export class Tab {
     return entries;
   }
 
+  async consoleMessage(id: number): Promise<ConsoleEntry | undefined> {
+    await this.session();
+    return this.eventConsole.find(entry => entry.id === id);
+  }
+
   async networkRequests(clear = false): Promise<NetworkEntry[]> {
     await this.session();
     const entries: NetworkEntry[] = [];
@@ -1756,6 +1989,25 @@ export class Tab {
     await this.send("Network.deleteCookies", params);
   }
 
+  listMockRules(): NetworkMockRule[] {
+    return [...this.mockRules];
+  }
+
+  async addMockRule(rule: NetworkMockRule): Promise<NetworkMockRule[]> {
+    const next = [...this.mockRules.filter(r => r.urlPattern !== rule.urlPattern), rule];
+    await this.mockNetwork(next);
+    return [...this.mockRules];
+  }
+
+  async removeMockRules(urlPattern?: string): Promise<number> {
+    const before = this.mockRules.length;
+    if (before === 0) return 0;
+    const next = urlPattern === undefined ? [] : this.mockRules.filter(r => r.urlPattern !== urlPattern);
+    const removed = before - next.length;
+    if (removed > 0) await this.mockNetwork(next);
+    return removed;
+  }
+
   async mockNetwork(rules: NetworkMockRule[]): Promise<void> {
     for (const rule of rules) {
       if (rule.headers) {
@@ -1849,7 +2101,502 @@ export class Tab {
       applied.push(`cache_disabled=${options.cacheDisabled}`);
     }
 
+    if (options.networkConditions !== undefined) {
+      const preset = NETWORK_CONDITION_PRESETS[options.networkConditions];
+      await this.send("Network.emulateNetworkConditions", preset);
+      applied.push(`network_conditions=${options.networkConditions}`);
+    }
+
+    if (options.cpuThrottlingRate !== undefined) {
+      await this.send("Emulation.setCPUThrottlingRate", { rate: options.cpuThrottlingRate });
+      applied.push(`cpu_throttling_rate=${options.cpuThrottlingRate}x`);
+    }
+
     return applied;
+  }
+
+  // ---- Coordinate mouse, storage, styles, verify, tracing, profiling ------
+
+  async mouse(input: MouseAction): Promise<MouseResult> {
+    this.cached = undefined;
+    const x = input.x ?? this.mouseX;
+    const y = input.y ?? this.mouseY;
+    const button = input.button ?? "left";
+    const clickCount = input.clickCount ?? 1;
+    const mod = input.modifiers ? { modifiers: input.modifiers } : {};
+    const prevErrSeq = this.docLoadErrorSeq;
+
+    if (input.action === "move") {
+      await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, ...mod });
+      this.mouseX = x;
+      this.mouseY = y;
+      return { action: "move", x, y };
+    }
+    if (input.action === "down") {
+      await this.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, clickCount, ...mod });
+      this.mouseX = x;
+      this.mouseY = y;
+      return { action: "down", x, y, button };
+    }
+    if (input.action === "up") {
+      await this.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount, ...mod });
+      this.mouseX = x;
+      this.mouseY = y;
+      await this.settle(600, 120);
+      return { action: "up", x, y, button };
+    }
+    if (input.action === "click") {
+      await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, ...mod });
+      for (let c = 1; c <= clickCount; c++) {
+        await this.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, clickCount: c, ...mod }, this.cfg.navTimeoutMs);
+        await this.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount: c, ...mod }, this.cfg.navTimeoutMs);
+      }
+      this.mouseX = x;
+      this.mouseY = y;
+      await sleep(40);
+      await this.settle(this.loadingMainFrame ? this.cfg.navTimeoutMs : 1200, 180);
+      if (this.docLoadErrorSeq > prevErrSeq) {
+        const href = await this.evalRaw("String(location.href)", 3000).catch(() => "");
+        if (typeof href === "string" && isErrorPageUrl(href)) {
+          await this.recoverFromErrorPage();
+          throw new ToolError(
+            `Clicked at (${x}, ${y}), but the page that should have opened could not be loaded: ${this.lastDocLoadError ?? "navigation failed"}.`
+          );
+        }
+      }
+      return { action: "click", x, y, button };
+    }
+    if (input.action === "drag") {
+      if (input.endX === undefined || input.endY === undefined) {
+        throw new ToolError("mouse action='drag' requires end_x and end_y coordinates.");
+      }
+      const endX = input.endX;
+      const endY = input.endY;
+      await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, ...mod });
+      await this.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, clickCount: 1, ...mod });
+      const steps = 5;
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        await this.send("Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          x: x + (endX - x) * t,
+          y: y + (endY - y) * t,
+          button,
+          buttons: button === "left" ? 1 : button === "right" ? 2 : 4,
+          ...mod
+        });
+      }
+      await this.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: endX, y: endY, button, clickCount: 1, ...mod });
+      this.mouseX = endX;
+      this.mouseY = endY;
+      await this.settle(600, 150);
+      return { action: "drag", x, y, endX, endY, button };
+    }
+    // wheel
+    const deltaX = input.deltaX ?? 0;
+    const deltaY = input.deltaY ?? 0;
+    const wx = input.x ?? (this.mouseX || 200);
+    const wy = input.y ?? (this.mouseY || 200);
+    await this.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: wx, y: wy, deltaX, deltaY, ...mod });
+    await sleep(50);
+    await this.settle(500, 120);
+    return { action: "wheel", x: wx, y: wy, deltaX, deltaY };
+  }
+
+  private storageExpr(kind: "local" | "session"): string {
+    return kind === "local" ? "window.localStorage" : "window.sessionStorage";
+  }
+
+  async storageList(kind: "local" | "session"): Promise<Record<string, string>> {
+    try {
+      const raw = await this.evalRaw(
+        `(function(){var s=${this.storageExpr(kind)};var out={};for(var i=0;i<s.length;i++){var k=s.key(i);if(k!==null)out[k]=String(s.getItem(k));}return JSON.stringify(out);})()`
+      );
+      return typeof raw === "string" ? (JSON.parse(raw) as Record<string, string>) : {};
+    } catch (error) {
+      throw new ToolError(`Could not read ${kind}Storage (open an http/https page first): ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  async storageGet(kind: "local" | "session", key: string): Promise<string | null> {
+    try {
+      const raw = await this.evalRaw(
+        `(function(){var v=${this.storageExpr(kind)}.getItem(${forScript(key)});return v===null?null:String(v);})()`
+      );
+      return typeof raw === "string" ? raw : null;
+    } catch (error) {
+      throw new ToolError(`Could not read ${kind}Storage key "${key}": ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  async storageSet(kind: "local" | "session", key: string, value: string): Promise<void> {
+    try {
+      await this.evalRaw(`(function(){${this.storageExpr(kind)}.setItem(${forScript(key)},${forScript(value)});return "ok";})()`);
+    } catch (error) {
+      throw new ToolError(`Could not write ${kind}Storage key "${key}": ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  async storageDelete(kind: "local" | "session", key: string): Promise<boolean> {
+    try {
+      const existed = await this.evalRaw(
+        `(function(){var s=${this.storageExpr(kind)};var had=s.getItem(${forScript(key)})!==null;s.removeItem(${forScript(key)});return had;})()`
+      );
+      return existed === true;
+    } catch (error) {
+      throw new ToolError(`Could not delete ${kind}Storage key "${key}": ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  async storageClear(kind: "local" | "session"): Promise<void> {
+    try {
+      await this.evalRaw(`(function(){${this.storageExpr(kind)}.clear();return "ok";})()`);
+    } catch (error) {
+      throw new ToolError(`Could not clear ${kind}Storage: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  async getStyles(target: Target, properties?: string[], all = false): Promise<ComputedStylesResult> {
+    return this.call<ComputedStylesResult>("getStyles", { ...target, ...(properties ? { properties } : {}), ...(all ? { all: true } : {}) });
+  }
+
+  async verifyElement(options: { target?: Target | undefined; role?: string | undefined; accessibleName?: string | undefined }): Promise<VerifyResult> {
+    return this.call<VerifyResult>("verifyElement", {
+      ...(options.target ?? {}),
+      ...(options.role !== undefined ? { role: options.role } : {}),
+      ...(options.accessibleName !== undefined ? { accessibleName: options.accessibleName } : {})
+    });
+  }
+
+  async verifyText(text: string): Promise<VerifyResult> {
+    return this.call<VerifyResult>("verifyText", { text });
+  }
+
+  async verifyList(items: string[], target?: Target): Promise<VerifyResult> {
+    return this.call<VerifyResult>("verifyList", { ...(target ?? {}), items });
+  }
+
+  async verifyValue(target: Target, expectedValue: string, type?: string): Promise<VerifyResult> {
+    return this.call<VerifyResult>("verifyValue", { ...target, expectedValue, ...(type !== undefined ? { type } : {}) });
+  }
+
+  async generateLocator(target: Target): Promise<LocatorResult> {
+    return this.call<LocatorResult>("generateLocator", target);
+  }
+
+  async traceStart(options: { categories?: string | undefined; reload?: boolean | undefined } = {}): Promise<{ categories: string; reloaded: boolean }> {
+    if (this.traceActive) {
+      throw new ToolError("A performance trace is already running on this tab. Call feather_trace_stop first.");
+    }
+    const sessionId = await this.session();
+    const categories = options.categories?.trim() || DEFAULT_TRACE_CATEGORIES;
+    const events: unknown[] = [];
+    let viaBrowser = false;
+    const unsub = this.conn.onEvent(ev => {
+      if (ev.method !== "Tracing.dataCollected") return;
+      if (viaBrowser ? ev.sessionId !== undefined && ev.sessionId !== sessionId : ev.sessionId !== sessionId) return;
+      const batch = ev.params.value;
+      if (Array.isArray(batch)) {
+        for (const item of batch) events.push(item);
+      }
+    });
+    const startParams = { categories, transferMode: "ReportEvents" };
+    try {
+      try {
+        await this.conn.send("Tracing.start", startParams, { sessionId, timeoutMs: this.cfg.commandTimeoutMs });
+      } catch (error) {
+        if (error instanceof CdpError) {
+          viaBrowser = true;
+          await this.conn.send("Tracing.start", startParams, { timeoutMs: this.cfg.commandTimeoutMs });
+        } else {
+          throw error;
+        }
+      }
+    } catch (error) {
+      unsub();
+      throw this.explain(error);
+    }
+    this.traceActive = { startedAt: Date.now(), categories, viaBrowser, events, unsub };
+    if (options.reload) {
+      await this.reload();
+    }
+    return { categories, reloaded: Boolean(options.reload) };
+  }
+
+  async traceStop(savePath?: string): Promise<TraceSummary> {
+    const active = this.traceActive;
+    if (!active) {
+      throw new ToolError("No performance trace is running on this tab. Call feather_trace_start first.");
+    }
+    this.traceActive = undefined;
+    const sessionId = await this.session();
+    let dataLossOccurred = false;
+    let resolveComplete!: () => void;
+    const completePromise = new Promise<void>(resolve => {
+      resolveComplete = resolve;
+    });
+    const unsubComplete = this.conn.onEvent(ev => {
+      if (ev.method !== "Tracing.tracingComplete") return;
+      if (!active.viaBrowser && ev.sessionId !== sessionId) return;
+      if (ev.params.dataLossOccurred === true) dataLossOccurred = true;
+      resolveComplete();
+    });
+    try {
+      const endOpts = active.viaBrowser
+        ? { timeoutMs: this.cfg.commandTimeoutMs }
+        : { sessionId, timeoutMs: this.cfg.commandTimeoutMs };
+      await this.conn.send("Tracing.end", {}, endOpts);
+      await Promise.race([completePromise, sleep(15_000)]);
+    } finally {
+      unsubComplete();
+      active.unsub();
+    }
+
+    const wallDurationMs = Math.max(0, Date.now() - active.startedAt);
+    const byName = new Map<string, { count: number; totalUs: number }>();
+    let longTasks = 0;
+    for (const raw of active.events) {
+      if (!raw || typeof raw !== "object") continue;
+      const ev = raw as { name?: unknown; dur?: unknown };
+      const name = typeof ev.name === "string" ? ev.name : "";
+      const dur = typeof ev.dur === "number" && Number.isFinite(ev.dur) ? ev.dur : 0;
+      if (dur > 50_000 && (name === "RunTask" || name === "EvaluateScript" || name === "FunctionCall" || name === "Layout")) {
+        longTasks++;
+      }
+      if (name) {
+        const cur = byName.get(name) ?? { count: 0, totalUs: 0 };
+        cur.count++;
+        cur.totalUs += dur;
+        byName.set(name, cur);
+      }
+    }
+    const topEvents = [...byName.entries()]
+      .sort((a, b) => b[1].totalUs - a[1].totalUs || b[1].count - a[1].count)
+      .slice(0, 10)
+      .map(([name, stat]) => ({ name, count: stat.count, totalMs: Math.round((stat.totalUs / 1000) * 100) / 100 }));
+
+    let savedPath: string | undefined;
+    if (savePath !== undefined) {
+      const resolved = path.resolve(savePath);
+      const folder = path.dirname(resolved);
+      if (!existsSync(folder) || !statSync(folder).isDirectory()) {
+        throw new ToolError(`The folder ${folder} does not exist. Create it first or choose another path.`);
+      }
+      writeFileSync(resolved, JSON.stringify({ traceEvents: active.events }), "utf8");
+      savedPath = resolved;
+    }
+
+    const summary: TraceSummary = {
+      durationMs: wallDurationMs,
+      eventCount: active.events.length,
+      categories: active.categories,
+      ...(savedPath !== undefined ? { savedPath } : {}),
+      topEvents,
+      longTasks,
+      dataLossOccurred
+    };
+    this.lastTraceSummary = summary;
+    return summary;
+  }
+
+  async performanceInsights(): Promise<PerformanceInsights> {
+    await this.session();
+    const rawPromise = this.evaluate(
+      `(function(){
+        return new Promise(function(resolve){
+          var nav = (performance.getEntriesByType && performance.getEntriesByType("navigation")[0]) || null;
+          var paints = (performance.getEntriesByType && performance.getEntriesByType("paint")) || [];
+          var resources = (performance.getEntriesByType && performance.getEntriesByType("resource")) || [];
+          var fp, fcp, lcp, cls = 0;
+          for (var i = 0; i < paints.length; i++) {
+            if (paints[i].name === "first-paint") fp = paints[i].startTime;
+            if (paints[i].name === "first-contentful-paint") fcp = paints[i].startTime;
+          }
+          var obsLcp = null, obsCls = null;
+          try {
+            if (typeof PerformanceObserver === "function") {
+              obsLcp = new PerformanceObserver(function(list){
+                var ents = list.getEntries();
+                for (var j = 0; j < ents.length; j++) lcp = ents[j].startTime;
+              });
+              obsLcp.observe({ type: "largest-contentful-paint", buffered: true });
+            }
+          } catch (e) {}
+          try {
+            if (typeof PerformanceObserver === "function") {
+              obsCls = new PerformanceObserver(function(list){
+                var ents = list.getEntries();
+                for (var j = 0; j < ents.length; j++) {
+                  if (!ents[j].hadRecentInput) cls += ents[j].value || 0;
+                }
+              });
+              obsCls.observe({ type: "layout-shift", buffered: true });
+            }
+          } catch (e) {}
+          setTimeout(function(){
+            try { if (obsLcp) obsLcp.disconnect(); } catch (e) {}
+            try { if (obsCls) obsCls.disconnect(); } catch (e) {}
+            var resList = [];
+            var totalTransfer = 0;
+            for (var k = 0; k < resources.length; k++) {
+              var r = resources[k];
+              var ts = Number(r.transferSize) || 0;
+              totalTransfer += ts;
+              resList.push({
+                name: String(r.name || ""),
+                initiatorType: String(r.initiatorType || "other"),
+                durationMs: Math.round((Number(r.duration) || 0) * 100) / 100,
+                transferSize: ts
+              });
+            }
+            resList.sort(function(a, b){ return b.durationMs - a.durationMs; });
+            var mem = performance.memory || null;
+            resolve({
+              url: String(location.href),
+              navigation: nav ? {
+                dnsMs: Math.round(Math.max(0, nav.domainLookupEnd - nav.domainLookupStart) * 100) / 100,
+                tcpMs: Math.round(Math.max(0, nav.connectEnd - nav.connectStart) * 100) / 100,
+                ttfbMs: Math.round(Math.max(0, nav.responseStart - nav.requestStart) * 100) / 100,
+                domInteractiveMs: Math.round(Math.max(0, nav.domInteractive) * 100) / 100,
+                domContentLoadedMs: Math.round(Math.max(0, nav.domContentLoadedEventEnd) * 100) / 100,
+                loadEventMs: Math.round(Math.max(0, nav.loadEventEnd) * 100) / 100,
+                transferSize: Number(nav.transferSize) || 0,
+                encodedBodySize: Number(nav.encodedBodySize) || 0,
+                decodedBodySize: Number(nav.decodedBodySize) || 0
+              } : {},
+              paint: {
+                firstPaintMs: fp !== undefined ? Math.round(fp * 100) / 100 : undefined,
+                firstContentfulPaintMs: fcp !== undefined ? Math.round(fcp * 100) / 100 : undefined,
+                largestContentfulPaintMs: lcp !== undefined ? Math.round(lcp * 100) / 100 : undefined,
+                cls: Math.round(cls * 10000) / 10000
+              },
+              dom: {
+                nodeCount: document.getElementsByTagName("*").length,
+                scripts: document.scripts.length,
+                stylesheets: document.styleSheets.length,
+                images: document.images.length
+              },
+              resources: {
+                totalCount: resources.length,
+                totalTransferBytes: totalTransfer,
+                slowest: resList.slice(0, 10)
+              },
+              memory: mem ? {
+                usedBytes: Number(mem.usedJSHeapSize) || 0,
+                totalBytes: Number(mem.totalJSHeapSize) || 0,
+                limitBytes: Number(mem.jsHeapSizeLimit) || 0
+              } : {}
+            });
+          }, 60);
+        });
+      })()`,
+      8000,
+      new AbortController().signal
+    );
+    const [encoded, cdpHeap] = await Promise.all([
+      rawPromise,
+      this.send<{ usedSize?: number; totalSize?: number }>("Runtime.getHeapUsage").catch(() => ({} as { usedSize?: number; totalSize?: number }))
+    ]);
+    const data = encoded.t === "json" ? (JSON.parse(encoded.j) as {
+      url: string;
+      navigation: PerformanceInsights["navigation"];
+      paint: PerformanceInsights["paint"];
+      dom: PerformanceInsights["dom"];
+      resources: PerformanceInsights["resources"];
+      memory: PerformanceInsights["heap"];
+    }) : null;
+    if (!data) throw new ToolError("Could not collect performance metrics for this page.");
+    const heap: PerformanceInsights["heap"] = {
+      usedBytes: cdpHeap.usedSize ?? data.memory.usedBytes,
+      totalBytes: cdpHeap.totalSize ?? data.memory.totalBytes,
+      ...(data.memory.limitBytes !== undefined ? { limitBytes: data.memory.limitBytes } : {})
+    };
+    const insights: string[] = [];
+    if (data.navigation.ttfbMs !== undefined && data.navigation.ttfbMs > 800) {
+      insights.push(`High TTFB (${data.navigation.ttfbMs} ms > 800 ms): optimize server response or caching.`);
+    }
+    if (data.paint.firstContentfulPaintMs !== undefined && data.paint.firstContentfulPaintMs > 1800) {
+      insights.push(`Slow FCP (${data.paint.firstContentfulPaintMs} ms > 1800 ms): reduce render-blocking CSS/JS.`);
+    }
+    if (data.paint.largestContentfulPaintMs !== undefined && data.paint.largestContentfulPaintMs > 2500) {
+      insights.push(`Slow LCP (${data.paint.largestContentfulPaintMs} ms > 2500 ms): optimize hero image or critical rendering path.`);
+    }
+    if (data.paint.cls !== undefined && data.paint.cls > 0.1) {
+      insights.push(`Elevated CLS (${data.paint.cls} > 0.1): reserve explicit width/height for images and dynamic slots.`);
+    }
+    if (data.dom.nodeCount > 1500) {
+      insights.push(`Large DOM (${data.dom.nodeCount} nodes > 1500): consider virtualizing long lists.`);
+    }
+    if (this.lastTraceSummary && this.lastTraceSummary.longTasks > 0) {
+      insights.push(`Recorded trace contained ${this.lastTraceSummary.longTasks} long task(s) (>50 ms).`);
+    }
+    const slowRes = data.resources.slowest.find(r => r.durationMs > 500);
+    if (slowRes) {
+      insights.push(`Slowest resource (${slowRes.durationMs} ms): ${slowRes.name}`);
+    }
+    if (insights.length === 0) {
+      insights.push("No major performance bottlenecks detected (TTFB, FCP, CLS, and DOM size are within healthy thresholds).");
+    }
+    return {
+      url: data.url,
+      navigation: data.navigation,
+      paint: data.paint,
+      dom: data.dom,
+      resources: data.resources,
+      heap,
+      ...(this.lastTraceSummary ? { lastTrace: this.lastTraceSummary } : {}),
+      insights
+    };
+  }
+
+  async heapSnapshot(savePath?: string): Promise<HeapSnapshotResult> {
+    const sessionId = await this.session();
+    const targetPath =
+      savePath !== undefined
+        ? path.resolve(savePath)
+        : path.join(os.tmpdir(), `feather-heap-${Date.now()}-${randomBytes(3).toString("hex")}.heapsnapshot`);
+    const folder = path.dirname(targetPath);
+    if (!existsSync(folder) || !statSync(folder).isDirectory()) {
+      throw new ToolError(`The folder ${folder} does not exist. Create it first or choose another path.`);
+    }
+    const chunks: string[] = [];
+    const unsub = this.conn.onEvent(ev => {
+      if (ev.sessionId === sessionId && ev.method === "HeapProfiler.addHeapSnapshotChunk" && typeof ev.params.chunk === "string") {
+        chunks.push(ev.params.chunk);
+      }
+    });
+    try {
+      await this.send("HeapProfiler.enable");
+      await this.send("HeapProfiler.takeHeapSnapshot", { reportProgress: false }, this.cfg.navTimeoutMs);
+    } finally {
+      unsub();
+      await this.send("HeapProfiler.disable").catch(() => undefined);
+    }
+    const payload = chunks.join("");
+    writeFileSync(targetPath, payload, "utf8");
+    const sizeBytes = Buffer.byteLength(payload, "utf8");
+    let nodeCount: number | undefined;
+    let edgeCount: number | undefined;
+    try {
+      const header = payload.slice(0, 4096);
+      const nc = /"node_count"\s*:\s*(\d+)/.exec(header)?.[1];
+      const ec = /"edge_count"\s*:\s*(\d+)/.exec(header)?.[1];
+      if (nc) nodeCount = Number(nc);
+      if (ec) edgeCount = Number(ec);
+    } catch {
+      // Ignore header parse errors.
+    }
+    const heapUsage = await this.send<{ usedSize?: number; totalSize?: number }>("Runtime.getHeapUsage").catch(
+      () => ({} as { usedSize?: number; totalSize?: number })
+    );
+    return {
+      path: targetPath,
+      sizeBytes,
+      ...(nodeCount !== undefined ? { nodeCount } : {}),
+      ...(edgeCount !== undefined ? { edgeCount } : {}),
+      ...(heapUsage.usedSize !== undefined ? { usedHeapBytes: heapUsage.usedSize } : {}),
+      ...(heapUsage.totalSize !== undefined ? { totalHeapBytes: heapUsage.totalSize } : {})
+    };
   }
 
   // ---- Screenshots --------------------------------------------------------

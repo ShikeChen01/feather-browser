@@ -19,23 +19,59 @@ const EXPECTED_COMPAT_TOOLS = [
   "browser_click",
   "browser_close",
   "browser_console_messages",
+  "browser_cookie_clear",
+  "browser_cookie_delete",
+  "browser_cookie_get",
+  "browser_cookie_list",
+  "browser_cookie_set",
   "browser_drag",
+  "browser_emulate_media",
   "browser_evaluate",
   "browser_file_upload",
   "browser_fill_form",
+  "browser_generate_locator",
   "browser_handle_dialog",
   "browser_hover",
+  "browser_localstorage_clear",
+  "browser_localstorage_delete",
+  "browser_localstorage_get",
+  "browser_localstorage_list",
+  "browser_localstorage_set",
+  "browser_mouse_click_xy",
+  "browser_mouse_down",
+  "browser_mouse_drag_xy",
+  "browser_mouse_move_xy",
+  "browser_mouse_up",
+  "browser_mouse_wheel",
   "browser_navigate",
   "browser_navigate_back",
+  "browser_network_request",
   "browser_network_requests",
+  "browser_network_state_set",
   "browser_pdf_save",
   "browser_press_key",
   "browser_resize",
+  "browser_route",
+  "browser_route_list",
   "browser_select_option",
+  "browser_sessionstorage_clear",
+  "browser_sessionstorage_delete",
+  "browser_sessionstorage_get",
+  "browser_sessionstorage_list",
+  "browser_sessionstorage_set",
+  "browser_set_storage_state",
   "browser_snapshot",
+  "browser_start_tracing",
+  "browser_stop_tracing",
+  "browser_storage_state",
   "browser_tabs",
   "browser_take_screenshot",
   "browser_type",
+  "browser_unroute",
+  "browser_verify_element_visible",
+  "browser_verify_list_visible",
+  "browser_verify_text_visible",
+  "browser_verify_value",
   "browser_wait_for"
 ];
 
@@ -281,7 +317,109 @@ try {
   assert.ok(!netNoStatic.text.includes("/style.css"), "includeStatic=false excludes stylesheets");
   const netWithStatic = await ok("browser_network_requests", { includeStatic: true });
   assert.match(netWithStatic.text, /\/style\.css/);
-  passed("browser_console_messages and browser_network_requests (including includeStatic filter)");
+  const apiReqIdMatch = /#(\d+)\s+GET\s+200\s+\S*\/api\/status/.exec(netNoStatic.text);
+  assert.ok(apiReqIdMatch?.[1], `expected /api/status id in:\n${netNoStatic.text}`);
+  const reqDetail = await ok("browser_network_request", { requestId: Number(apiReqIdMatch[1]) });
+  assert.match(reqDetail.text, /"ok":true/);
+  passed("browser_console_messages, browser_network_requests, and browser_network_request work");
+
+  // 8b. browser_emulate_media, browser_route/route_list/unroute, browser_network_state_set
+  await ok("browser_emulate_media", { colorScheme: "dark", reducedMotion: "reduce" });
+  assert.equal((await ok("browser_evaluate", { function: "() => window.matchMedia('(prefers-color-scheme: dark)').matches" })).text, "true");
+  await ok("browser_emulate_media", { colorScheme: "light", reducedMotion: "no-preference" });
+  assert.equal((await ok("browser_evaluate", { function: "() => window.matchMedia('(prefers-color-scheme: dark)').matches" })).text, "false");
+
+  await ok("browser_route", {
+    pattern: "*/mocked-pw*",
+    status: 201,
+    contentType: "application/json",
+    body: JSON.stringify({ via: "playwright-route" })
+  });
+  assert.match((await ok("browser_route_list")).text, /\*\/mocked-pw\*/);
+  assert.equal(
+    (await ok("browser_evaluate", { function: "async () => (await (await fetch('/mocked-pw')).json()).via" })).text,
+    "playwright-route"
+  );
+  await ok("browser_unroute", { pattern: "*/mocked-pw*" });
+  assert.match((await ok("browser_route_list")).text, /No active network routes/);
+
+  await ok("browser_network_state_set", { state: "offline" });
+  assert.equal(
+    (await ok("browser_evaluate", { function: "() => fetch('/api/status').then(() => 'up', () => 'offline')" })).text,
+    "offline"
+  );
+  await ok("browser_network_state_set", { state: "online" });
+  assert.equal(
+    (await ok("browser_evaluate", { function: "async () => (await (await fetch('/api/status')).json()).ok" })).text,
+    "true"
+  );
+  passed("browser_emulate_media, browser_route/list/unroute, and browser_network_state_set work");
+
+  // 8c. Coordinate mouse tools (move_xy, click_xy, down, up, drag_xy, wheel)
+  const incBox = JSON.parse(
+    (await ok("browser_evaluate", { function: "() => { const r = document.getElementById('inc').getBoundingClientRect(); return { x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) }; }" })).text
+  ) as { x: number; y: number };
+  await ok("browser_mouse_move_xy", { x: incBox.x, y: incBox.y });
+  const xyClicked = await ok("browser_mouse_click_xy", { x: incBox.x, y: incBox.y });
+  assert.match(xyClicked.text, /Clicks 4/);
+  await ok("browser_mouse_down", { button: "left" });
+  await ok("browser_mouse_up", { button: "left" });
+  assert.match((await ok("browser_snapshot", { contains: "Clicks 5" })).text, /Clicks 5/);
+  await ok("browser_mouse_drag_xy", { startX: 10, startY: 10, endX: 40, endY: 40 });
+  await ok("browser_mouse_wheel", { deltaX: 0, deltaY: 100 });
+  passed("browser_mouse_move_xy, click_xy, down, up, drag_xy, and wheel work");
+
+  // 8d. Cookies, localStorage, sessionStorage, and storageState round-trip
+  await ok("browser_cookie_set", { name: "pw_tok", value: "pw-val-1", url: base });
+  assert.match((await ok("browser_cookie_list")).text, /pw_tok=pw-val-1/);
+  assert.match((await ok("browser_cookie_get", { name: "pw_tok" })).text, /pw-val-1/);
+  await ok("browser_cookie_delete", { name: "pw_tok", url: base });
+  assert.match((await ok("browser_cookie_get", { name: "pw_tok" })).text, /not found/);
+  await ok("browser_cookie_set", { name: "pw_state", value: "persist-me", url: base });
+
+  await ok("browser_localstorage_set", { key: "pw_k", value: "pw_v" });
+  assert.equal((await ok("browser_localstorage_get", { key: "pw_k" })).text, "pw_v");
+  assert.match((await ok("browser_localstorage_list")).text, /pw_k = pw_v/);
+  await ok("browser_localstorage_set", { key: "temp_k", value: "drop" });
+  await ok("browser_localstorage_delete", { key: "temp_k" });
+  assert.match((await ok("browser_localstorage_get", { key: "temp_k" })).text, /not found/);
+
+  await ok("browser_sessionstorage_set", { key: "sess_k", value: "sess_v" });
+  assert.equal((await ok("browser_sessionstorage_get", { key: "sess_k" })).text, "sess_v");
+  assert.match((await ok("browser_sessionstorage_list")).text, /sess_k = sess_v/);
+  await ok("browser_sessionstorage_delete", { key: "sess_k" });
+  await ok("browser_sessionstorage_clear");
+
+  const pwStateFile = path.join(dataRoot, "pw-state.json");
+  await ok("browser_storage_state", { filename: pwStateFile });
+  await ok("browser_cookie_clear");
+  await ok("browser_localstorage_clear");
+  assert.match((await ok("browser_localstorage_list")).text, /empty/);
+  await ok("browser_set_storage_state", { filename: pwStateFile });
+  assert.equal((await ok("browser_localstorage_get", { key: "pw_k" })).text, "pw_v");
+  assert.match((await ok("browser_cookie_get", { name: "pw_state" })).text, /persist-me/);
+  passed("browser_cookie_*, browser_localstorage_*, browser_sessionstorage_*, and storage_state round-trip work");
+
+  // 8e. Verification & locator generation + tracing
+  assert.match((await ok("browser_verify_element_visible", { role: "button", accessibleName: "Submit Form" })).text, /^PASS:/);
+  assert.match((await ok("browser_verify_text_visible", { text: "Playwright Compat Test" })).text, /^PASS:/);
+  assert.match((await ok("browser_verify_list_visible", { items: ["Go Second", "Submit Form"] })).text, /^PASS:/);
+  await ok("browser_type", { ref: findRef(nav.text, /textbox: Username/), text: "verify-pw" });
+  assert.match(
+    (await ok("browser_verify_value", { type: "textbox", ref: findRef(nav.text, /textbox: Username/), value: "verify-pw" })).text,
+    /^PASS:/
+  );
+  const pwLoc = await ok("browser_generate_locator", { ref: findRef(nav.text, /button: Submit Form/) });
+  assert.match(pwLoc.text, /CSS selector: #submit-btn/);
+  assert.match(pwLoc.text, /Playwright locator: getByRole\("button"/);
+
+  const pwTraceFile = path.join(dataRoot, "pw-trace.json");
+  await ok("browser_start_tracing");
+  await ok("browser_evaluate", { function: "() => Array.from({length: 500}, (_, i) => i * i).length" });
+  const pwTraceStop = await ok("browser_stop_tracing", { filename: pwTraceFile });
+  assert.match(pwTraceStop.text, /Stopped performance trace: [1-9]\d* events/);
+  assert.ok(existsSync(pwTraceFile), "Playwright compat trace file written");
+  passed("browser_verify_*, browser_generate_locator, and browser_start/stop_tracing work");
 
   // 9. browser_resize, browser_take_screenshot, browser_pdf_save
   const resized = await ok("browser_resize", { width: 640, height: 480 });
@@ -379,10 +517,23 @@ try {
   });
   await bothClient.connect(bothTransport);
   const bothTools = (await bothClient.listTools()).tools.map(t => t.name);
-  assert.equal(bothTools.length, 37 + 21, `expected 58 tools in --compat both, got ${bothTools.length}`);
+  assert.equal(bothTools.length, 46 + 57, `expected 103 tools in --compat both, got ${bothTools.length}`);
   assert.ok(bothTools.includes("feather_navigate") && bothTools.includes("browser_navigate"));
   await bothClient.close();
-  passed("FEATHER_MCP_COMPAT=playwright (21 tools) and --compat=both (58 tools) both work");
+
+  const allClient = new Client({ name: "feather-mcp-compat-all", version: "1.0.0" });
+  const allTransport = new StdioClientTransport({
+    command: process.execPath,
+    args: ["dist/index.js", "--compat=all"],
+    env: { ...getDefaultEnvironment(), FEATHER_MCP_DATA_ROOT: dataRoot },
+    stderr: "inherit"
+  });
+  await allClient.connect(allTransport);
+  const allTools = (await allClient.listTools()).tools.map(t => t.name);
+  assert.equal(allTools.length, 46 + 57 + 32, `expected 135 tools in --compat all, got ${allTools.length}`);
+  assert.ok(allTools.includes("feather_navigate") && allTools.includes("browser_navigate") && allTools.includes("navigate_page"));
+  await allClient.close();
+  passed("FEATHER_MCP_COMPAT=playwright (57 tools), --compat=both (103 tools), and --compat=all (135 tools) all work");
 
   console.error(`\nCompat smoke test passed (${step} checks).`);
 } catch (error) {
