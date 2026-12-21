@@ -77,22 +77,17 @@ fn reply_str(child: &mut SandboxedProcess, cmd: &str) -> String {
 fn probe_exe_path() -> PathBuf {
     let current = std::env::current_exe().expect("locate current test executable");
     let exe_name = format!("sandbox_probe{}", std::env::consts::EXE_SUFFIX);
-    // Integration test binaries live in `<target_dir>/<profile>/deps/sandbox-*`;
+    // Integration test binaries live under `<target_dir>/<profile>/deps/sandbox-*`
+    // or (Cargo 1.100+ build-dir layout) `<target_dir>/<profile>/build/<pkg>/<hash>/out/sandbox-*`;
     // examples live in `<target_dir>/<profile>/examples/sandbox_probe[.exe]`.
-    let candidates = [
-        current
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|p| p.join("examples").join(&exe_name)),
-        current.parent().map(|p| p.join("examples").join(&exe_name)),
-    ];
-    for candidate in candidates.into_iter().flatten() {
+    for ancestor in current.ancestors().skip(1).take(6) {
+        let candidate = ancestor.join("examples").join(&exe_name);
         if candidate.is_file() {
             return candidate;
         }
     }
     panic!(
-        "{exe_name} not found next to {}; build it first with:\n\
+        "{exe_name} not found near {}; build it first with:\n\
          cargo build -p feather-sandbox --example sandbox_probe",
         current.display()
     );

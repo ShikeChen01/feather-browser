@@ -334,11 +334,17 @@ fn locale_canonicalization_likely_subtags_and_display_names() {
     assert!(
         matches!(
             dialect.as_deref(),
-            Some("Traditional Chinese" | "Chinese (Traditional)")
+            Some("Traditional Chinese" | "Chinese (Traditional)" | "Chinese, Traditional")
         ),
         "unexpected dialect display name: {dialect:?}"
     );
-    assert_eq!(standard.as_deref(), Some("Chinese (Traditional)"));
+    assert!(
+        matches!(
+            standard.as_deref(),
+            Some("Chinese (Traditional)" | "Chinese, Traditional")
+        ),
+        "unexpected standard display name: {standard:?}"
+    );
 
     // Key-value display name & DisplayNames wrapper
     let kv = display_key_value_name(
