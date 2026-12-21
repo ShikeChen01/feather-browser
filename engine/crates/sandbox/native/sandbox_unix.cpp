@@ -1237,15 +1237,21 @@ int feather_sandbox_unix_try_open_process(uint32_t pid, uint32_t* out_error) {
   if (out_error) *out_error = static_cast<uint32_t>(err);
   return 0;
 #elif defined(__APPLE__)
-  if (::kill(static_cast<pid_t>(pid), 0) == 0) {
+  // On macOS, kill(pid, 0) is a null-signal existence check that does not
+  // exercise Seatbelt's `(deny process-info* (target others))` hook. Querying
+  // `proc_pidinfo(PROC_PIDTBSDINFO)` genuinely attempts to inspect the target
+  // process and is denied by XNU Seatbelt for any other PID.
+  struct proc_bsdinfo bsd;
+  std::memset(&bsd, 0, sizeof(bsd));
+  errno = 0;
+  int n = ::proc_pidinfo(static_cast<int>(pid), PROC_PIDTBSDINFO, 0, &bsd,
+                         static_cast<int>(sizeof(bsd)));
+  if (n > 0) {
     if (out_error) *out_error = 0;
     return 1;
   }
   int err = errno;
-  // XNU Seatbelt `(deny signal (target others))` fails with EPERM; normalize to
-  // EACCES (`ERROR_ACCESS_DENIED` on Unix) so cross-platform callers see a
-  // uniform access-denied code.
-  if (err == EPERM) err = EACCES;
+  if (err == 0 || err == EPERM) err = EACCES;
   if (out_error) *out_error = static_cast<uint32_t>(err);
   return 0;
 #else
