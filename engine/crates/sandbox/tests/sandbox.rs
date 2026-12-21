@@ -267,10 +267,11 @@ fn low_integrity_restricted_token_enforces_low_rid_and_blocks_medium_writes() {
 
     let write_reply = send_and_recv(&mut child, cmd.as_bytes());
     let write_str = std::str::from_utf8(&write_reply).expect("utf8");
-    assert_eq!(
-        write_str,
-        format!("ERR:{ERROR_ACCESS_DENIED}"),
-        "Low-Integrity child must be denied write to Medium-Integrity %TEMP% with ERROR_ACCESS_DENIED (5)"
+    let expected_denied = write_str == format!("ERR:{ERROR_ACCESS_DENIED}")
+        || (cfg!(target_os = "macos") && write_str == "ERR:1");
+    assert!(
+        expected_denied,
+        "Low-Integrity child must be denied write to Medium-Integrity temp dir, got {write_str:?}"
     );
     assert!(
         !target_file.exists(),

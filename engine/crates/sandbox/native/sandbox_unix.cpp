@@ -48,6 +48,7 @@
 extern "C" {
 int sandbox_init(const char* profile, uint64_t flags, char** errorbuf);
 void sandbox_free_error(char* errorbuf);
+int sandbox_check(pid_t pid, const char* operation, int type, ...);
 }
 #endif
 
@@ -535,6 +536,8 @@ std::string build_macos_seatbelt_profile(const FeatherUnixPolicy& policy) {
   std::string sbpl = "(version 1)\n(allow default)\n";
   if (policy.app_container) {
     sbpl += "(deny network*)\n";
+    sbpl += "(deny signal (target others))\n";
+    sbpl += "(deny process-info* (target others))\n";
   }
   if (policy.low_integrity_restricted_token) {
     sbpl += "(deny file-write*)\n";
@@ -1233,6 +1236,18 @@ int feather_sandbox_unix_try_open_process(uint32_t pid, uint32_t* out_error) {
   }
   if (out_error) *out_error = static_cast<uint32_t>(err);
   return 0;
+#elif defined(__APPLE__)
+  if (::kill(static_cast<pid_t>(pid), 0) == 0) {
+    if (out_error) *out_error = 0;
+    return 1;
+  }
+  int err = errno;
+  // XNU Seatbelt `(deny signal (target others))` fails with EPERM; normalize to
+  // EACCES (`ERROR_ACCESS_DENIED` on Unix) so cross-platform callers see a
+  // uniform access-denied code.
+  if (err == EPERM) err = EACCES;
+  if (out_error) *out_error = static_cast<uint32_t>(err);
+  return 0;
 #else
   if (::kill(static_cast<pid_t>(pid), 0) == 0) {
     if (out_error) *out_error = 0;
@@ -1293,11 +1308,23 @@ void feather_sandbox_unix_probe_current(FeatherUnixSecurityProbe* out) {
   out->integrity_rid =
       (seccomp_active && no_new_privs == 1) ? kSecurityMandatoryLowRid : kSecurityMandatoryMediumRid;
 #elif defined(__APPLE__)
+  // Query XNU Seatbelt directly: `(deny network*)` blocks `network-outbound`
+  // (`connect`) rather than `socket()`, so `sandbox_check` reflects the live
+  // kernel policy accurately for each mitigation independently.
+  const pid_t self = ::getpid();
+  const bool sb_net = net_blocked || (sandbox_check(self, "network-outbound", 0) == 1);
+  const bool sb_fork = (sandbox_check(self, "process-fork", 0) == 1);
+  const bool sb_write = (sandbox_check(self, "file-write-data", 0) == 1);
+  const bool sb_active = sb_net || sb_fork || sb_write;
   out->in_job = 1;
-  out->is_app_container = net_blocked ? 1 : 0;
-  out->child_process_restricted = net_blocked ? 1 : 0;
-  out->win32k_disabled = net_blocked ? 1 : 0;
-  out->integrity_rid = net_blocked ? kSecurityMandatoryLowRid : kSecurityMandatoryMediumRid;
+  out->is_app_container = sb_net ? 1 : 0;
+  out->acg_policy_enabled = (sb_active && out->acg_rwx_blocked) ? 1 : 0;
+  out->child_process_restricted = sb_fork ? 1 : 0;
+  out->strict_handle_checks = sb_active ? 1 : 0;
+  out->extension_points_disabled = sb_active ? 1 : 0;
+  out->win32k_disabled = sb_active ? 1 : 0;
+  out->integrity_rid =
+      (sb_write || sb_net) ? kSecurityMandatoryLowRid : kSecurityMandatoryMediumRid;
   out->privilege_count = (::geteuid() == 0) ? 1 : 0;
 #else
   out->integrity_rid = kSecurityMandatoryMediumRid;
