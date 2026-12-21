@@ -1220,13 +1220,69 @@ extern "C" FgStatus fg_font_measure(const FgFont* font, const char* utf8, size_t
         }
         std::vector<CFIndex> map;
         auto line = create_ct_line(font, cps, map);
-        const double total = CTLineGetTypographicBounds(line.get(), nullptr, nullptr, nullptr);
-        *out_width = static_cast<float>(std::max(0.0, total));
+        const double ct_total = CTLineGetTypographicBounds(line.get(), nullptr, nullptr, nullptr);
+        const size_t u16_len = static_cast<size_t>(map.back());
+        std::vector<size_t> u16_to_cp(u16_len + 1, n);
+        for (size_t i = 0; i < n; ++i) {
+            const size_t a = static_cast<size_t>(map[i]);
+            const size_t b = static_cast<size_t>(map[i + 1]);
+            for (size_t u = a; u < b && u <= u16_len; ++u) u16_to_cp[u] = i;
+        }
+        std::vector<double> cp_adv(n, 0.0);
+        CFArrayRef runs = CTLineGetGlyphRuns(line.get());
+        const CFIndex run_count = runs ? CFArrayGetCount(runs) : 0;
+        for (CFIndex ri = 0; ri < run_count; ++ri) {
+            CTRunRef run = static_cast<CTRunRef>(CFArrayGetValueAtIndex(runs, ri));
+            const CFIndex gc = CTRunGetGlyphCount(run);
+            if (gc <= 0) continue;
+            const CFRange rng = CTRunGetStringRange(run);
+            if (rng.location < 0 || rng.length <= 0) continue;
+            const size_t run_start_u = std::min(static_cast<size_t>(rng.location), u16_len);
+            const size_t run_end_u = std::min(static_cast<size_t>(rng.location + rng.length), u16_len);
+            const size_t run_start_cp = std::min(u16_to_cp[run_start_u], n);
+            const size_t run_end_cp = std::min(u16_to_cp[run_end_u], n);
+            if (run_end_cp <= run_start_cp) continue;
+
+            std::vector<CFIndex> indices(static_cast<size_t>(gc));
+            std::vector<CGSize> gadvs(static_cast<size_t>(gc));
+            CTRunGetStringIndices(run, CFRangeMake(0, gc), indices.data());
+            CTRunGetAdvances(run, CFRangeMake(0, gc), gadvs.data());
+
+            const size_t run_cps = run_end_cp - run_start_cp;
+            std::vector<double> raw_adv(run_cps, 0.0);
+            for (CFIndex gi = 0; gi < gc; ++gi) {
+                const size_t u = std::min(static_cast<size_t>(std::max<CFIndex>(0, indices[static_cast<size_t>(gi)])), u16_len);
+                size_t ci = u16_to_cp[u];
+                if (ci < run_start_cp) ci = run_start_cp;
+                if (ci >= run_end_cp) ci = run_end_cp - 1;
+                raw_adv[ci - run_start_cp] += std::max(0.0, static_cast<double>(gadvs[static_cast<size_t>(gi)].width));
+            }
+            // Merge zero-advance combining marks and multi-char ligature slots into
+            // their owning cluster and distribute each cluster's advance evenly.
+            std::vector<size_t> starts;
+            starts.push_back(0);
+            for (size_t k = 1; k < run_cps; ++k) {
+                if (raw_adv[k] > 0.0) starts.push_back(k);
+            }
+            for (size_t si = 0; si < starts.size(); ++si) {
+                const size_t c0 = starts[si];
+                const size_t c1 = (si + 1 < starts.size()) ? starts[si + 1] : run_cps;
+                double sum = 0.0;
+                for (size_t k = c0; k < c1; ++k) sum += raw_adv[k];
+                const double each = sum / static_cast<double>(c1 - c0);
+                for (size_t k = c0; k < c1; ++k) cp_adv[run_start_cp + k] += each;
+            }
+        }
+        double acc_total = 0.0;
+        for (double v : cp_adv) acc_total += v;
+        const double total = acc_total > 0.0 ? acc_total : std::max(0.0, ct_total);
+        *out_width = static_cast<float>(total);
         if (advances && cap > 0) {
             const size_t write_n = std::min(cap, n + 1);
+            double acc = 0.0;
             for (size_t i = 0; i < write_n; ++i) {
-                const CGFloat off = CTLineGetOffsetForStringIndex(line.get(), map[i], nullptr);
-                advances[i] = static_cast<float>(std::max<CGFloat>(0.0, off));
+                advances[i] = static_cast<float>(acc);
+                if (i < n) acc += cp_adv[i];
                 if (i > 0 && advances[i] < advances[i - 1]) advances[i] = advances[i - 1];
             }
             if (write_n == n + 1) advances[n] = *out_width;
@@ -1423,6 +1479,16 @@ extern "C" FgStatus fg_image_probe(FgContext* ctx, const uint8_t* bytes, size_t 
         FG_ON_THREAD(ctx);
         *width = *height = 0;
         if (len == 0) return fail(FG_ERR_UNSUPPORTED_IMAGE, kHrFail);
+        {
+            // Check container headers first so oversized image bombs (e.g., 20000x20000 BMP)
+            // report FG_ERR_TOO_LARGE deterministically even if ImageIO rejects them as corrupt.
+            uint32_t hw = 0, hh = 0;
+            if (fg_unix::probe_png(bytes, len, &hw, &hh) == FG_ERR_TOO_LARGE ||
+                fg_unix::probe_bmp(bytes, len, &hw, &hh) == FG_ERR_TOO_LARGE ||
+                fg_unix::probe_gif(bytes, len, &hw, &hh) == FG_ERR_TOO_LARGE) {
+                return fail(FG_ERR_TOO_LARGE, kHrInvalidArg);
+            }
+        }
         CFRef<CFDataRef> data(CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes,
                                                           static_cast<CFIndex>(len), kCFAllocatorNull));
         CFRef<CGImageSourceRef> src(CGImageSourceCreateWithData(data.get(), nullptr));
@@ -1722,10 +1788,13 @@ extern "C" FgStatus fg_surface_draw_border(FgSurface* surface, FgRect rect, cons
                                      CGContextClosePath(s->cg);
                                      CGContextFillPath(s->cg);
                                  };
+                                 CGContextSaveGState(s->cg);
+                                 CGContextSetShouldAntialias(s->cg, false);
                                  if (wt > 0.0f) quad(cv[0], x0, y0, x1, y0, ix1, iy0, ix0, iy0);
                                  if (wr > 0.0f) quad(cv[1], x1, y0, x1, y1, ix1, iy1, ix1, iy0);
                                  if (wb > 0.0f) quad(cv[2], x1, y1, x0, y1, ix0, iy1, ix1, iy1);
                                  if (wl > 0.0f) quad(cv[3], x0, y1, x0, y0, ix0, iy0, ix0, iy1);
+                                 CGContextRestoreGState(s->cg);
                                  return FG_OK;
                              });
     });
@@ -2056,20 +2125,63 @@ extern "C" FgStatus fg_surface_fill_linear_gradient(FgSurface* surface, FgRect r
         if (is_empty_rect(rect) || stop_count == 0) return FG_OK;
         std::array<float, 4> rv{radii[0], radii[1], radii[2], radii[3]};
         std::vector<FgGradientStop> sv(stops, stops + stop_count);
-        (void)repeating;
+        const bool rep = repeating != 0;
         return emit_draw_mac(surface, device_bounds(surface, rect, surface->current_transform), true,
-                             [rect, rv, start_x, start_y, end_x, end_y, sv = std::move(sv)](FgSurface* s) {
-                                 std::vector<CGFloat> comps(sv.size() * 4u);
-                                 std::vector<CGFloat> locs(sv.size());
-                                 for (size_t i = 0; i < sv.size(); ++i) {
-                                     comps[i * 4 + 0] = sv[i].color.r / 255.0;
-                                     comps[i * 4 + 1] = sv[i].color.g / 255.0;
-                                     comps[i * 4 + 2] = sv[i].color.b / 255.0;
-                                     comps[i * 4 + 3] = (sv[i].color.a / 255.0) * s->alpha;
-                                     locs[i] = sv[i].offset;
+                             [rect, rv, start_x, start_y, end_x, end_y, rep, sv = std::move(sv)](FgSurface* s) {
+                                 CGFloat gx0 = start_x, gy0 = start_y, gx1 = end_x, gy1 = end_y;
+                                 std::vector<CGFloat> comps;
+                                 std::vector<CGFloat> locs;
+                                 const double span = sv.size() >= 2 ? static_cast<double>(sv.back().offset - sv.front().offset) : 0.0;
+                                 if (rep && sv.size() >= 2 && span > 1e-6) {
+                                     const double dx = static_cast<double>(end_x) - start_x;
+                                     const double dy = static_cast<double>(end_y) - start_y;
+                                     const double len2 = dx * dx + dy * dy;
+                                     double t_min = 0.0, t_max = 1.0;
+                                     if (len2 > 1e-9) {
+                                         const double cx[4] = {rect.x, rect.x + rect.w, rect.x, rect.x + rect.w};
+                                         const double cy[4] = {rect.y, rect.y, rect.y + rect.h, rect.y + rect.h};
+                                         t_min = 1e9; t_max = -1e9;
+                                         for (int i = 0; i < 4; ++i) {
+                                             const double t = ((cx[i] - start_x) * dx + (cy[i] - start_y) * dy) / len2;
+                                             t_min = std::min(t_min, t);
+                                             t_max = std::max(t_max, t);
+                                         }
+                                     }
+                                     const double s0 = sv.front().offset;
+                                     int k0 = static_cast<int>(std::floor((t_min - s0) / span));
+                                     int k1 = static_cast<int>(std::ceil((t_max - s0) / span));
+                                     if (k1 <= k0) k1 = k0 + 1;
+                                     if (k1 - k0 > 256) k1 = k0 + 256;
+                                     const double t_start = s0 + static_cast<double>(k0) * span;
+                                     const double t_end = s0 + static_cast<double>(k1) * span;
+                                     const double t_range = std::max(1e-9, t_end - t_start);
+                                     gx0 = start_x + dx * t_start;
+                                     gy0 = start_y + dy * t_start;
+                                     gx1 = start_x + dx * t_end;
+                                     gy1 = start_y + dy * t_end;
+                                     for (int k = k0; k < k1; ++k) {
+                                         for (size_t i = 0; i < sv.size(); ++i) {
+                                             const double t = s0 + static_cast<double>(k) * span + (sv[i].offset - s0);
+                                             locs.push_back(std::clamp((t - t_start) / t_range, 0.0, 1.0));
+                                             comps.push_back(sv[i].color.r / 255.0);
+                                             comps.push_back(sv[i].color.g / 255.0);
+                                             comps.push_back(sv[i].color.b / 255.0);
+                                             comps.push_back((sv[i].color.a / 255.0) * s->alpha);
+                                         }
+                                     }
+                                 } else {
+                                     comps.resize(sv.size() * 4u);
+                                     locs.resize(sv.size());
+                                     for (size_t i = 0; i < sv.size(); ++i) {
+                                         comps[i * 4 + 0] = sv[i].color.r / 255.0;
+                                         comps[i * 4 + 1] = sv[i].color.g / 255.0;
+                                         comps[i * 4 + 2] = sv[i].color.b / 255.0;
+                                         comps[i * 4 + 3] = (sv[i].color.a / 255.0) * s->alpha;
+                                         locs[i] = sv[i].offset;
+                                     }
                                  }
                                  CFRef<CGGradientRef> grad(CGGradientCreateWithColorComponents(
-                                     srgb_space(), comps.data(), locs.data(), sv.size()));
+                                     srgb_space(), comps.data(), locs.data(), locs.size()));
                                  float r[4];
                                  clamp_radii(rect.w, rect.h, rv.data(), r);
                                  CGContextSaveGState(s->cg);
@@ -2078,8 +2190,8 @@ extern "C" FgStatus fg_surface_fill_linear_gradient(FgSurface* surface, FgRect r
                                  CGContextAddPath(s->cg, p.get());
                                  CGContextClip(s->cg);
                                  CGContextDrawLinearGradient(s->cg, grad.get(),
-                                                             CGPointMake(start_x, start_y),
-                                                             CGPointMake(end_x, end_y),
+                                                             CGPointMake(gx0, gy0),
+                                                             CGPointMake(gx1, gy1),
                                                              kCGGradientDrawsBeforeStartLocation |
                                                                  kCGGradientDrawsAfterEndLocation);
                                  CGContextRestoreGState(s->cg);
@@ -2102,20 +2214,55 @@ extern "C" FgStatus fg_surface_fill_radial_gradient(FgSurface* surface, FgRect r
         if (is_empty_rect(rect) || stop_count == 0) return FG_OK;
         std::array<float, 4> rv{radii[0], radii[1], radii[2], radii[3]};
         std::vector<FgGradientStop> sv(stops, stops + stop_count);
-        (void)repeating;
+        const bool rep = repeating != 0;
         return emit_draw_mac(surface, device_bounds(surface, rect, surface->current_transform), true,
-                             [rect, rv, center_x, center_y, radius_x, radius_y, sv = std::move(sv)](FgSurface* s) {
-                                 std::vector<CGFloat> comps(sv.size() * 4u);
-                                 std::vector<CGFloat> locs(sv.size());
-                                 for (size_t i = 0; i < sv.size(); ++i) {
-                                     comps[i * 4 + 0] = sv[i].color.r / 255.0;
-                                     comps[i * 4 + 1] = sv[i].color.g / 255.0;
-                                     comps[i * 4 + 2] = sv[i].color.b / 255.0;
-                                     comps[i * 4 + 3] = (sv[i].color.a / 255.0) * s->alpha;
-                                     locs[i] = sv[i].offset;
+                             [rect, rv, center_x, center_y, radius_x, radius_y, rep, sv = std::move(sv)](FgSurface* s) {
+                                 const CGFloat rx = std::max<CGFloat>(1e-4, radius_x);
+                                 const CGFloat ry = std::max<CGFloat>(1e-4, radius_y);
+                                 std::vector<CGFloat> comps;
+                                 std::vector<CGFloat> locs;
+                                 CGFloat end_r = 1.0;
+                                 const double span = sv.size() >= 2 ? static_cast<double>(sv.back().offset - sv.front().offset) : 0.0;
+                                 if (rep && sv.size() >= 2 && span > 1e-6) {
+                                     const double cx[4] = {rect.x, rect.x + rect.w, rect.x, rect.x + rect.w};
+                                     const double cy[4] = {rect.y, rect.y, rect.y + rect.h, rect.y + rect.h};
+                                     double max_t = 1.0;
+                                     for (int i = 0; i < 4; ++i) {
+                                         const double nx = (cx[i] - center_x) / rx;
+                                         const double ny = (cy[i] - center_y) / ry;
+                                         max_t = std::max(max_t, std::hypot(nx, ny));
+                                     }
+                                     const double s0 = sv.front().offset;
+                                     int k0 = static_cast<int>(std::floor((0.0 - s0) / span));
+                                     int k1 = static_cast<int>(std::ceil((max_t - s0) / span));
+                                     if (k1 <= k0) k1 = k0 + 1;
+                                     if (k1 - k0 > 256) k1 = k0 + 256;
+                                     const double t_end = std::max(1e-6, s0 + static_cast<double>(k1) * span);
+                                     end_r = t_end;
+                                     for (int k = k0; k < k1; ++k) {
+                                         for (size_t i = 0; i < sv.size(); ++i) {
+                                             const double t = s0 + static_cast<double>(k) * span + (sv[i].offset - s0);
+                                             if (t < 0.0) continue;
+                                             locs.push_back(std::clamp(t / t_end, 0.0, 1.0));
+                                             comps.push_back(sv[i].color.r / 255.0);
+                                             comps.push_back(sv[i].color.g / 255.0);
+                                             comps.push_back(sv[i].color.b / 255.0);
+                                             comps.push_back((sv[i].color.a / 255.0) * s->alpha);
+                                         }
+                                     }
+                                 } else {
+                                     comps.resize(sv.size() * 4u);
+                                     locs.resize(sv.size());
+                                     for (size_t i = 0; i < sv.size(); ++i) {
+                                         comps[i * 4 + 0] = sv[i].color.r / 255.0;
+                                         comps[i * 4 + 1] = sv[i].color.g / 255.0;
+                                         comps[i * 4 + 2] = sv[i].color.b / 255.0;
+                                         comps[i * 4 + 3] = (sv[i].color.a / 255.0) * s->alpha;
+                                         locs[i] = sv[i].offset;
+                                     }
                                  }
                                  CFRef<CGGradientRef> grad(CGGradientCreateWithColorComponents(
-                                     srgb_space(), comps.data(), locs.data(), sv.size()));
+                                     srgb_space(), comps.data(), locs.data(), locs.size()));
                                  float r[4];
                                  clamp_radii(rect.w, rect.h, rv.data(), r);
                                  CGContextSaveGState(s->cg);
@@ -2123,12 +2270,10 @@ extern "C" FgStatus fg_surface_fill_radial_gradient(FgSurface* surface, FgRect r
                                  add_rounded_rect_cg(p.get(), rect, r);
                                  CGContextAddPath(s->cg, p.get());
                                  CGContextClip(s->cg);
-                                 const CGFloat rx = std::max<CGFloat>(1e-4, radius_x);
-                                 const CGFloat ry = std::max<CGFloat>(1e-4, radius_y);
                                  CGContextTranslateCTM(s->cg, center_x, center_y);
                                  CGContextScaleCTM(s->cg, rx, ry);
                                  CGContextDrawRadialGradient(s->cg, grad.get(), CGPointZero, 0.0,
-                                                             CGPointZero, 1.0,
+                                                             CGPointZero, end_r,
                                                              kCGGradientDrawsBeforeStartLocation |
                                                                  kCGGradientDrawsAfterEndLocation);
                                  CGContextRestoreGState(s->cg);
