@@ -1051,23 +1051,32 @@ export class Tab {
   }
 
   /** Presses at a point the pointer has already been moved to by reveal(). */
-  private async pointerClick(x: number, y: number, clicks: 1 | 2): Promise<void> {
+  private async pointerClick(
+    x: number,
+    y: number,
+    clicks: 1 | 2,
+    button: "left" | "right" | "middle" = "left",
+    modifiers = 0
+  ): Promise<void> {
+    const mod = modifiers ? { modifiers } : {};
     for (let count = 1; count <= clicks; count++) {
       // A click can start a page load, which the engine finishes before it answers.
-      await this.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: count }, this.cfg.navTimeoutMs);
-      await this.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: count }, this.cfg.navTimeoutMs);
+      await this.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, clickCount: count, ...mod }, this.cfg.navTimeoutMs);
+      await this.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount: count, ...mod }, this.cfg.navTimeoutMs);
     }
   }
 
-  async click(target: Target, double = false): Promise<ClickResult> {
+  async click(target: Target, double = false, options?: { button?: "left" | "right" | "middle"; modifiers?: number }): Promise<ClickResult> {
     this.cached = undefined;
     const spot = await this.reveal(target);
     if (spot.disabled) throw new ToolError(`${spot.desc} is disabled, so clicking it does nothing.`);
     const result: ClickResult = { desc: spot.desc, ref: spot.ref, matches: spot.matches };
+    const button = options?.button ?? "left";
+    const modifiers = options?.modifiers ?? 0;
     let sent: { doc: string; href?: string } | undefined;
     try {
       if (spot.reachable) {
-        await this.pointerClick(spot.x, spot.y, double ? 2 : 1);
+        await this.pointerClick(spot.x, spot.y, double ? 2 : 1, button, modifiers);
       } else {
         result.fallback = spot.obstacle ?? "the pointer could not reach it";
         sent = await this.call<{ doc: string; href?: string }>("jsClick", { ref: spot.ref, double }, this.cfg.navTimeoutMs);

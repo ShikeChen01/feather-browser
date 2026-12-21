@@ -9,6 +9,7 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 
+import { PLAYWRIGHT_COMPAT_INSTRUCTIONS, registerPlaywrightCompatTools } from "./compat-playwright.js";
 import { loadConfig, SERVER_NAME, SERVER_VERSION } from "./config.js";
 import { Engine } from "./engine.js";
 import { registerTools } from "./tools.js";
@@ -34,8 +35,19 @@ const config = loadConfig();
 const engine = new Engine(config);
 
 function createServer(): McpServer {
-  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions: INSTRUCTIONS });
-  registerTools(server, engine);
+  const instructions =
+    config.compat === "playwright"
+      ? PLAYWRIGHT_COMPAT_INSTRUCTIONS
+      : config.compat === "both"
+        ? `${INSTRUCTIONS}\n\n${PLAYWRIGHT_COMPAT_INSTRUCTIONS}`
+        : INSTRUCTIONS;
+  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions });
+  if (config.compat === "feather" || config.compat === "both") {
+    registerTools(server, engine);
+  }
+  if (config.compat === "playwright" || config.compat === "both") {
+    registerPlaywrightCompatTools(server, engine);
+  }
   return server;
 }
 
@@ -69,4 +81,4 @@ process.on("unhandledRejection", reason => {
 // If anything exits the process without going through shutdown(), still take Feather down.
 process.on("exit", () => engine.killNow());
 
-console.error(`${SERVER_NAME} ${SERVER_VERSION} running on stdio`);
+console.error(`${SERVER_NAME} ${SERVER_VERSION} running on stdio${config.compat === "feather" ? "" : ` (compat=${config.compat})`}`);

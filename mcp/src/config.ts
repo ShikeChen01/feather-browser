@@ -16,6 +16,8 @@ export const MAX_INLINE_IMAGE_BYTES = 3_500_000;
 
 export const RELEASES_URL = "https://github.com/ShikeChen01/feather-browser/releases/latest";
 
+export type CompatMode = "feather" | "playwright" | "both";
+
 export interface Config {
   /** Explicit path to the Feather executable (FEATHER_BIN), if set. */
   featherBin: string | undefined;
@@ -29,6 +31,8 @@ export interface Config {
   commandTimeoutMs: number;
   /** Longest to wait for Feather to start. */
   launchTimeoutMs: number;
+  /** Tool surface compatibility mode: default "feather", or "playwright" / "both". */
+  compat: CompatMode;
 }
 
 function intFromEnv(name: string, fallback: number, min: number, max: number): number {
@@ -61,13 +65,38 @@ export function defaultDataRoot(): string {
   return path.join(os.homedir(), ".local", "share", "feather-mcp");
 }
 
-export function loadConfig(): Config {
+function parseCompatMode(argv: readonly string[]): CompatMode {
+  let raw: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--compat") {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        raw = next;
+        i++;
+      } else {
+        console.error(`${SERVER_NAME}: --compat requires a value (feather, playwright, or both); using feather`);
+      }
+    } else if (arg?.startsWith("--compat=")) {
+      raw = arg.slice("--compat=".length);
+    }
+  }
+  const source = raw !== undefined ? "--compat" : "FEATHER_MCP_COMPAT";
+  const candidate = (raw ?? nonEmpty(process.env.FEATHER_MCP_COMPAT))?.trim().toLowerCase();
+  if (!candidate) return "feather";
+  if (candidate === "feather" || candidate === "playwright" || candidate === "both") return candidate;
+  console.error(`${SERVER_NAME}: ignoring ${source}=${candidate} (expected feather, playwright, or both); using feather`);
+  return "feather";
+}
+
+export function loadConfig(argv: readonly string[] = process.argv.slice(2)): Config {
   return {
     featherBin: nonEmpty(process.env.FEATHER_BIN),
     dataRoot: nonEmpty(process.env.FEATHER_MCP_DATA_ROOT) ?? defaultDataRoot(),
     profileDir: nonEmpty(process.env.FEATHER_MCP_PROFILE_DIR),
     navTimeoutMs: intFromEnv("FEATHER_MCP_NAV_TIMEOUT_MS", 45_000, 1_000, 300_000),
     commandTimeoutMs: intFromEnv("FEATHER_MCP_COMMAND_TIMEOUT_MS", 20_000, 1_000, 300_000),
-    launchTimeoutMs: intFromEnv("FEATHER_MCP_LAUNCH_TIMEOUT_MS", 20_000, 1_000, 120_000)
+    launchTimeoutMs: intFromEnv("FEATHER_MCP_LAUNCH_TIMEOUT_MS", 20_000, 1_000, 120_000),
+    compat: parseCompatMode(argv)
   };
 }

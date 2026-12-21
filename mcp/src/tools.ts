@@ -23,8 +23,8 @@ import {
   ToolError
 } from "./tab.js";
 
-type Content = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
-interface ToolResult {
+export type Content = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
+export interface ToolResult {
   [key: string]: unknown;
   content: Content[];
   structuredContent?: Record<string, unknown>;
@@ -64,7 +64,7 @@ const includeSnapshot = z
 const timeoutMs = (what: string, fallback: string) =>
   z.number().int().min(500).max(300_000).optional().describe(`How long ${what} may take, in milliseconds. Default ${fallback}.`);
 
-function text(...lines: Array<string | undefined | false>): ToolResult {
+export function text(...lines: Array<string | undefined | false>): ToolResult {
   return { content: [{ type: "text", text: lines.filter((line): line is string => typeof line === "string").join("\n") }] };
 }
 
@@ -72,15 +72,15 @@ function json(data: Record<string, unknown>): ToolResult {
   return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data };
 }
 
-function clip(value: string, max: number): string {
+export function clip(value: string, max: number): string {
   return value.length > max ? `${value.slice(0, max - 1)}\u2026` : value;
 }
 
-function plural(count: number, noun: string, many = `${noun}s`): string {
+export function plural(count: number, noun: string, many = `${noun}s`): string {
   return `${count} ${count === 1 ? noun : many}`;
 }
 
-function megabytes(bytes: number): string {
+export function megabytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
@@ -101,7 +101,7 @@ function optionalTarget(args: { ref?: string | undefined; selector?: string | un
   return oneTarget(args, "scroll to");
 }
 
-function normalizeUrl(raw: string): string {
+export function normalizeUrl(raw: string): string {
   const input = raw.trim();
   if (/^about:blank$/i.test(input) || /^data:/i.test(input)) return input;
   let candidate: string;
@@ -127,7 +127,7 @@ function normalizeUrl(raw: string): string {
   return candidate;
 }
 
-const STYLE_LIMITED_NOTE =
+export const STYLE_LIMITED_NOTE =
   "Note: Feather was too slow at computing this page's styles to tell hidden parts from visible ones, so the outline may include menus, dialogs and other text that is not actually shown.";
 
 function scrollNote(info: PageInfo): string {
@@ -138,14 +138,14 @@ function scrollNote(info: PageInfo): string {
   return `scrolled ${info.scrollY} of ${max} px`;
 }
 
-function pageHeader(tab: Tab, info: PageInfo, controls?: number): string {
+export function pageHeader(tab: Tab, info: PageInfo, controls?: number): string {
   const facts = [`Tab ${tab.id}`, scrollNote(info)];
   if (controls !== undefined) facts.push(plural(controls, "control"));
   return [`Page: ${info.title ? clip(info.title, 200) : "(no title)"}`, `URL: ${clip(info.url, 300)}`, facts.join(" \u00b7 ")].join("\n");
 }
 
 /** Breaks very long lines at spaces so paging by line never has to cut one. */
-function wrapLong(lines: string[], max = 3000): string[] {
+export function wrapLong(lines: string[], max = 3000): string[] {
   const out: string[] = [];
   for (const line of lines) {
     if (line.length <= max || line.startsWith("```")) {
@@ -165,7 +165,7 @@ function wrapLong(lines: string[], max = 3000): string[] {
 }
 
 /** Takes whole lines from `offset` until `maxChars` is used up (always at least one). */
-function takeLines(lines: string[], offset: number, maxChars: number): { shown: string[]; next: number | undefined } {
+export function takeLines(lines: string[], offset: number, maxChars: number): { shown: string[]; next: number | undefined } {
   const shown: string[] = [];
   let used = 0;
   let index = offset;
@@ -189,15 +189,15 @@ function controlLine(control: Control): string {
   return line;
 }
 
-function outlineExcerpt(outline: Outline, maxChars: number): string {
+export function outlineExcerpt(outline: Outline, maxChars: number, snapshotTool = "feather_snapshot"): string {
   const lines = wrapLong(outline.lines);
   if (lines.length === 0) return "(The page has no readable text.)";
   const { shown, next } = takeLines(lines, 0, maxChars);
-  const more = next === undefined ? "" : `\n\u2026 ${plural(lines.length - next, "more line")}: call feather_snapshot with offset=${next}, or with contains="\u2026" to search the page.`;
+  const more = next === undefined ? "" : `\n\u2026 ${plural(lines.length - next, "more line")}: call ${snapshotTool} with offset=${next}, or with contains="\u2026" to search the page.`;
   return shown.join("\n") + more;
 }
 
-function formatValue(value: EncodedValue): string {
+export function formatValue(value: EncodedValue): string {
   switch (value.t) {
     case "null":
     case "undefined":
@@ -225,11 +225,11 @@ function formatValue(value: EncodedValue): string {
   }
 }
 
-function formatConsoleLine(entry: ConsoleEntry): string {
+export function formatConsoleLine(entry: ConsoleEntry): string {
   return `#${entry.id} [${entry.level}] ${clip(entry.text, 600)}`;
 }
 
-function formatDialogLine(entry: DialogEntry): string {
+export function formatDialogLine(entry: DialogEntry): string {
   const outcome = entry.kind === "prompt"
     ? entry.accepted
       ? `accepted -> "${clip(entry.response ?? "", 200)}"`
@@ -241,7 +241,7 @@ function formatDialogLine(entry: DialogEntry): string {
   return `#${entry.id} ${entry.kind}("${clip(entry.message, 300)}")${def} -> ${outcome}`;
 }
 
-function formatNetworkLine(entry: NetworkEntry): string {
+export function formatNetworkLine(entry: NetworkEntry): string {
   const status = entry.blocked ? "BLOCKED" : entry.status > 0 ? String(entry.status) : "ERR";
   const ct = entry.contentType ? ` ${entry.contentType.split(";")[0]}` : "";
   const err = entry.error ? ` — ${clip(entry.error, 140)}` : "";
