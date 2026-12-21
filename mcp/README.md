@@ -1,13 +1,13 @@
 # Feather MCP Server (`feather-mcp-server` v1.5.0)
 
-The official [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for [Feather Browser `v1.5.0`](https://github.com/ShikeChen01/feather-browser). It delivers **100% core parity with BOTH `@playwright/mcp` and `chrome-devtools-mcp`** across browsing, automation, debugging, emulation, web storage, performance tracing, and V8 heap inspection workflows — running natively on unified **Feather Browser `v1.5.0`** (`feather` / `feather.exe --headless`) with a `1.05 MiB` Windows host, a **4,805-domain ad/tracker blocker**, memory-tuned V8 flags, and full Chromium web platform parity (3D WebGL, WebSockets, WASM, Shadow DOM, modern Forms, iframes, and real web apps and games).
+Stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for [Feather Browser `v1.5.0`](https://github.com/ShikeChen01/feather-browser) (`feather` / `feather.exe --headless`). Feather wraps the OS-provided WebView2 runtime on Windows (`1.05 MiB` Rust host with a native Win32 toolbar) and system Chromium on Linux/macOS to keep full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, renderer process caps, a `4,805`-domain tracker blocker, and idle-tab suspension.
 
-- **Native Mode (`--compat feather`, default):** **46 native `feather_*` tools** (**49/49** `npm run smoke` checks)
-- **Playwright Drop-In Mode (`--compat playwright`):** **57 `@playwright/mcp` `browser_*` tools** (**17/17** `npm run smoke:compat` checks)
-- **Chrome DevTools Drop-In Mode (`--compat devtools`):** **32 `chrome-devtools-mcp` tools** (**9/9** `npm run smoke:devtools` checks)
-- **Combined Modes:** `--compat both` (**103 tools**: `feather` + `playwright`) and `--compat all` (**135 tools**: `feather` + `playwright` + `devtools`)
+- **Native mode (`--compat feather`, default):** **46** native `feather_*` tools (**49/49** `npm run smoke` checks)
+- **Playwright schema mode (`--compat playwright`):** **57** `@playwright/mcp` `browser_*` tools (**17/17** `npm run smoke:compat` checks)
+- **Chrome DevTools schema mode (`--compat devtools`):** **32** `chrome-devtools-mcp` tools (**9/9** `npm run smoke:devtools` checks)
+- **Combined modes:** `--compat both` (**103** tools: `feather` + `playwright`) and `--compat all` (**135** tools: `feather` + `playwright` + `devtools`)
 
-> **Full Guide:** See [`docs/MCP.md`](../docs/MCP.md) for the side-by-side comparison with `@playwright/mcp` and `chrome-devtools-mcp`, one-line `--compat playwright` & `--compat devtools` migration snippets, architecture diagram, complete parameter reference for all 46 native tools, and 6 copy-pasteable production agent recipes.
+> **Full Guide:** See [`docs/MCP.md`](../docs/MCP.md) for the comparison with `@playwright/mcp` and `chrome-devtools-mcp`, `--compat` configuration examples, architecture diagram, parameter reference for all 46 native tools, and example workflows.
 
 ## Requirements & Supported Platforms
 
@@ -39,10 +39,10 @@ Register the built server with your MCP client (replace `<path-to-feather-browse
 # Claude Code — Native 46 feather_* tools (default)
 claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/index.js
 
-# Claude Code — 1-line drop-in @playwright/mcp compatibility (57 browser_* tools)
+# Claude Code — @playwright/mcp schema (57 browser_* tools)
 claude mcp add --scope user playwright -- node <path-to-feather-browser>/mcp/dist/index.js --compat playwright
 
-# Claude Code — 1-line drop-in chrome-devtools-mcp compatibility (32 tools)
+# Claude Code — chrome-devtools-mcp schema (32 tools)
 claude mcp add --scope user chrome-devtools -- node <path-to-feather-browser>/mcp/dist/index.js --compat devtools
 
 # Antigravity CLI
@@ -111,7 +111,7 @@ agy mcp remove feather
 | `feather_mock_network` | Intercept matching outgoing requests via `Fetch.*` to fulfill with synthetic responses, abort, or continue with modified headers (`clear: true` to disable) |
 | `feather_emulate` | Configure media (`screen`/`print`), `prefers-color-scheme`, `prefers-reduced-motion`, UA/Accept-Language/platform, timezone, locale, geolocation, JS/cache toggles, `network_conditions` (`online`/`offline`/`slow-3g`/`fast-3g`/`4g`), and `cpu_throttling_rate` (`1..20x`) |
 | `feather_get_styles` | Inspect computed CSS styles (`window.getComputedStyle`) and bounding box dimensions for any element |
-| `feather_trace_start`, `feather_trace_stop` | Record and stop real Chrome DevTools performance traces via CDP `Tracing.start`/`end` with optional trace JSON export and long-task summary |
+| `feather_trace_start`, `feather_trace_stop` | Record and stop Chrome DevTools performance traces via CDP `Tracing.start`/`end` with optional trace JSON export and long-task summary |
 | `feather_performance_insights` | Analyze Core Web Vitals (FP, FCP, LCP, CLS), Navigation & Resource timings, DOM node count, and V8 JS heap usage |
 | `feather_heap_snapshot` | Capture a V8 `.heapsnapshot` file via CDP `HeapProfiler.takeHeapSnapshot` with node/edge counts and heap size |
 
@@ -124,9 +124,9 @@ agy mcp remove feather
 | `feather_status` | Report running state, process memory, open tabs, and CDP endpoint |
 | `feather_stop` | Shut Feather down cleanly; it restarts automatically on the next call |
 
-### Drop-In Compatibility Modes (`--compat`)
-- **`--compat playwright` (57 `browser_*` tools):** Full core `@playwright/mcp` parity including vision mouse `xy`, cookies, `localStorage`/`sessionStorage`, `storageState`, network routes/offline, verify/locator assertions, tracing, PDF, and media emulation.
-- **`--compat devtools` (32 tools):** Full core `chrome-devtools-mcp` parity (`click`, `click_at`, `hover`, `drag`, `fill`, `fill_form`, `type_text`, `press_key`, `upload_file`, `handle_dialog`, `list_pages`, `select_page`, `new_page`, `close_page`, `navigate_page`, `wait_for`, `emulate`, `resize_page`, `take_snapshot`, `take_screenshot`, `evaluate_script`, `list_console_messages`, `get_console_message`, `list_network_requests`, `get_network_request`, `get_css_styles`, `mock_network`, `remove_network_mock`, `performance_start_trace`, `performance_stop_trace`, `performance_analyze_insight`, `take_heapsnapshot`).
+### Compatibility Modes (`--compat`)
+- **`--compat playwright` (57 `browser_*` tools):** Exposes the `@playwright/mcp` `browser_*` tool schema covering navigation, snapshots, DOM/form interaction, coordinate mouse `xy`, cookies, `localStorage`/`sessionStorage`, `storageState`, network routing/offline, verify/locator assertions, tracing, PDF, and media emulation.
+- **`--compat devtools` (32 tools):** Exposes the `chrome-devtools-mcp` tool schema (`click`, `click_at`, `hover`, `drag`, `fill`, `fill_form`, `type_text`, `press_key`, `upload_file`, `handle_dialog`, `list_pages`, `select_page`, `new_page`, `close_page`, `navigate_page`, `wait_for`, `emulate`, `resize_page`, `take_snapshot`, `take_screenshot`, `evaluate_script`, `list_console_messages`, `get_console_message`, `list_network_requests`, `get_network_request`, `get_css_styles`, `mock_network`, `remove_network_mock`, `performance_start_trace`, `performance_stop_trace`, `performance_analyze_insight`, `take_heapsnapshot`).
 - **`--compat both` (103 tools)** exposes `feather` + `playwright`; **`--compat all` (135 tools)** exposes `feather` + `playwright` + `devtools`.
 
 ## Runtime Isolation & Lifecycle
@@ -177,8 +177,8 @@ npm run smoke:devtools  #  9/9  end-to-end checks for --compat devtools (32 tool
 
 - `src/index.ts` — CLI entry point, stdio transport, compat mode wiring, and signal/exit shutdown.
 - `src/tools.ts` — All 46 native MCP tool definitions, Zod schemas, and agent-facing output formatting.
-- `src/compat-playwright.ts` — Drop-in `@playwright/mcp` compatibility layer exposing all 57 `browser_*` tools.
-- `src/compat-devtools.ts` — Drop-in `chrome-devtools-mcp` compatibility layer exposing all 32 DevTools tools.
+- `src/compat-playwright.ts` — `@playwright/mcp` compatibility layer exposing 57 `browser_*` tools.
+- `src/compat-devtools.ts` — `chrome-devtools-mcp` compatibility layer exposing 32 DevTools tools.
 - `src/tab.ts` — Per-tab browser operations (navigation, outlines, pointer/mouse/key/drag/upload input, storage, styles, assertions, CDP event tracking, network mocking, emulation, tracing, Web Vitals, heap snapshots, PDF export, screenshots).
 - `src/engine.ts` — Cross-platform executable discovery, headless Feather lifecycle, orphan cleanup, `storageState` persistence, and tab registry.
 - `src/cdp.ts` — Minimal WebSocket CDP client with request/reply correlation and event dispatch.

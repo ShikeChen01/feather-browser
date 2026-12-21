@@ -1,15 +1,15 @@
 # Feather Browser `v1.5.0` — Developer & Release Guide
 
-Build, test, and release unified **Feather Browser `v1.5.0`** across **Windows, Linux, and macOS**. Before opening a pull request, read [`CONTRIBUTING.md`](../CONTRIBUTING.md) for our contributor quickstart, atomic commit style, security invariants, and testing standards.
+Build, test, and release Feather Browser `v1.5.0` across **Windows, Linux, and macOS**. Feather is a native Rust host (`1.05 MiB` on Windows) wrapping the OS-provided WebView2 runtime on Windows (with C++20 Win32 toolbar, memory-accounting, and flat-arena domain-blocker helpers in `native/`) and system Chromium on Linux/macOS, paired with a Node.js 22+ stdio MCP server in `mcp/`. Before opening a pull request, read [`CONTRIBUTING.md`](../CONTRIBUTING.md) for contributor setup, commit conventions, security invariants, and testing standards.
 
 ---
 
 ## 1. Prerequisites
 
 - **Rust 1.88+ (Edition 2024)** with `rustfmt` and `clippy` (`rustup component add rustfmt clippy`).
-- **Windows x64:** Visual Studio 2022 C++20 Build Tools (compiles `native/` C++20 helpers for Win32 UI, process-tree memory accounting, and the flat-arena blocker).
-- **Linux & macOS:** Standard Rust toolchain only (the Unix host in `src/unix_host.rs` is `#![forbid(unsafe_code)]` with `serde_json` as its only Cargo dependency; runtime requires system Chromium/Chrome/Brave/Edge).
-- **Node.js 22+:** For the official MCP server in `mcp/`.
+- **Windows x64:** Visual Studio 2022 C++20 Build Tools (compiles `native/` C++20 helpers for the native Win32 toolbar in `native/toolbar_host.cpp`, process-tree memory accounting/working-set trimming in `native/memstat.cpp`, and the 4,805-domain flat-arena blocker in `native/blocker.cpp`).
+- **Linux & macOS:** Standard Rust toolchain only (the Unix host in `src/unix_host.rs` is `#![forbid(unsafe_code)]` with `serde_json` as its only Cargo dependency; runtime wraps system Chromium/Chrome/Brave/Edge).
+- **Node.js 22+:** For the stdio MCP server in `mcp/`.
 
 ---
 
@@ -48,7 +48,7 @@ cargo test --manifest-path installer\Cargo.toml --target-dir target\installer
 
 ---
 
-## 4. Official MCP Server (`mcp/` — `v1.5.0`, Node.js 22+)
+## 4. MCP Server (`mcp/` — `v1.5.0`, Node.js 22+)
 
 Builds and runs all three end-to-end verification suites (**75/75 checks**) against headless Feather Browser `v1.5.0` on **Windows, Linux, and macOS** (see [`docs/MCP.md`](MCP.md) and [`mcp/README.md`](../mcp/README.md)):
 
@@ -81,6 +81,6 @@ python tools\build-60s-demo.py         # Build 60-second v1.5.0 demo video
   1. **`linux-ci` (`ubuntu-latest`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test -- --nocapture`, and `cargo build --release`.
   2. **`macos-ci` (`macos-latest`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test -- --nocapture`, and `cargo build --release`.
   3. **`windows-ci` (`windows-latest`):** Root `fmt`/`clippy`/`test -- --test-threads=1`/`build --release` plus `installer/` `clippy` and `test`.
-  4. **`mcp-build` (`ubuntu-latest`, Node.js 22):** `npm ci && npm run build` on the official `v1.5.0` MCP server in `mcp/`.
+  4. **`mcp-build` (`ubuntu-latest`, Node.js 22):** `npm ci && npm run build` on the `v1.5.0` MCP server in `mcp/`.
 - **Automatic Release Updates on `main` ([`.github/workflows/release.yml`](../.github/workflows/release.yml)):** Every code push to `main` (skipping doc-only changes) automatically rebuilds **Windows x64** (`FeatherSetup.exe`, `Feather-win64.zip` + automated install/SHA-256/repair/headless/uninstall smoke test), **Linux x64** (`feather-linux-x64.tar.gz`), and **macOS arm64 + x64** (`feather-macos-*.tar.gz`), regenerates `SHA256SUMS.txt`, and publishes/updates the GitHub Release matching `Cargo.toml`'s version.
 - **Cutting a new version:** Bump `version` in `Cargo.toml`, `installer/Cargo.toml`, and `mcp/package.json` (`mcp/src/config.ts`) together and merge into `main` (or push a matching `vX.Y.Z` tag).

@@ -1,24 +1,24 @@
-# Feather Official MCP Server (`feather-mcp-server` v1.5.0)
+# Feather MCP Server (`feather-mcp-server` v1.5.0)
 
-Feather ships a built-in, cross-platform [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server (`v1.5.0`) that delivers **100% core parity with BOTH `@playwright/mcp` and `chrome-devtools-mcp`** across browsing, automation, debugging, emulation, web storage, performance tracing, and V8 heap inspection workflows — running natively on unified **Feather Browser `v1.5.0`** (`feather` / `feather.exe --headless`) on **Windows, Linux, and macOS**.
+Feather includes a cross-platform [Model Context Protocol (MCP)](https://modelcontextprotocol.io) stdio server (`v1.5.0`) backed by headless Feather Browser (`feather` / `feather.exe --headless`) on **Windows, Linux, and macOS**. Feather wraps the OS-provided WebView2 runtime on Windows (`1.05 MiB` Rust host with a native Win32 toolbar) and system Chromium on Linux/macOS to keep full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, process caps, a `4,805`-domain tracker blocker, and idle-tab suspension.
 
-Choose the tool surface your agents already speak:
-- **Native Mode (`--compat feather`, default):** **46 native `feather_*` tools** (**49/49** checks via `npm run smoke`)
-- **Playwright Drop-In Mode (`--compat playwright`):** **57 `@playwright/mcp` `browser_*` tools** (**17/17** checks via `npm run smoke:compat`)
-- **Chrome DevTools Drop-In Mode (`--compat devtools`):** **32 `chrome-devtools-mcp` tools** (**9/9** checks via `npm run smoke:devtools`)
-- **Combined Modes:** `--compat both` (**103 tools**: `feather` + `playwright`) or `--compat all` (**135 tools**: `feather` + `playwright` + `devtools`)
+Supported tool schemas:
+- **Native mode (`--compat feather`, default):** **46** native `feather_*` tools (**49/49** checks via `npm run smoke`)
+- **Playwright schema mode (`--compat playwright`):** **57** `@playwright/mcp` `browser_*` tools (**17/17** checks via `npm run smoke:compat`)
+- **Chrome DevTools schema mode (`--compat devtools`):** **32** `chrome-devtools-mcp` tools (**9/9** checks via `npm run smoke:devtools`)
+- **Combined modes:** `--compat both` (**103** tools: `feather` + `playwright`) or `--compat all` (**135** tools: `feather` + `playwright` + `devtools`)
 
-All three compatibility surfaces are verified end-to-end by **75/75 automated smoke checks** against real headless Feather Browser `v1.5.0` sessions.
+All three schemas are verified end-to-end by **75/75** automated smoke checks against headless Feather Browser `v1.5.0`.
 
 ---
 
-## Why Feather MCP for AI Agents
+## Architecture & Capabilities
 
-- **Structured `[Label](eN)` text outlines:** Pages are returned as compact reading-order outlines (headings as `#`, list items as `-`, tables as `| cell |`, landmarks as `--- navigation ---`, and same-origin `<iframe>` sections inline) with every interactive link, button, and form field tagged as `[label](eN)` or `[textbox: Email = "a@b.c"](e7)`. Agents consume a fraction of the tokens required by raw HTML or verbose accessibility dumps, and can page with `offset`, search with `contains`, scope with CSS `selector`, or list only controls with `mode="controls"`.
-- **Full Chromium web platform parity at a fraction of the RAM:** Unified Feather Browser `v1.5.0` pairs a lightweight native Rust host (`1.05 MiB` on Windows wrapping memory-tuned WebView2; `#![forbid(unsafe_code)]` Rust host on Linux/macOS wrapping memory-tuned Chromium) with a **4,805-domain ad/tracker blocker**, V8 `--optimize-for-size`, disabled BFCache/Prerender2/SpareRenderer, and automatic idle tab memory governance. Modern web apps — 3D WebGL, WebSockets, WASM, Shadow DOM, iframes, and real web games — work out of the box.
-- **Zero separate browser fleet download:** Uses the native system WebView2 runtime on Windows or existing system Chromium/Chrome/Brave/Edge on Linux and macOS — no separate ~150–400 MB Playwright browser bundle required.
+- **Structured `[Label](eN)` text outlines:** Pages are serialized as compact reading-order outlines (headings as `#`, list items as `-`, tables as `| cell |`, landmarks as `--- navigation ---`, and same-origin `<iframe>` sections inline) with interactive links, buttons, and form controls tagged as `[label](eN)` or `[textbox: Email = "a@b.c"](e7)`. Agents can page with `offset`, filter with `contains`, scope with CSS `selector`, or list only controls with `mode="controls"`.
+- **System WebView2 / Chromium engine with memory controls:** Feather wraps system WebView2 on Windows (`1.05 MiB` Rust + Win32 host with `native/toolbar_host.cpp`) and system Chromium on Linux/macOS (`#![forbid(unsafe_code)]` Rust host), applying a **4,805-domain** tracker blocker (flat-arena C++ table on Windows; `O(1)` loopback PAC script on Linux/macOS), V8 `--optimize-for-size`, disabled `BackForwardCache`/`Prerender2`/`SpareRendererForSitePerProcess`, renderer process capping (`--renderer-process-limit=6`), and WebView2 `TrySuspend` + `EmptyWorkingSet` (`SetProcessWorkingSetSize`) with idle tab discarding. WebGL (`60.2 FPS` on HexGL), WebSockets, WASM, Shadow DOM, and iframes run on the underlying Chromium engine.
+- **Reuses the system browser runtime:** Uses the OS-provided WebView2 runtime on Windows or an existing Chromium/Chrome/Brave/Edge install on Linux and macOS instead of downloading a separate Playwright browser bundle.
 - **Isolated ephemeral profiles by default:** Each MCP server process launches a private headless Feather instance with a disposable session directory that is deleted on shutdown. It never attaches to or modifies an interactive Feather browser window.
-- **One server, both industry ecosystems:** Native `feather_*` (46 tools) covers 100% of core browsing, automation, debugging, emulation, storage, tracing, and heap inspection workflows — and ships 1-line drop-in compatibility modes for both `@playwright/mcp` (57 `browser_*` tools) and `chrome-devtools-mcp` (32 tools).
+- **Multiple tool schemas from one server:** Exposes `46` native `feather_*` tools by default, plus `--compat playwright` (`57` `browser_*` tools) and `--compat devtools` (`32` DevTools tools) schemas over the same CDP engine.
 
 ---
 
@@ -26,13 +26,13 @@ All three compatibility surfaces are verified end-to-end by **75/75 automated sm
 
 | Capability | Feather MCP (`feather-mcp-server` v1.5.0) | `@playwright/mcp` (Microsoft) | `chrome-devtools-mcp` (Google) |
 | --- | --- | --- | --- |
-| **Memory & blocker architecture** | **Memory-tuned Chromium/WebView2 + 4,805-domain blocker** (V8 `--optimize-for-size`, no BFCache/Prerender2, capped renderers, idle tab reaping, `1.05 MiB` Windows host) | Untuned stock Chromium process tree (~140–260+ MB baseline, no built-in ad/tracker blocker) | Untuned stock Chrome/Chromium instance (~140–260+ MB baseline, no built-in blocker) |
-| **Browser binary setup** | **Zero Playwright bundle** — uses lightweight native Feather host + system WebView2 (Win) or system Chromium/Chrome (Linux/macOS) | Requires ~150–400 MB Playwright Chromium download | Requires installed Chrome / Chromium binary |
-| **Web platform parity** | **Full Chromium parity** (3D WebGL, WebSockets, WASM, Shadow DOM, modern Forms, iframes, real web games) | Full Chromium parity | Full Chromium parity |
-| **Profile isolation & lifecycle** | Private headless instance + ephemeral session directory by default, loopback `wsUrl`-verified orphan cleanup, never touches interactive windows | Relies on Chromium flags / `--isolated` options | Attaches to or launches Chrome profile; manual profile isolation |
-| **Page representation** | Compact reading-order `[Label](eN)` text outlines with line pagination (`offset`), search (`contains`), CSS scoping (`selector`), and same-origin `<iframe>` traversal | Accessibility tree snapshots (`ref`-based) | DOM / accessibility / DevTools inspection payloads |
-| **Core workflow coverage** | **100% core parity with BOTH** (46 native tools): outlines, iframes, batch form fill, file upload, drag-and-drop, coordinate mouse (`xy`/wheel), `localStorage`/`sessionStorage` + Playwright `storageState`, cookie CRUD, computed CSS styles, deterministic assertions & locator generation, untruncated console + network headers/body (`64 KB`), live `Fetch.*` network mocking, full `Emulation.*` (media, UA, timezone, locale, geo, JS/cache, network profiles, CPU throttling), CDP `Tracing`, Core Web Vitals insights, V8 `HeapProfiler` snapshots, `@media print` PDF, and background `tab_id` targeting (up to 64 tabs) | Core Playwright automation, vision mouse `xy`, cookies, web storage, `storageState`, network routing/offline, verify/locator assertions, tracing, PDF | Core DevTools debugging, CSS style inspection, console/network detail, network mocking, emulation/throttling, performance tracing + insights, V8 heap snapshots |
-| **API contract compatibility** | Native `feather_*` (**46 tools**) **+ `--compat playwright`** (**57 `browser_*` tools**) **+ `--compat devtools`** (**32 DevTools tools**) **+ `--compat both` (103) / `--compat all` (135)** | `browser_*` contract only | `chrome-devtools-mcp` tool names only |
+| **Runtime & memory controls** | System WebView2 (Win, `1.05 MiB` Rust host) or system Chromium (Linux/macOS) with `4,805`-domain blocker, V8 `--optimize-for-size`, disabled BFCache/Prerender2/SpareRenderer, capped renderers, and idle suspension/discarding | Playwright-managed Chromium with default Chromium flags | Local Chrome/Chromium instance with default flags |
+| **Browser binary** | Uses system WebView2 (Win) or system Chromium/Chrome (Linux/macOS) | Requires ~150–400 MB Playwright Chromium download | Requires installed Chrome / Chromium binary |
+| **Web platform** | Chromium (WebGL, WebSockets, WASM, Shadow DOM, Forms, iframes) | Chromium | Chromium |
+| **Profile isolation & lifecycle** | Private headless instance + ephemeral session directory by default, loopback `wsUrl`-verified orphan cleanup, separate from interactive windows | Managed browser context / `--isolated` option | Attaches to or launches Chrome profile |
+| **Page representation** | Reading-order `[Label](eN)` text outlines with line pagination (`offset`), search (`contains`), CSS scoping (`selector`), and same-origin `<iframe>` traversal | Accessibility tree snapshots (`ref`-based) | DOM / accessibility / DevTools inspection payloads |
+| **Workflow coverage** | `46` native tools covering outlines, iframes, batch form fill, file upload, drag-and-drop, coordinate mouse (`xy`/wheel), `localStorage`/`sessionStorage` + Playwright `storageState`, cookie CRUD, computed CSS styles, deterministic assertions & locator generation, untruncated console + network headers/body (`64 KB`), live `Fetch.*` network mocking, `Emulation.*` (media, UA, timezone, locale, geo, JS/cache, network profiles, CPU throttling), CDP `Tracing`, Core Web Vitals insights, V8 `HeapProfiler` snapshots, `@media print` PDF, and background `tab_id` targeting (up to `64` tabs) | Playwright automation, vision mouse `xy`, cookies, web storage, `storageState`, network routing/offline, verify/locator assertions, tracing, PDF | DevTools debugging, CSS style inspection, console/network detail, network mocking, emulation/throttling, performance tracing + insights, V8 heap snapshots |
+| **Tool schemas** | Native `feather_*` (**46**), `--compat playwright` (**57** `browser_*`), `--compat devtools` (**32** DevTools), `--compat both` (**103**), `--compat all` (**135**) | `browser_*` schema | `chrome-devtools-mcp` schema |
 | **Automated verification** | **75/75 checks** (`49` native + `17` Playwright compat + `9` DevTools compat) | External Playwright suite | External DevTools suite |
 
 ---
@@ -43,8 +43,8 @@ All three compatibility surfaces are verified end-to-end by **75/75 automated sm
 flowchart LR
     Client["Agent Client\n(Claude Code / Antigravity / Cursor / Windsurf / Claude Desktop)"]
     Server["feather-mcp-server v1.5.0\n(Node.js 22+ stdio MCP)\n46 native · 57 Playwright · 32 DevTools"]
-    Host["Feather Browser v1.5.0 (--headless)\nWin: 1.05 MiB Rust+Win32 + Tuned WebView2\nLinux/macOS: Rust Host + Tuned Chromium\n4,805-Domain Blocker · V8 Tuning · RAM Watchdog"]
-    Tabs["Isolated Tabs t1..t64\nFull Chromium Web Platform\n(WebGL · WASM · WebSockets · Shadow DOM · Tracing · HeapProfiler)"]
+    Host["Feather Browser v1.5.0 (--headless)\nWin: 1.05 MiB Rust+Win32 + System WebView2\nLinux/macOS: Rust Host + System Chromium\n4,805-Domain Blocker · V8 Tuning · Idle Suspend/Discard"]
+    Tabs["Isolated Tabs t1..t64\nChromium Web Platform\n(WebGL · WASM · WebSockets · Shadow DOM · Tracing · HeapProfiler)"]
 
     Client <-->|"stdio JSON-RPC"| Server
     Server <-->|"Loopback CDP\n(ws://127.0.0.1:port)"| Host
@@ -65,7 +65,7 @@ flowchart LR
 
 ---
 
-## 60-Second Quickstart
+## Quickstart
 
 ### 1. Prerequisites & Build
 
@@ -138,19 +138,19 @@ In unprivileged Linux containers where Chromium's user-namespace sandbox is unav
 
 ---
 
-## Drop-In Migration: `@playwright/mcp` & `chrome-devtools-mcp`
+## Compatibility Modes (`--compat playwright` & `--compat devtools`)
 
-Teams already running `@playwright/mcp` or `chrome-devtools-mcp` can switch to Feather Browser `v1.5.0` in **one config line** without modifying prompts, agent instructions, or tool allow-lists.
+Existing `@playwright/mcp` or `chrome-devtools-mcp` setups can point to `feather-mcp-server` with `--compat playwright` or `--compat devtools` while keeping their existing tool names and schemas.
 
-| Mode (`--compat` / `FEATHER_MCP_COMPAT`) | Tool Surface | Tools | Automated Verification |
+| Mode (`--compat` / `FEATHER_MCP_COMPAT`) | Tool Schema | Tools | Automated Verification |
 | --- | --- | --- | --- |
-| `feather` *(default)* | Native `feather_*` superset | **46** | `npm run smoke` (**49/49**) |
-| `playwright` | Drop-in `@playwright/mcp` (`browser_*`) | **57** | `npm run smoke:compat` (**17/17**) |
-| `devtools` | Drop-in `chrome-devtools-mcp` | **32** | `npm run smoke:devtools` (**9/9**) |
+| `feather` *(default)* | Native `feather_*` | **46** | `npm run smoke` (**49/49**) |
+| `playwright` | `@playwright/mcp` (`browser_*`) | **57** | `npm run smoke:compat` (**17/17**) |
+| `devtools` | `chrome-devtools-mcp` | **32** | `npm run smoke:devtools` (**9/9**) |
 | `both` | `feather` + `playwright` combined | **103** | Verified in `smoke:compat` |
 | `all` | `feather` + `playwright` + `devtools` combined | **135** | Verified in `smoke:devtools` |
 
-### 1. Drop-In Switch from `@playwright/mcp` (57 `browser_*` Tools)
+### 1. `@playwright/mcp` Schema (`--compat playwright`, 57 `browser_*` Tools)
 
 **Before (`@playwright/mcp`):**
 ```json
@@ -194,7 +194,7 @@ claude mcp add --scope user playwright -- node <path-to-feather-browser>/mcp/dis
 | **Web Storage & State (12)** | `browser_localstorage_list`, `browser_localstorage_get`, `browser_localstorage_set`, `browser_localstorage_delete`, `browser_localstorage_clear`, `browser_sessionstorage_list`, `browser_sessionstorage_get`, `browser_sessionstorage_set`, `browser_sessionstorage_delete`, `browser_sessionstorage_clear`, `browser_storage_state`, `browser_set_storage_state` | `feather_storage` (`storage="local"\|"session"\|"state"`) |
 | **Verify & Tracing (7)** | `browser_verify_element_visible`, `browser_verify_text_visible`, `browser_verify_list_visible`, `browser_verify_value`, `browser_generate_locator`, `browser_start_tracing`, `browser_stop_tracing` | `feather_verify`, `feather_trace_start`, `feather_trace_stop` |
 
-### 2. Drop-In Switch from `chrome-devtools-mcp` (32 Tools)
+### 2. `chrome-devtools-mcp` Schema (`--compat devtools`, 32 Tools)
 
 **Before (`chrome-devtools-mcp`):**
 ```json
@@ -293,7 +293,7 @@ claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/i
 | `feather_mock_network` | `rules` *(up to 64 `{ url_pattern, action, status?, headers?, body?, error_reason? }`)*, `clear` (`false`), `tab_id` | Intercept outgoing requests via `Fetch.*` using glob patterns (`*`, `?`): `"fulfill"` with synthetic status/headers/body, `"abort"` with an error reason, or `"continue"` with extra headers. Pass `clear=true` to disable. |
 | `feather_emulate` | `media` (`"screen"` \| `"print"` \| `""`), `color_scheme` (`"light"` \| `"dark"` \| `""`), `reduced_motion` (`"reduce"` \| `"no-preference"` \| `""`), `user_agent`, `accept_language`, `platform`, `timezone`, `locale`, `latitude` + `longitude` + `accuracy`, `clear_geolocation`, `javascript_disabled`, `cache_disabled`, `network_conditions` (`"online"` \| `"offline"` \| `"slow-3g"` \| `"fast-3g"` \| `"4g"`), `cpu_throttling_rate` (`1`–`20`), `tab_id` | Configure CSS media queries, User-Agent/Accept-Language/platform, IANA timezone, BCP 47 locale, GPS geolocation, JavaScript toggle, HTTP cache bypass, network throttling profiles, and 1x–20x CPU throttling in a single call. |
 | `feather_get_styles` | `ref` \| `selector` \| `label`, `properties`, `all` (`false`), `tab_id`, `response_format` | Read computed CSS styles (`window.getComputedStyle`) and bounding box geometry (`x`, `y`, `width`, `height`) for an element (curated ~50 key properties by default, custom `properties[]`, or `all=true`). |
-| `feather_trace_start` | `categories`, `reload` (`false`), `tab_id` | Start a real Chrome DevTools performance trace via CDP `Tracing.start` (optionally reloading immediately to capture the full page-load timeline). |
+| `feather_trace_start` | `categories`, `reload` (`false`), `tab_id` | Start a Chrome DevTools performance trace via CDP `Tracing.start` (optionally reloading immediately to capture the full page-load timeline). |
 | `feather_trace_stop` | `path`, `tab_id`, `response_format` | Stop the active trace via CDP `Tracing.end`, optionally save raw Chrome trace JSON to `path` (loadable in Chrome DevTools Performance panel), and summarize duration, event counts, and long tasks. |
 | `feather_performance_insights` | `tab_id`, `response_format` | Analyze runtime performance metrics and Core Web Vitals: Navigation Timing (DNS, TCP, TTFB, DCL, Load), Paint Timing (FP, FCP, LCP), CLS, slowest resources & transfer bytes, DOM node count, and V8 JS heap usage. |
 | `feather_heap_snapshot` | `path`, `tab_id`, `response_format` | Capture a full V8 JavaScript heap snapshot via CDP `HeapProfiler.takeHeapSnapshot`, write a `.heapsnapshot` file (loadable in Chrome DevTools Memory panel), and report size, node/edge counts, and JS heap memory. |
@@ -316,7 +316,7 @@ claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/i
 
 ---
 
-## Production Agent Recipes
+## Example Workflows
 
 ### 1. Structured Reading & Multi-Field Form Submission
 
@@ -420,7 +420,7 @@ Test a localized mobile dark-mode storefront from Tokyo on a `fast-3g` connectio
 
 ### 4. Performance Tracing, Core Web Vitals & V8 Heap Audit
 
-Record a real Chrome DevTools trace across a page reload, analyze Core Web Vitals, and capture a V8 `.heapsnapshot`:
+Record a Chrome DevTools trace across a page reload, analyze Core Web Vitals, and capture a V8 `.heapsnapshot`:
 
 ```json
 // 1. Navigate to the target page
@@ -437,9 +437,9 @@ Record a real Chrome DevTools trace across a page reload, analyze Core Web Vital
 { "tool": "feather_heap_snapshot", "arguments": { "path": "/tmp/dashboard.heapsnapshot" } }
 ```
 
-### 5. Clean `@media print` PDF Report Generation
+### 5. `@media print` PDF Generation
 
-Render a generated HTML report offline with `feather_set_content` (or navigate to a live dashboard URL) and export a clean landscape PDF file:
+Render a generated HTML report offline with `feather_set_content` (or navigate to a live dashboard URL) and export a landscape PDF file:
 
 ```json
 // 1. Inject self-contained HTML directly into the tab (or call feather_navigate for a live URL)
@@ -535,7 +535,7 @@ When `FEATHER_BIN` is unset, `feather-mcp-server` resolves `feather` / `feather.
 
 ### End-to-End Verification (75 / 75 Automated Checks)
 
-Run all three automated integration suites against a real local headless Feather Browser `v1.5.0` instance:
+Run all three automated integration suites against a local headless Feather Browser `v1.5.0` instance:
 
 ```sh
 cd mcp
@@ -553,6 +553,6 @@ Set `SMOKE_VERBOSE=1` to print every tool request and response during any smoke 
 ## Related Documentation
 
 - [`mcp/README.md`](../mcp/README.md) — Package layout and quick reference inside `mcp/`.
-- [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) — Unified Feather Browser `v1.5.0` architecture across Windows, Linux, and macOS.
-- [`docs/USER_GUIDE.md`](USER_GUIDE.md) — Installing Feather, CLI flags, Playwright/Puppeteer CDP connections, and the fleet control API.
+- [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) — Feather Browser `v1.5.0` architecture across Windows, Linux, and macOS.
+- [`docs/USER_GUIDE.md`](USER_GUIDE.md) — Installing Feather, CLI flags, Playwright/Puppeteer CDP connections, and the loopback HTTP control API.
 - [`docs/DEVELOPER.md`](DEVELOPER.md) — Building, testing, and releasing Feather Browser `v1.5.0` and `feather-mcp-server`.
