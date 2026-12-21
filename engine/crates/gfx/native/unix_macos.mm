@@ -404,7 +404,8 @@ void add_rounded_rect_cg(CGMutablePathRef path, const FgRect& rect, const float 
 
 CGContextRef create_bgra_cg(std::vector<uint8_t>& buf, uint32_t w, uint32_t h) {
     buf.assign(size_t{w} * size_t{h} * 4u, 0u);
-    const CGBitmapInfo info = kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst;
+    const CGBitmapInfo info =
+        static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) | static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst);
     CGContextRef cg = CGBitmapContextCreate(buf.data(), w, h, 8, size_t{w} * 4u, srgb_space(), info);
     return cg;
 }
@@ -787,9 +788,9 @@ FgStatus encode_imageio(uint32_t w, uint32_t h, const uint8_t* rgba, CFStringRef
     } else {
         std::memcpy(buf.data(), rgba, buf.size());
     }
-    const CGBitmapInfo bi = composite_black
-                                ? (kCGBitmapByteOrder32Big | kCGImageAlphaNoneSkipLast)
-                                : (kCGBitmapByteOrder32Big | kCGImageAlphaLast);
+    const CGBitmapInfo bi =
+        composite_black ? (static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Big) | static_cast<CGBitmapInfo>(kCGImageAlphaNoneSkipLast))
+                        : (static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Big) | static_cast<CGBitmapInfo>(kCGImageAlphaLast));
     CFRef<CGDataProviderRef> prov(CGDataProviderCreateWithData(nullptr, buf.data(), buf.size(), nullptr));
     CFRef<CGImageRef> cg_img(CGImageCreate(w, h, 8, 32, size_t{w} * 4u, srgb_space(), bi,
                                            prov.get(), nullptr, false, kCGRenderingIntentDefault));
@@ -1878,7 +1879,8 @@ extern "C" FgStatus fg_surface_draw_image_sampled(FgSurface* surface, const FgIm
         const uint32_t iw = image->width, ih = image->height;
         return emit_draw_mac(surface, device_bounds(surface, dest, surface->current_transform), true,
                              [px, iw, ih, dest, nearest](FgSurface* s) -> FgStatus {
-                                 const CGBitmapInfo bi = kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst;
+                                 const CGBitmapInfo bi = static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) |
+                                                         static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst);
                                  CFRef<CGDataProviderRef> prov(CGDataProviderCreateWithData(nullptr, px->data(), px->size(), nullptr));
                                  CFRef<CGImageRef> img(CGImageCreate(iw, ih, 8, 32, size_t{iw} * 4u, srgb_space(), bi,
                                                                      prov.get(), nullptr, false, kCGRenderingIntentDefault));
@@ -1913,7 +1915,8 @@ extern "C" FgStatus fg_surface_blit_image_device(FgSurface* surface, const FgIma
         const uint32_t iw = image->width, ih = image->height;
         return emit_draw_mac(surface, db, true,
                              [px, iw, ih, dev_x, dev_y](FgSurface* s) -> FgStatus {
-                                 const CGBitmapInfo bi = kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst;
+                                 const CGBitmapInfo bi = static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) |
+                                                         static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst);
                                  CFRef<CGDataProviderRef> prov(CGDataProviderCreateWithData(nullptr, px->data(), px->size(), nullptr));
                                  CFRef<CGImageRef> img(CGImageCreate(iw, ih, 8, 32, size_t{iw} * 4u, srgb_space(), bi,
                                                                      prov.get(), nullptr, false, kCGRenderingIntentDefault));

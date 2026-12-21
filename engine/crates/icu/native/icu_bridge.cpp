@@ -81,7 +81,7 @@ struct UFieldPosition {
 };
 
 constexpr UErrorCode U_USING_DEFAULT_WARNING = -127;
-constexpr UErrorCode U_STRING_NOT_TERMINATED_WARNING = -124;
+[[maybe_unused]] constexpr UErrorCode U_STRING_NOT_TERMINATED_WARNING = -124;
 constexpr UErrorCode U_ZERO_ERROR = 0;
 constexpr UErrorCode U_ILLEGAL_ARGUMENT_ERROR = 1;
 constexpr UErrorCode U_MISSING_RESOURCE_ERROR = 2;
@@ -143,10 +143,10 @@ constexpr int32_t UCOL_UPPER_FIRST = 25;
 constexpr int32_t UFIELD_CATEGORY_DATE = 1;
 constexpr int32_t UFIELD_CATEGORY_NUMBER = 2;
 constexpr int32_t UFIELD_CATEGORY_LIST = 3;
-constexpr int32_t UFIELD_CATEGORY_RELATIVE_DATETIME = 4;
+[[maybe_unused]] constexpr int32_t UFIELD_CATEGORY_RELATIVE_DATETIME = 4;
 
 // UDateFormatStyle constants
-constexpr int32_t UDAT_NONE = -1;
+[[maybe_unused]] constexpr int32_t UDAT_NONE = -1;
 constexpr int32_t UDAT_PATTERN = -2;
 
 // UBreakIterator constants

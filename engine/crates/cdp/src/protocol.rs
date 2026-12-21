@@ -160,13 +160,9 @@ impl TargetInfo {
             return false;
         }
         let lower_prefix = self.url.get(..18).unwrap_or(&self.url).to_ascii_lowercase();
-        if lower_prefix.starts_with("feather://")
+        !(lower_prefix.starts_with("feather://")
             || lower_prefix.starts_with("feather-ui://")
-            || lower_prefix.starts_with("feather-internal://")
-        {
-            return false;
-        }
-        true
+            || lower_prefix.starts_with("feather-internal://"))
     }
 
     /// Formats this target for `GET /json`, `GET /json/list`, and `/json/new`.
