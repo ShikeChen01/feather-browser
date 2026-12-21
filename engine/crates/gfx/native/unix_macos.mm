@@ -1493,6 +1493,11 @@ extern "C" FgStatus fg_image_probe(FgContext* ctx, const uint8_t* bytes, size_t 
                                                           static_cast<CFIndex>(len), kCFAllocatorNull));
         CFRef<CGImageSourceRef> src(CGImageSourceCreateWithData(data.get(), nullptr));
         if (!src || CGImageSourceGetCount(src.get()) == 0) {
+            if (fg_unix::is_bmp_signature(bytes, len)) {
+                const FgStatus bs = fg_unix::probe_bmp(bytes, len, width, height);
+                if (bs == FG_OK) return FG_OK;
+                return fail(bs, kHrFail);
+            }
             return fail(FG_ERR_UNSUPPORTED_IMAGE, kHrFail);
         }
         CFRef<CFDictionaryRef> props(CGImageSourceCopyPropertiesAtIndex(src.get(), 0, nullptr));
@@ -1524,18 +1529,22 @@ extern "C" FgStatus fg_image_decode_scaled(FgContext* ctx, const uint8_t* bytes,
         FgStatus pst = fg_image_probe(ctx, bytes, len, &sw, &sh);
         if (pst != FG_OK) return pst;
 
+        std::vector<uint8_t> pbgra;
         CFRef<CFDataRef> data(CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes,
                                                           static_cast<CFIndex>(len), kCFAllocatorNull));
         CFRef<CGImageSourceRef> src(CGImageSourceCreateWithData(data.get(), nullptr));
-        if (!src) return fail(FG_ERR_BAD_IMAGE, kHrFail);
-        CFRef<CGImageRef> cg_img(CGImageSourceCreateImageAtIndex(src.get(), 0, nullptr));
-        if (!cg_img) return fail(FG_ERR_BAD_IMAGE, kHrFail);
-
-        std::vector<uint8_t> pbgra;
-        CGContextRef cg = create_bgra_cg(pbgra, sw, sh);
-        if (!cg) return fail(FG_ERR_OUT_OF_MEMORY, kHrOutOfMemory);
-        CGContextDrawImage(cg, CGRectMake(0, 0, sw, sh), cg_img.get());
-        CGContextRelease(cg);
+        CFRef<CGImageRef> cg_img(src ? CGImageSourceCreateImageAtIndex(src.get(), 0, nullptr) : nullptr);
+        if (cg_img) {
+            CGContextRef cg = create_bgra_cg(pbgra, sw, sh);
+            if (!cg) return fail(FG_ERR_OUT_OF_MEMORY, kHrOutOfMemory);
+            CGContextDrawImage(cg, CGRectMake(0, 0, sw, sh), cg_img.get());
+            CGContextRelease(cg);
+        } else if (fg_unix::is_bmp_signature(bytes, len)) {
+            const FgStatus bs = fg_unix::decode_bmp(bytes, len, &sw, &sh, pbgra);
+            if (bs != FG_OK) return fail(bs, kHrFail);
+        } else {
+            return fail(FG_ERR_BAD_IMAGE, kHrFail);
+        }
 
         const uint32_t tw = std::min(width, sw);
         const uint32_t th = std::min(height, sh);
@@ -1790,9 +1799,11 @@ extern "C" FgStatus fg_surface_draw_border(FgSurface* surface, FgRect rect, cons
                                  };
                                  CGContextSaveGState(s->cg);
                                  CGContextSetShouldAntialias(s->cg, false);
+                                 // Draw horizontal sides before vertical sides so flipped-Y CG
+                                 // diagonal tie-breaking matches pixel-center Direct2D/Cairo.
                                  if (wt > 0.0f) quad(cv[0], x0, y0, x1, y0, ix1, iy0, ix0, iy0);
-                                 if (wr > 0.0f) quad(cv[1], x1, y0, x1, y1, ix1, iy1, ix1, iy0);
                                  if (wb > 0.0f) quad(cv[2], x1, y1, x0, y1, ix0, iy1, ix1, iy1);
+                                 if (wr > 0.0f) quad(cv[1], x1, y0, x1, y1, ix1, iy1, ix1, iy0);
                                  if (wl > 0.0f) quad(cv[3], x0, y1, x0, y0, ix0, iy0, ix0, iy1);
                                  CGContextRestoreGState(s->cg);
                                  return FG_OK;
