@@ -1,0 +1,756 @@
+{
+  "schema_version": "1.5.0",
+  "timestamp": "2026-12-21T17:31:37.696Z",
+  "config": {
+    "tabs": [
+      1,
+      5,
+      10,
+      25
+    ],
+    "runs": 3,
+    "skip_mcp": false,
+    "no_sandbox": false
+  },
+  "environment": {
+    "platform": "win32",
+    "arch": "x64",
+    "os_release": "10.0.26300",
+    "cpu_model": "12th Gen Intel(R) Core(TM) i5-12600KF",
+    "cpu_cores": 16,
+    "total_ram_gb": 31.8,
+    "node_version": "v24.15.0",
+    "feather_bin": "C:\\Users\\doubi\\feather-browser\\target\\release\\feather.exe",
+    "feather_version": "Feather/0.1.0",
+    "chrome_bin": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "chrome_version": "Chrome/159.0.8154.108"
+  },
+  "binary_footprint": {
+    "feather": {
+      "feather_bin_path": "C:\\Users\\doubi\\feather-browser\\target\\release\\feather.exe",
+      "feather_bin_mb": 2.31,
+      "worker_bin_path": "C:\\Users\\doubi\\feather-browser\\engine\\target\\viewer\\release\\feather-viewer.exe",
+      "worker_bin_mb": 13.01,
+      "total_mb": 15.33
+    },
+    "chrome": {
+      "install_dir": "C:\\Program Files\\Google\\Chrome\\Application",
+      "total_mb": 532.15
+    }
+  },
+  "pillar1_capability": {
+    "feather": {
+      "version": "Feather/0.1.0",
+      "web_platform": {
+        "passed": 10,
+        "total": 12,
+        "checks": [
+          {
+            "id": "html5_dom",
+            "ok": true,
+            "ms": 9.3,
+            "detail": "items=3"
+          },
+          {
+            "id": "shadow_dom",
+            "ok": true,
+            "ms": 8.5,
+            "detail": "mode=open, assigned=1"
+          },
+          {
+            "id": "css_flex_grid",
+            "ok": true,
+            "ms": 3.5,
+            "detail": "flex-row + 2x2 grid geometry verified"
+          },
+          {
+            "id": "canvas_2d",
+            "ok": true,
+            "ms": 12.5,
+            "detail": "rgba(225,29,72,255)"
+          },
+          {
+            "id": "svg_inline",
+            "ok": true,
+            "ms": 2,
+            "detail": "120x60, circles=2"
+          },
+          {
+            "id": "forms_controls",
+            "ok": false,
+            "ms": 7.4,
+            "error": "Form controls failed: {\"text\":\"agent-query\",\"select\":\"enterprise\",\"checked\":true,\"radio\":\"a\"}"
+          },
+          {
+            "id": "same_origin_iframe",
+            "ok": true,
+            "ms": 14.8,
+            "detail": "out=frame-clicked"
+          },
+          {
+            "id": "web_storage",
+            "ok": true,
+            "ms": 0.6,
+            "detail": "localStorage + sessionStorage CRUD ok"
+          },
+          {
+            "id": "cookies_http_dom",
+            "ok": true,
+            "ms": 29.4,
+            "detail": "HTTP Set-Cookie + document.cookie ok"
+          },
+          {
+            "id": "fetch_cors_json",
+            "ok": true,
+            "ms": 73.6,
+            "detail": "CORS=*, POST echo ok"
+          },
+          {
+            "id": "websocket_echo",
+            "ok": false,
+            "ms": 24.9,
+            "error": "Error: WebSocket connection error"
+          },
+          {
+            "id": "es2023_js",
+            "ok": true,
+            "ms": 13.9,
+            "detail": "BigInt+Proxy+Intl($1,234.50)+URL+structuredClone"
+          }
+        ]
+      },
+      "cdp_v15": {
+        "passed": 16,
+        "total": 16,
+        "checks": [
+          {
+            "id": "cdp_navigate_events",
+            "ok": true,
+            "ms": 11.7,
+            "detail": "Page.loadEventFired, title=\"Next Page\""
+          },
+          {
+            "id": "cdp_set_document_content",
+            "ok": true,
+            "ms": 26.7,
+            "detail": "rendered \"CDP Live Content\""
+          },
+          {
+            "id": "cdp_screenshot_png",
+            "ok": true,
+            "ms": 32.7,
+            "detail": "1024x768, 36.6 KB, colors>=69"
+          },
+          {
+            "id": "cdp_print_to_pdf",
+            "ok": true,
+            "ms": 27.7,
+            "detail": "%PDF-1.4, 27.3 KB"
+          },
+          {
+            "id": "cdp_runtime_await_promise",
+            "ok": true,
+            "ms": 31.9,
+            "detail": "resolved { ok: true, value: 42 }"
+          },
+          {
+            "id": "cdp_runtime_call_function_on",
+            "ok": true,
+            "ms": 0.9,
+            "detail": "feather:42"
+          },
+          {
+            "id": "cdp_runtime_console_exception",
+            "ok": true,
+            "ms": 0.5,
+            "detail": "consoleAPICalled + exceptionDetails captured"
+          },
+          {
+            "id": "cdp_dom_describe_focus",
+            "ok": true,
+            "ms": 13.2,
+            "detail": "describeNode=INPUT, focused=#key-input"
+          },
+          {
+            "id": "cdp_dom_file_upload",
+            "ok": true,
+            "ms": 18.5,
+            "detail": "attached bench-upload.txt"
+          },
+          {
+            "id": "cdp_network_response_body",
+            "ok": true,
+            "ms": 42.5,
+            "detail": "requestId=14, service=feather-bench"
+          },
+          {
+            "id": "cdp_network_cookies_crud",
+            "ok": true,
+            "ms": 0.7,
+            "detail": "setCookie -> getCookies -> deleteCookies ok"
+          },
+          {
+            "id": "cdp_network_extra_headers",
+            "ok": true,
+            "ms": 24.3,
+            "detail": "X-Bench-Suite echoed by server"
+          },
+          {
+            "id": "cdp_fetch_intercept_mock",
+            "ok": true,
+            "ms": 31,
+            "detail": "fulfillRequest(201 JSON) + failRequest(abort) ok"
+          },
+          {
+            "id": "cdp_emulation_ua_media",
+            "ok": true,
+            "ms": 18.5,
+            "detail": "ua=FeatherBenchUA/1.5, dark=true"
+          },
+          {
+            "id": "cdp_emulation_tz_locale_geo",
+            "ok": true,
+            "ms": 6.2,
+            "detail": "tz=America/New_York, locale=fr-FR, geo=(37.77,-122.42)"
+          },
+          {
+            "id": "cdp_dialogs_and_input",
+            "ok": true,
+            "ms": 98.2,
+            "detail": "mouse+key(\"ab\") + dialogs(confirm,prompt)"
+          }
+        ]
+      },
+      "total_passed": 26,
+      "total_checks": 28
+    },
+    "chrome": {
+      "version": "Chrome/159.0.8154.108",
+      "web_platform": {
+        "passed": 12,
+        "total": 12,
+        "checks": [
+          {
+            "id": "html5_dom",
+            "ok": true,
+            "ms": 2,
+            "detail": "items=3"
+          },
+          {
+            "id": "shadow_dom",
+            "ok": true,
+            "ms": 3.7,
+            "detail": "mode=open, assigned=1"
+          },
+          {
+            "id": "css_flex_grid",
+            "ok": true,
+            "ms": 2.2,
+            "detail": "flex-row + 2x2 grid geometry verified"
+          },
+          {
+            "id": "canvas_2d",
+            "ok": true,
+            "ms": 37.9,
+            "detail": "rgba(225,29,72,255)"
+          },
+          {
+            "id": "svg_inline",
+            "ok": true,
+            "ms": 3.3,
+            "detail": "120x60, circles=2"
+          },
+          {
+            "id": "forms_controls",
+            "ok": true,
+            "ms": 1.3,
+            "detail": "text=agent-query, select=enterprise, radio=b"
+          },
+          {
+            "id": "same_origin_iframe",
+            "ok": true,
+            "ms": 2.3,
+            "detail": "out=frame-clicked"
+          },
+          {
+            "id": "web_storage",
+            "ok": true,
+            "ms": 1.9,
+            "detail": "localStorage + sessionStorage CRUD ok"
+          },
+          {
+            "id": "cookies_http_dom",
+            "ok": true,
+            "ms": 45.4,
+            "detail": "HTTP Set-Cookie + document.cookie ok"
+          },
+          {
+            "id": "fetch_cors_json",
+            "ok": true,
+            "ms": 3.6,
+            "detail": "CORS=*, POST echo ok"
+          },
+          {
+            "id": "websocket_echo",
+            "ok": true,
+            "ms": 3.4,
+            "detail": "echo:hello-ws-v15"
+          },
+          {
+            "id": "es2023_js",
+            "ok": true,
+            "ms": 7.8,
+            "detail": "BigInt+Proxy+Intl($1,234.50)+URL+structuredClone"
+          }
+        ]
+      },
+      "cdp_v15": {
+        "passed": 16,
+        "total": 16,
+        "checks": [
+          {
+            "id": "cdp_navigate_events",
+            "ok": true,
+            "ms": 29.5,
+            "detail": "Page.loadEventFired, title=\"Next Page\""
+          },
+          {
+            "id": "cdp_set_document_content",
+            "ok": true,
+            "ms": 22.7,
+            "detail": "rendered \"CDP Live Content\""
+          },
+          {
+            "id": "cdp_screenshot_png",
+            "ok": true,
+            "ms": 208.6,
+            "detail": "1008x673, 24.6 KB, colors>=151"
+          },
+          {
+            "id": "cdp_print_to_pdf",
+            "ok": true,
+            "ms": 38.9,
+            "detail": "%PDF-1.4, 60.4 KB"
+          },
+          {
+            "id": "cdp_runtime_await_promise",
+            "ok": true,
+            "ms": 32.2,
+            "detail": "resolved { ok: true, value: 42 }"
+          },
+          {
+            "id": "cdp_runtime_call_function_on",
+            "ok": true,
+            "ms": 1.2,
+            "detail": "feather:42"
+          },
+          {
+            "id": "cdp_runtime_console_exception",
+            "ok": true,
+            "ms": 0.9,
+            "detail": "consoleAPICalled + exceptionDetails captured"
+          },
+          {
+            "id": "cdp_dom_describe_focus",
+            "ok": true,
+            "ms": 2.6,
+            "detail": "describeNode=INPUT, focused=#key-input"
+          },
+          {
+            "id": "cdp_dom_file_upload",
+            "ok": true,
+            "ms": 3.1,
+            "detail": "attached bench-upload.txt"
+          },
+          {
+            "id": "cdp_network_response_body",
+            "ok": true,
+            "ms": 3.8,
+            "detail": "requestId=39988.19, service=feather-bench"
+          },
+          {
+            "id": "cdp_network_cookies_crud",
+            "ok": true,
+            "ms": 10.6,
+            "detail": "setCookie -> getCookies -> deleteCookies ok"
+          },
+          {
+            "id": "cdp_network_extra_headers",
+            "ok": true,
+            "ms": 3.5,
+            "detail": "X-Bench-Suite echoed by server"
+          },
+          {
+            "id": "cdp_fetch_intercept_mock",
+            "ok": true,
+            "ms": 5.2,
+            "detail": "fulfillRequest(201 JSON) + failRequest(abort) ok"
+          },
+          {
+            "id": "cdp_emulation_ua_media",
+            "ok": true,
+            "ms": 2.2,
+            "detail": "ua=FeatherBenchUA/1.5, dark=true"
+          },
+          {
+            "id": "cdp_emulation_tz_locale_geo",
+            "ok": true,
+            "ms": 4.5,
+            "detail": "tz=America/New_York, locale=fr-FR, geo=(37.77,-122.42)"
+          },
+          {
+            "id": "cdp_dialogs_and_input",
+            "ok": true,
+            "ms": 68.1,
+            "detail": "mouse+key(\"ab\") + dialogs(confirm,prompt)"
+          }
+        ]
+      },
+      "total_passed": 28,
+      "total_checks": 28
+    }
+  },
+  "pillar2_latency": {
+    "runs": 3,
+    "feather": {
+      "cold_start_cdp_ready_ms": 84,
+      "cold_start_first_page_ms": 118.2,
+      "agent_e2e_workflow_ms": 139.5,
+      "op_navigate_ms": 21.8,
+      "op_dom_extract_ms": 1.4,
+      "op_screenshot_ms": 18.9,
+      "op_pdf_export_ms": 41.6,
+      "op_fetch_mock_ms": 38.5,
+      "samples": {
+        "cold_start_cdp_ready_ms": [
+          89.5,
+          84,
+          65.6
+        ],
+        "cold_start_first_page_ms": [
+          125.8,
+          118.2,
+          102.8
+        ],
+        "agent_e2e_workflow_ms": [
+          142.1,
+          139.5,
+          114.7
+        ],
+        "op_navigate_ms": [
+          22.6,
+          20.4,
+          21.8
+        ],
+        "op_dom_extract_ms": [
+          1.4,
+          1.4,
+          1.2
+        ],
+        "op_screenshot_ms": [
+          19.9,
+          18.9,
+          17.9
+        ],
+        "op_pdf_export_ms": [
+          41.6,
+          40.7,
+          43.1
+        ],
+        "op_fetch_mock_ms": [
+          38.5,
+          40.2,
+          13.7
+        ]
+      }
+    },
+    "chrome": {
+      "cold_start_cdp_ready_ms": 240.3,
+      "cold_start_first_page_ms": 348,
+      "agent_e2e_workflow_ms": 130.9,
+      "op_navigate_ms": 18.2,
+      "op_dom_extract_ms": 1.2,
+      "op_screenshot_ms": 66.6,
+      "op_pdf_export_ms": 37.2,
+      "op_fetch_mock_ms": 5.5,
+      "samples": {
+        "cold_start_cdp_ready_ms": [
+          240.3,
+          228.3,
+          242.1
+        ],
+        "cold_start_first_page_ms": [
+          348,
+          338.8,
+          363
+        ],
+        "agent_e2e_workflow_ms": [
+          349.8,
+          128.2,
+          130.9
+        ],
+        "op_navigate_ms": [
+          19.9,
+          18.2,
+          15
+        ],
+        "op_dom_extract_ms": [
+          1.4,
+          0.9,
+          1.2
+        ],
+        "op_screenshot_ms": [
+          279.9,
+          64.8,
+          66.6
+        ],
+        "op_pdf_export_ms": [
+          37.2,
+          35.1,
+          40.8
+        ],
+        "op_fetch_mock_ms": [
+          6.7,
+          5.5,
+          2.8
+        ]
+      }
+    }
+  },
+  "pillar3_fleet_scaling": {
+    "tabs": [
+      1,
+      5,
+      10,
+      25
+    ],
+    "feather": {
+      "points": [
+        {
+          "tabs": 1,
+          "private_mb": 15.3,
+          "rss_mb": 55.77,
+          "private_commit_mb": 20.72,
+          "processes": 2,
+          "open_wall_ms": 811.5
+        },
+        {
+          "tabs": 5,
+          "private_mb": 35.55,
+          "rss_mb": 181.99,
+          "private_commit_mb": 48.99,
+          "processes": 6,
+          "open_wall_ms": 1091.4
+        },
+        {
+          "tabs": 10,
+          "private_mb": 60.39,
+          "rss_mb": 340.02,
+          "private_commit_mb": 85.68,
+          "processes": 11,
+          "open_wall_ms": 1143.7
+        },
+        {
+          "tabs": 25,
+          "private_mb": 134.25,
+          "rss_mb": 810.86,
+          "private_commit_mb": 191.53,
+          "processes": 26,
+          "open_wall_ms": 1861.4
+        }
+      ],
+      "marginal_mb_per_tab": 4.96,
+      "mb_per_tab_at_max": 5.37,
+      "tabs_per_gb_ram": 204,
+      "total_wall_ms": 11679.9
+    },
+    "chrome": {
+      "points": [
+        {
+          "tabs": 1,
+          "private_mb": 136.55,
+          "rss_mb": 539.09,
+          "private_commit_mb": 289.8,
+          "processes": 11,
+          "open_wall_ms": 807.7
+        },
+        {
+          "tabs": 5,
+          "private_mb": 183.73,
+          "rss_mb": 765.28,
+          "private_commit_mb": 393.18,
+          "processes": 15,
+          "open_wall_ms": 1119
+        },
+        {
+          "tabs": 10,
+          "private_mb": 244.42,
+          "rss_mb": 1044.2,
+          "private_commit_mb": 511.78,
+          "processes": 20,
+          "open_wall_ms": 1202.6
+        },
+        {
+          "tabs": 25,
+          "private_mb": 424.62,
+          "rss_mb": 1875.88,
+          "private_commit_mb": 822.48,
+          "processes": 35,
+          "open_wall_ms": 1451.1
+        }
+      ],
+      "marginal_mb_per_tab": 12,
+      "mb_per_tab_at_max": 16.98,
+      "tabs_per_gb_ram": 74,
+      "total_wall_ms": 13818.7
+    },
+    "comparison": {
+      "ram_savings_by_tabs": {
+        "1": 8.92,
+        "5": 5.17,
+        "10": 4.05,
+        "25": 3.16
+      },
+      "max_tabs_ram_ratio": 3.16,
+      "binary_footprint_ratio": 34.71
+    }
+  },
+  "pillar4_archetypes": {
+    "feather": {
+      "archetypes": [
+        {
+          "id": "tech_docs",
+          "label": "Tech Docs Portal",
+          "load_ms": 29.2,
+          "extracted_chars": 1434,
+          "extracted_links": 16,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 91,
+          "unique_colors": 62
+        },
+        {
+          "id": "news_editorial",
+          "label": "News Editorial",
+          "load_ms": 22.4,
+          "extracted_chars": 1825,
+          "extracted_links": 15,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 93.5,
+          "unique_colors": 67
+        },
+        {
+          "id": "ecommerce_catalog",
+          "label": "E-Commerce Catalog",
+          "load_ms": 26.5,
+          "extracted_chars": 2044,
+          "extracted_links": 26,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 77,
+          "unique_colors": 97
+        },
+        {
+          "id": "spa_dashboard",
+          "label": "SPA Analytics Dashboard",
+          "load_ms": 60.9,
+          "extracted_chars": 890,
+          "extracted_links": 18,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 67.4,
+          "unique_colors": 77
+        },
+        {
+          "id": "large_data_table",
+          "label": "500-Row Financial Table",
+          "load_ms": 32.2,
+          "extracted_chars": 24936,
+          "extracted_links": 2,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 92.3,
+          "unique_colors": 27
+        }
+      ],
+      "avg_load_ms": 34.2,
+      "screenshots_valid": 5,
+      "total": 5,
+      "avg_text_parity_pct": 100
+    },
+    "chrome": {
+      "archetypes": [
+        {
+          "id": "tech_docs",
+          "label": "Tech Docs Portal",
+          "load_ms": 89.9,
+          "extracted_chars": 1434,
+          "extracted_links": 16,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 71.4,
+          "unique_colors": 245
+        },
+        {
+          "id": "news_editorial",
+          "label": "News Editorial",
+          "load_ms": 34,
+          "extracted_chars": 1825,
+          "extracted_links": 15,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 76.8,
+          "unique_colors": 287
+        },
+        {
+          "id": "ecommerce_catalog",
+          "label": "E-Commerce Catalog",
+          "load_ms": 22.1,
+          "extracted_chars": 2044,
+          "extracted_links": 26,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 66.8,
+          "unique_colors": 191
+        },
+        {
+          "id": "spa_dashboard",
+          "label": "SPA Analytics Dashboard",
+          "load_ms": 21.4,
+          "extracted_chars": 890,
+          "extracted_links": 18,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 51.2,
+          "unique_colors": 209
+        },
+        {
+          "id": "large_data_table",
+          "label": "500-Row Financial Table",
+          "load_ms": 35.9,
+          "extracted_chars": 24936,
+          "extracted_links": 2,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 61.2,
+          "unique_colors": 87
+        }
+      ],
+      "avg_load_ms": 40.7,
+      "screenshots_valid": 5,
+      "total": 5,
+      "avg_text_parity_pct": 100
+    }
+  },
+  "mcp_smoke": {
+    "ran": true,
+    "passed": true,
+    "exit_code": 0,
+    "tools_count": 37,
+    "checks_passed": 44,
+    "checks_total": 44,
+    "duration_ms": 32981.9,
+    "error": null
+  }
+}

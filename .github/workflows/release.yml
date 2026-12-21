@@ -299,5 +299,8 @@ jobs:
             release-assets/feather-macos-arm64.tar.gz
             release-assets/feather-macos-x64.tar.gz
             release-assets/SHA256SUMS.txt
-            docs/benchmarks/feather-vs-chrome-15s-demo.mp4
+            docs/benchmarks/feather-vs-chrome-60s-demo.mp4
+            docs/benchmarks/benchmark-agent-workflow-60s.mp4
+            docs/benchmarks/benchmark-fleet-scaling-60s.mp4
+            docs/benchmarks/tradeoff-graphics-60s.mp4
             docs/benchmarks/feather-vs-chrome-demo.mp4
