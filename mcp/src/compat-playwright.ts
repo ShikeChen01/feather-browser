@@ -2,8 +2,8 @@
  * Optional @playwright/mcp drop-in compatibility layer (`--compat playwright` /
  * `FEATHER_MCP_COMPAT=playwright` / `--compat both`).
  *
- * Exposes the familiar 21 `browser_*` tools backed by Feather's lightweight
- * headless engine and compact `[label](eN)` page outline.
+ * Exposes the familiar 21 `browser_*` tools backed by Feather Browser v1.5.0
+ * (lightweight, low-RAM, Chromium/CDP-compatible) and its compact `[label](eN)` page outline.
  */
 import { randomBytes } from "node:crypto";
 import { existsSync, statSync, writeFileSync } from "node:fs";

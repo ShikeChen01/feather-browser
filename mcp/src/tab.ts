@@ -1,16 +1,7 @@
 /**
- * One browser tab: everything the tools do to a page goes through here.
- *
- * Three facts about Feather's engine shape this file:
- *  - A command returns when its work is done (Page.navigate answers after the
- *    page has loaded), so there are no load events to wait for.
- *  - Page timers and finished network requests are only processed while a
- *    command runs. `settle` therefore keeps sending a cheap command until the
- *    page stops changing.
- *  - Rendering and pointer hit-testing use the engine's native scroll offset,
- *    which only wheel input moves; script scrolling changes what the page's
- *    own JavaScript reports and nothing else. So all scrolling here is wheel
- *    input, and `syncScroll` re-aligns the two before anything is measured.
+ * One browser tab: everything the tools do to a page goes through here via
+ * standard Chrome DevTools Protocol (CDP) over Feather Browser v1.5.0
+ * (memory-tuned WebView2 on Windows, memory-tuned Chromium on Linux/macOS).
  */
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
@@ -373,8 +364,8 @@ interface KeyStroke {
 }
 
 const NAMED_KEYS: Record<string, KeyStroke> = {
-  enter: { key: "Enter", code: "Enter", vk: 13 },
-  return: { key: "Enter", code: "Enter", vk: 13 },
+  enter: { key: "Enter", code: "Enter", vk: 13, text: "\r" },
+  return: { key: "Enter", code: "Enter", vk: 13, text: "\r" },
   tab: { key: "Tab", code: "Tab", vk: 9 },
   escape: { key: "Escape", code: "Escape", vk: 27 },
   esc: { key: "Escape", code: "Escape", vk: 27 },
@@ -461,8 +452,13 @@ interface NetworkEventRecord extends NetworkEntryDetail {
 
 const MAX_EVENT_LOG_ENTRIES = 2000;
 
-function isMethodNotFound(error: unknown): boolean {
-  return error instanceof CdpError && (error.code === -32601 || /not found|unknown method/i.test(error.message));
+function isTransientContextError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return /Execution context was destroyed|Cannot find context with specified id|Inspected target navigated or closed/i.test(msg);
+}
+
+function isErrorPageUrl(url: string): boolean {
+  return /^(?:chrome-error|edge-error):/i.test(url);
 }
 
 function headersObjectToList(raw: unknown): NetworkHeader[] {
@@ -523,7 +519,23 @@ export class Tab {
   private nextConsoleId = 1;
   private eventDialogs: DialogEntry[] = [];
   private nextDialogId = 1;
-  private pendingDialog: { kind: string; message: string; defaultValue?: string; url: string; timestampMs: number } | undefined;
+  private dialogPolicy: { accept: boolean; promptText?: string } = { accept: false };
+  private pendingDialog:
+    | {
+        kind: string;
+        message: string;
+        defaultValue?: string;
+        url: string;
+        timestampMs: number;
+        accepted: boolean;
+        response?: string;
+        recorded: boolean;
+      }
+    | undefined;
+  private mainFrameIdCache: string | undefined;
+  private loadingMainFrame = false;
+  private docLoadErrorSeq = 0;
+  private lastDocLoadError: string | undefined;
   private eventNetwork = new Map<string, NetworkEventRecord>();
   private eventNetworkOrder: string[] = [];
   private nextNetworkId = 1;
@@ -569,10 +581,37 @@ export class Tab {
       await Promise.allSettled([
         this.conn.send("Runtime.enable", {}, { sessionId: this.sessionId, timeoutMs: this.cfg.commandTimeoutMs }),
         this.conn.send("Page.enable", {}, { sessionId: this.sessionId, timeoutMs: this.cfg.commandTimeoutMs }),
-        this.conn.send("Network.enable", {}, { sessionId: this.sessionId, timeoutMs: this.cfg.commandTimeoutMs })
+        this.conn.send("Network.enable", {}, { sessionId: this.sessionId, timeoutMs: this.cfg.commandTimeoutMs }),
+        this.conn
+          .send<{ frameTree?: { frame?: { id?: string } } }>("Page.getFrameTree", {}, { sessionId: this.sessionId, timeoutMs: this.cfg.commandTimeoutMs })
+          .then(tree => {
+            if (typeof tree.frameTree?.frame?.id === "string") this.mainFrameIdCache = tree.frameTree.frame.id;
+          })
       ]);
     }
     return this.sessionId;
+  }
+
+  private recordDialog(
+    open: NonNullable<Tab["pendingDialog"]>,
+    accepted: boolean,
+    userInput: string | undefined
+  ): void {
+    if (open.recorded) return;
+    open.recorded = true;
+    if (this.pendingDialog === open) this.pendingDialog = undefined;
+    const entry: DialogEntry = {
+      id: this.nextDialogId++,
+      kind: open.kind,
+      message: open.message,
+      ...(open.defaultValue !== undefined ? { defaultValue: open.defaultValue } : {}),
+      accepted,
+      ...(open.kind === "prompt" && accepted && userInput !== undefined ? { response: userInput } : {}),
+      url: open.url,
+      timestampMs: open.timestampMs
+    };
+    this.eventDialogs.push(entry);
+    if (this.eventDialogs.length > MAX_EVENT_LOG_ENTRIES) this.eventDialogs.shift();
   }
 
   private onCdpEvent(event: CdpEvent): void {
@@ -587,11 +626,21 @@ export class Tab {
           if (!item || typeof item !== "object") continue;
           const obj = item as { value?: unknown; description?: unknown; type?: unknown };
           if (typeof obj.value === "string") parts.push(obj.value);
-          else if (obj.value !== undefined) parts.push(String(obj.value));
-          else if (typeof obj.description === "string") parts.push(obj.description);
+          else if (obj.value !== undefined) {
+            if (typeof obj.value === "object" && obj.value !== null) {
+              try {
+                parts.push(JSON.stringify(obj.value));
+              } catch {
+                parts.push(typeof obj.description === "string" ? obj.description : String(obj.value));
+              }
+            } else {
+              parts.push(String(obj.value));
+            }
+          } else if (typeof obj.description === "string") parts.push(obj.description);
           else if (typeof obj.type === "string") parts.push(obj.type);
         }
-        const timestampMs = typeof params.timestamp === "number" ? Math.round(params.timestamp) : Date.now();
+        const timestampMs =
+          typeof params.timestamp === "number" && params.timestamp > 1e11 ? Math.round(params.timestamp) : Date.now();
         this.eventConsole.push({ id: this.nextConsoleId++, level, text: parts.join(" "), url: this.url, timestampMs });
         if (this.eventConsole.length > MAX_EVENT_LOG_ENTRIES) this.eventConsole.shift();
         break;
@@ -606,40 +655,77 @@ export class Tab {
           details?.text ??
           "Uncaught exception";
         const url = typeof details?.url === "string" && details.url ? details.url : this.url;
-        const timestampMs = typeof params.timestamp === "number" ? Math.round(params.timestamp) : Date.now();
+        const timestampMs =
+          typeof params.timestamp === "number" && params.timestamp > 1e11 ? Math.round(params.timestamp) : Date.now();
         this.eventConsole.push({ id: this.nextConsoleId++, level: "error", text, url, timestampMs });
         if (this.eventConsole.length > MAX_EVENT_LOG_ENTRIES) this.eventConsole.shift();
         break;
       }
+      case "Page.frameStartedLoading": {
+        const frameId = typeof params.frameId === "string" ? params.frameId : "";
+        if (!this.mainFrameIdCache || frameId === this.mainFrameIdCache) {
+          this.loadingMainFrame = true;
+        }
+        break;
+      }
+      case "Page.frameStoppedLoading": {
+        const frameId = typeof params.frameId === "string" ? params.frameId : "";
+        if (!this.mainFrameIdCache || frameId === this.mainFrameIdCache) {
+          this.loadingMainFrame = false;
+        }
+        break;
+      }
+      case "Page.frameNavigated": {
+        const frame = params.frame as { id?: unknown; parentId?: unknown } | undefined;
+        if (frame && !frame.parentId && typeof frame.id === "string") {
+          this.mainFrameIdCache = frame.id;
+        }
+        break;
+      }
       case "Page.javascriptDialogOpening": {
-        const defaultPrompt = typeof params.defaultPrompt === "string" && params.defaultPrompt !== "" ? params.defaultPrompt : undefined;
-        this.pendingDialog = {
-          kind: typeof params.type === "string" ? params.type : "alert",
+        const kind = typeof params.type === "string" ? params.type : "alert";
+        const defaultPrompt =
+          typeof params.defaultPrompt === "string" && params.defaultPrompt !== "" ? params.defaultPrompt : undefined;
+        const accept = kind === "alert" ? true : this.dialogPolicy.accept;
+        const promptText =
+          kind === "prompt" && accept
+            ? (this.dialogPolicy.promptText ?? defaultPrompt ?? "")
+            : undefined;
+        const open: NonNullable<Tab["pendingDialog"]> = {
+          kind,
           message: typeof params.message === "string" ? params.message : "",
           ...(defaultPrompt !== undefined ? { defaultValue: defaultPrompt } : {}),
-          url: typeof params.url === "string" ? params.url : this.url,
-          timestampMs: Date.now()
+          url: typeof params.url === "string" && params.url ? params.url : this.url,
+          timestampMs: Date.now(),
+          accepted: accept,
+          ...(promptText !== undefined ? { response: promptText } : {}),
+          recorded: false
         };
+        this.pendingDialog = open;
+        // Chromium / WebView2 blocks renderer execution until Page.handleJavaScriptDialog is sent.
+        const sessionId = this.sessionId;
+        if (sessionId) {
+          const respondParams: Record<string, unknown> = { accept };
+          if (promptText !== undefined) respondParams.promptText = promptText;
+          void this.conn
+            .send("Page.handleJavaScriptDialog", respondParams, {
+              sessionId,
+              timeoutMs: this.cfg.commandTimeoutMs
+            })
+            .then(() => {
+              // Ensure the entry is recorded even if a runtime omits Page.javascriptDialogClosed.
+              this.recordDialog(open, accept, promptText);
+            })
+            .catch(() => undefined);
+        }
         break;
       }
       case "Page.javascriptDialogClosed": {
         if (!this.pendingDialog) break;
         const open = this.pendingDialog;
-        this.pendingDialog = undefined;
-        const accepted = Boolean(params.result);
-        const userInput = typeof params.userInput === "string" ? params.userInput : undefined;
-        const entry: DialogEntry = {
-          id: this.nextDialogId++,
-          kind: open.kind,
-          message: open.message,
-          ...(open.defaultValue !== undefined ? { defaultValue: open.defaultValue } : {}),
-          accepted,
-          ...(open.kind === "prompt" && accepted && userInput !== undefined ? { response: userInput } : {}),
-          url: open.url,
-          timestampMs: open.timestampMs
-        };
-        this.eventDialogs.push(entry);
-        if (this.eventDialogs.length > MAX_EVENT_LOG_ENTRIES) this.eventDialogs.shift();
+        const accepted = typeof params.result === "boolean" ? params.result : open.accepted;
+        const userInput = typeof params.userInput === "string" ? params.userInput : open.response;
+        this.recordDialog(open, accepted, userInput);
         break;
       }
       case "Network.requestWillBeSent": {
@@ -657,6 +743,14 @@ export class Tab {
         const startTs = typeof params.timestamp === "number" ? params.timestamp : 0;
         const timestampMs = typeof params.wallTime === "number" ? Math.round(params.wallTime * 1000) : Date.now();
         const requestBytes = typeof req.postData === "string" ? Buffer.byteLength(req.postData, "utf8") : 0;
+        const existing = this.eventNetwork.get(cdpRequestId);
+        if (existing) {
+          // Preserve request id and original URL across HTTP redirects.
+          existing.finalUrl = url || existing.finalUrl;
+          existing.method = method;
+          existing.requestHeaders = headersObjectToList(req.headers);
+          break;
+        }
         const record: NetworkEventRecord = {
           cdpRequestId,
           startTs,
@@ -676,12 +770,10 @@ export class Tab {
           requestHeaders: headersObjectToList(req.headers),
           responseHeaders: []
         };
-        if (!this.eventNetwork.has(cdpRequestId)) {
-          this.eventNetworkOrder.push(cdpRequestId);
-          while (this.eventNetworkOrder.length > MAX_EVENT_LOG_ENTRIES) {
-            const oldest = this.eventNetworkOrder.shift();
-            if (oldest !== undefined) this.eventNetwork.delete(oldest);
-          }
+        this.eventNetworkOrder.push(cdpRequestId);
+        while (this.eventNetworkOrder.length > MAX_EVENT_LOG_ENTRIES) {
+          const oldest = this.eventNetworkOrder.shift();
+          if (oldest !== undefined) this.eventNetwork.delete(oldest);
         }
         this.eventNetwork.set(cdpRequestId, record);
         break;
@@ -737,6 +829,10 @@ export class Tab {
         if (typeof params.timestamp === "number" && record.startTs > 0) {
           record.durationMs = Math.max(0, Math.round((params.timestamp - record.startTs) * 1000));
         }
+        if (!record.isSubresource && params.canceled !== true && !/ERR_ABORTED/i.test(errorText)) {
+          this.docLoadErrorSeq++;
+          this.lastDocLoadError = errorText;
+        }
         break;
       }
       case "Fetch.requestPaused": {
@@ -791,20 +887,6 @@ export class Tab {
     }
   }
 
-  /** Sends a Feather v1.2+ CDP extension command, turning "method not found" into a clear upgrade hint. */
-  private async sendFeather<T = Record<string, unknown>>(method: string, params: object = {}, timeoutMs?: number): Promise<T> {
-    try {
-      return await this.send<T>(method, params, timeoutMs);
-    } catch (error) {
-      if (error instanceof CdpError && (error.code === -32601 || /not found|unknown method/i.test(error.message))) {
-        throw new ToolError(
-          `This feature requires Feather v1.2.0 or newer (CDP method "${method}" is not supported by the running binary). Update Feather or point FEATHER_BIN at a v1.2.0+ build.`
-        );
-      }
-      throw error;
-    }
-  }
-
   private explain(error: unknown): Error {
     if (error instanceof CdpTimeoutError) {
       return new ToolError(
@@ -814,9 +896,9 @@ export class Tab {
     if (error instanceof CdpClosedError) {
       return new ToolError("Feather stopped running, so its open tabs are gone. Call the tool again: Feather restarts automatically.");
     }
-    if (error instanceof CdpError && /worker crashed/i.test(error.message)) {
+    if (error instanceof CdpError && /worker crashed|target crashed|Aw, Snap/i.test(error.message)) {
       return new ToolError(
-        `The page in tab ${this.id} crashed Feather's content process. Close the tab with feather_close_tab and open the page again with feather_new_tab; if it crashes again, this page is beyond what the engine can render.`
+        `The page in tab ${this.id} crashed the renderer process. Close the tab with feather_close_tab and open the page again with feather_new_tab.`
       );
     }
     if (error instanceof CdpError && /No target with given id|No session with given id|target .*not found/i.test(error.message)) {
@@ -838,11 +920,23 @@ export class Tab {
   /** Calls a function of page/agent.js, installing the helper first on a new document. */
   async call<T>(name: string, args: object = {}, timeoutMs?: number): Promise<T> {
     const expression = `(function(){var f=window.__fmcp;if(!f||f.v!==${AGENT_VERSION})return "${NEEDS_INSTALL}";return f.call(${forScript(name)},${forScript(args)})})()`;
-    let raw = await this.evalRaw(expression, timeoutMs);
-    if (raw === NEEDS_INSTALL) {
-      const installed = await this.evalRaw(AGENT_SOURCE, timeoutMs);
-      if (installed !== "ok") throw new ToolError("This page does not allow the helper script the tools rely on, so it cannot be read or driven.");
-      raw = await this.evalRaw(expression, timeoutMs);
+    let raw: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        raw = await this.evalRaw(expression, timeoutMs);
+        if (raw === NEEDS_INSTALL) {
+          const installed = await this.evalRaw(AGENT_SOURCE, timeoutMs);
+          if (installed !== "ok") throw new ToolError("This page does not allow the helper script the tools rely on, so it cannot be read or driven.");
+          raw = await this.evalRaw(expression, timeoutMs);
+        }
+        break;
+      } catch (error) {
+        if (attempt < 2 && isTransientContextError(error)) {
+          await sleep(80);
+          continue;
+        }
+        throw error;
+      }
     }
     if (typeof raw !== "string") throw new Error(`Page helper ${name} returned no result`);
     const parsed = JSON.parse(raw) as unknown;
@@ -855,14 +949,20 @@ export class Tab {
   }
 
   /**
-   * Lets the page run its timers and take delivery of finished requests until
-   * it stops changing for `quietMs`, or `maxMs` has passed.
+   * Waits for any in-flight main-frame load and lets the page settle until its
+   * DOM signature stops changing for `quietMs`, or `maxMs` has passed.
    */
   async settle(maxMs = 1500, quietMs = 200): Promise<void> {
     const started = Date.now();
     let last: string | undefined;
     let lastChange = started;
     for (;;) {
+      if (this.loadingMainFrame && Date.now() - started < maxMs) {
+        last = undefined;
+        lastChange = Date.now();
+        await sleep(40);
+        continue;
+      }
       let now: string;
       try {
         now = (await this.call<{ sig: string }>("signature")).sig;
@@ -875,7 +975,8 @@ export class Tab {
         last = now;
         lastChange = time;
       }
-      if (time - lastChange >= quietMs || time - started >= maxMs) return;
+      if (!this.loadingMainFrame && time - lastChange >= quietMs) return;
+      if (time - started >= maxMs) return;
       await sleep(40);
     }
   }
@@ -905,25 +1006,123 @@ export class Tab {
     this.historyIndex = this.history.length - 1;
   }
 
+  private async resolveMainFrameId(): Promise<string> {
+    try {
+      const tree = await this.send<{ frameTree?: { frame?: { id?: string } } }>("Page.getFrameTree");
+      const id = tree.frameTree?.frame?.id;
+      if (typeof id === "string" && id) {
+        this.mainFrameIdCache = id;
+        return id;
+      }
+    } catch {
+      // Fall back to cached frame id or targetId.
+    }
+    return this.mainFrameIdCache ?? this.targetId;
+  }
+
+  /** Restores the previous page if Chromium/WebView2 landed on an internal error page after a failed navigation. */
+  private async recoverFromErrorPage(): Promise<void> {
+    try {
+      const href = await this.evalRaw("String(location.href)", 3000);
+      if (typeof href !== "string" || !isErrorPageUrl(href)) return;
+      const nav = await this.send<{ currentIndex: number; entries: Array<{ id: number; url: string }> }>("Page.getNavigationHistory", {}, 3000);
+      const prev = nav.entries?.[nav.currentIndex - 1];
+      if (!prev) return;
+      await this.waitForNavigation(() => this.send("Page.navigateToHistoryEntry", { entryId: prev.id }, 5000), 5000).catch(() => undefined);
+    } catch {
+      // Best-effort recovery.
+    }
+  }
+
+  /** Runs a navigation command and waits for Page.loadEventFired / frameStoppedLoading / navigatedWithinDocument. */
+  private async waitForNavigation<T>(
+    action: (sessionId: string) => Promise<T>,
+    timeoutMs: number,
+    shouldWait?: (result: T) => { wait: boolean; frameId?: string }
+  ): Promise<T> {
+    const sessionId = await this.session();
+    const started = Date.now();
+    let done = false;
+    let resolveDone!: () => void;
+    let targetFrameId: string | undefined = this.mainFrameIdCache;
+    const stoppedFrames = new Set<string>();
+    const waitPromise = new Promise<void>(resolve => {
+      resolveDone = () => {
+        if (!done) {
+          done = true;
+          resolve();
+        }
+      };
+    });
+    const unsub = this.conn.onEvent(ev => {
+      if (ev.sessionId !== sessionId) return;
+      if (ev.method === "Page.loadEventFired" || ev.method === "Page.navigatedWithinDocument") {
+        resolveDone();
+      } else if (ev.method === "Page.frameStoppedLoading" && typeof ev.params.frameId === "string") {
+        stoppedFrames.add(ev.params.frameId);
+        if (targetFrameId && ev.params.frameId === targetFrameId) resolveDone();
+      }
+    });
+    try {
+      const result = await action(sessionId);
+      const decision = shouldWait ? shouldWait(result) : { wait: true };
+      if (decision.frameId) targetFrameId = decision.frameId;
+      if (decision.wait && !done && !(targetFrameId && stoppedFrames.has(targetFrameId))) {
+        const remaining = Math.max(0, timeoutMs - (Date.now() - started));
+        if (remaining === 0) throw new CdpTimeoutError("Page.navigate", timeoutMs);
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new CdpTimeoutError("Page.navigate", timeoutMs)), remaining);
+          void waitPromise.then(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+      return result;
+    } finally {
+      unsub();
+    }
+  }
+
   private async load(url: string, timeoutMs: number): Promise<void> {
     this.cached = undefined;
+    const prevErrSeq = this.docLoadErrorSeq;
     try {
       // Not through send(): a load that fails or runs long needs its own wording.
-      const sessionId = await this.session();
-      await this.conn.send("Page.navigate", { url }, { sessionId, timeoutMs });
+      const reply = await this.waitForNavigation(
+        sessionId => this.conn.send<{ frameId?: string; loaderId?: string; errorText?: string }>("Page.navigate", { url }, { sessionId, timeoutMs }),
+        timeoutMs,
+        res => ({
+          wait: !res.errorText && typeof res.loaderId === "string" && res.loaderId !== "",
+          ...(typeof res.frameId === "string" ? { frameId: res.frameId } : {})
+        })
+      );
+      if (reply.errorText) {
+        await this.recoverFromErrorPage();
+        throw new ToolError(`Could not load ${url}: ${reply.errorText}. The tab still shows its previous page.`);
+      }
     } catch (error) {
+      if (error instanceof ToolError) throw error;
       if (error instanceof CdpTimeoutError) {
         throw new ToolError(
           `${url} did not finish loading within ${Math.round(timeoutMs / 1000)} s. The tab may still be loading it: call feather_wait_for or feather_snapshot in a moment, or raise timeout_ms.`
         );
       }
-      if (error instanceof CdpError && /load failed|navigation failed|invalid url|unsupported/i.test(error.message)) {
+      if (error instanceof CdpError && /load failed|navigation failed|invalid url|unsupported|ERR_/i.test(error.message)) {
         const detail = error.message.replace(/^content worker error:\s*/i, "").replace(/^load failed:\s*/i, "");
+        await this.recoverFromErrorPage();
         throw new ToolError(`Could not load ${url}: ${detail}. The tab still shows its previous page.`);
       }
       throw this.explain(error);
     }
     await this.settle();
+    if (this.docLoadErrorSeq > prevErrSeq) {
+      const href = await this.evalRaw("String(location.href)", 3000).catch(() => "");
+      if (typeof href === "string" && isErrorPageUrl(href)) {
+        await this.recoverFromErrorPage();
+        throw new ToolError(`Could not load ${url}: ${this.lastDocLoadError ?? "navigation failed"}. The tab still shows its previous page.`);
+      }
+    }
   }
 
   async navigate(url: string, timeoutMs?: number): Promise<PageInfo> {
@@ -933,58 +1132,55 @@ export class Tab {
 
   async setContent(html: string, timeoutMs?: number): Promise<PageInfo> {
     this.cached = undefined;
-    await this.send("Page.setDocumentContent", { frameId: this.targetId, html }, timeoutMs ?? this.cfg.navTimeoutMs);
+    const frameId = await this.resolveMainFrameId();
+    await this.send("Page.setDocumentContent", { frameId, html }, timeoutMs ?? this.cfg.navTimeoutMs);
     await this.settle();
     return this.refresh();
   }
 
   async reload(timeoutMs?: number): Promise<PageInfo> {
     this.cached = undefined;
-    await this.send("Page.reload", {}, timeoutMs ?? this.cfg.navTimeoutMs);
+    const navTimeout = timeoutMs ?? this.cfg.navTimeoutMs;
+    try {
+      await this.waitForNavigation(
+        sessionId => this.conn.send("Page.reload", {}, { sessionId, timeoutMs: navTimeout }),
+        navTimeout
+      );
+    } catch (error) {
+      throw this.explain(error);
+    }
     await this.settle();
     return this.refresh();
   }
 
-  /** Navigates back or forward using standard CDP history, falling back to URL replay on older builds. */
+  /** Navigates back or forward using standard CDP history. */
   async travel(step: -1 | 1, timeoutMs?: number): Promise<PageInfo> {
     const navTimeout = timeoutMs ?? this.cfg.navTimeoutMs;
-    try {
-      const nav = await this.send<{ currentIndex: number; entries: Array<{ id: number; url: string; title: string }> }>("Page.getNavigationHistory");
-      const entries = nav.entries ?? [];
-      const minIndex = entries[0]?.url === "about:blank" && entries.length > 1 ? 1 : 0;
-      const targetIndex = nav.currentIndex + step;
-      const target = targetIndex >= minIndex && targetIndex < entries.length ? entries[targetIndex] : undefined;
-      if (!target) {
-        throw new ToolError(step < 0 ? `Tab ${this.id} has no earlier page to go back to.` : `Tab ${this.id} has no later page to go forward to.`);
-      }
-      this.cached = undefined;
-      await this.send("Page.navigateToHistoryEntry", { entryId: target.id }, navTimeout);
-      await this.settle();
-      const info = await this.call<PageInfo>("info");
-      this.url = info.url;
-      this.title = info.title;
-      this.doc = info.doc;
-      this.history = entries.slice(minIndex).map(entry => entry.url);
-      this.historyIndex = targetIndex - minIndex;
-      if (this.historyIndex >= 0 && this.historyIndex < this.history.length) this.history[this.historyIndex] = info.url;
-      return info;
-    } catch (error) {
-      if (!isMethodNotFound(error)) throw error;
-    }
-
-    const index = this.historyIndex + step;
-    const url = this.history[index];
-    if (url === undefined) {
+    const nav = await this.send<{ currentIndex: number; entries: Array<{ id: number; url: string; title: string }> }>("Page.getNavigationHistory");
+    const entries = nav.entries ?? [];
+    const minIndex = entries[0]?.url === "about:blank" && entries.length > 1 ? 1 : 0;
+    const targetIndex = nav.currentIndex + step;
+    const target = targetIndex >= minIndex && targetIndex < entries.length ? entries[targetIndex] : undefined;
+    if (!target) {
       throw new ToolError(step < 0 ? `Tab ${this.id} has no earlier page to go back to.` : `Tab ${this.id} has no later page to go forward to.`);
     }
-    await this.load(url, navTimeout);
-    this.historyIndex = index;
+    this.cached = undefined;
+    try {
+      await this.waitForNavigation(
+        sessionId => this.conn.send("Page.navigateToHistoryEntry", { entryId: target.id }, { sessionId, timeoutMs: navTimeout }),
+        navTimeout
+      );
+    } catch (error) {
+      throw this.explain(error);
+    }
+    await this.settle();
     const info = await this.call<PageInfo>("info");
     this.url = info.url;
     this.title = info.title;
     this.doc = info.doc;
-    // A redirect may land elsewhere; keep the list's entry honest without cutting the forward pages.
-    this.history[index] = info.url;
+    this.history = entries.slice(minIndex).map(entry => entry.url);
+    this.historyIndex = targetIndex - minIndex;
+    if (this.historyIndex >= 0 && this.historyIndex < this.history.length) this.history[this.historyIndex] = info.url;
     return info;
   }
 
@@ -1012,32 +1208,32 @@ export class Tab {
 
   // ---- Pointer and scrolling ----------------------------------------------
 
-  private async wheel(deltaX: number, deltaY: number): Promise<void> {
-    await this.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 400, y: 300, deltaX, deltaY });
+  /** Instantly scrolls by (deltaX, deltaY) and yields one frame so hit-testing reflects the new viewport. */
+  private async scrollByInstant(deltaX: number, deltaY: number): Promise<void> {
+    await this.evalRaw(
+      `(function(){try{window.scrollBy({left:${Math.round(deltaX)},top:${Math.round(deltaY)},behavior:"instant"});}catch(e){window.scrollBy(${Math.round(deltaX)},${Math.round(deltaY)});}})()`
+    );
+    await sleep(30);
   }
 
-  /** Aligns script-visible scroll with the native one: a wheel step forth and back does it. */
-  private async syncScroll(): Promise<void> {
-    await this.wheel(0, 1);
-    await this.wheel(0, -1);
+  /** Instantly scrolls to absolute coordinates (x, y) and yields one frame. */
+  private async scrollToInstant(x: number, y: number): Promise<void> {
+    await this.evalRaw(
+      `(function(){try{window.scrollTo({left:${Math.round(x)},top:${Math.round(y)},behavior:"instant"});}catch(e){window.scrollTo(${Math.round(x)},${Math.round(y)});}})()`
+    );
+    await sleep(30);
   }
 
   /**
-   * Finds the target, scrolls it into view, and asks the engine whether a real
-   * pointer would land on it.
-   *
-   * The position comes from script geometry, which Feather computes without
-   * images and which can therefore be off from what is painted. So before
-   * anything is pressed, the pointer is moved there and the page reports which
-   * element the engine's own hit test found. Only a confirmed target gets a
-   * real press; anything else is clicked from script, on exactly that element.
+   * Finds the target, scrolls it into view, and verifies via a real pointer
+   * move whether CDP pointer hit-testing lands on the target (or falls back
+   * cleanly to script dispatch if obscured or unsized).
    */
   private async reveal(target: Target): Promise<Revealed> {
-    await this.syncScroll();
     let spot = await this.call<Located>("locate", target);
     if (spot.sized && !spot.inView) {
       const dx = spot.x < 0 || spot.x > spot.viewportWidth ? spot.x - spot.viewportWidth / 2 : 0;
-      await this.wheel(dx, spot.y - spot.viewportHeight / 2);
+      await this.scrollByInstant(dx, spot.y - spot.viewportHeight / 2);
       spot = await this.call<Located>("locate", { ref: spot.ref });
     }
     if (!spot.sized) return { ...spot, reachable: false, obstacle: "it has no box of its own in the page's layout" };
@@ -1060,7 +1256,6 @@ export class Tab {
   ): Promise<void> {
     const mod = modifiers ? { modifiers } : {};
     for (let count = 1; count <= clicks; count++) {
-      // A click can start a page load, which the engine finishes before it answers.
       await this.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, clickCount: count, ...mod }, this.cfg.navTimeoutMs);
       await this.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount: count, ...mod }, this.cfg.navTimeoutMs);
     }
@@ -1073,6 +1268,7 @@ export class Tab {
     const result: ClickResult = { desc: spot.desc, ref: spot.ref, matches: spot.matches };
     const button = options?.button ?? "left";
     const modifiers = options?.modifiers ?? 0;
+    const prevErrSeq = this.docLoadErrorSeq;
     let sent: { doc: string; href?: string } | undefined;
     try {
       if (spot.reachable) {
@@ -1084,9 +1280,19 @@ export class Tab {
     } catch (error) {
       throw this.loadFailure(error, `Clicked ${spot.desc}`);
     }
-    await this.settle();
+    // Give Chromium/WebView2 a brief beat to start a link/form navigation before settling.
+    await sleep(50);
+    await this.settle(this.loadingMainFrame ? this.cfg.navTimeoutMs : 1500, 200);
+    if (this.docLoadErrorSeq > prevErrSeq) {
+      const href = await this.evalRaw("String(location.href)", 3000).catch(() => "");
+      if (typeof href === "string" && isErrorPageUrl(href)) {
+        await this.recoverFromErrorPage();
+        throw new ToolError(
+          `Clicked ${spot.desc}, but the page that should have opened could not be loaded: ${this.lastDocLoadError ?? "navigation failed"}. The tab still shows the page it was on.`
+        );
+      }
+    }
     if (sent?.href !== undefined) {
-      // A real press reports a page that fails to load; a script click does not. Notice it here instead.
       const now = await this.call<PageInfo>("info");
       if (now.doc === sent.doc && now.url === this.url) result.unopened = sent.href;
     }
@@ -1095,7 +1301,7 @@ export class Tab {
 
   /** An input that started a page load which then failed: say so in terms of what was done. */
   private loadFailure(error: unknown, did: string): unknown {
-    if (error instanceof CdpError && /load failed/i.test(error.message)) {
+    if (error instanceof CdpError && /load failed|ERR_/i.test(error.message)) {
       const detail = error.message.replace(/^content worker error:\s*/i, "").replace(/^load failed:\s*/i, "");
       return new ToolError(`${did}, but the page that should have opened could not be loaded: ${detail}. The tab still shows the page it was on.`);
     }
@@ -1113,8 +1319,13 @@ export class Tab {
     if (text !== "") await this.send("Input.insertText", { text });
     const done = await this.call<{ ok: boolean; forced: boolean; desc: string }>("finishInput", { ref: spot.ref, expected: ready.before + text });
     if (!done.ok) throw new ToolError(`${spot.desc} did not accept the text: the page rejected or rewrote it. Read the field back with feather_snapshot.`);
-    if (submit) await this.key("Enter");
-    await this.settle();
+    if (submit) {
+      await this.key("Enter");
+      await sleep(50);
+      await this.settle(this.loadingMainFrame ? this.cfg.navTimeoutMs : 1500, 200);
+    } else {
+      await this.settle();
+    }
     return { desc: done.desc, ref: spot.ref, forced: done.forced, matches: spot.matches };
   }
 
@@ -1130,14 +1341,26 @@ export class Tab {
     this.cached = undefined;
     const { stroke, modifiers, display } = parseKey(combo);
     const event: Record<string, unknown> = { key: stroke.key, code: stroke.code, windowsVirtualKeyCode: stroke.vk, modifiers };
-    // Enter may submit a form, and the engine loads the next page before it answers.
     const down: Record<string, unknown> = { ...event, type: "keyDown" };
-    if (stroke.text !== undefined) down.text = stroke.text;
+    if (stroke.text !== undefined) {
+      down.text = stroke.text;
+      down.unmodifiedText = stroke.text;
+    }
+    const prevErrSeq = this.docLoadErrorSeq;
     try {
       await this.send("Input.dispatchKeyEvent", down, this.cfg.navTimeoutMs);
       await this.send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
     } catch (error) {
       throw this.loadFailure(error, `Pressed ${display}`);
+    }
+    if (this.docLoadErrorSeq > prevErrSeq) {
+      const href = await this.evalRaw("String(location.href)", 3000).catch(() => "");
+      if (typeof href === "string" && isErrorPageUrl(href)) {
+        await this.recoverFromErrorPage();
+        throw new ToolError(
+          `Pressed ${display}, but the page that should have opened could not be loaded: ${this.lastDocLoadError ?? "navigation failed"}. The tab still shows the page it was on.`
+        );
+      }
     }
     return display;
   }
@@ -1153,13 +1376,12 @@ export class Tab {
       shown = spot.reachable;
       desc = spot.desc;
     } else {
-      await this.syncScroll();
       const info = await this.call<PageInfo>("info");
       const page = Math.max(100, Math.round(info.viewportHeight * 0.85)) * (how.pages ?? 1);
       const direction = how.direction ?? "down";
-      if (direction === "top") await this.wheel(0, -10_000_000);
-      else if (direction === "bottom") await this.wheel(0, 10_000_000);
-      else await this.wheel(0, direction === "up" ? -page : page);
+      if (direction === "top") await this.scrollToInstant(info.scrollX, 0);
+      else if (direction === "bottom") await this.scrollToInstant(info.scrollX, Math.max(0, info.scrollHeight));
+      else await this.scrollByInstant(0, direction === "up" ? -page : page);
     }
     // Scrolling often triggers lazy loading; give it a moment.
     await this.settle(800, 150);
@@ -1327,7 +1549,7 @@ export class Tab {
       throw new ToolError(`${ctrl.desc} accepts only one file (missing multiple attribute). ${HINTS.single_file_only}`);
     }
 
-    // Prefer broker-validated standard CDP DOM.setFileInputFiles, falling back to agent.js on older builds.
+    // Prefer standard CDP DOM.setFileInputFiles, falling back cleanly to agent.js if rejected (e.g. cross-frame handle).
     let usedCdp = false;
     try {
       const resolved = await this.send<{ result?: { objectId?: string } }>("Runtime.evaluate", {
@@ -1343,11 +1565,9 @@ export class Tab {
           await this.send("Runtime.releaseObject", { objectId }).catch(() => undefined);
         }
       }
-    } catch (error) {
-      if (!isMethodNotFound(error)) {
-        // If DOM.setFileInputFiles rejected the element (e.g. cross-frame handle), fall back cleanly to agent.js.
-        usedCdp = false;
-      }
+    } catch {
+      // Fall back cleanly to agent.js setFiles.
+      usedCdp = false;
     }
 
     if (usedCdp) {
@@ -1421,91 +1641,68 @@ export class Tab {
   // ---- Console, network, dialogs, extra headers ---------------------------
 
   async consoleMessages(clear = false): Promise<ConsoleEntry[]> {
-    try {
-      const reply = await this.send<{ messages: ConsoleEntry[] }>("Feather.getConsoleMessages", { clear });
-      if (clear) this.eventConsole = [];
-      return reply.messages ?? [];
-    } catch (error) {
-      if (!isMethodNotFound(error)) throw error;
-      const entries = [...this.eventConsole];
-      if (clear) this.eventConsole = [];
-      return entries;
-    }
+    await this.session();
+    const entries = [...this.eventConsole];
+    if (clear) this.eventConsole = [];
+    return entries;
   }
 
   async networkRequests(clear = false): Promise<NetworkEntry[]> {
-    try {
-      const reply = await this.send<{ requests: NetworkEntry[] }>("Feather.getNetworkRequests", { clear });
-      if (clear) {
-        this.eventNetwork.clear();
-        this.eventNetworkOrder = [];
-      }
-      return reply.requests ?? [];
-    } catch (error) {
-      if (!isMethodNotFound(error)) throw error;
-      const entries: NetworkEntry[] = [];
-      for (const reqId of this.eventNetworkOrder) {
-        const rec = this.eventNetwork.get(reqId);
-        if (!rec) continue;
-        const { cdpRequestId: _c, startTs: _s, requestHeaders: _rh, responseHeaders: _sh, bodyPreview: _bp, ...summary } = rec;
-        entries.push(summary);
-      }
-      if (clear) {
-        this.eventNetwork.clear();
-        this.eventNetworkOrder = [];
-      }
-      return entries;
+    await this.session();
+    const entries: NetworkEntry[] = [];
+    for (const reqId of this.eventNetworkOrder) {
+      const rec = this.eventNetwork.get(reqId);
+      if (!rec) continue;
+      const { cdpRequestId: _c, startTs: _s, requestHeaders: _rh, responseHeaders: _sh, bodyPreview: _bp, ...summary } = rec;
+      entries.push(summary);
     }
+    if (clear) {
+      this.eventNetwork.clear();
+      this.eventNetworkOrder = [];
+    }
+    return entries;
   }
 
   async networkRequest(id: number): Promise<NetworkEntryDetail | undefined> {
-    try {
-      const reply = await this.send<({ found: true } & NetworkEntryDetail) | { found: false }>("Feather.getNetworkRequest", { id });
-      if (!reply.found) return undefined;
-      return reply;
-    } catch (error) {
-      if (!isMethodNotFound(error)) throw error;
-      for (const rec of this.eventNetwork.values()) {
-        if (rec.id !== id) continue;
-        let bodyPreview = rec.bodyPreview;
-        if (bodyPreview === undefined) {
-          try {
-            const body = await this.send<{ body?: string; base64Encoded?: boolean }>("Network.getResponseBody", { requestId: rec.cdpRequestId });
-            if (typeof body.body === "string" && !body.base64Encoded) bodyPreview = body.body;
-          } catch {
-            // Response body unavailable for this request.
-          }
+    await this.session();
+    for (const rec of this.eventNetwork.values()) {
+      if (rec.id !== id) continue;
+      let bodyPreview = rec.bodyPreview;
+      if (bodyPreview === undefined) {
+        try {
+          const body = await this.send<{ body?: string; base64Encoded?: boolean }>("Network.getResponseBody", { requestId: rec.cdpRequestId });
+          if (typeof body.body === "string" && !body.base64Encoded) bodyPreview = body.body;
+        } catch {
+          // Response body unavailable for this request.
         }
-        const { cdpRequestId: _c, startTs: _s, ...detail } = rec;
-        return { ...detail, ...(bodyPreview !== undefined ? { bodyPreview } : {}) };
       }
-      return undefined;
+      const { cdpRequestId: _c, startTs: _s, ...detail } = rec;
+      return { ...detail, ...(bodyPreview !== undefined ? { bodyPreview } : {}) };
     }
+    return undefined;
   }
 
   async handleDialog(options: { accept?: boolean | undefined; promptText?: string | undefined; clear?: boolean | undefined }): Promise<DialogEntry[]> {
+    await this.session();
     if (options.accept !== undefined) {
-      const params = {
+      this.dialogPolicy = {
         accept: options.accept,
-        ...(options.promptText !== undefined ? { promptText: options.promptText } : {})
+        ...(options.accept && options.promptText !== undefined ? { promptText: options.promptText } : {})
       };
-      try {
-        await this.send("Page.handleJavaScriptDialog", params);
-      } catch (error) {
-        if (!isMethodNotFound(error)) throw error;
-        await this.sendFeather("Feather.setDialogPolicy", params);
+      // If a dialog is currently open right now, answer it immediately with the new policy.
+      if (this.pendingDialog && !this.pendingDialog.recorded) {
+        const open = this.pendingDialog;
+        const accept = open.kind === "alert" ? true : this.dialogPolicy.accept;
+        const promptText = open.kind === "prompt" && accept ? (this.dialogPolicy.promptText ?? open.defaultValue ?? "") : undefined;
+        const params: Record<string, unknown> = { accept };
+        if (promptText !== undefined) params.promptText = promptText;
+        await this.send("Page.handleJavaScriptDialog", params).catch(() => undefined);
+        this.recordDialog(open, accept, promptText);
       }
     }
-    try {
-      const reply = await this.send<{ dialogs: DialogEntry[] }>("Feather.getDialogs", { clear: options.clear ?? false });
-      if (options.clear) this.eventDialogs = [];
-      return reply.dialogs ?? [];
-    } catch (error) {
-      if (!isMethodNotFound(error)) throw error;
-      const entries = [...this.eventDialogs];
-      if (options.clear) this.eventDialogs = [];
-      return entries;
-    }
+    const entries = [...this.eventDialogs];
+    if (options.clear) this.eventDialogs = [];
+    return entries;
   }
 
   async setExtraHeaders(headers: Record<string, string>): Promise<void> {
@@ -1625,6 +1822,17 @@ export class Tab {
       await this.send("Emulation.clearGeolocationOverride");
       applied.push("geolocation=cleared");
     } else if (options.latitude !== undefined && options.longitude !== undefined) {
+      // Grant geolocation permission so headless Chromium/WebView2 does not reject getCurrentPosition.
+      let origin: string | undefined;
+      try {
+        const parsed = new URL(this.url);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") origin = parsed.origin;
+      } catch {
+        // Non-HTTP URL.
+      }
+      await this.conn
+        .send("Browser.grantPermissions", { permissions: ["geolocation"], ...(origin ? { origin } : {}) })
+        .catch(() => this.conn.send("Browser.grantPermissions", { permissions: ["geolocation"] }).catch(() => undefined));
       const geoParams: Record<string, unknown> = { latitude: options.latitude, longitude: options.longitude };
       if (options.accuracy !== undefined) geoParams.accuracy = options.accuracy;
       await this.send("Emulation.setGeolocationOverride", geoParams);
@@ -1652,8 +1860,6 @@ export class Tab {
   }
 
   async screenshot(fullPage: boolean): Promise<Screenshot> {
-    // One round trip first, so pending timers have painted what they were going to paint.
-    await this.syncScroll();
     const info = await this.call<PageInfo>("info");
     let png: Buffer;
     let cutFrom: number | undefined;
@@ -1661,7 +1867,7 @@ export class Tab {
       const height = Math.min(info.scrollHeight, MAX_FULL_PAGE_HEIGHT);
       if (height < info.scrollHeight) cutFrom = info.scrollHeight;
       const dsf = this.customViewport?.deviceScaleFactor ?? 1;
-      await this.wheel(0, -10_000_000);
+      await this.scrollToInstant(0, 0);
       await this.send("Emulation.setDeviceMetricsOverride", { width: info.viewportWidth, height, deviceScaleFactor: dsf, mobile: false });
       try {
         png = await this.capture();
@@ -1676,7 +1882,7 @@ export class Tab {
         } else {
           await this.send("Emulation.clearDeviceMetricsOverride").catch(() => undefined);
         }
-        await this.wheel(0, info.scrollY).catch(() => undefined);
+        await this.scrollToInstant(info.scrollX, info.scrollY).catch(() => undefined);
       }
     } else {
       png = await this.capture();

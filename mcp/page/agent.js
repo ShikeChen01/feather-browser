@@ -5,17 +5,10 @@
  * It installs window.__fmcp once per document; after that the server calls
  * window.__fmcp.call(name, args), which always returns a JSON string.
  *
- * Plain ES5 on purpose: it runs unchanged in Feather's own JavaScript engine,
- * and nothing here depends on a build step.
+ * Plain ES5 on purpose so nothing here depends on a build step.
  *
- * It never scrolls the page. Feather renders and hit-tests with its native
- * scroll offset, which only wheel input moves, so the server does the
- * scrolling and this file only measures.
- *
- * Its measurements are a hint, not the truth: Feather lays the page out a
- * second time for script, without images, so getBoundingClientRect can
- * disagree with what is painted. The server therefore checks every pointer
- * target with a real hover (see probe) before it presses.
+ * The server scrolls before measuring and verifies pointer targets with a
+ * real hover (see probe) before dispatching pointer clicks.
  */
 (function () {
   var VERSION = 12;
@@ -784,6 +777,11 @@
     if (args.clear && rawValue(el) !== "") {
       setValue(el, "");
       fire(el, "input");
+    } else if (!args.clear && el.setSelectionRange) {
+      try {
+        var len = rawValue(el).length;
+        el.setSelectionRange(len, len);
+      } catch (e2) { /* non-selectable input types */ }
     }
     return { ok: true, focused: document.activeElement === el, before: rawValue(el) };
   }

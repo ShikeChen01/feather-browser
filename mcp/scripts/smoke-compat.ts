@@ -296,7 +296,7 @@ try {
   const pdfExplicit = path.join(dataRoot, "compat.pdf");
   const pdf1 = await ok("browser_pdf_save", { filename: pdfExplicit });
   assert.match(pdf1.text, /Saved PDF of .* to .*compat\.pdf/);
-  assert.ok(readFileSync(pdfExplicit).subarray(0, 8).toString("latin1").startsWith("%PDF-1.4"));
+  assert.match(readFileSync(pdfExplicit).subarray(0, 8).toString("latin1"), /^%PDF-1\.\d/);
   const pdfDefault = await ok("browser_pdf_save");
   const autoPdfMatch = /Saved PDF of .* to (.+\.pdf) \(/.exec(pdfDefault.text);
   assert.ok(autoPdfMatch?.[1] && existsSync(autoPdfMatch[1]), `expected auto PDF path in: ${pdfDefault.text}`);
@@ -392,5 +392,12 @@ try {
 } finally {
   web.close();
   web.closeAllConnections();
-  if (existsSync(dataRoot)) rmSync(dataRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  for (let attempt = 0; attempt < 20 && existsSync(dataRoot); attempt++) {
+    try {
+      rmSync(dataRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      break;
+    } catch {
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+  }
 }

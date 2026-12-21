@@ -486,7 +486,7 @@ Examples:
               ? `No line contains "${contains}". Try a shorter or different word.`
               : mode === "controls"
                 ? "The page has no links, buttons or form fields."
-                : "(The page has no readable text. If it should have, it may still be loading: try feather_wait_for, or it may need features Feather's engine lacks.)"
+                : "(The page has no readable text. If it should have, it may still be loading: try feather_wait_for.)"
           );
         } else if (shown.length === 0) {
           lines.push("", `offset=${offset} is past the end: there are ${plural(rendered.length, "line")}.`);
@@ -503,9 +503,9 @@ Examples:
     "feather_screenshot",
     {
       title: "Take a screenshot",
-      description: `Capture the page as a PNG image, as Feather's engine renders it.
+      description: `Capture the page as a PNG image, as Feather Browser renders it.
 
-Returns the visible 1024x768 area by default; full_page=true captures from the top of the page down (up to ${MAX_FULL_PAGE_HEIGHT} px). Use it to check layout or anything visual. To read text or find things to click, feather_snapshot is faster and more exact.`,
+Returns the visible viewport by default; full_page=true captures from the top of the page down (up to ${MAX_FULL_PAGE_HEIGHT} px). Use it to check layout or anything visual. To read text or find things to click, feather_snapshot is faster and more exact.`,
       inputSchema: z.strictObject({
         tab_id: tabId,
         full_page: z.boolean().default(false).describe(`Capture the whole page height (up to ${MAX_FULL_PAGE_HEIGHT} px) instead of only the visible area.`),
@@ -805,7 +805,7 @@ Examples:
       title: "Wait for the page",
       description: `Wait until the page shows some text, stops showing it, or contains an element, then report whether that happened.
 
-Pages that fill themselves in after loading (search results, dashboards, anything showing "Loading...") only make progress while a Feather tool is running, so when content is missing, wait for it here instead of repeating feather_snapshot. With none of text, text_gone and selector, this simply lets the page run for timeout_ms.
+Pages that fill themselves in asynchronously after loading (search results, dashboards, anything showing "Loading...") can be waited on here instead of repeating feather_snapshot. With none of text, text_gone and selector, this simply waits for timeout_ms.
 
 Examples:
   - "Wait for the results to appear" -> text="results for"
@@ -836,7 +836,7 @@ Examples:
             ? `Let the page run for ${took} ms.`
             : met
               ? `Found after ${took} ms: ${what}.`
-              : `Timed out after ${took} ms without ${what}. The page may need longer, the text may be worded differently (check with feather_snapshot), or it may rely on features Feather's engine lacks.`;
+              : `Timed out after ${took} ms without ${what}. The page may need longer, or the text may be worded differently (check with feather_snapshot).`;
         return report(tab, [headline], { before, snapshot: include_snapshot });
       })
   );
@@ -1103,7 +1103,7 @@ Feather handles JavaScript dialogs without blocking the tab: by default confirm(
     "feather_console_messages",
     {
       title: "Read console messages",
-      description: `Read console.log, console.info, console.warn, console.error, console.debug messages and uncaught JavaScript errors captured natively by Feather's engine for this tab.
+      description: `Read console.log, console.info, console.warn, console.error, console.debug messages and uncaught JavaScript errors captured via CDP for this tab.
 
 Captures messages from page startup (inline and external scripts) as well as later interactions and feather_evaluate calls. Filter by level or substring, or pass clear=true to empty the buffer after reading.`,
       inputSchema: z.strictObject({
@@ -1168,7 +1168,7 @@ Captures messages from page startup (inline and external scripts) as well as lat
     "feather_network_requests",
     {
       title: "List network requests",
-      description: `List HTTP/HTTPS document, API, script, stylesheet and subresource requests captured natively by Feather's network broker for this tab.
+      description: `List HTTP/HTTPS document, API, script, stylesheet and subresource requests captured via CDP for this tab.
 
 Each entry includes a numeric request id (#1, #2, ...) that you can pass to feather_get_network_request to inspect full request/response headers and the response body preview. Filter by url_contains, status_min/status_max or failed_only=true.`,
       inputSchema: z.strictObject({
@@ -1235,7 +1235,7 @@ Each entry includes a numeric request id (#1, #2, ...) that you can pass to feat
     "feather_get_network_request",
     {
       title: "Inspect a network request",
-      description: `Inspect the full details of a single network request captured in this tab: method, URL, final URL after redirects, HTTP status, timing, byte counts, request headers, response headers and text/JSON response body preview (up to 64 KB captured by Feather's broker).
+      description: `Inspect the full details of a single network request captured in this tab: method, URL, final URL after redirects, HTTP status, timing, byte counts, request headers, response headers and text/JSON response body preview (when available via CDP).
 
 Get request_id values from feather_network_requests.`,
       inputSchema: z.strictObject({
@@ -1309,7 +1309,7 @@ Get request_id values from feather_network_requests.`,
     "feather_set_headers",
     {
       title: "Set extra HTTP headers",
-      description: `Set custom HTTP headers that Feather's network broker attaches to subsequent outgoing HTTP/HTTPS requests for this tab (for example Authorization, X-API-Key or Accept-Language).
+      description: `Set custom HTTP headers that Feather Browser attaches to subsequent outgoing HTTP/HTTPS requests for this tab (for example Authorization, X-API-Key or Accept-Language).
 
 Replaces any previously set extra headers for this tab; pass headers={} to clear them. For security and protocol correctness, Cookie, Host and Content-Length headers are managed by Feather and ignored here.`,
       inputSchema: z.strictObject({
@@ -1497,7 +1497,7 @@ Only the parameters you supply are changed; pass "" to reset string overrides (m
     "feather_new_tab",
     {
       title: "Open a new tab",
-      description: "Open a new tab and make it the active one, optionally loading an address in it. The other tabs keep their pages; switch between them with feather_select_tab. Each tab is a separate sandboxed process of about 15 MB, so close tabs you no longer need with feather_close_tab.",
+      description: "Open a new tab and make it the active one, optionally loading an address in it. The other tabs keep their pages; switch between them with feather_select_tab. Close tabs you no longer need with feather_close_tab to keep memory low.",
       inputSchema: z.strictObject({
         url: z.string().min(1).max(8000).optional().describe('Address to load in the new tab, e.g. "https://example.com". Leave out for a blank tab.'),
         include_snapshot: z.boolean().default(true).describe("Append the start of the page outline when an address is loaded."),
@@ -1588,9 +1588,9 @@ Only the parameters you supply are changed; pass "" to reset string overrides (m
         if (!engine.isRunning) {
           return response_format === "json" ? json({ total: 0, count: 0, offset, cookies: [], has_more: false }) : text("Feather is not running, so it holds no cookies.");
         }
-        const reply = await engine.browserCommand<{ cookies: Cookie[] }>("Network.getCookies");
+        const allCookies = await engine.getCookies();
         const wanted = domain?.toLowerCase();
-        const all = reply.cookies.filter(cookie => wanted === undefined || cookie.domain.toLowerCase().includes(wanted));
+        const all = allCookies.filter(cookie => wanted === undefined || cookie.domain.toLowerCase().includes(wanted));
         const shown = all.slice(offset, offset + limit).map(cookie => ({
           name: cookie.name,
           domain: cookie.domain,
@@ -1687,11 +1687,7 @@ Use this to remove individual session or preference cookies without clearing eve
           const tab = await engine.tab(tab_id);
           await tab.deleteCookies({ name, url, domain, path: cookiePath });
         } else {
-          const params: Record<string, unknown> = { name };
-          if (url !== undefined) params.url = url;
-          if (domain !== undefined) params.domain = domain;
-          if (cookiePath !== undefined) params.path = cookiePath;
-          await engine.browserCommand("Network.deleteCookies", params);
+          await engine.deleteCookies({ name, url, domain, path: cookiePath });
         }
         const scope = [domain ? `domain=${domain}` : "", url ? `url=${clip(url, 150)}` : "", cookiePath ? `path=${cookiePath}` : ""].filter(Boolean).join(", ");
         return text(...engine.takeNotices(), `Deleted cookie "${name}"${scope ? ` (${scope})` : ""}.`);
@@ -1709,7 +1705,7 @@ Use this to remove individual session or preference cookies without clearing eve
     () =>
       engine.exclusive(async () => {
         if (!engine.isRunning) return text("Feather is not running, so there are no cookies to delete.");
-        await engine.browserCommand("Network.clearBrowserCookies");
+        await engine.clearCookies();
         return text("Deleted all cookies. Reload open pages for them to notice.");
       })
   );

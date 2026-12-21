@@ -1,7 +1,8 @@
 /**
- * Owns the Feather process: finds the Feather executable, starts it headless
- * with its own engine, keeps the list of tabs, and makes sure nothing is left
- * running.
+ * Owns the Feather Browser (v1.5.0) process: finds the Feather executable,
+ * starts it headless (memory-tuned WebView2 on Windows, memory-tuned Chromium
+ * on Linux/macOS), keeps the list of tabs, accounts for full process-tree RAM,
+ * and makes sure nothing is left running.
  *
  * Each server process gets a private Feather with a private profile folder,
  * so several agents can browse at once without sharing cookies or racing on
@@ -14,7 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { CdpConnection } from "./cdp.js";
+import { CdpConnection, CdpError } from "./cdp.js";
 import { type Config, RELEASES_URL, SERVER_NAME } from "./config.js";
 import { Tab, ToolError } from "./tab.js";
 
@@ -49,6 +50,7 @@ interface Running {
   recordPath: string;
   product: string;
   startedAt: number;
+  knownChildPids: Set<number>;
 }
 
 export interface MemoryReport {
@@ -82,16 +84,144 @@ function isAlive(pid: number): boolean {
   }
 }
 
-function psWorkingSets(): Promise<Map<number, number>> {
+/** Internal UI, extension, and DevTools URLs that are never browsable agent tabs. */
+const INTERNAL_TARGET_URL_RE = /^(?:chrome-extension|edge-extension|extension|devtools|chrome-devtools|chrome-untrusted|feather):/i;
+
+function isBrowsablePageTarget(target: TargetInfo): boolean {
+  if (target.type !== "page") return false;
+  const url = (target.url ?? "").trim();
+  if (url !== "" && INTERNAL_TARGET_URL_RE.test(url)) return false;
+  return true;
+}
+
+function httpOriginFromWs(wsUrl: string): string | undefined {
+  try {
+    const parsed = new URL(wsUrl);
+    if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") return undefined;
+    return `${parsed.protocol === "wss:" ? "https:" : "http:"}//${parsed.host}`;
+  } catch {
+    return undefined;
+  }
+}
+
+async function fetchJson<T>(url: string, method = "GET", timeoutMs = 2500): Promise<T> {
+  const response = await fetch(url, { method, signal: AbortSignal.timeout(timeoutMs) });
+  if (!response.ok) throw new Error(`HTTP ${response.status} from ${url}`);
+  return (await response.json()) as T;
+}
+
+async function discoverWsFromHttp(httpOrigin: string): Promise<string | undefined> {
+  try {
+    const info = await fetchJson<{ webSocketDebuggerUrl?: string }>(`${httpOrigin}/json/version`, "GET", 1500);
+    if (typeof info.webSocketDebuggerUrl === "string" && /^ws:\/\/\S+/.test(info.webSocketDebuggerUrl)) {
+      return info.webSocketDebuggerUrl;
+    }
+  } catch {
+    // Endpoint not ready yet.
+  }
+  return undefined;
+}
+
+async function discoverWsFromActivePort(dataDir: string): Promise<string | undefined> {
+  const candidates = [
+    path.join(dataDir, "DevToolsActivePort"),
+    path.join(dataDir, "profile", "DevToolsActivePort"),
+    path.join(dataDir, "EBWebView", "DevToolsActivePort"),
+    path.join(dataDir, "profile", "EBWebView", "DevToolsActivePort")
+  ];
+  for (const filePath of candidates) {
+    let raw: string;
+    try {
+      raw = readFileSync(filePath, "utf8");
+    } catch {
+      continue;
+    }
+    const lines = raw.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const port = Number(lines[0]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
+    const viaHttp = await discoverWsFromHttp(`http://127.0.0.1:${port}`);
+    if (viaHttp) return viaHttp;
+    if (lines[1]?.startsWith("/")) {
+      return `ws://127.0.0.1:${port}${lines[1]}`;
+    }
+  }
+  return undefined;
+}
+
+export interface BrowserCookie {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  secure: boolean;
+  httpOnly: boolean;
+}
+
+interface ProcessTable {
+  sizes: Map<number, number>;
+  children: Map<number, number[]>;
+}
+
+function addChild(children: Map<number, number[]>, ppid: number, pid: number): void {
+  if (!Number.isInteger(ppid) || ppid <= 0 || !Number.isInteger(pid) || pid <= 0 || ppid === pid) return;
+  let list = children.get(ppid);
+  if (!list) {
+    list = [];
+    children.set(ppid, list);
+  }
+  if (!list.includes(pid)) list.push(pid);
+}
+
+function descendantPids(rootPid: number, children: Map<number, number[]>): Set<number> {
+  const visited = new Set<number>();
+  if (!Number.isInteger(rootPid) || rootPid <= 0) return visited;
+  const queue: number[] = [rootPid];
+  visited.add(rootPid);
+  while (queue.length > 0) {
+    const current = queue.shift() as number;
+    const kids = children.get(current);
+    if (!kids) continue;
+    for (const child of kids) {
+      if (!visited.has(child)) {
+        visited.add(child);
+        queue.push(child);
+      }
+    }
+  }
+  return visited;
+}
+
+function psProcessTable(): Promise<ProcessTable> {
   return new Promise(resolve => {
     const sizes = new Map<number, number>();
-    execFile("ps", ["-eo", "pid=,rss="], { timeout: 8000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
+    const children = new Map<number, number[]>();
+    execFile("ps", ["-eo", "pid=,ppid=,rss="], { timeout: 8000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
       if (!error) {
         for (const line of stdout.split(/\r?\n/)) {
-          const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+          const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s*$/.exec(line);
           if (!match) continue;
           const pid = Number(match[1]);
-          const kilobytes = Number(match[2]);
+          const ppid = Number(match[2]);
+          const kilobytes = Number(match[3]);
+          if (Number.isInteger(pid) && Number.isFinite(kilobytes)) sizes.set(pid, kilobytes * 1024);
+          if (Number.isInteger(pid) && Number.isInteger(ppid)) addChild(children, ppid, pid);
+        }
+      }
+      resolve({ sizes, children });
+    });
+  });
+}
+
+function tasklistWorkingSets(): Promise<Map<number, number>> {
+  return new Promise(resolve => {
+    const sizes = new Map<number, number>();
+    execFile("tasklist", ["/FO", "CSV", "/NH"], { windowsHide: true, timeout: 8000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
+      if (!error) {
+        for (const line of stdout.split(/\r?\n/)) {
+          // "feather.exe","15516","Console","1","26,088 K"
+          const cells = line.split('","');
+          const pid = Number(cells[1]);
+          const kilobytes = Number((cells[4] ?? "").replace(/\D/g, ""));
           if (Number.isInteger(pid) && Number.isFinite(kilobytes)) sizes.set(pid, kilobytes * 1024);
         }
       }
@@ -100,34 +230,57 @@ function psWorkingSets(): Promise<Map<number, number>> {
   });
 }
 
-/** Resident / working-set size in bytes per process id. */
-function workingSets(): Promise<Map<number, number>> {
-  if (process.platform === "win32") {
-    return new Promise(resolve => {
-      const sizes = new Map<number, number>();
-      execFile("tasklist", ["/FO", "CSV", "/NH"], { windowsHide: true, timeout: 8000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
+function windowsProcessTable(): Promise<ProcessTable> {
+  return new Promise(resolve => {
+    const sizes = new Map<number, number>();
+    const children = new Map<number, number[]>();
+    const script = "Get-CimInstance Win32_Process | ForEach-Object { '' + $_.ProcessId + ',' + $_.ParentProcessId + ',' + $_.WorkingSetSize }";
+    execFile(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", script],
+      { windowsHide: true, timeout: 8000, maxBuffer: 8 * 1024 * 1024 },
+      (error, stdout) => {
         if (!error) {
           for (const line of stdout.split(/\r?\n/)) {
-            // "feather.exe","15516","Console","1","26,088 K"
-            const cells = line.split('","');
-            const pid = Number(cells[1]);
-            const kilobytes = Number((cells[4] ?? "").replace(/\D/g, ""));
-            if (Number.isInteger(pid) && Number.isFinite(kilobytes)) sizes.set(pid, kilobytes * 1024);
+            const parts = line.trim().split(",");
+            if (parts.length !== 3) continue;
+            const pid = Number(parts[0]);
+            const ppid = Number(parts[1]);
+            const bytes = Number(parts[2]);
+            if (Number.isInteger(pid) && Number.isFinite(bytes)) sizes.set(pid, bytes);
+            if (Number.isInteger(pid) && Number.isInteger(ppid)) addChild(children, ppid, pid);
           }
         }
-        resolve(sizes);
-      });
-    });
-  }
-  if (process.platform === "linux") {
-    const sizes = new Map<number, number>();
-    try {
-      for (const entry of readdirSync("/proc")) {
-        if (!/^\d+$/.test(entry)) continue;
-        const pid = Number(entry);
+        if (sizes.size > 0) {
+          resolve({ sizes, children });
+          return;
+        }
+        // Fallback if PowerShell/CIM is restricted: tasklist still provides working-set sizes for CDP PIDs.
+        void tasklistWorkingSets().then(fallbackSizes => resolve({ sizes: fallbackSizes, children }));
+      }
+    );
+  });
+}
+
+function linuxProcessTable(): ProcessTable {
+  const sizes = new Map<number, number>();
+  const children = new Map<number, number[]>();
+  try {
+    for (const entry of readdirSync("/proc")) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      // Resident memory in bytes: prefer smaps_rollup, fall back to status VmRSS.
+      try {
+        const rollup = readFileSync(`/proc/${entry}/smaps_rollup`, "utf8");
+        const rss = /^Rss:\s+(\d+)\s+kB/m.exec(rollup);
+        if (rss?.[1]) {
+          const kb = Number(rss[1]);
+          if (Number.isFinite(kb)) sizes.set(pid, kb * 1024);
+        }
+      } catch {
         try {
-          const rollup = readFileSync(`/proc/${entry}/smaps_rollup`, "utf8");
-          const rss = /^Rss:\s+(\d+)\s+kB/m.exec(rollup);
+          const status = readFileSync(`/proc/${entry}/status`, "utf8");
+          const rss = /^VmRSS:\s+(\d+)\s+kB/m.exec(status);
           if (rss?.[1]) {
             const kb = Number(rss[1]);
             if (Number.isFinite(kb)) sizes.set(pid, kb * 1024);
@@ -136,12 +289,51 @@ function workingSets(): Promise<Map<number, number>> {
           // Process exited or belongs to another user.
         }
       }
-    } catch {
-      // /proc unavailable; fall through to ps.
+      // Parent-child links via /proc/<pid>/task/*/children.
+      try {
+        for (const tid of readdirSync(`/proc/${entry}/task`)) {
+          if (!/^\d+$/.test(tid)) continue;
+          try {
+            const kidsRaw = readFileSync(`/proc/${entry}/task/${tid}/children`, "utf8").trim();
+            if (!kidsRaw) continue;
+            for (const token of kidsRaw.split(/\s+/)) {
+              const childPid = Number(token);
+              if (Number.isInteger(childPid)) addChild(children, pid, childPid);
+            }
+          } catch {
+            // Task exited or children file unavailable on this kernel.
+          }
+        }
+      } catch {
+        // Ignore task listing failures.
+      }
+      // Also record PPID from /proc/<pid>/stat so child links work even without /proc/<pid>/task/*/children.
+      try {
+        const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+        const closeParen = stat.lastIndexOf(")");
+        if (closeParen !== -1) {
+          const fields = stat.slice(closeParen + 2).split(/\s+/);
+          const ppid = Number(fields[1]);
+          if (Number.isInteger(ppid)) addChild(children, ppid, pid);
+        }
+      } catch {
+        // Process exited.
+      }
     }
-    if (sizes.size > 0) return Promise.resolve(sizes);
+  } catch {
+    // /proc unavailable; caller falls back to ps.
   }
-  return psWorkingSets();
+  return { sizes, children };
+}
+
+/** Resident / working-set size in bytes and parent-child tree for all visible processes. */
+function processTable(): Promise<ProcessTable> {
+  if (process.platform === "win32") return windowsProcessTable();
+  if (process.platform === "linux") {
+    const table = linuxProcessTable();
+    if (table.sizes.size > 0) return Promise.resolve(table);
+  }
+  return psProcessTable();
 }
 
 function isFeatherProcess(pid: number): boolean {
@@ -166,7 +358,7 @@ function killTreeSync(pid: number): void {
   if (process.platform === "win32") {
     spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: 8000, stdio: "ignore" });
   } else {
-    // Feather is spawned detached on POSIX so `-pid` terminates its entire process group (broker + workers).
+    // Feather is spawned detached on POSIX so `-pid` terminates its entire process group (host + browser children).
     try {
       process.kill(-pid, "SIGKILL");
     } catch {
@@ -182,7 +374,7 @@ function killTreeSync(pid: number): void {
 
 function removeDir(dir: string): boolean {
   try {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
     return !existsSync(dir);
   } catch {
     return false;
@@ -297,7 +489,7 @@ export class Engine {
         continue;
       }
       if (isAlive(record.serverPid)) continue;
-      if (typeof record.wsUrl === "string" && /^ws:\/\/127\.0\.0\.1:\d+\//.test(record.wsUrl)) {
+      if (typeof record.wsUrl === "string" && /^ws:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+\//.test(record.wsUrl)) {
         try {
           const orphan = await CdpConnection.connect(record.wsUrl, 1500, 3000);
           await orphan.send("Browser.close").catch(() => undefined);
@@ -342,8 +534,8 @@ export class Engine {
 
     this.stderrTail = "";
     this.stopping = false;
-    const args = ["--engine", "feather", "--headless", "--remote-debugging-port", "0"];
-    if (process.platform !== "win32" && process.env.FEATHER_NO_SANDBOX === "1") {
+    const args = ["--headless", "--remote-debugging-port", "0", "--remote-allow-origins", "*", "--data-dir", dataDir];
+    if (process.platform !== "win32" && this.cfg.noSandbox) {
       args.push("--no-sandbox");
     }
     const proc = spawn(exe, args, {
@@ -364,20 +556,55 @@ export class Engine {
       wsUrl = await new Promise<string>((resolve, reject) => {
         let settled = false;
         let output = "";
-        const timer = setTimeout(() => {
+        let discoveredHttpOrigin: string | undefined;
+        let polling = false;
+        const finish = (cb: () => void): void => {
           if (settled) return;
           settled = true;
-          reject(new ToolError(`Feather (${exe}) started but did not open its DevTools port within ${Math.round(this.cfg.launchTimeoutMs / 1000)} s.${this.diagnostics()}`));
+          clearTimeout(timer);
+          clearInterval(poller);
+          cb();
+        };
+        const timer = setTimeout(() => {
+          finish(() =>
+            reject(
+              new ToolError(
+                `Feather (${exe}) started but did not open its DevTools port within ${Math.round(this.cfg.launchTimeoutMs / 1000)} s.${this.diagnostics()}`
+              )
+            )
+          );
         }, this.cfg.launchTimeoutMs);
+        const poller = setInterval(() => {
+          if (settled || polling) return;
+          polling = true;
+          void (async () => {
+            try {
+              const found = discoveredHttpOrigin
+                ? await discoverWsFromHttp(discoveredHttpOrigin)
+                : await discoverWsFromActivePort(dataDir);
+              if (found) finish(() => resolve(found));
+            } finally {
+              polling = false;
+            }
+          })();
+        }, 250);
         const inspect = (chunk: Buffer): void => {
           // Keep reading after the endpoint line so the pipes never fill.
           if (settled) return;
           if (output.length < 16_384) output += chunk.toString();
-          const found = /DevTools listening on (ws:\/\/\S+)/.exec(output);
-          if (found?.[1]) {
-            settled = true;
-            clearTimeout(timer);
-            resolve(found[1]);
+          const found = /DevTools listening on (ws:\/\/\S+)/.exec(output)?.[1];
+          if (found) {
+            finish(() => resolve(found));
+            return;
+          }
+          if (!discoveredHttpOrigin) {
+            const httpMatch = /(?:HTTP discovery at|listening on)\s+(http:\/\/[^\s/]+:\d+)/i.exec(output);
+            if (httpMatch?.[1]) {
+              discoveredHttpOrigin = httpMatch[1];
+              void discoverWsFromHttp(discoveredHttpOrigin).then(foundWs => {
+                if (foundWs) finish(() => resolve(foundWs));
+              });
+            }
           }
         };
         proc.stdout?.on("data", inspect);
@@ -386,20 +613,15 @@ export class Engine {
           inspect(chunk);
         });
         proc.once("error", error => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          reject(new ToolError(`Could not start Feather at ${exe}: ${error.message}`));
+          finish(() => reject(new ToolError(`Could not start Feather at ${exe}: ${error.message}`)));
         });
         proc.once("exit", code => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          const pair = process.platform === "win32" ? "feather.exe with feather-viewer.exe beside it" : "feather with feather-viewer beside it";
-          reject(
-            new ToolError(
-              `Feather (${exe}) exited while starting (code ${code ?? "unknown"}).${this.diagnostics()} This server needs a Feather build with its own engine: ${pair}.`
-            )
+          const runtimeHint =
+            process.platform === "win32"
+              ? "Ensure Feather Browser v1.5.0+ and Microsoft Edge WebView2 Runtime are installed."
+              : "Ensure Feather Browser v1.5.0+ and a Chromium-based browser runtime are installed.";
+          finish(() =>
+            reject(new ToolError(`Feather (${exe}) exited while starting (code ${code ?? "unknown"}).${this.diagnostics()} ${runtimeHint}`))
           );
         });
       });
@@ -424,10 +646,31 @@ export class Engine {
     record.wsUrl = wsUrl;
     writeFileSync(recordPath, JSON.stringify(record));
 
-    const running: Running = { proc, pid, conn, exe, wsUrl, dataDir, temporary, recordPath, product, startedAt: Date.now() };
+    const running: Running = {
+      proc,
+      pid,
+      conn,
+      exe,
+      wsUrl,
+      dataDir,
+      temporary,
+      recordPath,
+      product,
+      startedAt: Date.now(),
+      knownChildPids: new Set()
+    };
     this.running = running;
     this.tabs.clear();
     this.activeId = undefined;
+    // Snapshot initial CDP child PIDs (e.g. msedgewebview2.exe / chromium) so shutdown can ensure no orphans hold profile locks.
+    void conn
+      .send<{ processInfo?: Array<{ id: number }> }>("SystemInfo.getProcessInfo", {}, { timeoutMs: 3000 })
+      .then(info => {
+        for (const p of info.processInfo ?? []) {
+          if (Number.isInteger(p.id) && p.id > 0 && p.id !== pid) running.knownChildPids.add(p.id);
+        }
+      })
+      .catch(() => undefined);
     proc.removeAllListeners("exit");
     proc.once("exit", code => this.onExit(running, code));
     conn.onClose(() => {
@@ -465,18 +708,43 @@ export class Engine {
     const run = this.running;
     if (!run) return false;
     this.stopping = true;
+    // Capture current CDP child PIDs before closing so we can verify WebView2/Chromium children exit too.
+    const preCloseInfo = await run.conn
+      .send<{ processInfo?: Array<{ id: number }> }>("SystemInfo.getProcessInfo", {}, { timeoutMs: 800 })
+      .catch(() => ({ processInfo: undefined }));
+    for (const p of preCloseInfo.processInfo ?? []) {
+      if (Number.isInteger(p.id) && p.id > 0 && p.id !== run.pid) run.knownChildPids.add(p.id);
+    }
     const exited = new Promise<void>(resolve => {
       if (run.proc.exitCode !== null) resolve();
       else run.proc.once("exit", () => resolve());
     });
-    // Browser.close lets Feather save its profile and release its sandboxed workers itself.
+    // Browser.close lets Feather save its profile and cleanly shut down WebView2/Chromium children.
     await run.conn.send("Browser.close", {}, { timeoutMs: 2000 }).catch(() => undefined);
     const closedCleanly = await Promise.race([exited.then(() => true), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 3000))]);
     if (!closedCleanly) {
       killTreeSync(run.pid);
       await Promise.race([exited, new Promise<void>(resolve => setTimeout(resolve, 2000))]);
     }
+    // Wait briefly for WebView2/Chromium child processes to exit and release profile file handles; force-kill any stragglers.
+    if (run.knownChildPids.size > 0) {
+      for (let waited = 0; waited < 1500; waited += 100) {
+        const alive = [...run.knownChildPids].filter(isAlive);
+        if (alive.length === 0) break;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      for (const childPid of run.knownChildPids) {
+        if (isAlive(childPid)) killTreeSync(childPid);
+      }
+    }
     if (this.running === run) this.onExit(run, run.proc.exitCode);
+    // On Windows, msedgewebview2.exe may take a brief moment after process exit for the OS to release file locks.
+    if (run.temporary && existsSync(run.dataDir)) {
+      for (let attempt = 0; attempt < 15 && existsSync(run.dataDir); attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 150));
+        if (removeDir(run.dataDir)) break;
+      }
+    }
     return true;
   }
 
@@ -487,6 +755,9 @@ export class Engine {
     this.stopping = true;
     this.running = undefined;
     if (run.proc.exitCode === null) killTreeSync(run.pid);
+    for (const childPid of run.knownChildPids) {
+      if (isAlive(childPid)) killTreeSync(childPid);
+    }
     try {
       rmSync(run.recordPath, { force: true });
       if (run.temporary) removeDir(run.dataDir);
@@ -505,12 +776,32 @@ export class Engine {
     return tab;
   }
 
+  /** Lists page targets via CDP Target.getTargets, falling back to HTTP /json/list. */
+  private async listPageTargets(run: Running): Promise<TargetInfo[]> {
+    try {
+      const { targetInfos } = await run.conn.send<{ targetInfos: TargetInfo[] }>("Target.getTargets");
+      return (targetInfos ?? []).filter(isBrowsablePageTarget);
+    } catch (error) {
+      const httpOrigin = httpOriginFromWs(run.wsUrl);
+      if (!httpOrigin) throw error;
+      const list = await fetchJson<Array<{ id?: string; type?: string; title?: string; url?: string }>>(`${httpOrigin}/json/list`);
+      return list
+        .filter(item => typeof item.id === "string")
+        .map(item => ({
+          targetId: item.id as string,
+          type: item.type ?? "",
+          title: item.title ?? "",
+          url: item.url ?? ""
+        }))
+        .filter(isBrowsablePageTarget);
+    }
+  }
+
   /** Brings the tab list in line with the browser. Returns tabs that appeared without being asked for. */
   async syncTabs(): Promise<Tab[]> {
     const run = this.running;
     if (!run) return [];
-    const { targetInfos } = await run.conn.send<{ targetInfos: TargetInfo[] }>("Target.getTargets");
-    const pages = targetInfos.filter(target => target.type === "page");
+    const pages = await this.listPageTargets(run);
     const live = new Map(pages.map(page => [page.targetId, page]));
     for (const [id, tab] of this.tabs) {
       const page = live.get(tab.targetId);
@@ -552,8 +843,24 @@ export class Engine {
     if (this.tabs.size >= MAX_TABS) {
       throw new ToolError(`Feather allows at most ${MAX_TABS} tabs and all are in use. Close some with feather_close_tab first.`);
     }
-    const created = await run.conn.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" });
-    const tab = this.adopt(run, { targetId: created.targetId, type: "page", title: "", url: "about:blank" });
+    let targetId: string | undefined;
+    try {
+      const created = await run.conn.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" });
+      targetId = created.targetId;
+    } catch (cdpError) {
+      const httpOrigin = httpOriginFromWs(run.wsUrl);
+      if (!httpOrigin) throw cdpError;
+      const createUrl = `${httpOrigin}/json/new?about:blank`;
+      try {
+        const created = await fetchJson<{ id?: string }>(createUrl, "PUT", this.cfg.commandTimeoutMs);
+        targetId = created.id;
+      } catch {
+        const created = await fetchJson<{ id?: string }>(createUrl, "GET", this.cfg.commandTimeoutMs);
+        targetId = created.id;
+      }
+    }
+    if (!targetId) throw new ToolError("Feather did not return a target id when creating a new tab.");
+    const tab = this.adopt(run, { targetId, type: "page", title: "", url: "about:blank" });
     this.activeId = tab.id;
     return tab;
   }
@@ -562,7 +869,17 @@ export class Engine {
     const run = await this.ensureStarted();
     const tab = this.tabs.get(id);
     if (!tab) throw new ToolError(`There is no tab ${id}. Open tabs: ${this.describeTabs()}.`);
-    await run.conn.send("Target.closeTarget", { targetId: tab.targetId });
+    try {
+      await run.conn.send("Target.closeTarget", { targetId: tab.targetId });
+    } catch (cdpError) {
+      const httpOrigin = httpOriginFromWs(run.wsUrl);
+      if (!httpOrigin) throw cdpError;
+      const res = await fetch(`${httpOrigin}/json/close/${encodeURIComponent(tab.targetId)}`, {
+        method: "GET",
+        signal: AbortSignal.timeout(this.cfg.commandTimeoutMs)
+      });
+      if (!res.ok) throw cdpError;
+    }
     tab.dispose();
     this.tabs.delete(id);
     if (this.activeId === id) this.activeId = [...this.tabs.keys()].at(-1);
@@ -590,6 +907,106 @@ export class Engine {
     return run.conn.send<T>(method, params);
   }
 
+  private anyOpenTab(): Tab | undefined {
+    const active = this.activeId === undefined ? undefined : this.tabs.get(this.activeId);
+    return active ?? [...this.tabs.values()].at(-1);
+  }
+
+  /** Lists all cookies in the browser profile (Storage.getCookies on browser target, with page-level fallback). */
+  async getCookies(): Promise<BrowserCookie[]> {
+    const run = await this.ensureStarted();
+    try {
+      const reply = await run.conn.send<{ cookies: BrowserCookie[] }>("Storage.getCookies");
+      return reply.cookies ?? [];
+    } catch (error) {
+      if (!(error instanceof CdpError)) throw error;
+    }
+    const open = this.anyOpenTab();
+    if (open) {
+      try {
+        const reply = await open.send<{ cookies: BrowserCookie[] }>("Network.getAllCookies");
+        return reply.cookies ?? [];
+      } catch (error) {
+        if (!(error instanceof CdpError)) throw error;
+      }
+    }
+    const reply = await run.conn.send<{ cookies: BrowserCookie[] }>("Network.getCookies");
+    return reply.cookies ?? [];
+  }
+
+  /** Clears all cookies in the browser profile (Storage.clearCookies on browser target, with page-level fallback). */
+  async clearCookies(): Promise<void> {
+    const run = await this.ensureStarted();
+    try {
+      await run.conn.send("Storage.clearCookies");
+      return;
+    } catch (error) {
+      if (!(error instanceof CdpError)) throw error;
+    }
+    const open = this.anyOpenTab();
+    if (open) {
+      try {
+        await open.send("Network.clearBrowserCookies");
+        return;
+      } catch (error) {
+        if (!(error instanceof CdpError)) throw error;
+      }
+    }
+    await run.conn.send("Network.clearBrowserCookies");
+  }
+
+  /** Deletes matching cookies from the browser profile. */
+  async deleteCookies(filter: { name: string; url?: string | undefined; domain?: string | undefined; path?: string | undefined }): Promise<void> {
+    const run = await this.ensureStarted();
+    const open = this.anyOpenTab();
+    if (open) {
+      await open.deleteCookies(filter);
+      return;
+    }
+    const params: Record<string, unknown> = { name: filter.name };
+    if (filter.url !== undefined) params.url = filter.url;
+    if (filter.domain !== undefined) params.domain = filter.domain;
+    if (filter.path !== undefined) params.path = filter.path;
+    await run.conn.send("Network.deleteCookies", params);
+  }
+
+  /** Sums working-set / RSS memory across the root Feather PID, its entire OS descendant tree, and CDP process info. */
+  async memoryReport(run?: Running): Promise<MemoryReport | undefined> {
+    const target = run ?? this.running;
+    if (!target) return undefined;
+    const [table, cdpInfo] = await Promise.all([
+      processTable(),
+      target.conn
+        .send<{ processInfo?: Array<{ type: string; id: number }> }>("SystemInfo.getProcessInfo", {}, { timeoutMs: 4000 })
+        .catch(() => ({ processInfo: undefined }))
+    ]);
+    const treePids = descendantPids(target.pid, table.children);
+    const cdpTypes = new Map<number, string>();
+    for (const info of cdpInfo.processInfo ?? []) {
+      if (Number.isInteger(info.id) && info.id > 0) {
+        cdpTypes.set(info.id, info.type ?? "");
+        if (info.id !== target.pid) target.knownChildPids.add(info.id);
+      }
+    }
+    for (const pid of treePids) {
+      if (pid !== target.pid) target.knownChildPids.add(pid);
+    }
+    const allPids = new Set<number>([...treePids, ...cdpTypes.keys()]);
+    let browserBytes = 0;
+    let tabBytes = 0;
+    let counted = 0;
+    for (const pid of allPids) {
+      const size = table.sizes.get(pid);
+      if (size === undefined) continue;
+      counted++;
+      const cdpType = cdpTypes.get(pid)?.toLowerCase();
+      if (pid === target.pid || cdpType === "browser") browserBytes += size;
+      else tabBytes += size;
+    }
+    if (counted === 0) return undefined;
+    return { totalBytes: browserBytes + tabBytes, browserBytes, tabBytes, processes: counted };
+  }
+
   async status(): Promise<EngineStatus> {
     let executable: string;
     let executableFound = true;
@@ -615,19 +1032,8 @@ export class Engine {
       tabs: this.listTabs()
     };
     try {
-      const { processInfo } = await run.conn.send<{ processInfo: Array<{ type: string; id: number }> }>("SystemInfo.getProcessInfo");
-      const sizes = await workingSets();
-      let browserBytes = 0;
-      let tabBytes = 0;
-      let counted = 0;
-      for (const info of processInfo) {
-        const size = sizes.get(info.id);
-        if (size === undefined) continue;
-        counted++;
-        if (info.type === "browser") browserBytes += size;
-        else tabBytes += size;
-      }
-      if (counted > 0) status.memory = { totalBytes: browserBytes + tabBytes, browserBytes, tabBytes, processes: counted };
+      const mem = await this.memoryReport(run);
+      if (mem) status.memory = mem;
     } catch (error) {
       console.error(`${SERVER_NAME}: memory figures unavailable: ${error instanceof Error ? error.message : String(error)}`);
     }

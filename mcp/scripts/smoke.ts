@@ -395,11 +395,11 @@ try {
   assert.equal(status.structured?.running, true);
   const featherPid = status.structured?.pid as number;
   assert.ok(featherPids().includes(featherPid), "status reports a live feather.exe pid");
-  assert.match(String(status.structured?.cdpEndpoint), /^ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\//);
+  assert.match(String(status.structured?.cdpEndpoint), /^ws:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+\/devtools\/browser\//);
   assert.ok(String(status.structured?.profileDir).startsWith(dataRoot), "profile lives under the data root");
   const memory = status.structured?.memory as { totalBytes: number } | undefined;
   assert.ok(memory && memory.totalBytes > 1_000_000, "status reports memory use");
-  assert.match((await ok("feather_status")).text, /Feather is running: Feather\/[\d.]+, process \d+/);
+  assert.match((await ok("feather_status")).text, /Feather is running: \S+, process \d+/);
   passed(`status reports the running engine (${(memory.totalBytes / 1048576).toFixed(1)} MB for one tab)`);
 
   // ---- Timers and fetch only run during tool calls ----
@@ -428,6 +428,15 @@ try {
   passed("snapshot modes: controls, selector, json, and selector errors");
 
   // ---- Clicking ----
+  await fails("feather_click", { ref: "e99999" }, /No element has ref e99999.*feather_snapshot/s);
+  await fails("feather_click", { label: "No such thing anywhere" }, /No link, button or field is labelled/);
+  await fails("feather_click", {}, /exactly one of ref, selector or label/);
+  await fails("feather_click", { ref: "e1", label: "x" }, /exactly one of ref, selector or label/);
+  await fails("feather_click", { ref: "banana" }, /Refs look like/);
+  await fails("feather_click", { label: "Dead link" }, /Clicked link "Dead link", but the page that should have opened could not be loaded: .*still shows the page it was on/s);
+  assert.equal((await ok("feather_evaluate", { code: "document.title" })).text, "Feather MCP test page");
+  passed("click errors say how to recover; a link to an unreachable site reports the failed load");
+
   const counted = await ok("feather_click", { label: "Count 0" });
   assert.match(counted.text, /Clicked button "Count 0" \(e\d+\)/);
   assert.match((await ok("feather_snapshot", { contains: "Count" })).text, /\[button: Count 1\]/);
@@ -440,20 +449,11 @@ try {
   assert.match((await ok("feather_snapshot", { contains: "I agree" })).text, /\[checkbox: I agree \(checked\)\]/);
   passed("clicking a checkbox ticks it");
 
-  // The far button is 2600 px down: it must be scrolled to with wheel input, then hit by a real pointer.
+  // The far button is 2600 px down: it must be scrolled into view, then hit by a real pointer.
   const far = await ok("feather_click", { label: "Far button" });
   assert.ok(!/from script/.test(far.text), `far click should use a real pointer: ${far.text}`);
   assert.match((await ok("feather_snapshot", { contains: "far button" })).text, /far button pressed/);
   passed("click scrolls a far-away element into view and hits it with the pointer");
-
-  await fails("feather_click", { ref: "e99999" }, /No element has ref e99999.*feather_snapshot/s);
-  await fails("feather_click", { label: "No such thing anywhere" }, /No link, button or field is labelled/);
-  await fails("feather_click", {}, /exactly one of ref, selector or label/);
-  await fails("feather_click", { ref: "e1", label: "x" }, /exactly one of ref, selector or label/);
-  await fails("feather_click", { ref: "banana" }, /Refs look like/);
-  await fails("feather_click", { label: "Dead link" }, /Clicked link "Dead link", but the page that should have opened could not be loaded: .*still shows the page it was on/s);
-  assert.equal((await ok("feather_evaluate", { code: "document.title" })).text, "Feather MCP test page");
-  passed("click errors say how to recover; a link to an unreachable site reports the failed load");
 
   // ---- Scrolling ----
   const top = await ok("feather_scroll", { direction: "top" });
@@ -535,16 +535,19 @@ try {
   assert.equal(shot.images.length, 1);
   assert.equal(shot.images[0]?.mimeType, "image/png");
   assert.equal(Buffer.from(shot.images[0]?.data ?? "", "base64").subarray(1, 4).toString(), "PNG");
-  assert.match(shot.text, /1024x768 px PNG/);
+  const defaultDimsMatch = /(\d+x\d+) px PNG/.exec(shot.text);
+  assert.ok(defaultDimsMatch?.[1], `screenshot should report dimensions: ${shot.text}`);
+  const defaultDims = defaultDimsMatch[1];
+  const defaultWidth = defaultDims.split("x")[0];
   const shotPath = path.join(dataRoot, "full.png");
   const full = await ok("feather_screenshot", { full_page: true, save_to: shotPath });
-  assert.match(full.text, /1024x(\d{4}) px PNG/);
+  assert.match(full.text, new RegExp(`${defaultWidth}x(\\d{4}) px PNG`));
   assert.ok(statSync(shotPath).size > 1000, "full-page screenshot was saved");
   await fails("feather_screenshot", { save_to: shotPath }, /already exists and will not be overwritten/);
   await fails("feather_screenshot", { save_to: "relative.png" }, /must be an absolute path/);
   await fails("feather_screenshot", { save_to: path.join(dataRoot, "shot.jpg") }, /must end in \.png/);
   // The viewport must be back to normal after a full-page capture.
-  assert.match((await ok("feather_screenshot")).text, /1024x768 px PNG/);
+  assert.match((await ok("feather_screenshot")).text, new RegExp(`${defaultDims} px PNG`));
   passed("screenshots: viewport, full page, saved to file, refusing to overwrite");
 
   // ---- A page whose painted layout differs from its script geometry ----
@@ -714,8 +717,8 @@ try {
   // Custom viewport must still be 480x640 after a full-page screenshot.
   assert.match((await ok("feather_screenshot")).text, /480x640 px PNG/);
   const resetView = await ok("feather_resize", { reset: true });
-  assert.match(resetView.text, /Reset viewport to 1024x768 px/);
-  assert.match((await ok("feather_screenshot")).text, /1024x768 px PNG/);
+  assert.match(resetView.text, new RegExp(`Reset viewport to ${defaultDims} px`));
+  assert.match((await ok("feather_screenshot")).text, new RegExp(`${defaultDims} px PNG`));
   await fails("feather_resize", { reset: true, width: 500, height: 500 }, /either reset=true or width\/height/);
   passed("resize updates viewport & screenshots, survives full_page capture, and resets cleanly");
 
@@ -777,13 +780,13 @@ try {
   passed("handle_dialog configures accept/dismiss/prompt_text and reads/clears dialog history");
 
   // Extra HTTP headers per tab.
-  const setHdrs = await ok("feather_set_headers", { headers: { "X-Feather-Test": "v1.2-ok", Authorization: "Bearer tok-123" } });
+  const setHdrs = await ok("feather_set_headers", { headers: { "X-Feather-Test": "v1.5-ok", Authorization: "Bearer tok-123" } });
   assert.match(setHdrs.text, /Set 2 extra HTTP headers/);
   const echoed = JSON.parse((await ok("feather_evaluate", { code: "fetch('/echo-headers').then(function (r) { return r.text(); })" })).text) as {
     xFeatherTest: string | null;
     authorization: string | null;
   };
-  assert.equal(echoed.xFeatherTest, "v1.2-ok");
+  assert.equal(echoed.xFeatherTest, "v1.5-ok");
   assert.equal(echoed.authorization, "Bearer tok-123");
   await ok("feather_set_headers", { headers: {} });
   const echoedAfterClear = JSON.parse((await ok("feather_evaluate", { code: "fetch('/echo-headers').then(function (r) { return r.text(); })" })).text) as {
@@ -793,7 +796,7 @@ try {
   assert.equal(echoedAfterClear.xFeatherTest, null);
   assert.equal(echoedAfterClear.authorization, null);
   await ok("feather_close_tab");
-  passed("set_headers attaches custom headers to broker fetches and clears with {}");
+  passed("set_headers attaches custom headers to outgoing requests and clears with {}");
 
   // ---- Same-origin iframe traversal & interaction ----
   const iframePage = await ok("feather_navigate", { url: `${base}/iframe-host` });
@@ -816,7 +819,7 @@ try {
   });
   assert.match(pdfOut.text, /Saved PDF of .* to .*export\.pdf/);
   const pdfBuf = readFileSync(pdfPath);
-  assert.ok(pdfBuf.subarray(0, 8).toString("latin1").startsWith("%PDF-1.4"), "saved file must have %PDF-1.4 header");
+  assert.match(pdfBuf.subarray(0, 8).toString("latin1"), /^%PDF-1\.\d/, "saved file must have %PDF-1.x header");
   assert.ok(pdfBuf.toString("latin1").includes("%%EOF"), "saved PDF must contain %%EOF trailer");
   await fails("feather_pdf", { save_to: pdfPath }, /already exists and will not be overwritten/);
   await fails("feather_pdf", { save_to: "relative.pdf" }, /must be an absolute path/);
@@ -895,8 +898,9 @@ try {
   assert.equal(emuCheck.tz, "America/New_York");
   assert.ok(Math.abs(emuCheck.lat - 37.7749) < 0.0001 && Math.abs(emuCheck.lon - -122.4194) < 0.0001);
   await ok("feather_emulate", { clear_geolocation: true, javascript_disabled: true });
-  await ok("feather_emulate", { javascript_disabled: false, color_scheme: "", timezone: "", cache_disabled: false });
+  await ok("feather_emulate", { javascript_disabled: false, color_scheme: "light", timezone: "", cache_disabled: false });
   assert.equal((await ok("feather_evaluate", { code: "window.matchMedia('(prefers-color-scheme: dark)').matches" })).text, "false");
+  await ok("feather_emulate", { color_scheme: "" });
   await fails("feather_emulate", { latitude: 10 }, /both latitude and longitude/);
   await fails("feather_emulate", {}, /at least one emulation setting/);
   await ok("feather_close_tab");
@@ -970,5 +974,12 @@ try {
 } finally {
   web.close();
   web.closeAllConnections();
-  if (existsSync(dataRoot)) rmSync(dataRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  for (let attempt = 0; attempt < 20 && existsSync(dataRoot); attempt++) {
+    try {
+      rmSync(dataRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      break;
+    } catch {
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+  }
 }

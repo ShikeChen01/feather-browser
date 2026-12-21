@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 export const SERVER_NAME = "feather-mcp-server";
-export const SERVER_VERSION = "1.2.0";
+export const SERVER_VERSION = "1.5.0";
 
 /** Most text one tool result may carry. */
 export const CHARACTER_LIMIT = 25_000;
@@ -33,6 +33,8 @@ export interface Config {
   launchTimeoutMs: number;
   /** Tool surface compatibility mode: default "feather", or "playwright" / "both". */
   compat: CompatMode;
+  /** Pass --no-sandbox to Feather on Linux/macOS (FEATHER_NO_SANDBOX=1 or --no-sandbox). */
+  noSandbox: boolean;
 }
 
 function intFromEnv(name: string, fallback: number, min: number, max: number): number {
@@ -90,6 +92,8 @@ function parseCompatMode(argv: readonly string[]): CompatMode {
 }
 
 export function loadConfig(argv: readonly string[] = process.argv.slice(2)): Config {
+  const noSandboxEnv = nonEmpty(process.env.FEATHER_NO_SANDBOX)?.toLowerCase();
+  const noSandbox = noSandboxEnv === "1" || noSandboxEnv === "true" || argv.includes("--no-sandbox");
   return {
     featherBin: nonEmpty(process.env.FEATHER_BIN),
     dataRoot: nonEmpty(process.env.FEATHER_MCP_DATA_ROOT) ?? defaultDataRoot(),
@@ -97,6 +101,7 @@ export function loadConfig(argv: readonly string[] = process.argv.slice(2)): Con
     navTimeoutMs: intFromEnv("FEATHER_MCP_NAV_TIMEOUT_MS", 45_000, 1_000, 300_000),
     commandTimeoutMs: intFromEnv("FEATHER_MCP_COMMAND_TIMEOUT_MS", 20_000, 1_000, 300_000),
     launchTimeoutMs: intFromEnv("FEATHER_MCP_LAUNCH_TIMEOUT_MS", 20_000, 1_000, 120_000),
-    compat: parseCompatMode(argv)
+    compat: parseCompatMode(argv),
+    noSandbox
   };
 }
