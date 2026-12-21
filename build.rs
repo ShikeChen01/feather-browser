@@ -282,7 +282,6 @@ END
             .std("c++20")
             .file("native/memstat.cpp")
             .file("native/blocker.cpp")
-            .file("native/surface_host.cpp")
             .file("native/toolbar_host.cpp")
             .file("native/win_shell.cpp")
             .include("native")

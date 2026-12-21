@@ -14,17 +14,9 @@ enum FeatherKnownFolder : int32_t {
     FEATHER_FOLDER_DESKTOP = 2,
 };
 
-// Edition identifiers passed to edition-aware UI dialogs.
-enum FeatherEdition : int32_t {
-    FEATHER_EDITION_LITE = 0,
-    FEATHER_EDITION_FULL = 1,
-};
-
 // User selections returned by `feather_ui_show_install_dialog`.
-// - Lite: PRIMARY = Pure Rust + native Win32 UI (`--engine feather --native-ui`),
-//         SECONDARY = Rust Engine + HTML Toolbar (`--engine feather --webview-ui`).
-// - Full: PRIMARY = 100% Web Compatibility WebView2 (`--engine webview2`),
-//         SECONDARY = Feather Rust Engine (`--engine feather`).
+// - PRIMARY   = Feather Browser with Native Win32 UI (`--native-ui`, recommended)
+// - SECONDARY = Feather Browser with Classic HTML Toolbar (`--webview-ui`)
 enum FeatherInstallChoice : int32_t {
     FEATHER_CHOICE_CANCEL = 0,
     FEATHER_CHOICE_PRIMARY = 1,
@@ -70,7 +62,7 @@ uint32_t feather_create_shortcut(
     int32_t icon_index,
     const uint16_t* description);
 
-// Registers the given Feather edition in HKCU Installed Apps / Add or Remove Programs
+// Registers Feather Browser in HKCU Installed Apps / Add or Remove Programs
 // under `reg_subkey` with DisplayName `app_name`.
 // Returns 0 on success, or a Win32 error code on failure.
 uint32_t feather_register_uninstall(
@@ -110,19 +102,18 @@ uint32_t feather_detect_webview2_runtime(
 uint32_t feather_unregister_uninstall(const uint16_t* reg_subkey);
 
 // Gracefully closes (`WM_CLOSE`) and, if still running after `timeout_ms`, terminates
-// any `feather.exe` or `feather-viewer.exe` processes whose executable resides inside
-// `dir_path`. Writes the number of stopped processes to `out_stopped_count` (if non-null).
+// any `feather.exe` processes whose executable resides inside `dir_path`.
+// Writes the number of stopped processes to `out_stopped_count` (if non-null).
 // Returns 0 on success, or a Win32 error code if process enumeration fails.
 uint32_t feather_stop_running_processes(
     const uint16_t* dir_path,
     uint32_t timeout_ms,
     uint32_t* out_stopped_count);
 
-// Shows the modern edition-aware Windows TaskDialog install/reinstall prompt.
+// Shows the modern Windows TaskDialog install/reinstall prompt.
 // Returns 0 on success; writes one of `FeatherInstallChoice` to `out_choice`.
 uint32_t feather_ui_show_install_dialog(
     const uint16_t* app_name,
-    int32_t edition,
     const uint16_t* install_dir,
     const uint16_t* app_version,
     int32_t install_status,

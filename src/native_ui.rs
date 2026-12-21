@@ -1,9 +1,8 @@
-//! Safe Rust wrapper around the pure-Win32 native browser toolbar, Start Page,
-//! and Settings panel in `native/toolbar_host.cpp`.
+//! Safe Rust wrapper around Feather Browser's pure-Win32 native toolbar,
+//! Start Page, and Settings panel in `native/toolbar_host.cpp`.
 //!
-//! Used by **Feather Lite** (`--engine feather --native-ui`) so the browser
-//! spawns **zero** `msedgewebview2.exe` processes (~2 MiB UI overhead instead
-//! of ~84 MiB).
+//! Eliminates the separate WebView2 toolbar process (~2 MiB UI overhead
+//! instead of ~84 MiB).
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -113,7 +112,6 @@ mod ffi {
         pub fn feather_toolbar_set_visible(host: *mut FeatherToolbarHost, visible: i32);
         pub fn feather_toolbar_focus(host: *mut FeatherToolbarHost);
         pub fn feather_toolbar_focus_address(host: *mut FeatherToolbarHost);
-        pub fn feather_toolbar_focus_find(host: *mut FeatherToolbarHost);
         pub fn feather_toolbar_set_state(
             host: *mut FeatherToolbarHost,
             state: *const FeatherToolbarState,
@@ -196,7 +194,7 @@ fn map_tab_state(state: &str) -> i32 {
     }
 }
 
-/// Owned Win32 child HWND implementing Feather Lite's zero-WebView2 toolbar,
+/// Owned Win32 child HWND implementing Feather Browser's native toolbar,
 /// Start Page, and Settings panel.
 pub struct NativeToolbar {
     raw: NonNull<ffi::FeatherToolbarHost>,
@@ -251,11 +249,6 @@ impl NativeToolbar {
     pub fn focus_address(&self) {
         // SAFETY: `self.raw` is live until `Drop`.
         unsafe { ffi::feather_toolbar_focus_address(self.raw.as_ptr()) };
-    }
-
-    pub fn focus_find(&self) {
-        // SAFETY: `self.raw` is live until `Drop`.
-        unsafe { ffi::feather_toolbar_focus_find(self.raw.as_ptr()) };
     }
 
     pub fn push_state(&self, snap: &NativeToolbarSnapshot<'_>) {

@@ -1,5 +1,5 @@
-// Pure-Win32 native toolbar, Start Page, and Settings panel for Feather Lite
-// (`--engine feather --native-ui`, zero WebView2 processes).
+// Pure-Win32 native toolbar, Start Page, and Settings panel for Feather Browser
+// (eliminates the separate WebView2 toolbar process).
 //
 // Double-buffered GDI rendering with a real native Win32 EDIT control inside
 // the rounded address bar pill for crisp ClearType typography, full clipboard /
@@ -842,16 +842,14 @@ struct FeatherToolbarHost {
         SelectObject(mem, font_title);
         SetTextColor(mem, kColText);
         RECT hrc{logo_x + s(56), base_y, cx + s(260), base_y + s(46)};
-        DrawTextW(mem, is_webview2 ? L"Feather Browser" : L"Feather (Rust)", -1, &hrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, L"Feather Browser", -1, &hrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         SelectObject(mem, font_ui);
         SetTextColor(mem, kColMuted);
         RECT subrc{s(20), base_y + s(52), w - s(20), base_y + s(76)};
         DrawTextW(
             mem,
-            is_webview2
-                ? L"Fast, Ultra-Light Windows Browser  \u00B7  100% Web Compatibility  \u00B7  Ctrl+L to search"
-                : L"Experimental Sandboxed Rust Engine  \u00B7  Type a URL or search above (Ctrl+L)",
+            L"Fast, Ultra-Light Windows Browser  \u00B7  100% Web Compatibility  \u00B7  Ctrl+L to search",
             -1,
             &subrc,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -933,7 +931,7 @@ struct FeatherToolbarHost {
         SelectObject(mem, font_stat);
         SetTextColor(mem, kColText);
         RECT trc{cx0 + s(24), cy0 + s(18), cx0 + card_w - s(24), cy0 + s(48)};
-        DrawTextW(mem, is_webview2 ? L"Feather Settings" : L"Feather (Rust) Settings", -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, L"Feather Settings", -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         SelectObject(mem, font_small);
         SetTextColor(mem, kColMuted);

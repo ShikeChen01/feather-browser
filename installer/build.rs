@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const PAYLOAD_MAGIC: &[u8; 8] = b"FTHRPK01";
-const PAYLOAD_VERSION: u32 = 1;
+const PAYLOAD_MAGIC: &[u8; 8] = b"FTHRPK02";
+const PAYLOAD_VERSION: u32 = 2;
 const COMPRESS_ALGORITHM_LZMS: u32 = 5;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
@@ -109,14 +109,8 @@ fn build_payload(manifest_dir: &Path, out_dir: &Path) -> Result<(), String> {
         manifest_dir,
         "../target/release/feather.exe",
     );
-    let worker_path = resolve_payload_path(
-        "FEATHER_PAYLOAD_WORKER",
-        manifest_dir,
-        "../engine/target/viewer/release/feather-viewer.exe",
-    );
 
     println!("cargo:rerun-if-changed={}", shell_path.display());
-    println!("cargo:rerun-if-changed={}", worker_path.display());
 
     let shell_bytes = fs::read(&shell_path).map_err(|e| {
         format!(
@@ -124,35 +118,21 @@ fn build_payload(manifest_dir: &Path, out_dir: &Path) -> Result<(), String> {
             shell_path.display()
         )
     })?;
-    let worker_bytes = fs::read(&worker_path).map_err(|e| {
-        format!(
-            "failed to read FEATHER_PAYLOAD_WORKER ({}): {e}",
-            worker_path.display()
-        )
-    })?;
 
-    if shell_bytes.is_empty() || worker_bytes.is_empty() {
+    if shell_bytes.is_empty() {
         return Err("payload executable cannot be empty".to_owned());
     }
 
     let shell_hash = sha256::sha256(&shell_bytes);
-    let worker_hash = sha256::sha256(&worker_bytes);
+    let compressed = compress_lzms(&shell_bytes)?;
 
-    let mut combined = Vec::with_capacity(shell_bytes.len() + worker_bytes.len());
-    combined.extend_from_slice(&shell_bytes);
-    combined.extend_from_slice(&worker_bytes);
-
-    let compressed = compress_lzms(&combined)?;
-
-    let mut bundle = Vec::with_capacity(104 + compressed.len());
+    let mut bundle = Vec::with_capacity(64 + compressed.len());
     bundle.extend_from_slice(PAYLOAD_MAGIC);
     bundle.extend_from_slice(&PAYLOAD_VERSION.to_le_bytes());
     bundle.extend_from_slice(&COMPRESS_ALGORITHM_LZMS.to_le_bytes());
     bundle.extend_from_slice(&(shell_bytes.len() as u64).to_le_bytes());
-    bundle.extend_from_slice(&(worker_bytes.len() as u64).to_le_bytes());
     bundle.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
     bundle.extend_from_slice(&shell_hash);
-    bundle.extend_from_slice(&worker_hash);
     bundle.extend_from_slice(&compressed);
 
     let payload_path = out_dir.join("payload.bin");
@@ -162,7 +142,7 @@ fn build_payload(manifest_dir: &Path, out_dir: &Path) -> Result<(), String> {
 }
 
 /// Generates a crisp multi-resolution Windows `.ico` matching Feather's teal-disc
-/// and diagonal quill window icon (`src/main.rs::window_icon`).
+/// and diagonal quill window icon (`src/win_main.rs::window_icon`).
 fn generate_feather_ico() -> Vec<u8> {
     const SIZES: [u32; 5] = [16, 32, 48, 64, 128];
     let mut images: Vec<(u32, Vec<u8>)> = Vec::with_capacity(SIZES.len());
@@ -291,100 +271,30 @@ fn find_rc_exe(target: &str) -> PathBuf {
 fn parse_win_version_quad(semver: &str) -> (u16, u16, u16, u16) {
     let core = semver.split(['-', '+']).next().unwrap_or(semver);
     let mut parts = core.split('.');
-    let major = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
-    let minor = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(1);
-    let patch = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
-    let build = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    let major = parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(1);
+    let patch = parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let build = parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
     (major, minor, patch, build)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BuildEdition {
-    Lite,
-    Full,
-}
-
-impl BuildEdition {
-    fn from_env() -> Result<Self, String> {
-        println!("cargo:rerun-if-env-changed=FEATHER_EDITION");
-        match std::env::var("FEATHER_EDITION") {
-            Ok(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("full") {
-                    Ok(Self::Full)
-                } else if trimmed.eq_ignore_ascii_case("lite") {
-                    Ok(Self::Lite)
-                } else {
-                    Err(format!(
-                        "invalid FEATHER_EDITION '{raw}' (expected 'full' or 'lite')"
-                    ))
-                }
-            }
-            Err(std::env::VarError::NotPresent) => Ok(Self::Full),
-            Err(std::env::VarError::NotUnicode(_)) => {
-                Err("FEATHER_EDITION environment variable is not valid UTF-8".to_owned())
-            }
-        }
-    }
-
-    fn as_env_value(self) -> &'static str {
-        match self {
-            Self::Lite => "lite",
-            Self::Full => "full",
-        }
-    }
-
-    fn product_name(self) -> &'static str {
-        match self {
-            Self::Lite => "Feather Browser Lite",
-            Self::Full => "Feather Browser",
-        }
-    }
-
-    fn file_description(self) -> &'static str {
-        match self {
-            Self::Lite => "Feather Browser Lite Setup",
-            Self::Full => "Feather Browser Setup",
-        }
-    }
-
-    fn original_filename(self) -> &'static str {
-        match self {
-            Self::Lite => "FeatherLiteSetup.exe",
-            Self::Full => "FeatherSetup.exe",
-        }
-    }
-
-    fn internal_name(self) -> &'static str {
-        match self {
-            Self::Lite => "FeatherLiteSetup",
-            Self::Full => "FeatherSetup",
-        }
-    }
-
-    fn assembly_name(self) -> &'static str {
-        match self {
-            Self::Lite => "FeatherBrowser.Lite.Setup",
-            Self::Full => "FeatherBrowser.Setup",
-        }
-    }
-}
-
-fn build_resources(
-    manifest_dir: &Path,
-    out_dir: &Path,
-    target: &str,
-    edition: BuildEdition,
-) -> Result<(), String> {
+fn build_resources(manifest_dir: &Path, out_dir: &Path, target: &str) -> Result<(), String> {
     let pkg_version = env!("CARGO_PKG_VERSION");
     let (v_maj, v_min, v_pat, v_bld) = parse_win_version_quad(pkg_version);
     let quad_dot = format!("{v_maj}.{v_min}.{v_pat}.{v_bld}");
     let quad_comma = format!("{v_maj},{v_min},{v_pat},{v_bld}");
-    let product_name = edition.product_name();
-    let file_description = edition.file_description();
-    let original_filename = edition.original_filename();
-    let internal_name = edition.internal_name();
-    let assembly_name = edition.assembly_name();
 
     let repo_icon = manifest_dir.join("../assets/feather.ico");
     println!("cargo:rerun-if-changed={}", repo_icon.display());
@@ -404,9 +314,9 @@ fn build_resources(
   <assemblyIdentity
       version="{quad_dot}"
       processorArchitecture="*"
-      name="{assembly_name}"
+      name="FeatherBrowser.Setup"
       type="win32"/>
-  <description>{file_description}</description>
+  <description>Feather Browser Setup</description>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity
@@ -461,11 +371,11 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "Feather Browser\0"
-            VALUE "FileDescription", "{file_description}\0"
+            VALUE "FileDescription", "Feather Browser Setup\0"
             VALUE "FileVersion", "{quad_dot}\0"
-            VALUE "InternalName", "{internal_name}\0"
-            VALUE "OriginalFilename", "{original_filename}\0"
-            VALUE "ProductName", "{product_name}\0"
+            VALUE "InternalName", "FeatherSetup\0"
+            VALUE "OriginalFilename", "FeatherSetup.exe\0"
+            VALUE "ProductName", "Feather Browser\0"
             VALUE "ProductVersion", "{pkg_version}\0"
         END
     END
@@ -510,20 +420,11 @@ fn main() {
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let target = std::env::var("TARGET").unwrap_or_else(|_| "x86_64-pc-windows-msvc".to_owned());
 
-    let edition = match BuildEdition::from_env() {
-        Ok(ed) => ed,
-        Err(err) => panic!("{err}"),
-    };
-    println!(
-        "cargo:rustc-env=FEATHER_EDITION_RESOLVED={}",
-        edition.as_env_value()
-    );
-
     if let Err(err) = build_payload(&manifest_dir, &out_dir) {
         panic!("installer payload packaging failed: {err}");
     }
 
-    if let Err(err) = build_resources(&manifest_dir, &out_dir, &target, edition) {
+    if let Err(err) = build_resources(&manifest_dir, &out_dir, &target) {
         panic!("installer resource compilation failed: {err}");
     }
 

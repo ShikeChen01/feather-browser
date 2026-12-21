@@ -100,14 +100,6 @@
   #shield { width: auto; min-width: 32px; padding: 0 8px; display: flex; gap: 5px; align-items: center; }
   #shield.on { color: var(--accent); }
   #shield-count { font-size: 11px; font-variant-numeric: tabular-nums; }
-  #engine-badge {
-    display: flex; flex: none; height: 24px; padding: 0 9px; margin-left: 4px; border-radius: 12px;
-    border: 1px solid var(--border); color: var(--muted); background: transparent;
-    font-size: 11px; font-weight: 500; letter-spacing: 0.02em; align-items: center; cursor: pointer;
-  }
-  #engine-badge:hover { background: var(--hover); color: var(--text); }
-  #engine-badge.feather { color: var(--accent); border-color: var(--accent-soft); background: var(--accent-soft); }
-  #engine-badge.feather:hover { filter: brightness(1.08); }
   #memory {
     flex: none; height: 26px; padding: 0 10px; margin-left: 4px; border-radius: 13px;
     background: var(--accent-soft); color: var(--accent);
@@ -199,32 +191,6 @@
   .field-hint { font-size: 11.5px; color: var(--muted); }
   .field-hint.error { color: var(--warn); font-weight: 500; }
 
-  /* engine selector cards */
-  .engine-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-  .engine-card {
-    text-align: left; padding: 13px 14px; border-radius: 11px;
-    background: var(--field); border: 1.5px solid var(--border);
-    display: flex; flex-direction: column; gap: 5px; cursor: pointer;
-    transition: border-color 0.12s, background 0.12s;
-  }
-  .engine-card:hover { border-color: var(--accent); }
-  .engine-card.selected { border-color: var(--accent); background: var(--accent-soft); }
-  .engine-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .engine-card-name { font-weight: 600; font-size: 13.5px; color: var(--text); }
-  .pill-rec {
-    font-size: 10.5px; font-weight: 600; color: var(--accent);
-    background: var(--accent-soft); border: 1px solid var(--accent-soft);
-    padding: 1px 7px; border-radius: 10px; white-space: nowrap;
-  }
-  .engine-card.selected .pill-rec { background: var(--bar); }
-  .engine-card-desc { font-size: 12px; color: var(--muted); line-height: 1.4; }
-  #engine-restart-banner {
-    display: none; padding: 10px 12px; border-radius: 10px;
-    background: var(--warn-soft); color: var(--warn); border: 1px solid var(--warn-soft);
-    font-size: 12.5px; font-weight: 500; align-items: center; gap: 8px;
-  }
-  #engine-restart-banner.show { display: flex; }
-
   /* toggle switch rows */
   .toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
   .toggle-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
@@ -277,7 +243,7 @@
   .btn-secondary:hover { background: var(--hover); border-color: var(--accent); }
 
   @media (max-width: 600px) {
-    .engine-grid, .preset-grid, .num-grid { grid-template-columns: 1fr; }
+    .preset-grid, .num-grid { grid-template-columns: 1fr; }
     #stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
 </style>
@@ -311,7 +277,6 @@
       <svg viewBox="0 0 16 16"><path d="M8 2 3 4v4c0 3 2.2 5 5 6 2.8-1 5-3 5-6V4L8 2z"/></svg>
       <span id="shield-count"></span>
     </button>
-    <button id="engine-badge" type="button" title="Sandboxed Feather Rust Engine (AppContainer + Low-IL + ACG) – Click for Settings">Rust</button>
     <button id="memory" type="button" title="Unload all background tabs now"></button>
     <button class="tool" id="settings-btn" type="button" title="Settings" aria-label="Settings" aria-expanded="false">
       <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -382,29 +347,6 @@
           <div id="setting-search-error" class="field-hint">
             Enter an http:// or https:// URL template containing <code>{}</code> for your search query.
           </div>
-        </div>
-      </section>
-
-      <section class="card">
-        <h3 class="card-title">Browser Engine</h3>
-        <p class="card-desc">Choose which rendering engine Feather launches for your web tabs.</p>
-        <div class="engine-grid" role="radiogroup" aria-label="Browser engine">
-          <button id="engine-card-feather" class="engine-card" type="button" role="radio" aria-checked="true" data-engine="feather">
-            <div class="engine-card-top">
-              <span class="engine-card-name">Feather Rust Engine</span>
-              <span class="pill-rec">Recommended</span>
-            </div>
-            <span class="engine-card-desc">Our clean-room Rust engine with AppContainer sandboxing (~15 MB/tab).</span>
-          </button>
-          <button id="engine-card-webview2" class="engine-card" type="button" role="radio" aria-checked="false" data-engine="webview2">
-            <div class="engine-card-top">
-              <span class="engine-card-name">WebView2 Compatibility Mode</span>
-            </div>
-            <span class="engine-card-desc">Uses Windows WebView2 for sites that require full Chromium.</span>
-          </button>
-        </div>
-        <div id="engine-restart-banner" role="status">
-          Saved! Restart Feather to switch engine.
         </div>
       </section>
 
@@ -653,16 +595,6 @@
     }
     searchCustomWrap.classList.toggle("open", customSearchMode);
 
-    // Sync Browser Engine cards and restart notice.
-    const isFeatherCfg = cfg.engine === "feather";
-    const cardFeather = $("engine-card-feather");
-    const cardWv2 = $("engine-card-webview2");
-    cardFeather.classList.toggle("selected", isFeatherCfg);
-    cardFeather.setAttribute("aria-checked", String(isFeatherCfg));
-    cardWv2.classList.toggle("selected", !isFeatherCfg);
-    cardWv2.setAttribute("aria-checked", String(!isFeatherCfg));
-    $("engine-restart-banner").classList.toggle("show", cfg.engine !== state.engine);
-
     // Sync Privacy & Protection.
     $("setting-block-trackers").checked = !!cfg.blockTrackers;
     const blockedText = state.blocker.total + " blocked this session · " +
@@ -727,14 +659,6 @@
     shield.title = state.blocker.enabled
       ? "Tracker blocking is on – " + state.blocker.tab + " blocked on this page (" + state.blocker.domains + " domains listed). Click to turn off."
       : "Tracker blocking is off. Click to turn on.";
-
-    const badge = $("engine-badge");
-    const isFeather = state.engine === "feather";
-    badge.classList.toggle("feather", isFeather);
-    badge.textContent = isFeather ? "Rust" : "Compat";
-    badge.title = isFeather
-      ? "Sandboxed Feather Rust Engine (AppContainer + Low-IL + ACG) – Click for Settings"
-      : "WebView2 Compatibility Mode – Click for Settings";
 
     const mem = state.memory;
     $("memory").textContent = formatMb(mem.mb);
@@ -823,7 +747,6 @@
   $("shield").addEventListener("click", () => post({ cmd: "toggle_blocker" }));
   $("memory").addEventListener("click", () => post({ cmd: "free_memory" }));
   $("settings-btn").addEventListener("click", toggleSettings);
-  $("engine-badge").addEventListener("click", toggleSettings);
 
   // Start page quick-launch tiles & Settings link.
   document.querySelectorAll(".quick-pill[data-url]").forEach((btn) => {
@@ -867,13 +790,6 @@
       event.preventDefault();
       saveCustomSearchUrl();
     }
-  });
-
-  document.querySelectorAll(".engine-card").forEach((card) => {
-    card.addEventListener("click", () => {
-      post({ cmd: "save_settings", engine: card.dataset.engine });
-      flashStatus("Saved");
-    });
   });
 
   $("setting-block-trackers").addEventListener("change", (event) => {

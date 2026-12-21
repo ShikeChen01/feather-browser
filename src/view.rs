@@ -548,6 +548,8 @@ unsafe fn hook_page_events(
                     args.ProcessFailedKind(&mut kind)?;
                     if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
                         let _ = failed_proxy.send_event(Ev::RendererGone(id));
+                    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+                        let _ = failed_proxy.send_event(Ev::BrowserExited);
                     }
                 }
                 Ok(())

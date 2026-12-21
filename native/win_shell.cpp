@@ -2,8 +2,7 @@
 // 1. Single-instance IPC (per data-dir key) via message-only HWND + WM_COPYDATA
 //    so external link clicks and second launches open cleanly as a new tab in
 //    the running window instead of spawning a conflicting browser process.
-// 2. Native Win32 Save-As file dialog (`GetSaveFileNameW`) for Feather Lite
-//    downloads.
+// 2. Native Win32 Save-As file dialog (`GetSaveFileNameW`).
 
 #include "feather_native.h"
 

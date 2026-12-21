@@ -1,14 +1,14 @@
 ﻿<#
 .SYNOPSIS
-    Packages flagship Feather Browser release artifacts into `dist\`:
+    Packages flagship Feather Browser v1.5.0 release artifacts into `dist\`:
       - dist\Feather\            (portable Feather Browser folder)
       - dist\Feather-win64.zip   (portable Feather Browser ZIP archive)
       - dist\FeatherSetup.exe    (native Windows LZMS installer/uninstaller)
       - dist\SHA256SUMS.txt      (GitHub Releases SHA-256 checksum manifest)
 
 .PARAMETER Build
-    Rebuilds `feather-viewer.exe` and `feather.exe` in release mode before packaging.
-    Omit `-Build` to package the already-built release binaries.
+    Rebuilds `feather.exe` in release mode before packaging.
+    Omit `-Build` to package the already-built release binary.
 
 .PARAMETER OutDir
     Destination directory for packaged release artifacts (defaults to `<repo>\dist`).
@@ -27,9 +27,8 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $repoRoot "dist"
 }
 
-$lockPath = Join-Path $repoRoot "engine\target\.cargo_mutex.lock"
+$lockPath = Join-Path $repoRoot "target\.cargo_mutex.lock"
 $shellExe = Join-Path $repoRoot "target\release\feather.exe"
-$workerExe = Join-Path $repoRoot "engine\target\viewer\release\feather-viewer.exe"
 $installerManifest = Join-Path $repoRoot "installer\Cargo.toml"
 $installerTargetDir = Join-Path $repoRoot "target\installer"
 
@@ -90,14 +89,7 @@ function Reset-Directory {
 }
 
 if ($Build) {
-    Write-Host "== Building release binaries (serialized, -j 1) ==" -ForegroundColor Yellow
-    Invoke-SerializedCargo -Arguments @(
-        "build", "--release",
-        "--manifest-path", (Join-Path $repoRoot "engine\Cargo.toml"),
-        "-p", "feather-viewer",
-        "--target-dir", (Join-Path $repoRoot "engine\target\viewer"),
-        "-j", "1"
-    )
+    Write-Host "== Building release binary (serialized, -j 1) ==" -ForegroundColor Yellow
     Invoke-SerializedCargo -Arguments @(
         "build", "--release",
         "--manifest-path", (Join-Path $repoRoot "Cargo.toml"),
@@ -107,10 +99,7 @@ if ($Build) {
 }
 
 if (-not (Test-Path -LiteralPath $shellExe -PathType Leaf)) {
-    throw "Missing release shell binary: $shellExe (run with -Build or build release first)"
-}
-if (-not (Test-Path -LiteralPath $workerExe -PathType Leaf)) {
-    throw "Missing release worker binary: $workerExe (run with -Build or build release first)"
+    throw "Missing release binary: $shellExe (run with -Build or build release first)"
 }
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -135,22 +124,20 @@ Write-Host "== Assembling Feather Browser portable bundle in $portableDir ==" -F
 Reset-Directory -Path $portableDir
 
 Copy-Item -LiteralPath $shellExe -Destination (Join-Path $portableDir "feather.exe") -Force
-Copy-Item -LiteralPath $workerExe -Destination (Join-Path $portableDir "feather-viewer.exe") -Force
 
 $launcher = "@echo off`r`nstart `"`" `"%~dp0feather.exe`" %*`r`n"
 [System.IO.File]::WriteAllText((Join-Path $portableDir "Feather Browser.cmd"), $launcher, $utf8NoBom)
 
 $portableReadme = @"
-Feather Browser (Windows x64 Portable Bundle)
-=============================================
-Low-RAM Browser & Pure-Rust Headless Engine Built for AI Agents
+Feather Browser v1.5.0 (Windows x64 Portable Bundle)
+====================================================
+Lightweight, Low-RAM Browser Runtime Built for AI Agents & Modern Web Workloads
 
 Quick Start
 -----------
 - Double-click "feather.exe" (or "Feather Browser.cmd") to launch Feather
-  Browser in Compatibility Host mode (tuned WebView2 + native Win32 toolbar,
-  4,805-domain ad/tracker blocker, automatic idle-tab hibernation, and
-  1-click Unload Tabs).
+  Browser (memory-tuned WebView2 + native Win32 toolbar, 4,805-domain
+  ad/tracker blocker, automatic idle-tab hibernation, and 1-click Unload Tabs).
 - Click the gear icon in the toolbar at any time to choose your Search Engine
   (Google, DuckDuckGo, Bing, Brave, Startpage), toggle Ad & Tracker Blocking,
   or tune Auto-Freeze and Auto-Unload timings.
@@ -161,30 +148,29 @@ Quick Start
 Command-Line Options
 --------------------
   feather.exe [URL ...]
-      Launch Feather Browser (tuned WebView2 + native Win32 toolbar).
+      Launch Feather Browser (memory-tuned WebView2 + native Win32 toolbar).
 
   feather.exe --webview-ui [URL ...]
       Launch with the classic HTML toolbar instead of the native Win32 toolbar.
 
-  feather.exe --engine feather --headless --remote-debugging-port <port>
-      Launch Feather's sandboxed pure-Rust headless engine (~15 MB / tab,
-      zero WebView2) for AI agent automation and MCP.
-
-  feather.exe --engine feather [URL ...]
-      Launch a windowed session using Feather's sandboxed pure-Rust engine.
+  feather.exe --headless --remote-debugging-port <port> [--data-dir <dir>]
+      Launch Feather Browser headless with full Chrome DevTools Protocol (CDP)
+      for AI agent automation, Playwright, Puppeteer, and MCP (pass 0 to bind
+      an ephemeral loopback port).
 
   feather.exe --remote-debugging-port <port>
-      Expose the Chrome DevTools Protocol (CDP) endpoint on 127.0.0.1
-      (pass 0 to bind an ephemeral loopback port).
+      Expose the Chrome DevTools Protocol (CDP) endpoint on 127.0.0.1.
+
+  feather.exe --control-port <port>
+      Enable the loopback HTTP JSON tab-control API (/state, /open, /unload_others, /quit).
 
 Keyboard Shortcuts
 ------------------
-  Ctrl+T              New tab (instant 4.6 MiB native Start Page)
+  Ctrl+T              New tab (instant native Start Page)
   Ctrl+W              Close current tab
   Ctrl+Shift+T        Reopen last closed tab
   Ctrl+L              Focus address bar (with inline history autocomplete)
   Ctrl+D              Bookmark / unbookmark current page
-  Ctrl+F              Find in page
   Ctrl+Tab / Shift    Next / previous tab
   Ctrl+1..9           Jump to tab
   Alt+Left / Right    Back / Forward
@@ -195,8 +181,8 @@ Keyboard Shortcuts
 Configuration & Profile
 -----------------------
 - Settings, bookmarks, and history live in: %LOCALAPPDATA%\Feather\
-  (set the FEATHER_DATA_DIR environment variable for a self-contained portable
-  profile).
+  (pass --data-dir <path> or set FEATHER_DATA_DIR for an isolated portable
+  or headless agent profile).
 - Tune "suspend_after_secs", "discard_after_secs", and "memory_budget_mb"
   in config.json or the Settings popover.
 "@
@@ -221,9 +207,7 @@ Invoke-SerializedCargo -Arguments @(
     "--target-dir", $installerTargetDir,
     "-j", "1"
 ) -EnvVars @{
-    "FEATHER_EDITION"        = "full"
-    "FEATHER_PAYLOAD_SHELL"  = $shellExe
-    "FEATHER_PAYLOAD_WORKER" = $workerExe
+    "FEATHER_PAYLOAD_SHELL" = $shellExe
 }
 
 $builtSetup = Join-Path $installerTargetDir "release\FeatherSetup.exe"
@@ -258,7 +242,6 @@ $artifacts = @(
     $portableZip,
     $sumsPath,
     (Join-Path $portableDir "feather.exe"),
-    (Join-Path $portableDir "feather-viewer.exe"),
     (Join-Path $portableDir "Feather Browser.cmd"),
     (Join-Path $portableDir "README.txt")
 )

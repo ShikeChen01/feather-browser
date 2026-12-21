@@ -1,7 +1,5 @@
 //! Opt-in loopback-only (`127.0.0.1`) HTTP JSON control server for automated
-//! multi-tab benchmarking and side-by-side demo recording across both
-//! **Feather Lite** (`--engine feather --native-ui`) and **Feather Full**
-//! (`--engine webview2`).
+//! multi-tab benchmarking and scripting against Feather Browser.
 //!
 //! Disabled by default (`--control-port 0`). When enabled, accepts simple
 //! loopback requests (`GET /state`, `POST /open?url=...`, `POST /select?index=N`,

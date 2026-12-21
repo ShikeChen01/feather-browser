@@ -2,7 +2,7 @@
 
 [package]
 name = "feather-setup"
-version = "1.2.0"
+version = "1.5.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Native Windows installer and uninstaller for Feather Browser"
