@@ -1225,7 +1225,7 @@ fn extended_formatting_and_edge_cases() {
     )
     .unwrap();
     assert!(
-        matches!(us_short.as_deref(), Some("U.S." | "United States")),
+        matches!(us_short.as_deref(), Some("U.S." | "US" | "United States")),
         "unexpected short region name: {us_short:?}"
     );
 

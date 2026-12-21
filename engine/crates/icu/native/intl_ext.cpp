@@ -1413,20 +1413,6 @@ extern "C" int32_t feather_icu_cal_year_info(int32_t kind, int32_t year, int64_t
       }
     }
 
-    int32_t target_ey = year;
-    int64_t ed = 0;
-    if (kind == FEATHER_ICU_CAL_CHINESE) {
-      target_ey = year + 2637;
-      ed = iso_epoch_days(year, 2, 1);
-    } else if (kind == FEATHER_ICU_CAL_DANGI) {
-      target_ey = year + 2333;
-      ed = iso_epoch_days(year, 2, 1);
-    } else {
-      constexpr int64_t kIslamicCivilEpoch = -492148;  // 622-07-19
-      ed = kIslamicCivilEpoch + static_cast<int64_t>(year - 1) * 354 +
-           floor_div64(3 + 11 * static_cast<int64_t>(year), 30);
-    }
-
     auto set_day = [&](int64_t day) -> bool {
       ec = U_ZERO_ERROR;
       a->ucal_setMillis(slot.cal, static_cast<double>(day) * 86400000.0 + 43200000.0, &ec);
@@ -1437,6 +1423,22 @@ extern "C" int32_t feather_icu_cal_year_info(int32_t kind, int32_t year, int64_t
       val = a->ucal_get(slot.cal, field, &ec);
       return ok(ec);
     };
+
+    int32_t target_ey = year;
+    int64_t ed = 0;
+    if (kind == FEATHER_ICU_CAL_CHINESE || kind == FEATHER_ICU_CAL_DANGI) {
+      // ICU <= 73 reports extended year as ISO year + epoch offset (2637/2333),
+      // while ICU 74+ reports the ISO related year directly. Sampling mid-year
+      // (June 15, always inside the lunar year for `year`) yields the exact
+      // UCAL_EXTENDED_YEAR representation for any ICU version.
+      if (!set_day(iso_epoch_days(year, 6, 15))) return map_error(ec);
+      if (!get_f(UCAL_EXTENDED_YEAR, target_ey)) return map_error(ec);
+      ed = iso_epoch_days(year, 2, 1);
+    } else {
+      constexpr int64_t kIslamicCivilEpoch = -492148;  // 622-07-19
+      ed = kIslamicCivilEpoch + static_cast<int64_t>(year - 1) * 354 +
+           floor_div64(3 + 11 * static_cast<int64_t>(year), 30);
+    }
 
     if (!set_day(ed)) return map_error(ec);
     int32_t da = 1;

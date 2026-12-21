@@ -20,12 +20,14 @@ use feather_sandbox::{
     ALL_APPLICATION_PACKAGES_SID, AppContainerProfile, UserCall, attempt_find_window,
     delete_app_container_profile, grant_read,
 };
+#[cfg(any(windows, target_os = "linux"))]
+use feather_sandbox::ERROR_DYNAMIC_CODE_BLOCKED;
 use feather_sandbox::{
-    AppContainer, ERROR_ACCESS_DENIED, ERROR_CHILD_PROCESS_BLOCKED, ERROR_DYNAMIC_CODE_BLOCKED,
-    FRAME_READY_NOTICE_BYTES, FrameReadyNotice, IpcError, PROCESS_DUP_HANDLE,
-    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    PROCESS_VM_READ, PROCESS_VM_WRITE, SECURITY_MANDATORY_LOW_RID, SandboxPolicy, SandboxedProcess,
-    SharedFrameSlot, SharedMemory, ShmAccess, SpawnOptions, is_process_alive,
+    AppContainer, ERROR_ACCESS_DENIED, ERROR_CHILD_PROCESS_BLOCKED, FRAME_READY_NOTICE_BYTES,
+    FrameReadyNotice, IpcError, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ, PROCESS_VM_WRITE,
+    SECURITY_MANDATORY_LOW_RID, SandboxPolicy, SandboxedProcess, SharedFrameSlot, SharedMemory,
+    ShmAccess, SpawnOptions, is_process_alive,
 };
 
 /// The only AppContainer profile these tests register; always deleted.
