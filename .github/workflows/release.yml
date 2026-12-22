@@ -129,21 +129,23 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: x86_64-unknown-linux-musl
 
       - name: Lint, test & build release binary (Linux x64)
         run: |
           set -euo pipefail
           cargo clippy --all-targets -- -D warnings
           cargo test -- --nocapture
-          cargo build --release
+          # musl gives one static binary that runs on any x64 distribution, old or new.
+          cargo build --release --target x86_64-unknown-linux-musl
 
       - name: Smoke-test Linux AI-agent headless CDP & control API
         run: |
           set -euo pipefail
-          ./target/release/feather --version
-          ./target/release/feather --help >/dev/null
+          ./target/x86_64-unknown-linux-musl/release/feather --version
+          ./target/x86_64-unknown-linux-musl/release/feather --help >/dev/null
           if command -v google-chrome >/dev/null 2>&1 || command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1; then
-            ./target/release/feather --headless --no-sandbox --remote-debugging-port 19222 --control-port 19223 --close-after-ms 6000 &
+            ./target/x86_64-unknown-linux-musl/release/feather --headless --no-sandbox --remote-debugging-port 19222 --control-port 19223 --close-after-ms 6000 &
             FPID=$!
             for i in $(seq 1 60); do
               if curl -sf http://127.0.0.1:19223/state >/dev/null 2>&1; then
@@ -155,7 +157,7 @@ jobs:
             echo ""
             curl -sf http://127.0.0.1:19223/state
             echo ""
-            curl -sf http://127.0.0.1:19223/quit
+            curl -sf -X POST http://127.0.0.1:19223/quit
             wait "$FPID"
           fi
 
@@ -163,7 +165,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist/feather-linux-x64
-          cp target/release/feather dist/feather-linux-x64/feather
+          cp target/x86_64-unknown-linux-musl/release/feather dist/feather-linux-x64/feather
           cp LICENSE THIRD_PARTY_NOTICES.md dist/feather-linux-x64/
           chmod +x dist/feather-linux-x64/feather
           tar -C dist -czf dist/feather-linux-x64.tar.gz feather-linux-x64
@@ -216,7 +218,7 @@ jobs:
             echo ""
             curl -sf http://127.0.0.1:19225/state
             echo ""
-            curl -sf http://127.0.0.1:19225/quit
+            curl -sf -X POST http://127.0.0.1:19225/quit
             wait "$FPID"
           fi
 

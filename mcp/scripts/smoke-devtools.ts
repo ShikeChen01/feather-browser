@@ -123,7 +123,8 @@ const client = new Client({ name: "feather-mcp-smoke-devtools", version: "1.0.0"
 const transport = new StdioClientTransport({
   command: process.execPath,
   args: ["dist/index.js", "--compat", "devtools"],
-  env: { ...getDefaultEnvironment(), FEATHER_MCP_DATA_ROOT: dataRoot, ...(process.env.FEATHER_BIN ? { FEATHER_BIN: process.env.FEATHER_BIN } : {}) },
+  env: { ...getDefaultEnvironment(), FEATHER_MCP_DATA_ROOT: dataRoot, ...(process.env.FEATHER_BIN ? { FEATHER_BIN: process.env.FEATHER_BIN } : {}),
+    ...(process.env.FEATHER_NO_SANDBOX ? { FEATHER_NO_SANDBOX: process.env.FEATHER_NO_SANDBOX } : {}) },
   stderr: "inherit"
 });
 await client.connect(transport);

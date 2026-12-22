@@ -93,13 +93,19 @@ jobs:
           cargo clippy --manifest-path installer/Cargo.toml --target-dir target/installer --all-targets -- -D warnings
           cargo test --manifest-path installer/Cargo.toml --target-dir target/installer
 
-  mcp-build:
-    name: Official MCP Server (TypeScript Build)
+  mcp-smoke:
+    name: MCP Server (build & 75 end-to-end checks on Linux)
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & targets
+        uses: Swatinem/rust-cache@v2
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -108,9 +114,23 @@ jobs:
           cache: 'npm'
           cache-dependency-path: mcp/package-lock.json
 
+      - name: Build Feather
+        run: cargo build --release
+
       - name: Install & compile TypeScript
         working-directory: mcp
         run: |
           set -euo pipefail
           npm ci
           npm run build
+
+      - name: Run MCP smoke suites against system Chrome
+        working-directory: mcp
+        env:
+          FEATHER_BIN: ${{ github.workspace }}/target/release/feather
+          FEATHER_NO_SANDBOX: '1'
+        run: |
+          set -euo pipefail
+          npm run smoke
+          npm run smoke:compat
+          npm run smoke:devtools

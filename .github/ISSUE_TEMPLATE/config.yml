@@ -1,11 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Linux Native Engine Port Roadmap
-    url: https://github.com/ShikeChen01/feather-browser/blob/main/docs/LINUX_PORT.md
-    about: See the crate-by-crate roadmap for porting Feather's pure-Rust headless engine and MCP server to Linux & Docker.
   - name: Security Vulnerability (Private Advisory)
     url: https://github.com/ShikeChen01/feather-browser/security/advisories/new
-    about: Privately report a security vulnerability in Feather Browser, its sandbox, or its MCP server.
+    about: Privately report a security vulnerability in Feather Browser or its MCP server.
   - name: Contributing Guidelines
     url: https://github.com/ShikeChen01/feather-browser/blob/main/CONTRIBUTING.md
     about: Read our quickstart first-PR guide, commit style, security invariants, and testing standards before opening a PR.
