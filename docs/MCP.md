@@ -258,7 +258,7 @@ claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/i
 | `feather_go_forward` | `tab_id`, `include_snapshot`, `timeout_ms` (`45000`) | Traverse one entry forward in the tab's browser navigation history. |
 | `feather_reload` | `tab_id`, `include_snapshot`, `timeout_ms` (`45000`) | Reload the current page from the network, discarding unsaved input state. |
 | `feather_snapshot` | `tab_id`, `mode` (`"outline"` \| `"controls"`), `selector`, `contains`, `offset` (`0`), `max_chars` (`12000`, max `25000`), `response_format` | Read the visible page outline (including same-origin `<iframe>` content) or list interactive controls with URLs and `<select>` options. Read-only. |
-| `feather_screenshot` | `tab_id`, `full_page` (`false`), `save_to` *(abs `.png`)* | Capture the visible viewport (default `1024x768`) or full page height (up to `6000` px) as PNG, returned inline (up to `3.5 MB`) and/or written exclusively to disk (`wx`). |
+| `feather_screenshot` | `tab_id`, `full_page` (`false`), `save_to` *(abs `.png`)* | Capture the visible viewport (default `1280x840`) or full page height (up to `6000` px) as PNG, returned inline (up to `3.5 MB`) and/or written exclusively to disk (`wx`). |
 | `feather_pdf` | `save_to` *(req, abs `.pdf`)*, `landscape`, `print_background`, `scale` (`0.1`–`2.0`), `paper_width` (`8.5`), `paper_height` (`11.0`), `margin_top`/`bottom`/`left`/`right` (`0.4`), `page_ranges`, `tab_id` | Render the tab under `@media print` CSS rules and save a PDF document (dimensions and margins in inches; refuses to overwrite existing files). |
 | `feather_wait_for` | `text`, `text_gone`, `selector` *(at most one)*, `timeout_ms` (`10000`), `tab_id`, `include_snapshot` (`false`) | Wait until text appears, disappears, or a CSS selector matches (including inside same-origin iframes), or wait for `timeout_ms` when no condition is given. |
 | `feather_evaluate` | `code` *(req)*, `timeout_ms` (`10000`), `tab_id` | Evaluate JavaScript in the page and return the final expression value. Awaits returned promises and formats DOM nodes with usable `eN` refs. |
@@ -277,7 +277,7 @@ claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/i
 | `feather_upload_file` | `ref` \| `selector` \| `label`, `paths` *(req, 1–20 abs paths)*, `tab_id`, `include_snapshot` | Attach local files (up to `8 MB` per file, `16 MB` total) to `<input type="file">` via CDP `DOM.setFileInputFiles`, creating real `File`/`FileList` objects and firing `input` and `change`. |
 | `feather_press_key` | `key` *(req)*, `tab_id`, `include_snapshot` | Press a key or modifier chord (`Enter`, `Tab`, `Escape`, `Backspace`, `Delete`, `Space`, arrows, `Home`/`End`/`PageUp`/`PageDown`, `F1`–`F12`, `Control+A`, `Shift+Tab`) in the focused element. |
 | `feather_scroll` | `direction` (`"down"` \| `"up"` \| `"top"` \| `"bottom"`), `pages` (`1`), `ref` \| `selector` \| `label`, `tab_id` | Scroll the viewport using wheel input by screen multiples, to top/bottom, or to bring a specific element into view. |
-| `feather_resize` | `width` (`1`–`8192`), `height` (`1`–`8192`), `device_scale_factor` (`0.25`–`4`, default `1`), `reset` (`false`), `tab_id` | Set custom CSS viewport dimensions and DPR (persists across `feather_screenshot`, including `full_page=true`), or pass `reset=true` to restore `1024x768`. |
+| `feather_resize` | `width` (`1`–`8192`), `height` (`1`–`8192`), `device_scale_factor` (`0.25`–`4`, default `1`), `reset` (`false`), `tab_id` | Set custom CSS viewport dimensions and DPR (persists across `feather_screenshot`, including `full_page=true`), or pass `reset=true` to restore `1280x840`. |
 | `feather_handle_dialog` | `accept`, `prompt_text` *(requires `accept=true`)*, `clear` (`false`), `tab_id`, `response_format` | Configure non-blocking answers for upcoming `alert()`/`confirm()`/`prompt()` dialogs and read or clear recorded dialog history. |
 | `feather_verify` | `check` *(req: `"element_visible"` \| `"text_visible"` \| `"list_visible"` \| `"value"` \| `"generate_locator"`)*, `ref` \| `selector` \| `label`, `role`, `accessible_name`, `text`, `items`, `expected_value`, `tab_id`, `response_format` | Run deterministic visibility/value assertions or generate a verified unique CSS selector and Playwright locator string for any element. |
 
@@ -509,7 +509,7 @@ All environment variables are optional and read once at server startup (`mcp/src
 | `FEATHER_MCP_COMPAT` / `--compat` | `"feather"` | `"feather"` \| `"playwright"` \| `"devtools"` \| `"both"` \| `"all"` | Select native `feather_*` (46), Playwright `browser_*` (57), DevTools (32), `both` (`feather` + `playwright`, 103), or `all` (135). |
 | `FEATHER_MCP_NAV_TIMEOUT_MS` | `45000` | `1000`–`300000` ms | Default maximum duration for page navigation and reload calls. |
 | `FEATHER_MCP_COMMAND_TIMEOUT_MS` | `20000` | `1000`–`300000` ms | Default maximum duration for individual CDP commands. |
-| `FEATHER_MCP_LAUNCH_TIMEOUT_MS` | `20000` | `1000`–`120000` ms | Maximum wait time for headless Feather startup and DevTools port binding. |
+| `FEATHER_MCP_LAUNCH_TIMEOUT_MS` | `45000` | `1000`–`120000` ms | Maximum wait time for headless Feather startup and DevTools port binding. |
 
 ### Executable Lookup Order
 

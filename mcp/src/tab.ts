@@ -1710,12 +1710,12 @@ export class Tab {
       this.customViewport = undefined;
       await this.settle(300, 80);
       const info = await this.refresh();
-      return { width: info.viewportWidth || 1024, height: info.viewportHeight || 768, deviceScaleFactor: 1, reset: true };
+      return { width: info.viewportWidth || 1280, height: info.viewportHeight || 840, deviceScaleFactor: 1, reset: true };
     }
     const width = options.width;
     const height = options.height;
     if (width === undefined || height === undefined) {
-      throw new ToolError("Give both width and height (or set reset=true to restore the default 1024x768 viewport).");
+      throw new ToolError("Give both width and height (or set reset=true to restore the default 1280x840 viewport).");
     }
     const deviceScaleFactor = options.deviceScaleFactor ?? 1;
     await this.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor, mobile: false });

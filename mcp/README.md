@@ -96,7 +96,7 @@ agy mcp remove feather
 | `feather_upload_file` | Attach one or more local files to an `<input type="file">` via CDP `DOM.setFileInputFiles` |
 | `feather_press_key` | Press a key or modifier combination (e.g. `Enter`, `Escape`, `Control+A`, `Shift+Tab`) |
 | `feather_scroll` | Scroll by screens, to top/bottom, or to an element |
-| `feather_resize` | Resize the tab viewport (`width`, `height`, `device_scale_factor`) or `reset: true` back to `1024x768` |
+| `feather_resize` | Resize the tab viewport (`width`, `height`, `device_scale_factor`) or `reset: true` back to `1280x840` |
 | `feather_handle_dialog` | Configure accept/dismiss/prompt answers for `alert()` / `confirm()` / `prompt()` and read/clear recorded dialog history |
 | `feather_verify` | Run deterministic assertions (`element_visible`, `text_visible`, `list_visible`, `value`) or generate stable CSS + Playwright locators (`generate_locator`) |
 
@@ -152,7 +152,7 @@ All environment variables and CLI flags are optional:
 | `FEATHER_MCP_COMPAT` / `--compat` | `feather` | Tool surface mode: `feather` (46), `playwright` (57), `devtools` (32), `both` (103), or `all` (135) |
 | `FEATHER_MCP_NAV_TIMEOUT_MS` | `45000` | Maximum duration for a page load (ms) |
 | `FEATHER_MCP_COMMAND_TIMEOUT_MS` | `20000` | Maximum duration for other CDP commands (ms) |
-| `FEATHER_MCP_LAUNCH_TIMEOUT_MS` | `20000` | Maximum time to wait for Feather startup (ms) |
+| `FEATHER_MCP_LAUNCH_TIMEOUT_MS` | `45000` | Maximum time to wait for Feather startup (ms) |
 
 With Claude Code, pass environment variables during registration:
 

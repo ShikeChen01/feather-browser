@@ -102,7 +102,7 @@ export function loadConfig(argv: readonly string[] = process.argv.slice(2)): Con
     profileDir: nonEmpty(process.env.FEATHER_MCP_PROFILE_DIR),
     navTimeoutMs: intFromEnv("FEATHER_MCP_NAV_TIMEOUT_MS", 45_000, 1_000, 300_000),
     commandTimeoutMs: intFromEnv("FEATHER_MCP_COMMAND_TIMEOUT_MS", 20_000, 1_000, 300_000),
-    launchTimeoutMs: intFromEnv("FEATHER_MCP_LAUNCH_TIMEOUT_MS", 20_000, 1_000, 120_000),
+    launchTimeoutMs: intFromEnv("FEATHER_MCP_LAUNCH_TIMEOUT_MS", 45_000, 1_000, 120_000),
     compat: parseCompatMode(argv),
     noSandbox
   };

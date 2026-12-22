@@ -573,6 +573,9 @@ fn build_chromium_args(
     }
     if opts.headless {
         args.push("--headless=new".to_owned());
+        // Pages get 1280x840, as on Windows. Headless Chromium subtracts the 143 px its
+        // toolbar would take, and its default window leaves pages only 780x437.
+        args.push("--window-size=1280,983".to_owned());
         args.push("--disable-gpu".to_owned());
         args.push("--hide-scrollbars".to_owned());
     }
@@ -1320,7 +1323,8 @@ fn run(opts: CliOptions) -> Result<(), String> {
         &mut guard.child,
         stderr_tail.as_deref(),
         &stop,
-        Duration::from_secs(20),
+        // A first start on a cold cloud machine can take well over ten seconds.
+        Duration::from_secs(40),
     )?
     else {
         return Ok(());

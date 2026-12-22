@@ -408,7 +408,7 @@ function statusText(status: EngineStatus): string {
   ];
   if (status.memory) {
     lines.push(
-      `Memory: ${megabytes(status.memory.totalBytes)} working set in ${plural(status.memory.processes, "process", "processes")} (browser ${megabytes(status.memory.browserBytes)}, tabs ${megabytes(status.memory.tabBytes)})`
+      `Memory: ${megabytes(status.memory.totalBytes)} ${process.platform === "linux" ? "in RAM" : "working set (memory shared between processes counts more than once)"} in ${plural(status.memory.processes, "process", "processes")} (browser ${megabytes(status.memory.browserBytes)}, tabs ${megabytes(status.memory.tabBytes)})`
     );
   }
   lines.push(`Tabs: ${status.tabs.length}`);
@@ -1162,14 +1162,14 @@ Reads the local file(s), constructs real File objects and a FileList on the inpu
     "feather_resize",
     {
       title: "Resize the viewport",
-      description: `Change the tab's viewport size in CSS pixels (and optionally its device scale factor) to test responsive/mobile layouts or adjust screenshot dimensions, or pass reset=true to restore the default 1024x768 viewport.
+      description: `Change the tab's viewport size in CSS pixels (and optionally its device scale factor) to test responsive/mobile layouts or adjust screenshot dimensions, or pass reset=true to restore the default 1280x840 viewport.
 
 The custom viewport persists across feather_screenshot (including full_page=true) until you call feather_resize again or close the tab.`,
       inputSchema: z.strictObject({
         width: z.number().int().min(1).max(8192).optional().describe("Viewport width in CSS pixels (1-8192). Required unless reset=true."),
         height: z.number().int().min(1).max(8192).optional().describe("Viewport height in CSS pixels (1-8192). Required unless reset=true."),
         device_scale_factor: z.number().min(0.25).max(4).optional().describe("Device pixel ratio (0.25-4, default 1)."),
-        reset: z.boolean().default(false).describe("Restore the default 1024x768 viewport."),
+        reset: z.boolean().default(false).describe("Restore the default 1280x840 viewport."),
         tab_id: tabId
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }

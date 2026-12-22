@@ -288,12 +288,13 @@ function linuxProcessTable(): ProcessTable {
     for (const entry of readdirSync("/proc")) {
       if (!/^\d+$/.test(entry)) continue;
       const pid = Number(entry);
-      // Resident memory in bytes: prefer smaps_rollup, fall back to status VmRSS.
+      // Proportional size: shared memory is split between the processes sharing it,
+      // so the sum is right. Resident size (the fallback) counts it once per process.
       try {
         const rollup = readFileSync(`/proc/${entry}/smaps_rollup`, "utf8");
-        const rss = /^Rss:\s+(\d+)\s+kB/m.exec(rollup);
-        if (rss?.[1]) {
-          const kb = Number(rss[1]);
+        const pss = /^Pss:\s+(\d+)\s+kB/m.exec(rollup);
+        if (pss?.[1]) {
+          const kb = Number(pss[1]);
           if (Number.isFinite(kb)) sizes.set(pid, kb * 1024);
         }
       } catch {
@@ -345,7 +346,7 @@ function linuxProcessTable(): ProcessTable {
   return { sizes, children };
 }
 
-/** Resident / working-set size in bytes and parent-child tree for all visible processes. */
+/** Memory in bytes (proportional on Linux, resident / working set elsewhere) and parent-child tree for all visible processes. */
 function processTable(): Promise<ProcessTable> {
   if (process.platform === "win32") return windowsProcessTable();
   if (process.platform === "linux") {
@@ -553,7 +554,7 @@ export class Engine {
 
     this.stderrTail = "";
     this.stopping = false;
-    const args = ["--headless", "--remote-debugging-port", "0", "--remote-allow-origins", "*", "--data-dir", dataDir];
+    const args = ["--headless", "--remote-debugging-port", "0", "--data-dir", dataDir];
     if (process.platform !== "win32") {
       // Tabs here belong to the agent, which closes them itself.
       args.push("--discard-after-secs", "0");
