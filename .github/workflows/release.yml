@@ -10,40 +10,29 @@ on:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+  # A later push must not stop a release that is already being built or uploaded.
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
   check-changes:
-    name: Check if Release Binaries Need Rebuild
+    name: Decide Whether to Build a Release
     runs-on: ubuntu-latest
     outputs:
       should_build: ${{ steps.filter.outputs.should_build }}
+      tag: ${{ steps.filter.outputs.tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
 
-      - name: Skip rebuild on doc-only pushes to main
+      - name: Build when this version is unreleased or its code changed
         id: filter
-        run: |
-          set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]] || [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            echo "should_build=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          CHANGED="$(git diff --name-only HEAD~1 HEAD 2>/dev/null || true)"
-          echo "Changed files:"
-          echo "$CHANGED"
-          if echo "$CHANGED" | grep -qvE '^(docs/|\.github/ISSUE_TEMPLATE/|.*\.md$|LICENSE$)'; then
-            echo "should_build=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Only docs/markdown changed; skipping binary rebuild."
-            echo "should_build=false" >> "$GITHUB_OUTPUT"
-          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: bash tools/release-check.sh
 
   build-windows:
     name: Windows x64 (FeatherSetup.exe + Feather-win64.zip)
@@ -247,25 +236,12 @@ jobs:
   publish-release:
     name: Publish / Update Unified GitHub Release (Win + Linux + macOS)
     if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
-    needs: [build-windows, build-linux, build-macos]
+    needs: [check-changes, build-windows, build-linux, build-macos]
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Resolve release tag from git tag or Cargo.toml
-        id: meta
-        run: |
-          set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-          else
-            VER="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')"
-            TAG="v${VER}"
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "Resolved release tag: ${TAG}"
 
       - name: Download all OS release artifacts
         uses: actions/download-artifact@v4
@@ -283,10 +259,11 @@ jobs:
       - name: Attach all OS binaries & demos to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.check-changes.outputs.tag }}
           target_commitish: ${{ github.sha }}
           make_latest: 'true'
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             release-assets/FeatherSetup.exe
             release-assets/Feather-win64.zip
