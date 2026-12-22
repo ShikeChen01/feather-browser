@@ -1,12 +1,12 @@
 //! Feather Browser entrypoint.
 //!
 //! - On **Windows**: runs the native Win32 + memory-tuned WebView2 desktop &
-//!   headless CDP shell (`src/win_main.rs`), with Feather's 4,805-domain
+//!   headless CDP shell (`src/win_main.rs`), with Feather's 4,570-domain
 //!   ad/tracker blocker, automatic tab hibernation, loopback control API, and
 //!   full Chrome DevTools Protocol support.
 //! - On **Linux & macOS**: runs the lightweight cross-platform AI Agent CDP host
 //!   (`src/unix_host.rs`) with Feather's memory-tuned Chromium flags, embedded
-//!   4,805-domain ad/tracker blocker, process-tree memory accounting, unused-tab
+//!   4,570-domain ad/tracker blocker, process-tree memory accounting, unused-tab
 //!   closing, and loopback agent control API.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]

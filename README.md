@@ -10,7 +10,7 @@
 Feather wraps the system **Chromium** runtime on **Linux** (and macOS, plus OS WebView2 on Windows) rather than shipping a partial custom engine. That keeps full web platform, WebGL, WebAssembly, and Chrome DevTools Protocol (CDP) compatibility while replacing Chrome's default multi-process memory policy with explicit Linux-first controls:
 
 - **Zero-unsafe Linux & macOS Rust host (`#![forbid(unsafe_code)]`, `src/unix_host.rs`):** Launches system Chromium/Chrome headless or windowed with V8 `--optimize-for-size`, BFCache/Prerender2/SpareRenderer disabled, `--renderer-process-limit=6`, and `/proc/<pid>/smaps_rollup` process-tree memory accounting.
-- **4,805-domain ad/tracker blocker (`src/blocklist.rs`):** `O(1)` loopback PAC script + instant HTTP `403` sink on Linux and macOS (and an equivalent flat-arena FNV-1a C++ blocker on Windows).
+- **4,570-domain ad/tracker blocker (`src/blocklist.rs`):** `O(1)` loopback PAC script + instant HTTP `403` sink on Linux and macOS (and an equivalent flat-arena FNV-1a C++ blocker on Windows).
 - **Memory limits and a control API (`--control-port`):** On Linux and macOS, background tabs nobody is using are closed when they time out (`--discard-after-secs`) or when memory passes `--memory-budget-mb`. A tab with a DevTools client attached is never closed, so agents keep their pages. On Windows, idle tabs are suspended with WebView2 `TrySuspendAsync`, and unloaded tabs reload with their scroll position; both pause while a DevTools client is connected. The loopback HTTP API covers `/state`, `/memory`, `/open`, `/unload_others` and `/quit`.
 - **Cross-platform stdio MCP server (`mcp/`):** Exposes **46 native `feather_*` tools** covering core `@playwright/mcp` and `chrome-devtools-mcp` workflows, plus `--compat playwright` (**57 `browser_*` tools**) and `--compat devtools` (**32 DevTools tools**), verified by **75 / 75** automated end-to-end checks.
 
@@ -26,7 +26,7 @@ Feather wraps the system **Chromium** runtime on **Linux** (and macOS, plus OS W
 # 1. Download the static Linux x64 host binary
 curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-linux-x64.tar.gz | tar -xz
 
-# 2. Start headless Feather with 4,805-domain PAC blocker, RAM budget, CDP & loopback fleet API
+# 2. Start headless Feather with 4,570-domain PAC blocker, RAM budget, CDP & loopback fleet API
 ./feather-linux-x64/feather \
   --headless \
   --remote-debugging-port 9222 \
@@ -65,7 +65,7 @@ Loopback fleet control endpoints on `127.0.0.1:9333`: `GET /state` · `GET /memo
 | **Compatibility Schemas** | `--compat playwright` (57 `browser_*` tools), `--compat devtools` (32 tools), `--compat both` (103), `--compat all` (135) | `browser_*` only | DevTools schema only |
 | **Network Mocking & Throttling** | Built-in (`feather_mock_network` + `feather_emulate`: offline/3G/4G/CPU 1–20×) | Route tools + offline toggle | Mock + throttle |
 | **Storage, Assertions, Traces & Heap** | `feather_storage` (`localStorage`/`sessionStorage`/`storageState`), `feather_verify`, `feather_trace_start`/`stop`, `feather_performance_insights`, `feather_heap_snapshot` | Opt-in storage/testing/tracing caps | Tracing + heap tools |
-| **Ad/Tracker Blocking** | Built-in 4,805-domain blocker (enabled by default) | None | None |
+| **Ad/Tracker Blocking** | Built-in 4,570-domain blocker (enabled by default) | None | None |
 | **Container & Process Governance** | `--no-sandbox` (`FEATHER_NO_SANDBOX=1`), `--memory-budget-mb`, `--renderer-limit`, process-group teardown | Managed browser context | User or temp profile |
 
 ### Setup & Compatibility Modes
@@ -107,9 +107,9 @@ See [`docs/MCP.md`](docs/MCP.md) for the complete 46-tool reference, full mappin
 
 | Platform | Release Archive | Contents |
 | --- | --- | --- |
-| **Linux (x64)** | [`feather-linux-x64.tar.gz`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-linux-x64.tar.gz) | `#![forbid(unsafe_code)]` Rust host wrapping system Chromium with 4,805-domain loopback PAC blocker, `/proc` RAM watchdog, `--renderer-limit`, `--headless` CDP, and fleet control API |
-| **macOS (Apple Silicon / Intel)** | [`feather-macos-arm64.tar.gz`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-macos-arm64.tar.gz) · [`feather-macos-x64.tar.gz`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-macos-x64.tar.gz) | Native Rust host wrapping system Chromium with 4,805-domain PAC blocker, RAM watchdog, `--headless` CDP, and fleet control API |
-| **Windows 10/11 (x64)** | [`FeatherSetup.exe`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/FeatherSetup.exe) · [`Feather-win64.zip`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/Feather-win64.zip) | `1.05 MiB` `feather.exe` (Native Win32 UI, tuned WebView2, 4,805-domain C++ blocker, auto-hibernation, `--headless` CDP, loopback control API) |
+| **Linux (x64)** | [`feather-linux-x64.tar.gz`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-linux-x64.tar.gz) | `#![forbid(unsafe_code)]` Rust host wrapping system Chromium with 4,570-domain loopback PAC blocker, `/proc` RAM watchdog, `--renderer-limit`, `--headless` CDP, and fleet control API |
+| **macOS (Apple Silicon / Intel)** | [`feather-macos-arm64.tar.gz`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-macos-arm64.tar.gz) · [`feather-macos-x64.tar.gz`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-macos-x64.tar.gz) | Native Rust host wrapping system Chromium with 4,570-domain PAC blocker, RAM watchdog, `--headless` CDP, and fleet control API |
+| **Windows 10/11 (x64)** | [`FeatherSetup.exe`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/FeatherSetup.exe) · [`Feather-win64.zip`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/Feather-win64.zip) | `1.05 MiB` `feather.exe` (Native Win32 UI, tuned WebView2, 4,570-domain C++ blocker, auto-hibernation, `--headless` CDP, loopback control API) |
 
 [SHA256SUMS.txt](https://github.com/ShikeChen01/feather-browser/releases/latest/download/SHA256SUMS.txt) · [All Releases](https://github.com/ShikeChen01/feather-browser/releases)
 
@@ -199,7 +199,7 @@ On Linux headless servers, Feather passes `--disable-gpu` by default to eliminat
 
 - [`docs/MCP.md`](docs/MCP.md) — Complete 46-tool MCP reference, `@playwright/mcp` (57) & `chrome-devtools-mcp` (32) schemas, architecture diagram, and examples (also [`mcp/README.md`](mcp/README.md))
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — Full 30 FPS videos, charts, methodology, tuning knobs, and raw JSON/CSV telemetry
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Linux/macOS Chromium host + Windows WebView2 architecture, 4,805-domain blocker, and isolation boundaries
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Linux/macOS Chromium host + Windows WebView2 architecture, 4,570-domain blocker, and isolation boundaries
 - [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) — Linux/Docker/macOS/Windows install, Playwright/Puppeteer, CLI flags, and loopback control API
 - [`docs/DEVELOPER.md`](docs/DEVELOPER.md) & [`CONTRIBUTING.md`](CONTRIBUTING.md) — Cross-platform builds, tests, and MCP smoke suites (`75/75`)
 - [`SECURITY.md`](SECURITY.md) & [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)

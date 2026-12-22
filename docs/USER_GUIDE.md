@@ -3,8 +3,8 @@
 Feather Browser `v1.5.0` is a native Rust host built primarily for **Linux** servers, Docker containers, headless agent pools, and Linux workstations — with full support for **macOS** and **Windows**. It wraps system Chromium on Linux and macOS (`#![forbid(unsafe_code)]` Rust host) and the OS-provided WebView2 runtime on Windows (`1.05 MiB` Rust + Win32 host) to keep full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, process caps, tracker blocking, and idle-tab suspension (Windows) or closing (Linux/macOS) over standard Chrome DevTools Protocol (CDP), a loopback HTTP control API, and stdio MCP.
 
 Platform implementation:
-- **Linux & macOS:** A `#![forbid(unsafe_code)]` Rust host (`src/unix_host.rs`) wrapping system Chromium/Chrome/Brave/Edge with a **4,805-domain** blocklist via an `O(1)` loopback PAC script + HTTP `403` sink, V8 `--optimize-for-size`, disabled BFCache/Prerender2/SpareRenderer, `--renderer-limit` process capping, a `--memory-budget-mb` watchdog (`/proc/<pid>/smaps_rollup` on Linux, `ps` on macOS) that closes unused tabs, `--no-sandbox` container support, `--headless` CDP, and the loopback HTTP control API.
-- **Windows:** A `1.05 MiB` Rust host with a native Win32 toolbar (`native/toolbar_host.cpp`) instead of an HTML/Electron chrome process, wrapping system Microsoft Edge WebView2 with the same **4,805-domain** blocklist as a flat-arena C++ table, V8 `--optimize-for-size`, WebView2 `TrySuspend` (`TrySuspendAsync`) + `EmptyWorkingSet` (`SetProcessWorkingSetSize`), scroll-preserving background tab discarding, `--headless` CDP, and the loopback HTTP control API.
+- **Linux & macOS:** A `#![forbid(unsafe_code)]` Rust host (`src/unix_host.rs`) wrapping system Chromium/Chrome/Brave/Edge with a **4,570-domain** blocklist via an `O(1)` loopback PAC script + HTTP `403` sink, V8 `--optimize-for-size`, disabled BFCache/Prerender2/SpareRenderer, `--renderer-limit` process capping, a `--memory-budget-mb` watchdog (`/proc/<pid>/smaps_rollup` on Linux, `ps` on macOS) that closes unused tabs, `--no-sandbox` container support, `--headless` CDP, and the loopback HTTP control API.
+- **Windows:** A `1.05 MiB` Rust host with a native Win32 toolbar (`native/toolbar_host.cpp`) instead of an HTML/Electron chrome process, wrapping system Microsoft Edge WebView2 with the same **4,570-domain** blocklist as a flat-arena C++ table, V8 `--optimize-for-size`, WebView2 `TrySuspend` (`TrySuspendAsync`) + `EmptyWorkingSet` (`SetProcessWorkingSetSize`), scroll-preserving background tab discarding, `--headless` CDP, and the loopback HTTP control API.
 - **Web Platform Compatibility:** 3D WebGL/WebGPU (`60.2 FPS` on HexGL), WebSockets, WebAssembly (WASM), Shadow DOM, modern Forms, iframes, and Service Workers run directly on the underlying Chromium / WebView2 engine.
 
 ---
@@ -119,13 +119,13 @@ Each MCP server lazily spawns a private headless Feather process with an isolate
 | `--remote-allow-origins <LIST>` | loopback only | Linux, macOS, Win | Comma-separated allowed WebSocket `Origin` values (e.g. `*` or `http://localhost:3000`). |
 | `--control-port <PORT>` | off | Linux, macOS, Win | Enable loopback HTTP JSON control API (`127.0.0.1:<PORT>`). |
 | `--data-dir` / `--user-data-dir <PATH>` | isolated | Linux, macOS, Win | Profile directory (or set `FEATHER_DATA_DIR`). |
-| `--no-blocker` | blocker on | Linux, macOS, Win | Disable Feather's built-in 4,805-domain ad/tracker blocker. |
+| `--no-blocker` | blocker on | Linux, macOS, Win | Disable Feather's built-in 4,570-domain ad/tracker blocker. |
 | `--close-after-ms <MS>` | off | Linux, macOS, Win | Exit cleanly after `<MS>` ms (useful for bounded jobs and CI smoke checks). |
 | `--memory-budget-mb <MB>` | `1200` | Linux, macOS | Above this, close background tabs unused for at least 30 s, longest idle first. |
 | `--discard-after-secs <SECS>` | `600` | Linux, macOS | Close background tabs that have been unused for `<SECS>`. |
 | `--renderer-limit <N>` | `6` | Linux, macOS | Cap Chromium renderer process count. |
 | `--browser-bin <PATH>` | auto | Linux, macOS | Override Chromium/Chrome binary path (or set `FEATHER_BROWSER_BIN`). |
-| `--extra-blocklist <PATH>` | none | Linux, macOS | Load an additional domain blocklist file alongside the built-in 4,805 domains. |
+| `--extra-blocklist <PATH>` | none | Linux, macOS | Load an additional domain blocklist file alongside the built-in 4,570 domains. |
 | `--no-sandbox` | off | Linux, macOS | Pass `--no-sandbox` inside restricted Linux/macOS containers. |
 | `--native-ui` / `--webview-ui` | `--native-ui` | Windows | Choose Feather's native Win32 toolbar (default) or the optional HTML toolbar. |
 

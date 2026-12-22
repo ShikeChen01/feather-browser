@@ -242,7 +242,7 @@ Options:
   --data-dir <PATH>              Profile directory (alias: --user-data-dir; or set FEATHER_DATA_DIR)
   --native-ui                    Use pure-Win32 native toolbar (default)
   --webview-ui                   Use classic HTML toolbar
-  --no-blocker                   Disable built-in 4,805-domain ad/tracker blocker
+  --no-blocker                   Disable built-in 4,570-domain ad/tracker blocker
   --close-after-ms <MS>          Exit cleanly after MS milliseconds (useful for CI/smoke tests)
   -V, --version                  Print version and platform
   -h, --help                     Print this help message

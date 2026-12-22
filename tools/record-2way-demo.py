@@ -580,7 +580,7 @@ class TwoWayHud:
         badge_f = f"{ratio:.1f}x LESS RAM (-{pct_saved:.0f}%)" if ratio >= 1.15 else "100% WEB COMPAT"
         card(
             12, 952, (11, 31, 37), (20, 184, 166), (45, 212, 191),
-            "FEATHER BROWSER v1.0.1", "Native Win32 UI · Tuned WebView2 · 4,805-Host Blocker · Auto-Hibernate",
+            "FEATHER BROWSER v1.0.1", "Native Win32 UI · Tuned WebView2 · 4,570-Host Blocker · Auto-Hibernate",
             f["private_ws_mb"], f["private_commit_mb"], f["procs"],
             badge_f, (6, 95, 70), True,
         )
@@ -679,7 +679,7 @@ class TwoWayHud:
         draw.text((1005, 826), "How Feather Cuts Chrome RAM Without Breaking Sites", font=self.f_brand, fill=(125, 211, 252))
         draw.text((1005, 868), "1. Native Win32 UI + Lazy WebView2  (eliminates browser chrome overhead)", font=self.f_ec_sub, fill=(226, 232, 240))
         draw.text((1005, 904), "2. V8 --optimize-for-size + disabled BFCache / Prerender2 / SpareRenderer", font=self.f_ec_sub, fill=(226, 232, 240))
-        draw.text((1005, 940), "3. 4,805-host C++ tracker blocker + scroll-preserving hibernation + OS trim", font=self.f_ec_sub, fill=(186, 230, 253))
+        draw.text((1005, 940), "3. 4,570-host C++ tracker blocker + scroll-preserving hibernation + OS trim", font=self.f_ec_sub, fill=(186, 230, 253))
         return img
 
 

@@ -2071,7 +2071,7 @@ async def capture_and_render_video2(raw_dir: Path) -> dict:
             (20, 184, 166),
             (45, 212, 191),
             "FEATHER BROWSER v1.5.0",
-            "Native Win32 UI • Tuned WebView2 • 4,805-Host Blocker • Auto-Hibernate",
+            "Native Win32 UI • Tuned WebView2 • 4,570-Host Blocker • Auto-Hibernate",
             f_ws,
             f_m["private_commit_mb"],
             f_m["procs"],
@@ -2168,7 +2168,7 @@ async def capture_and_render_video2(raw_dir: Path) -> dict:
         draw_round_rect(draw, [975, 774, 1850, 1018], 14, fill=(17, 24, 39), outline=(56, 189, 248), width=2)
         draw.text((1005, 798), "Why Feather Uses Less Memory Across Real Sites", font=font("bold", 20), fill=C_SKY_LT)
         draw.text((1005, 840), "1. Native Win32 UI + Lazy WebView2 initialization (low idle baseline)", font=font("regular", 18), fill=C_TEXT)
-        draw.text((1005, 878), "2. Built-in 4,805-host tracker/ad blocker strips third-party bloat", font=font("regular", 18), fill=C_TEXT)
+        draw.text((1005, 878), "2. Built-in 4,570-host tracker/ad blocker strips third-party bloat", font=font("regular", 18), fill=C_TEXT)
         draw.text((1005, 916), "3. 30s idle auto-hibernation + 1-click /unload_others background discard", font=font("regular", 18), fill=(186, 230, 253))
         draw.text((1005, 956), "Raw data: docs/results/2026-12-21-v15-desktop-10site.json", font=font("mono", 14), fill=C_MUTED)
         return img
@@ -2704,7 +2704,7 @@ async def capture_and_render_video3(raw_dir: Path) -> dict:
                     (("[OK] " if i < stage else (">>> " if i == stage else "    ")) + c.replace("feather_", "cdp_"), C_CHROME_LT if i == stage else (C_TEXT if i < stage else C_DIM))
                     for i, c in enumerate(cmds)
                 ]
-                fe_con.append((f"  -> Live RAM: {fe_r['private_ws_mb']:.1f} MiB ({fe_r['procs']}p) | Built-in 4,805-host tracker shield ON", C_SKY_LT))
+                fe_con.append((f"  -> Live RAM: {fe_r['private_ws_mb']:.1f} MiB ({fe_r['procs']}p) | Built-in 4,570-host tracker shield ON", C_SKY_LT))
                 ch_con.append((f"  -> Live RAM: {ch_r['private_ws_mb']:.1f} MiB ({ch_r['procs']}p) | Stock Chrome 159 guest session", C_MUTED))
 
             elif t < 40.0:

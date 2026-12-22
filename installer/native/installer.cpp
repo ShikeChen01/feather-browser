@@ -640,7 +640,7 @@ extern "C" uint32_t feather_ui_show_install_dialog(
             primary_btn_text =
                 L"Update & Reinstall Feather Browser (Native Win32 UI)\n"
                 L"Recommended \u2014 closes Feather, removes older files, and installs v" + ver +
-                L" (100% Web Compat + 4,805-Domain Blocker + Tab Hibernation)";
+                L" (100% Web Compat + 4,570-Domain Blocker + Tab Hibernation)";
             secondary_btn_text =
                 L"Update & Reinstall Feather Browser (Classic HTML Toolbar)\n"
                 L"Closes Feather, removes older files, and installs v" + ver + L" with the classic HTML toolbar";
@@ -650,7 +650,7 @@ extern "C" uint32_t feather_ui_show_install_dialog(
             primary_btn_text =
                 L"Clean Reinstall Feather Browser (Native Win32 UI)\n"
                 L"Recommended \u2014 closes Feather, replaces mismatched files, and installs v" + ver +
-                L" (100% Web Compat + 4,805-Domain Blocker + Tab Hibernation)";
+                L" (100% Web Compat + 4,570-Domain Blocker + Tab Hibernation)";
             secondary_btn_text =
                 L"Clean Reinstall Feather Browser (Classic HTML Toolbar)\n"
                 L"Closes Feather, replaces mismatched files, and installs v" + ver + L" with the classic HTML toolbar";
@@ -670,7 +670,7 @@ extern "C" uint32_t feather_ui_show_install_dialog(
             instruction = L"Install " + name + L" v" + ver;
             primary_btn_text =
                 L"Install Feather Browser (Recommended \u2014 Native Win32 UI)\n"
-                L"Memory-tuned WebView2 with 100% web compatibility, 4,805-domain blocker & auto-hibernation";
+                L"Memory-tuned WebView2 with 100% web compatibility, 4,570-domain blocker & auto-hibernation";
             secondary_btn_text =
                 L"Install Feather Browser (Classic HTML Toolbar)\n"
                 L"Uses the embedded HTML toolbar instead of the native Win32 toolbar";

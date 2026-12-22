@@ -511,7 +511,7 @@ def build_agent_portal_html() -> str:
   <section class="kpis">
     <div class="kpi"><div class="kpi-label">Active Fleet</div><div class="kpi-val" id="kpi-workers">5</div></div>
     <div class="kpi"><div class="kpi-label">Web &amp; CDP</div><div class="kpi-val" style="color:#34d399">28 / 28</div></div>
-    <div class="kpi"><div class="kpi-label">Host Shield</div><div class="kpi-val" style="color:#34d399">4,805</div></div>
+    <div class="kpi"><div class="kpi-label">Host Shield</div><div class="kpi-val" style="color:#34d399">4,570</div></div>
     <div class="kpi"><div class="kpi-label">MCP Parity</div><div class="kpi-val" style="color:#38bdf8">100% PW+CDT</div></div>
   </section>
   <section class="grid">
@@ -668,7 +668,7 @@ def build_fleet_archetype_html(archetype: str, tab_idx: int) -> str:
   <article class="lead">
     <div class="kicker">Browser Engineering &bull; Special Report</div>
     <h1>Memory-Tuned Native Browser Hosts Deliver 100% Web Compatibility at a Fraction of Chrome's Footprint</h1>
-    <p>Feather Browser v1.5.0 pairs a 1.05 MiB native Win32 shell with a memory-tuned WebView2 runtime, 4,805-domain blocker, and automatic background hibernation.</p>
+    <p>Feather Browser v1.5.0 pairs a 1.05 MiB native Win32 shell with a memory-tuned WebView2 runtime, 4,570-domain blocker, and automatic background hibernation.</p>
     <div class="quote">"1-click background unload drops 25 live tabs down to under 20 MiB while keeping instant tab restoration."</div>
     <p>Benchmarks across editorial layouts, dynamic SaaS dashboards, and 500-row financial tables confirm 100% text extraction parity with Chrome 159.</p>
   </article>
@@ -2426,7 +2426,7 @@ def render_video_1_demo(agent_data: dict, fleet_data: dict, bin_sizes: dict, v15
                     act_fe = [
                         ("$ feather --headless --remote-debugging-port 9222", C_FEATHER_LT),
                         (f"  -> CDP 1.3 ready in {afe['cold_start_ms']:.0f} ms (1.05 MiB binary)", C_TEXT),
-                        (f"  -> Page loaded in {afe['first_load_ms']:.1f} ms • 4,805-host shield ON", C_FEATHER_LT),
+                        (f"  -> Page loaded in {afe['first_load_ms']:.1f} ms • 4,570-host shield ON", C_FEATHER_LT),
                         ("  -> Native Win32 host + memory-tuned WebView2", C_MUTED),
                     ]
                     act_ch = [
@@ -2886,7 +2886,7 @@ def render_video_3_real_world_agent(data: dict, bin_sizes: dict) -> dict:
                 ]
                 fe_console = [(( "[OK] " if i < active_i else (">>> " if i == active_i else "    ")) + c, C_FEATHER_LT if i == active_i else (C_TEXT if i < active_i else C_DIM)) for i, c in enumerate(cmds)]
                 ch_console = [(( "[OK] " if i < active_i else (">>> " if i == active_i else "    ")) + c.replace("feather_", "cdp_"), C_CHROME_LT if i == active_i else (C_TEXT if i < active_i else C_DIM)) for i, c in enumerate(cmds)]
-                fe_console.append((f"  -> Live RAM: {fe_r['private_ws_mb']:.1f} MiB ({fe_r['procs']}p) | 4,805-host tracker shield ON", C_SKY_LT))
+                fe_console.append((f"  -> Live RAM: {fe_r['private_ws_mb']:.1f} MiB ({fe_r['procs']}p) | 4,570-host tracker shield ON", C_SKY_LT))
                 ch_console.append((f"  -> Live RAM: {ch_r['private_ws_mb']:.1f} MiB ({ch_r['procs']}p) | Stock Chrome 159", C_MUTED))
                 fe_pill, ch_pill = f"{fe_r['private_ws_mb']:.1f} MiB ({fe_r['procs']}p)", f"{ch_r['private_ws_mb']:.1f} MiB ({ch_r['procs']}p)"
 
@@ -2900,7 +2900,7 @@ def render_video_3_real_world_agent(data: dict, bin_sizes: dict) -> dict:
                 vids = ["".join(ch_c for ch_c in v if 32 <= ord(ch_c) < 127).strip() for v in raw_vids]
                 fe_console = [
                     ("[OK] > feather_navigate('https://www.youtube.com/results?search_query=rust+programming')", C_TEXT),
-                    (f">>> > feather_scroll(y={s_idx*420}px) — Guest session, 4,805-domain shield active", C_FEATHER_LT),
+                    (f">>> > feather_scroll(y={s_idx*420}px) — Guest session, 4,570-domain shield active", C_FEATHER_LT),
                     (f"  -> Extracted Live Video #1: {vids[0][:56]}", C_SKY_LT),
                     (f"  -> Extracted Live Video #2: {(vids[1] if len(vids) > 1 else vids[0])[:56]}", C_TEXT),
                     (f"  -> Live YouTube RAM: {fe_r['private_ws_mb']:.1f} MiB ({fe_r['procs']}p) vs Chrome {ch_r['private_ws_mb']:.1f} MiB ({ch_r['procs']}p)", C_FEATHER_LT),

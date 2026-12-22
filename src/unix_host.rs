@@ -1,6 +1,6 @@
 //! Cross-platform AI Agent Browser Host for Linux & macOS.
 //!
-//! Launches a memory-tuned Chromium runtime with Feather's 4,805-domain
+//! Launches a memory-tuned Chromium runtime with Feather's 4,570-domain
 //! ad/tracker blocker (zero-overhead O(1) loopback PAC + instant sink),
 //! exposes Chrome DevTools Protocol (`--remote-debugging-port`) cleanly for
 //! Playwright / Puppeteer / Browser-Use / MCP agents, provides Feather's
@@ -296,7 +296,7 @@ Options:
   --discard-after-secs <SECS>    Close background tabs unused for SECS (default: 600, 0 = off)
                                  Tabs with a DevTools client attached (Playwright, MCP) are never closed
   --renderer-limit <N>           Cap Chromium renderer processes (default: 6)
-  --no-blocker                   Disable built-in 4,805-domain ad/tracker blocker
+  --no-blocker                   Disable built-in 4,570-domain ad/tracker blocker
   --no-sandbox                   Pass --no-sandbox to Chromium (for Docker / Linux CI containers)
   --extra-blocklist <FILE>       Append custom ad/tracker domains (one per line or hosts format)
   --close-after-ms <MS>          Exit cleanly after MS milliseconds (useful for CI/smoke tests)

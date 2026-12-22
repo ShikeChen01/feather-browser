@@ -13,7 +13,7 @@ All contributors and maintainers are expected to uphold our [Code of Conduct](CO
 Build and test unified **Feather Browser `v1.5.0`** and the official MCP server directly on **Windows, Linux, or macOS**:
 
 1. **Cross-platform browser host (`src/unix_host.rs`, `src/win_main.rs`, `src/blocklist.rs`, `src/control.rs`):**
-   Improve CLI ergonomics, memory governance, 4,805-domain blocking, Docker workflows, CDP discovery, or the loopback fleet control API.
+   Improve CLI ergonomics, memory governance, 4,570-domain blocking, Docker workflows, CDP discovery, or the loopback fleet control API.
 2. **Official MCP server (`mcp/`):**
    Cross-platform Node.js 22+ TypeScript MCP server (`37` native `feather_*` tools + `21` `@playwright/mcp` `browser_*` compat tools; verified by `npm run smoke` and `npm run smoke:compat`).
 3. **Windows native helpers & installer (`native/`, `installer/`):**
@@ -38,12 +38,12 @@ Build and test unified **Feather Browser `v1.5.0`** and the official MCP server 
 
 | Directory | Role |
 | --- | --- |
-| `src/` | Unified Rust browser host, CLI, 4,805-domain blocklist, loopback fleet control API, and OS hosts (`unix_host.rs` for Linux/macOS, `win_main.rs` + `view.rs` + `native_ui.rs` for Windows) |
-| `native/` | Windows C++20 native helpers (Win32 toolbar host, flat-arena 4,805-domain blocker, process-tree memory accounting) |
+| `src/` | Unified Rust browser host, CLI, 4,570-domain blocklist, loopback fleet control API, and OS hosts (`unix_host.rs` for Linux/macOS, `win_main.rs` + `view.rs` + `native_ui.rs` for Windows) |
+| `native/` | Windows C++20 native helpers (Win32 toolbar host, flat-arena 4,570-domain blocker, process-tree memory accounting) |
 | `mcp/` | Official `v1.5.0` cross-platform Model Context Protocol server (`feather-mcp-server`) — 37 native tools + 21 Playwright compat tools |
 | `installer/` | Windows native installer (`FeatherSetup.exe`) and uninstaller |
 | `ui/` | Isolated browser chrome UI assets |
-| `assets/` | Built-in 4,805-domain blocklist (`blocklist.txt`) and icons |
+| `assets/` | Built-in 4,570-domain blocklist (`blocklist.txt`) and icons |
 | `tools/` | Release packaging (`pack-release.ps1`), benchmark harnesses, chart generators, and demo builders |
 | `docs/` | Architecture ([`ARCHITECTURE.md`](docs/ARCHITECTURE.md)), MCP guide ([`MCP.md`](docs/MCP.md)), user/developer guides, and benchmark data |
 
@@ -179,7 +179,7 @@ When modifying the browser host, blocker, control API, or MCP server, preserve t
    - Automation and MCP sessions always run in dedicated `--data-dir` profiles (ephemeral by default) and never attach to or inspect a user's interactive browser window.
    - Clean up temporary session profiles and orphaned headless instances strictly via their recorded loopback DevTools `wsUrl`.
 3. **Blocker & native FFI safety:**
-   - Keep the 4,805-domain blocker zero-interference with CDP and loopback traffic.
+   - Keep the 4,570-domain blocker zero-interference with CDP and loopback traffic.
    - Maintain bounds-checked, RAII-managed native memory across all `native/` C++20 modules.
 4. **Private security reporting:**
    - Do **not** open public issues or PRs for unpatched security vulnerabilities. Follow [SECURITY.md](SECURITY.md).

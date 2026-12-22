@@ -136,7 +136,7 @@ Lightweight, Low-RAM Browser Runtime Built for AI Agents & Modern Web Workloads
 Quick Start
 -----------
 - Double-click "feather.exe" (or "Feather Browser.cmd") to launch Feather
-  Browser (memory-tuned WebView2 + native Win32 toolbar, 4,805-domain
+  Browser (memory-tuned WebView2 + native Win32 toolbar, 4,570-domain
   ad/tracker blocker, automatic idle-tab hibernation, and 1-click Unload Tabs).
 - Click the gear icon in the toolbar at any time to choose your Search Engine
   (Google, DuckDuckGo, Bing, Brave, Startpage), toggle Ad & Tracker Blocking,

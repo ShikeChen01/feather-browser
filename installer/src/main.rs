@@ -617,7 +617,7 @@ impl ExistingInstall {
         match self.status {
             InstallStatus::Fresh => {
                 "Feather Browser v1.5.0 \u{2014} memory-tuned Windows WebView2 + pure-Win32 native \
-                 UI with 100% web compatibility, 4,805-domain ad/tracker blocker, automatic tab \
+                 UI with 100% web compatibility, 4,570-domain ad/tracker blocker, automatic tab \
                  hibernation, and full Chrome DevTools Protocol (CDP) for AI agents."
                     .to_owned()
             }

@@ -689,7 +689,7 @@ function buildArchetypeTechDocs() {
   </aside>
   <main>
     <h1>Feather Browser v1.5.0 Reference</h1>
-    <p>Feather pairs a native Win32/Unix low-RAM browser host with 100% Chromium web compatibility, built-in 4,805-host tracker blocking, and full CDP parity for desktop users and AI agents.</p>
+    <p>Feather pairs a native Win32/Unix low-RAM browser host with 100% Chromium web compatibility, built-in 4,570-host tracker blocking, and full CDP parity for desktop users and AI agents.</p>
     <div class="callout">
       <strong>Performance Note:</strong> Feather ships as a ~1 MB native executable, enforces strict memory tuning and auto-hibernation, and eliminates background telemetry bloat.
     </div>
@@ -717,7 +717,7 @@ function buildArchetypeNewsEditorial() {
   const articles = [
     ['Systems', 'Memory-Tuned Native Browser Hosts Cut RAM Without Sacrificing Web Compat', 'Engineering teams running parallel LLM workflows and daily browsing report steep reductions in memory pressure.'],
     ['AI Agents', 'Structured Snapshots Replace Fragile Pixel-Only Web Automation', 'Semantic DOM outlines paired with targeted screenshots reduce token spend across multi-step tasks.'],
-    ['Privacy', 'Built-In 4,805-Host Ad & Tracker Blocking Cuts Network Overhead', 'Blocking tracking pixels and ad scripts before execution speeds up page loads and lowers heap usage.'],
+    ['Privacy', 'Built-In 4,570-Host Ad & Tracker Blocking Cuts Network Overhead', 'Blocking tracking pixels and ad scripts before execution speeds up page loads and lowers heap usage.'],
     ['Protocols', 'CDP v1.5 Brings Full Fetch Interception and Emulation Support', 'Developers can mock APIs, emulate dark mode, and override timezones across desktop and headless sessions.'],
     ['Benchmarks', 'Measuring Marginal RAM per Tab Across 25 Concurrent Workloads', 'Full OS process-tree accounting reveals hidden helper process overhead in multi-process browsers.'],
     ['Standards', '100% HTML5, Shadow DOM, WebSocket, and CSS Grid Compatibility', 'Full standards compliance ensures enterprise dashboards, SPAs, and modern web apps work out of the box.'],

@@ -1,6 +1,6 @@
 # Feather Browser `v1.5.0` — Benchmarks, 30 FPS Desktop Recordings & Tradeoffs
 
-Feather Browser `v1.5.0` is a lightweight Rust host built primarily for **Linux** servers, containers, and agent workloads (with native macOS and Windows builds), wrapping system Chromium (Linux/macOS) or OS WebView2 (Windows) with explicit memory controls, a 4,805-domain blocker, and an MCP server. Every measurement and 30 FPS recording below is reproducible locally via scripts in [`tools/`](../tools/).
+Feather Browser `v1.5.0` is a lightweight Rust host built primarily for **Linux** servers, containers, and agent workloads (with native macOS and Windows builds), wrapping system Chromium (Linux/macOS) or OS WebView2 (Windows) with explicit memory controls, a 4,570-domain blocker, and an MCP server. Every measurement and 30 FPS recording below is reproducible locally via scripts in [`tools/`](../tools/).
 
 *Cross-platform benchmark scripts (`tools/benchmark-suite.mjs`, `tools/bench-tradeoffs.mjs`) run natively on Linux, macOS, and Windows. The reference 30 FPS desktop captures and telemetry below were collected on a dedicated GPU workstation (Intel Core i5-12600KF, 32 GB RAM, NVIDIA RTX 3070 Ti, Windows 11 x64 `10.0.26300`) comparing Feather Browser `v1.5.0` vs. Google Chrome `159.0.8154.108`.*
 
@@ -55,7 +55,7 @@ Before the 30-second mark, Feather's lead on Windows is about the same size as o
 | **Cold Start Page Idle** | **2.6 MiB** / 3.4 MiB (0 WebView2) | ~140 MiB / ~270 MiB (11p) | Native Win32 Start Page spawns zero WebView2 processes until navigation |
 | **1 Tab** (DuckDuckGo) | **148.4 MiB** / 245.2 MiB (8p) | 243.8 MiB / 394.0 MiB (11p) | 1.64× lower Private WS, 1.61× lower Commit |
 | **5 Tabs Open** | **153.8 MiB** / 609.0 MiB (12p) | 510.6 MiB / 749.4 MiB (16p) | 3.32× lower Private WS, 1.23× lower Commit |
-| **10 Tabs Active Tour** (GitHub / Python.org / YouTube) | **299.5–397.4 MiB** / 1,467.7–1,495.9 MiB (20–22p) | 1,490.9–1,566.3 MiB / 2,300.8–2,317.8 MiB (45–52p) | Active scrolling across live sites; 4,805-domain blocker active |
+| **10 Tabs Active Tour** (GitHub / Python.org / YouTube) | **299.5–397.4 MiB** / 1,467.7–1,495.9 MiB (20–22p) | 1,490.9–1,566.3 MiB / 2,300.8–2,317.8 MiB (45–52p) | Active scrolling across live sites; 4,570-domain blocker active |
 | **10 Tabs Auto-Frozen** (+34s idle, 30s hibernate) | **146.1 MiB** / 1,262.8 MiB (20p) | 1,403.3 MiB / 2,074.7 MiB (47p) | WebView2 `TrySuspendAsync` + `SetProcessWorkingSetSize` |
 | **Background Tabs Discarded** (`/unload_others`) | **46.7 MiB** / 702.8 MiB (10p) | 1,380.8 MiB / 2,056.8 MiB (47p) | 9 inactive tabs discarded (reloaded on demand with scroll restore); Chrome retains all 10 |
 
