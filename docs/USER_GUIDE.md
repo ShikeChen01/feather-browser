@@ -1,9 +1,9 @@
 # Feather Browser `v1.5.0` — CLI & Agent User Guide
 
-Feather Browser `v1.5.0` is a native Rust host built primarily for **Linux** servers, Docker containers, headless agent pools, and Linux workstations — with full support for **macOS** and **Windows**. It wraps system Chromium on Linux and macOS (`#![forbid(unsafe_code)]` Rust host) and the OS-provided WebView2 runtime on Windows (`1.05 MiB` Rust + Win32 host) to keep full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, process caps, tracker blocking, and idle-tab suspension/discarding over standard Chrome DevTools Protocol (CDP), a loopback HTTP control API, and stdio MCP.
+Feather Browser `v1.5.0` is a native Rust host built primarily for **Linux** servers, Docker containers, headless agent pools, and Linux workstations — with full support for **macOS** and **Windows**. It wraps system Chromium on Linux and macOS (`#![forbid(unsafe_code)]` Rust host) and the OS-provided WebView2 runtime on Windows (`1.05 MiB` Rust + Win32 host) to keep full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, process caps, tracker blocking, and idle-tab suspension (Windows) or closing (Linux/macOS) over standard Chrome DevTools Protocol (CDP), a loopback HTTP control API, and stdio MCP.
 
 Platform implementation:
-- **Linux & macOS:** A `#![forbid(unsafe_code)]` Rust host (`src/unix_host.rs`) wrapping system Chromium/Chrome/Brave/Edge with a **4,805-domain** blocklist via an `O(1)` loopback PAC script + HTTP `403` sink, V8 `--optimize-for-size`, disabled BFCache/Prerender2/SpareRenderer, `--renderer-limit` process capping, a `--memory-budget-mb` watchdog (`/proc/<pid>/smaps_rollup` on Linux, `ps` on macOS) for idle tab discarding, `--no-sandbox` container support, `--headless` CDP, and the loopback HTTP control API.
+- **Linux & macOS:** A `#![forbid(unsafe_code)]` Rust host (`src/unix_host.rs`) wrapping system Chromium/Chrome/Brave/Edge with a **4,805-domain** blocklist via an `O(1)` loopback PAC script + HTTP `403` sink, V8 `--optimize-for-size`, disabled BFCache/Prerender2/SpareRenderer, `--renderer-limit` process capping, a `--memory-budget-mb` watchdog (`/proc/<pid>/smaps_rollup` on Linux, `ps` on macOS) that closes unused tabs, `--no-sandbox` container support, `--headless` CDP, and the loopback HTTP control API.
 - **Windows:** A `1.05 MiB` Rust host with a native Win32 toolbar (`native/toolbar_host.cpp`) instead of an HTML/Electron chrome process, wrapping system Microsoft Edge WebView2 with the same **4,805-domain** blocklist as a flat-arena C++ table, V8 `--optimize-for-size`, WebView2 `TrySuspend` (`TrySuspendAsync`) + `EmptyWorkingSet` (`SetProcessWorkingSetSize`), scroll-preserving background tab discarding, `--headless` CDP, and the loopback HTTP control API.
 - **Web Platform Compatibility:** 3D WebGL/WebGPU (`60.2 FPS` on HexGL), WebSockets, WebAssembly (WASM), Shadow DOM, modern Forms, iframes, and Service Workers run directly on the underlying Chromium / WebView2 engine.
 
@@ -121,8 +121,8 @@ Each MCP server lazily spawns a private headless Feather process with an isolate
 | `--data-dir` / `--user-data-dir <PATH>` | isolated | Linux, macOS, Win | Profile directory (or set `FEATHER_DATA_DIR`). |
 | `--no-blocker` | blocker on | Linux, macOS, Win | Disable Feather's built-in 4,805-domain ad/tracker blocker. |
 | `--close-after-ms <MS>` | off | Linux, macOS, Win | Exit cleanly after `<MS>` ms (useful for bounded jobs and CI smoke checks). |
-| `--memory-budget-mb <MB>` | `1200` | Linux, macOS | Automatically discard/close oldest idle background tabs above budget. |
-| `--discard-after-secs <SECS>` | `600` | Linux, macOS | Automatically discard/close idle background tabs after `<SECS>`. |
+| `--memory-budget-mb <MB>` | `1200` | Linux, macOS | Above this, close background tabs unused for at least 30 s, longest idle first. |
+| `--discard-after-secs <SECS>` | `600` | Linux, macOS | Close background tabs that have been unused for `<SECS>`. |
 | `--renderer-limit <N>` | `6` | Linux, macOS | Cap Chromium renderer process count. |
 | `--browser-bin <PATH>` | auto | Linux, macOS | Override Chromium/Chrome binary path (or set `FEATHER_BROWSER_BIN`). |
 | `--extra-blocklist <PATH>` | none | Linux, macOS | Load an additional domain blocklist file alongside the built-in 4,805 domains. |
@@ -133,7 +133,23 @@ Each MCP server lazily spawns a private headless Feather process with an isolate
 All control endpoints bind strictly to `127.0.0.1`:
 - `GET /state` — active tab list, target IDs, process count, and live tree RAM (MB)
 - `GET /memory` — live private RAM across the entire process tree
-- `GET /open?url=<encoded>` — open a new tab
-- `GET /select?index=<N>` / `GET /close?index=<N>` — activate or close a tab
-- `GET /unload_others` — release background tab memory (on Linux/macOS/headless sessions, closes excess background pages; on interactive Windows sessions, discards background tabs while retaining their URL to reload on demand)
-- `GET /quit` — shut down cleanly and release all child processes
+- `POST /open?url=<encoded>` — open a new tab
+- `POST /select?index=<N>` / `POST /close?index=<N>` — activate or close a tab
+- `POST /unload_others` — release background tab memory. **On Linux and macOS this closes every tab except the most recently used one**, including tabs a client is driving. On Windows, background tabs are unloaded and reload when selected.
+- `POST /quit` — shut down cleanly and release all child processes
+
+```bash
+curl http://127.0.0.1:9333/state
+curl -X POST 'http://127.0.0.1:9333/open?url=https%3A%2F%2Fexample.com'
+```
+
+Routes that change something require `POST`. Requests made by web pages, or with a `Host` other than `127.0.0.1` or `localhost`, get `403`.
+
+### When Linux and macOS close tabs
+`--memory-budget-mb` and `--discard-after-secs` **close** tabs; they cannot be restored. Feather never closes:
+- the most recently used tab, or
+- a tab with a DevTools client attached. Playwright and Puppeteer attach to every tab in the browser, so while one is connected no tab is closed automatically, and going over budget only prints a warning.
+
+Set both flags to `0` to turn this off.
+
+On Windows, idle tabs are suspended after 30 s and unloaded after 10 min (`suspend_after_secs` and `discard_after_secs` in `config.json`). That also pauses while another program is connected to the DevTools port.

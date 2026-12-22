@@ -26,7 +26,7 @@ All three schemas are verified end-to-end by **75/75** automated smoke checks ag
 
 | Capability | Feather MCP (`feather-mcp-server` v1.5.0) | `@playwright/mcp` (Microsoft) | `chrome-devtools-mcp` (Google) |
 | --- | --- | --- | --- |
-| **Runtime & memory controls** | System Chromium (Linux/macOS, `#![forbid(unsafe_code)]` Rust host) or system WebView2 (Windows, `1.05 MiB` Rust host) with `4,805`-domain blocker, V8 `--optimize-for-size`, disabled BFCache/Prerender2/SpareRenderer, capped renderers, and idle discarding/suspension | Playwright-managed Chromium with default Chromium flags | Local Chrome/Chromium instance with default flags |
+| **Runtime & memory controls** | System Chromium (Linux/macOS, `#![forbid(unsafe_code)]` Rust host) or system WebView2 (Windows, `1.05 MiB` Rust host) with `4,805`-domain blocker, V8 `--optimize-for-size`, disabled BFCache/Prerender2/SpareRenderer, capped renderers, and idle-tab suspension on Windows | Playwright-managed Chromium with default Chromium flags | Local Chrome/Chromium instance with default flags |
 | **Browser binary** | Uses system Chromium/Chrome (Linux/macOS) or system WebView2 (Windows) | Requires ~150–400 MB Playwright Chromium download | Requires installed Chrome / Chromium binary |
 | **Web platform** | Chromium (WebGL, WebSockets, WASM, Shadow DOM, Forms, iframes) | Chromium | Chromium |
 | **Profile isolation & lifecycle** | Private headless instance + ephemeral session directory by default, loopback `wsUrl`-verified orphan cleanup, separate from interactive windows | Managed browser context / `--isolated` option | Attaches to or launches Chrome profile |

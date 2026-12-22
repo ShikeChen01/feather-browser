@@ -13,7 +13,36 @@ python3 tools/generate-v15-charts.py --input docs/results/2026-12-21-v15-benchma
 
 ---
 
-## 1. 10 Real Public Websites — 30 FPS Desktop Recording (`v1.5.0` vs. Chrome 159)
+## Linux: 10 Live Websites (Headless)
+
+| 10 live sites, all tabs open (Linux, headless) | Private memory, median (range) | PSS | Processes | vs. Chrome |
+| --- | ---: | ---: | ---: | ---: |
+| Chrome, default flags | 869 MiB (856–890) | 1137 MiB | 29 | — |
+| Chrome with Feather's flags | 813 MiB (777–814) | 1079 MiB | 25 | −6% |
+| Feather, blocker off | 809 MiB (788–818) | 1076 MiB | 26 | −7% |
+| **Feather, default** | **751 MiB** (738–768) | 1013 MiB | 25 | −14% |
+
+- **Setup:** 5 runs per setup, one browser at a time, fresh profiles, Chrome for Testing `159.0.8154.112`, 12th Gen Intel(R) Core(TM) i5-12600KF, Ubuntu under WSL2. Feather's automatic tab closing was off, so every setup kept all 10 tabs open. Memory is summed over the whole process tree from `/proc/<pid>/smaps_rollup`, 12 s after opening the tabs.
+- **Chrome with Feather's flags** is the same Chrome binary started with the exact flags Feather passes. It shows how much of the difference is flags alone.
+- **Limits:** one machine, under WSL2, logged-out pages, no scrolling. Live pages change between runs.
+- **Raw data:** [`2026-12-22-linux-10site.json`](results/2026-12-22-linux-10site.json)
+
+```bash
+node tools/bench-linux-live.mjs --feather target/release/feather --chrome /usr/bin/google-chrome --runs 5
+```
+
+### Why the Windows numbers look so much better
+
+| Windows, headless, same 10 sites (median of 3) | Chrome RAM / commit | Feather RAM / commit | Difference |
+| --- | ---: | ---: | ---: |
+| 15 s after opening | 948 / 1,351 MiB | 810 / 1,182 MiB | −15% / −13% |
+| 65 s after opening (idle tabs suspended at 30 s) | 823 / 1,208 MiB | 309 / 1,035 MiB | −62% / −14% |
+
+Before the 30-second mark, Feather's lead on Windows is about the same size as on Linux. After it, idle tabs are suspended and Windows is asked to move their memory out of RAM, so RAM use drops sharply while committed memory changes far less. Linux has no equivalent step yet. Suspension pauses while an agent is connected, so for agent workloads expect the first row, not the second. Raw data: [`2026-12-22-windows-idle.json`](results/2026-12-22-windows-idle.json), from `tools/bench-windows-idle.mjs`.
+
+---
+
+## 1. 10 Real Public Websites — 30 FPS Desktop Recording (`v1.5.0` vs. Chrome 159, Windows)
 
 [![Feather Browser v1.5.0 vs Google Chrome 159 — 60-Second 30 FPS Desktop Capture (click for 1080p MP4)](benchmarks/feather-vs-chrome-preview.gif)](benchmarks/feather-vs-chrome-60s-demo.mp4)
 
@@ -24,8 +53,8 @@ python3 tools/generate-v15-charts.py --input docs/results/2026-12-21-v15-benchma
 | Milestone (10 Real Public Websites) | Feather `v1.5.0` (Private WS / Commit / Procs) | Google Chrome 159 (Private WS / Commit / Procs) | Notes |
 | --- | ---: | ---: | --- |
 | **Cold Start Page Idle** | **2.6 MiB** / 3.4 MiB (0 WebView2) | ~140 MiB / ~270 MiB (11p) | Native Win32 Start Page spawns zero WebView2 processes until navigation |
-| **1 Tab** (DuckDuckGo) | **148.4 MiB** / 348.2 MiB (8p) | 243.8 MiB / 499.1 MiB (11p) | 1.64× lower Private WS, 1.43× lower Commit |
-| **5 Tabs Open** | **153.8 MiB** / 767.4 MiB (12p) | 510.6 MiB / 915.2 MiB (16p) | 3.32× lower Private WS, 1.19× lower Commit |
+| **1 Tab** (DuckDuckGo) | **148.4 MiB** / 245.2 MiB (8p) | 243.8 MiB / 394.0 MiB (11p) | 1.64× lower Private WS, 1.61× lower Commit |
+| **5 Tabs Open** | **153.8 MiB** / 609.0 MiB (12p) | 510.6 MiB / 749.4 MiB (16p) | 3.32× lower Private WS, 1.23× lower Commit |
 | **10 Tabs Active Tour** (GitHub / Python.org / YouTube) | **299.5–397.4 MiB** / 1,467.7–1,495.9 MiB (20–22p) | 1,490.9–1,566.3 MiB / 2,300.8–2,317.8 MiB (45–52p) | Active scrolling across live sites; 4,805-domain blocker active |
 | **10 Tabs Auto-Frozen** (+34s idle, 30s hibernate) | **146.1 MiB** / 1,262.8 MiB (20p) | 1,403.3 MiB / 2,074.7 MiB (47p) | WebView2 `TrySuspendAsync` + `SetProcessWorkingSetSize` |
 | **Background Tabs Discarded** (`/unload_others`) | **46.7 MiB** / 702.8 MiB (10p) | 1,380.8 MiB / 2,056.8 MiB (47p) | 9 inactive tabs discarded (reloaded on demand with scroll restore); Chrome retains all 10 |
@@ -36,10 +65,10 @@ python3 tools/generate-v15-charts.py --input docs/results/2026-12-21-v15-benchma
 
 [![60s 30 FPS Live LinkedIn Jobs, YouTube & Statistics Canada Agent Demo (click for 1080p MP4)](benchmarks/benchmark-agent-workflow-preview.gif)](benchmarks/benchmark-agent-workflow-60s.mp4)
 
-- **Recording:** [`benchmark-agent-workflow-60s.mp4`](benchmarks/benchmark-agent-workflow-60s.mp4) (`1920x1080`, `30 fps`, `60.0s`, `5.89 MiB`) — isolated visible `840x680` desktop windows (fresh guest profiles, zero personal PII) executing three live public-website acts in lockstep:
+- **Recording:** [`benchmark-agent-workflow-60s.mp4`](benchmarks/benchmark-agent-workflow-60s.mp4) (`1920x1080`, `30 fps`, `60.0s`, `5.89 MiB`) — isolated visible `840x680` desktop windows (fresh guest profiles) running three live public-website acts. The tool-call text under each browser is a caption added in editing, not a live MCP log:
   - **Act 1 (0–20s) — Real LinkedIn Jobs (`linkedin.com/jobs/search?keywords=Software%20Engineer&location=Canada`):** `120` public job cards rendered on both browsers, public sign-in modal dismissed cleanly via `×`, `[e1..e4]` cards tagged, live AWS Software Development Engineer posting opened and scrolled, Apply CTA highlighted without submitting personal data — **339.9 MiB** (`10p`) vs. Chrome **466.2 MiB** (`18p`).
   - **Act 2 (20–40s) — Real YouTube Guest Search (`rust programming`):** Smooth 30 FPS scrolling across 6 live video results — **407.7 MiB** (`9p`) vs. Chrome **575.5 MiB** (`11p`).
-  - **Act 3 (40–60s) — Bank of Canada CPI Dashboard + Official Statistics Canada CSV Download:** Live Bank of Canada Key Inflation Indicators page (`22` visuals) + downloading and unzipping official Statistics Canada **`18100004-eng.zip`** (`15.39 MB` ZIP → `18100004.csv`, `161.9 MB`, `1,158,928` rows in `2,418 ms`) — **327.4 MiB** (`9p`) vs. Chrome **515.8 MiB** (`12p`).
+  - **Act 3 (40–60s) — Bank of Canada CPI Dashboard:** Live Bank of Canada Key Inflation Indicators page (`22` visuals). The Statistics Canada CSV shown on screen is downloaded once by the recording script, outside both browsers — **327.4 MiB** (`9p`) vs. Chrome **515.8 MiB** (`12p`).
 
 ---
 
@@ -109,4 +138,4 @@ Raw JSON: [`2026-12-21-v15-benchmark.json`](results/2026-12-21-v15-benchmark.jso
 | **Chromium CDP `v1.5` Matrix** | **16 / 16 (100%)** | `Page`, `Runtime`, `DOM`, `Network`, `Fetch`, `Emulation`, `Input`, `printToPDF`, dialogs |
 | **5 Deterministic Web Archetypes** | **100.0% text parity · 5/5 PNGs** | `37.5 ms` avg load vs. Chrome `37.8 ms` |
 | **MCP Automated Smoke Suites (`mcp/`)** | **75 / 75 (100%)** | `49/49` native (46 tools) + `17/17` Playwright compat (57 tools) + `9/9` DevTools compat (32 tools) |
-| **Playwright Page Test Suite (136 specs)** | **2,544 pass (98.2%)** | Full triage in [`2026-11-24-playwright-full-triage.md`](results/2026-11-24-playwright-full-triage.md); plus `18 / 18` [`tools/cdp-probe.mjs`](../tools/cdp-probe.mjs) |
+| **Playwright Page Test Suite (136 specs)** | **2,544 pass (98.2%)** | Run on a 2026-11-24 Windows build, not yet repeated on `v1.5.0`; Chrome passed all 2,620 it ran. Full triage in [`2026-11-24-playwright-full-triage.md`](results/2026-11-24-playwright-full-triage.md); plus `18 / 18` [`tools/cdp-probe.mjs`](../tools/cdp-probe.mjs) |

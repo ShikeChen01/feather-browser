@@ -7,7 +7,7 @@ Build, test, and release Feather Browser `v1.5.0` across **Linux, macOS, and Win
 ## 1. Prerequisites
 
 - **Rust 1.88+ (Edition 2024)** with `rustfmt` and `clippy` (`rustup component add rustfmt clippy`).
-- **Linux & macOS:** Standard Rust toolchain only (the Unix host in `src/unix_host.rs` is `#![forbid(unsafe_code)]` with `serde_json` as its only Cargo dependency; runtime wraps system Chromium/Chrome/Brave/Edge).
+- **Linux & macOS:** Standard Rust toolchain only (the Unix host in `src/unix_host.rs` is `#![forbid(unsafe_code)]` with `serde_json` and `signal-hook` as its only direct Cargo dependencies; runtime wraps system Chromium/Chrome/Brave/Edge).
 - **Windows x64:** Visual Studio 2022 C++20 Build Tools (compiles `native/` C++20 helpers for the native Win32 toolbar in `native/toolbar_host.cpp`, process-tree memory accounting/working-set trimming in `native/memstat.cpp`, and the 4,805-domain flat-arena blocker in `native/blocker.cpp`).
 - **Node.js 22+:** For the stdio MCP server in `mcp/`.
 
@@ -95,6 +95,6 @@ python tools\build-60s-demo.py         # Build 60-second v1.5.0 demo video
   1. **`linux-ci` (`ubuntu-latest`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test -- --nocapture`, and `cargo build --release`.
   2. **`macos-ci` (`macos-latest`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test -- --nocapture`, and `cargo build --release`.
   3. **`windows-ci` (`windows-latest`):** Root `fmt`/`clippy`/`test -- --test-threads=1`/`build --release` plus `installer/` `clippy` and `test`.
-  4. **`mcp-build` (`ubuntu-latest`, Node.js 22):** `npm ci && npm run build` on the `v1.5.0` MCP server in `mcp/`.
+  4. **`mcp-smoke` (`ubuntu-latest`, Node.js 22):** builds Feather and the MCP server, then runs all three smoke suites (`75` checks) against system Chrome.
 - **Automatic Release Updates on `main` ([`.github/workflows/release.yml`](../.github/workflows/release.yml)):** Every code push to `main` (skipping doc-only changes) automatically rebuilds **Linux x64** (`feather-linux-x64.tar.gz`), **macOS arm64 + x64** (`feather-macos-*.tar.gz`), and **Windows x64** (`FeatherSetup.exe`, `Feather-win64.zip` + automated install/SHA-256/repair/headless/uninstall smoke test), regenerates `SHA256SUMS.txt`, and publishes/updates the GitHub Release matching `Cargo.toml`'s version.
 - **Cutting a new version:** Bump `version` in `Cargo.toml`, `installer/Cargo.toml`, and `mcp/package.json` (`mcp/src/config.ts`) together and merge into `main` (or push a matching `vX.Y.Z` tag).

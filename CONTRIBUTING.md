@@ -173,6 +173,8 @@ When modifying the browser host, blocker, control API, or MCP server, preserve t
 1. **Loopback-only CDP & Control API:**
    - Bind `--remote-debugging-port` and `--control-port` exclusively to `127.0.0.1`.
    - Never expose debugging or control sockets to non-loopback network interfaces.
+   - Keep web pages out of the control API: every route goes through `src/http_guard.rs`, and routes that change something require `POST`.
+   - Never automatically close a tab that is in use (`src/tab_reaper.rs`).
 2. **Strict profile & session isolation:**
    - Automation and MCP sessions always run in dedicated `--data-dir` profiles (ephemeral by default) and never attach to or inspect a user's interactive browser window.
    - Clean up temporary session profiles and orphaned headless instances strictly via their recorded loopback DevTools `wsUrl`.

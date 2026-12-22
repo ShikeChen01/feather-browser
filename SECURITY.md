@@ -1,49 +1,37 @@
 # Security Policy
 
-Feather Browser takes browser and agent-automation security seriously. Our security model draws directly from Chromium's multi-process defense-in-depth architecture and the **Rule of 2**.
-
 ## Supported Versions
-
-Security fixes are applied to the `main` branch and shipped in the latest release line:
 
 | Version | Supported |
 | --- | --- |
-| Latest release (`1.2.x` / `main`) | Yes |
-| Older releases (`< 1.2.0`) | No (please upgrade to the latest release) |
+| Latest release (`1.5.x`) | Yes |
+| Older releases | No (please upgrade) |
 
-## Security Architecture Overview
+## Security Model
 
-- **Sandboxed Content Workers (`--engine feather`)**: Web content parsing, CSS/layout, rendering, and JavaScript execution run inside an isolated OS-sandboxed `feather-viewer --content-worker` process (**Windows:** AppContainer, Low Integrity Level, Arbitrary Code Guard, strict handle allow-list, Win32k lockdown where applicable, and Job Object process/memory limits; **Linux target:** `seccomp-bpf`, user/net/mount namespaces, Landlock LSM, `PR_SET_NO_NEW_PRIVS`, and `PR_SET_PDEATHSIG` — see [`docs/LINUX_PORT.md`](docs/LINUX_PORT.md)).
-- **JIT-Free Execution Model**: Feather's pure-Rust JavaScript engine (`feather-js`) runs a bytecode interpreter with no JIT compiler, avoiding RWX executable pages and reducing kernel/memory exploit surface.
-- **Trusted Broker IPC**: The content worker holds no direct network or filesystem capabilities. All HTTP fetches, cookie access, and frame-buffer transfers cross an explicit broker IPC channel that enforces scheme, size, and isolation policies.
-- **Loopback-Only Automation Surfaces**: Chrome DevTools Protocol (`--remote-debugging-port`) and the HTTP fleet control API (`--control-port`) bind only to `127.0.0.1`.
-- **Isolated MCP Profiles**: The official MCP server (`mcp/`) launches a private headless Feather process with a dedicated temporary profile directory per session and never attaches to a user's interactive browser window.
+Feather is a host around a Chromium runtime you already have: system Chromium/Chrome on Linux and macOS, Microsoft Edge WebView2 on Windows. It does not include a browser engine or a sandbox of its own.
+
+- **Web content is isolated by Chromium's sandbox, not by Feather.** Keep the underlying browser up to date. `--no-sandbox` turns that sandbox off; use it only inside a container or VM you are willing to lose, and not for pages you do not trust.
+- **DevTools (`--remote-debugging-port`) gives full control of the browser.** It listens on `127.0.0.1` only, but has no password: any program running on the machine can read pages and cookies through it. In headless mode only the endpoint's own address is accepted as a WebSocket `Origin`, so web pages cannot connect. `--remote-allow-origins '*'` removes that protection.
+- **The control API (`--control-port`) is off by default** and listens on `127.0.0.1` only. It also refuses requests whose `Host` is not loopback (DNS rebinding) and requests made by web pages (`Origin` or cross-site `Sec-Fetch-Site`), and every route that changes something requires `POST`. Like DevTools, it does not authenticate local programs.
+- **The ad/tracker blocker is not a security boundary.** It reduces memory and noise; it does not protect against malicious sites.
+- **MCP sessions are separate from your own browsing.** The MCP server (`mcp/`) starts a private headless Feather on a random port with a temporary profile, and deletes that profile when it stops. It never attaches to a Feather window you have open.
+- **Memory safety:** the Linux and macOS host is `#![forbid(unsafe_code)]`. The Windows host uses `unsafe` Rust and C++20 helpers (`native/`) to call Win32 and WebView2.
 
 ## Reporting a Vulnerability
 
-**Please do not report security vulnerabilities through public GitHub issues, discussions, or pull requests.**
+**Please do not report security vulnerabilities through public GitHub issues, discussions, or pull requests.** Report them privately through GitHub Security Advisories: <https://github.com/ShikeChen01/feather-browser/security/advisories/new>
 
-Instead, report vulnerabilities privately using **GitHub Security Advisories**:
+Please include:
 
-- Submit a private report at: <https://github.com/ShikeChen01/feather-browser/security/advisories/new>
+- **Affected component:** browser host (`src/`, `native/`), control API, MCP server (`mcp/`), or installer (`installer/`).
+- **Platform and versions:** OS, architecture, `feather --version`, and the Chromium/Chrome/WebView2 version.
+- **Impact:** what an attacker gains, and from what starting position (for example, a web page, or another local user).
+- **Reproduction:** exact command-line flags and a minimal page or steps.
 
-### What to Include
-
-To help us reproduce, triage, and fix the issue quickly, please include:
-
-- **Affected component**: Browser shell (`src/`), pure-Rust engine (`engine/`), sandbox/broker (`engine/crates/sandbox` or `viewer`), CDP bridge, official MCP server (`mcp/`), or installer (`installer/`).
-- **Platform & version**: OS version, architecture, Feather version (`feather --version`), and engine mode (`--engine feather` vs Chromium/WebView2).
-- **Impact & threat model**: What boundary is crossed (e.g., sandbox escape, broker validation bypass, memory corruption, arbitrary file read/write, cross-origin data leak, CDP/IPC privilege escalation).
-- **Minimal reproduction**: Exact CLI flags, HTML/JS/CSS proof of concept, or steps to trigger the bug.
-
-### Response Timeline
-
-- **Acknowledgment**: Within 3 business days.
-- **Triage & severity assessment**: Within 7 business days.
-- **Coordinated disclosure**: We will coordinate fix development, regression testing, and public disclosure with you once a patched release is available. We ask for reasonable coordinated disclosure (typically up to 90 days, matching Chromium/Google Project Zero guidelines) before public release of exploit details.
+We aim to acknowledge reports within 3 business days and assess severity within 7. Please give us reasonable time to release a fix (typically up to 90 days) before publishing details.
 
 ## Out of Scope
 
-- Denial-of-service crashes caused solely by maliciously large pages that stay contained within a sandboxed worker process without privilege escalation or memory corruption (still welcome as normal bug reports).
-- Attacks requiring an attacker who already has arbitrary local code execution under the same user account and full access to loopback ports.
-- Vulnerabilities in third-party Chromium / WebView2 runtimes installed on the host OS (please report those upstream to Chromium / Microsoft Edge).
+- Attacks that need code already running as the same user on the same machine.
+- Vulnerabilities in Chromium, Chrome or WebView2 themselves (please report those to Google or Microsoft).

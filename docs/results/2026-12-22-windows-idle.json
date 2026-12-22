@@ -1,0 +1,138 @@
+{
+  "timestamp": "2026-12-22T14:32:42.652Z",
+  "environment": {
+    "os_release": "10.0.26300",
+    "cpu": "12th Gen Intel(R) Core(TM) i5-12600KF",
+    "ram_gib": 32,
+    "versions": {
+      "chrome": "Chrome/159.0.8154.108",
+      "feather": "Edg/159.0.4402.72"
+    }
+  },
+  "method": {
+    "sites": [
+      "https://duckduckgo.com/?q=rust+browser",
+      "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+      "https://github.com/rust-lang/rust",
+      "https://www.python.org/",
+      "https://www.rust-lang.org/",
+      "https://news.ycombinator.com/",
+      "https://developer.mozilla.org/en-US/docs/Web/CSS",
+      "https://www.bbc.com/news",
+      "https://www.youtube.com/results?search_query=rust",
+      "https://www.linkedin.com/jobs/search?keywords=engineer"
+    ],
+    "rounds": 3,
+    "loaded_ms": 15000,
+    "idle_ms": 65000,
+    "headless": true
+  },
+  "summary": {
+    "chrome": {
+      "after_loading": {
+        "private_ws_mib": 948,
+        "commit_mib": 1351
+      },
+      "after_idle": {
+        "private_ws_mib": 823,
+        "commit_mib": 1208
+      }
+    },
+    "feather": {
+      "after_loading": {
+        "private_ws_mib": 810,
+        "commit_mib": 1182
+      },
+      "after_idle": {
+        "private_ws_mib": 309,
+        "commit_mib": 1035
+      }
+    }
+  },
+  "rounds": [
+    {
+      "chrome": {
+        "after_loading": {
+          "private_ws_mib": 948,
+          "commit_mib": 1351,
+          "procs": 29,
+          "pages_loaded": 10
+        },
+        "after_idle": {
+          "private_ws_mib": 823,
+          "commit_mib": 1208,
+          "procs": 25
+        }
+      },
+      "feather": {
+        "after_loading": {
+          "private_ws_mib": 810,
+          "commit_mib": 1183,
+          "procs": 19,
+          "pages_loaded": 10
+        },
+        "after_idle": {
+          "private_ws_mib": 309,
+          "commit_mib": 1050,
+          "procs": 19
+        }
+      }
+    },
+    {
+      "chrome": {
+        "after_loading": {
+          "private_ws_mib": 952,
+          "commit_mib": 1378,
+          "procs": 29,
+          "pages_loaded": 10
+        },
+        "after_idle": {
+          "private_ws_mib": 804,
+          "commit_mib": 1190,
+          "procs": 25
+        }
+      },
+      "feather": {
+        "after_loading": {
+          "private_ws_mib": 839,
+          "commit_mib": 1182,
+          "procs": 20,
+          "pages_loaded": 10
+        },
+        "after_idle": {
+          "private_ws_mib": 309,
+          "commit_mib": 1018,
+          "procs": 20
+        }
+      }
+    },
+    {
+      "chrome": {
+        "after_loading": {
+          "private_ws_mib": 905,
+          "commit_mib": 1325,
+          "procs": 29,
+          "pages_loaded": 10
+        },
+        "after_idle": {
+          "private_ws_mib": 828,
+          "commit_mib": 1228,
+          "procs": 25
+        }
+      },
+      "feather": {
+        "after_loading": {
+          "private_ws_mib": 787,
+          "commit_mib": 1171,
+          "procs": 19,
+          "pages_loaded": 10
+        },
+        "after_idle": {
+          "private_ws_mib": 308,
+          "commit_mib": 1035,
+          "procs": 19
+        }
+      }
+    }
+  ]
+}

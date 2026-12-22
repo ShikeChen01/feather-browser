@@ -9,10 +9,19 @@ the property of their authors.
 ## Built-in Ad & Tracker Blocklist (`assets/blocklist.txt`)
 
 - **Peter Lowe's Ad and Tracking Server List** (`https://pgl.yoyo.org/adservers/`)
-  Used with attribution; compiled, deduplicated, and parent-pruned into
-  `assets/blocklist.txt`.
+  License: McRae General Public License (`https://pgl.yoyo.org/license/`), which
+  forbids redistribution or use that makes money. Compiled, deduplicated, and
+  parent-pruned into `assets/blocklist.txt`.
 - **Disconnect.me Simple Ad List** (`https://disconnect.me/trackerprotection`)
-  Curated advertising domain list used alongside Feather's built-in baseline.
+  License: GPLv3 (stated in `simple_ad.txt`). Compiled into `assets/blocklist.txt`.
+
+These lists keep their own licenses. Feather's MIT license covers its code, not
+`assets/blocklist.txt`.
+
+## Linux & macOS Dependencies
+
+- **signal-hook** (`https://github.com/vorner/signal-hook`) — MIT / Apache-2.0
+- **serde_json** (`https://github.com/serde-rs/json`) — MIT / Apache-2.0
 
 ## Windows Runtime & Shell Dependencies
 
@@ -25,7 +34,5 @@ the property of their authors.
 
 ## Microsoft Edge WebView2 Runtime (OS Component)
 
-Feather's Windows Compatibility Host (`--engine webview2`) uses the Microsoft Edge WebView2
-Runtime provided by Windows 10/11 (not redistributed inside Feather's binaries).
-Feather's Pure-Rust Engine (`--engine feather`) runs exclusively on
-Feather's clean-room Rust engine and spawns zero WebView2 processes.
+On Windows, Feather uses the Microsoft Edge WebView2 Runtime provided by
+Windows 10/11. It is not redistributed inside Feather's binaries.
