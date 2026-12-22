@@ -80,6 +80,9 @@ jobs:
           if ((Get-FileHash "$dir\feather.exe" -Algorithm SHA256).Hash -ne $refShell) {
             throw "Installed feather.exe SHA-256 mismatch"
           }
+          foreach ($f in "$dir\Feather-LICENSES.txt","dist\Feather\LICENSE","dist\Feather\THIRD_PARTY_NOTICES.md") {
+            if (-not (Test-Path $f)) { throw "Missing license file: $f" }
+          }
 
           [System.IO.File]::WriteAllText("$dir\feather.exe", "OLD-CORRUPT-BUILD")
           $p2 = Start-Process -FilePath $setup -ArgumentList "--silent","--install-dir",$dir,"--no-shortcuts","--no-registry","--no-config" -Wait -PassThru
@@ -94,7 +97,9 @@ jobs:
           $u = Start-Process -FilePath "$dir\uninstall.exe" -ArgumentList "--uninstall","--silent","--install-dir",$dir,"--no-shortcuts","--no-registry" -Wait -PassThru
           if ($u.ExitCode -ne 0) { throw "Uninstall failed: $($u.ExitCode)" }
           Start-Sleep -Milliseconds 1500
-          if (Test-Path "$dir\feather.exe") { throw "feather.exe still exists after uninstall" }
+          foreach ($f in "feather.exe","Feather-LICENSES.txt") {
+            if (Test-Path "$dir\$f") { throw "$f still exists after uninstall" }
+          }
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4

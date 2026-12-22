@@ -188,6 +188,11 @@ Configuration & Profile
 "@
 [System.IO.File]::WriteAllText((Join-Path $portableDir "README.txt"), $portableReadme, $utf8NoBom)
 
+# Both licenses must accompany every copy.
+foreach ($name in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
+    Copy-Item -LiteralPath (Join-Path $repoRoot $name) -Destination (Join-Path $portableDir $name) -Force
+}
+
 $portableZip = Join-Path $OutDir "Feather-win64.zip"
 Write-Host "== Creating portable archive $portableZip ==" -ForegroundColor Yellow
 if (Test-Path -LiteralPath $portableZip) {

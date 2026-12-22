@@ -53,6 +53,26 @@ const FILE_RETRY_DELAY_MS: u64 = 100;
 
 static EMBEDDED_PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.bin"));
 
+/// Feather's license and the third-party notices that must accompany every copy.
+/// The name is specific to Feather because the user may pick a folder with other files.
+const LICENSES_FILE: &str = "Feather-LICENSES.txt";
+static LICENSES_TEXT: &str = concat!(
+    include_str!("../../LICENSE"),
+    "\n",
+    include_str!("../../THIRD_PARTY_NOTICES.md")
+);
+
+/// Everything an install may have left behind, apart from `uninstall.exe` itself.
+const REMOVABLE_FILES: [&str; 7] = [
+    "feather.exe",
+    "feather-viewer.exe",
+    LICENSES_FILE,
+    "feather.exe.tmp",
+    "feather-viewer.exe.tmp",
+    "Feather-LICENSES.txt.tmp",
+    "uninstall.exe.tmp",
+];
+
 unsafe extern "C" {
     fn feather_attach_parent_console_if_needed();
     fn feather_decompress_lzms(
@@ -915,13 +935,7 @@ fn clean_install_dir_binaries(
     }
     stop_running_processes(dir)?;
 
-    for name in [
-        "feather.exe",
-        "feather-viewer.exe",
-        "feather.exe.tmp",
-        "feather-viewer.exe.tmp",
-        "uninstall.exe.tmp",
-    ] {
+    for name in REMOVABLE_FILES {
         remove_file_if_exists(&dir.join(name))?;
     }
 
@@ -1423,6 +1437,7 @@ fn run_install(opts: &CliOptions) -> Result<(), String> {
         })?;
 
         write_file_atomic(&shell_dst, &shell_bytes)?;
+        write_file_atomic(&install_dir.join(LICENSES_FILE), LICENSES_TEXT.as_bytes())?;
 
         if !paths_refer_to_same_file(&current_exe, &uninstall_dst) {
             let self_bytes = fs::read(&current_exe).map_err(|e| {
@@ -1519,13 +1534,7 @@ fn run_uninstall(opts: &CliOptions) -> Result<(), String> {
 
     stop_running_processes(&install_dir)?;
 
-    for name in [
-        "feather.exe",
-        "feather-viewer.exe",
-        "feather.exe.tmp",
-        "feather-viewer.exe.tmp",
-        "uninstall.exe.tmp",
-    ] {
+    for name in REMOVABLE_FILES {
         remove_file_if_exists(&install_dir.join(name))?;
     }
 
@@ -1773,6 +1782,12 @@ mod tests {
     }
 
     #[test]
+    fn licenses_text_carries_every_required_notice() {
+        assert!(LICENSES_TEXT.contains("Feather Browser Contributors"));
+        assert!(LICENSES_TEXT.contains("Copyright (c) 2018 Anudeep ND"));
+    }
+
+    #[test]
     fn embedded_payload_decompresses_and_verifies_sha256() {
         let shell_bytes =
             extract_and_verify_payload(EMBEDDED_PAYLOAD).expect("embedded payload must verify");
@@ -2005,11 +2020,14 @@ mod tests {
         // 10. Clean reinstall helper removes old binaries & temp files, preserving unrelated files.
         fs::write(install_dir.join("feather.exe.tmp"), b"stale").expect("write stale tmp");
         fs::write(install_dir.join("user-note.txt"), b"keep me").expect("write user note");
+        write_file_atomic(&install_dir.join(LICENSES_FILE), LICENSES_TEXT.as_bytes())
+            .expect("write licenses");
         let fake_setup = tmp_root.join("FeatherSetup.exe");
         clean_install_dir_binaries(&install_dir, &fake_setup, false).expect("clean install dir");
         assert!(!install_dir.join("feather.exe").exists());
         assert!(!install_dir.join("uninstall.exe").exists());
         assert!(!install_dir.join("feather.exe.tmp").exists());
+        assert!(!install_dir.join(LICENSES_FILE).exists());
         assert!(install_dir.join("user-note.txt").is_file());
 
         let _ = fs::remove_dir_all(&tmp_root);
