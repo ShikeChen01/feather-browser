@@ -1,25 +1,22 @@
 [package]
 name = "feather"
-version = "1.1.0"
+version = "1.5.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Ultra-light, CDP-compatible browser host for AI agent automations on Windows, Linux, and macOS"
+description = "Lightweight, low-RAM browser runtime built for AI agents and modern web workloads"
 
 [dependencies]
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
 serde = { version = "1", features = ["derive"] }
-feather-canvas = { path = "engine/crates/canvas" }
-feather-cdp = { path = "engine/crates/cdp" }
-feather-fetch = { path = "engine/crates/fetch" }
-feather-sandbox = { path = "engine/crates/sandbox" }
-feather-viewer = { path = "engine/crates/viewer" }
 tao = "0.37"
 wry = "0.57.3"
 webview2-com = "0.39"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
     "Win32_System_Com",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
@@ -27,6 +24,9 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(windows)'.build-dependencies]
 cc = "1"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = { version = "0.4.6", default-features = false }
 
 [profile.release]
 opt-level = "s"

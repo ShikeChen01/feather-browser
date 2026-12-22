@@ -1,5 +1,5 @@
 // Pure-Win32 native browser toolbar, Start Page, and Settings panel for
-// Feather Lite (`--engine feather --native-ui`, zero WebView2 processes).
+// Feather Browser (zero WebView2 toolbar overhead).
 #pragma once
 
 #include <stddef.h>

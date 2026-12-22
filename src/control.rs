@@ -1,14 +1,13 @@
 //! Opt-in loopback-only (`127.0.0.1`) HTTP JSON control server for automated
-//! multi-tab benchmarking and side-by-side demo recording across both
-//! **Feather Lite** (`--engine feather --native-ui`) and **Feather Full**
-//! (`--engine webview2`).
+//! multi-tab benchmarking and scripting against Feather Browser.
 //!
 //! Disabled by default (`--control-port 0`). When enabled, accepts simple
 //! loopback requests (`GET /state`, `POST /open?url=...`, `POST /select?index=N`,
 //! `POST /close?index=N`, `POST /unload_others`, `POST /quit`) and routes them
-//! cleanly onto the main `tao` event loop.
+//! cleanly onto the main `tao` event loop. See `http_guard` for how requests
+//! from web pages are kept out.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread;
@@ -17,6 +16,7 @@ use std::time::Duration;
 use tao::event_loop::EventLoopProxy;
 
 use crate::Ev;
+use crate::http_guard::RequestHead;
 
 #[derive(Debug)]
 pub enum ControlRequest {
@@ -122,22 +122,14 @@ fn handle_connection(stream: TcpStream, proxy: &EventLoopProxy<Ev>) -> std::io::
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
+    let Some(head) = RequestHead::read(&mut reader) else {
         return Ok(());
+    };
+    if let Err(refusal) = head.check() {
+        let body = format!(r#"{{"error":"{}"}}"#, refusal.message);
+        return send_http(stream, refusal.status, &body);
     }
-    // Drain headers cleanly
-    loop {
-        let mut h = String::new();
-        if reader.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
-            break;
-        }
-    }
-
-    let mut parts = req_line.split_whitespace();
-    let _method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("/");
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (path, query) = head.path_and_query();
 
     let res = match path {
         "/state" => dispatch(proxy, |reply| ControlRequest::State { reply }),

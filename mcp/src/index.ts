@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * feather-mcp-server: lets an AI agent browse the web with the Feather
- * browser's own engine (headless, sandboxed, a few megabytes per tab).
+ * feather-mcp-server: lets an AI agent browse the web with Feather Browser
+ * v1.5.0 (lightweight, low-RAM, Chromium/CDP-compatible).
  *
  * Speaks MCP over stdio. Feather is started on the first browsing call and
  * shut down when the client disconnects.
@@ -9,25 +9,44 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 
+import { DEVTOOLS_COMPAT_INSTRUCTIONS, registerDevtoolsCompatTools } from "./compat-devtools.js";
+import { PLAYWRIGHT_COMPAT_INSTRUCTIONS, registerPlaywrightCompatTools } from "./compat-playwright.js";
 import { loadConfig, SERVER_NAME, SERVER_VERSION } from "./config.js";
 import { Engine } from "./engine.js";
 import { registerTools } from "./tools.js";
 
-const INSTRUCTIONS = `Browse the web with Feather, a lightweight browser with its own rendering and JavaScript engine. Pages are read as text outlines, not screenshots.
+const INSTRUCTIONS = `Browse and inspect the web with Feather Browser (v1.5.0), a lightweight, low-RAM, Chromium/CDP-compatible browser built for AI agents. Pages are read as structured text outlines, not screenshots.
 
-Typical flow: feather_navigate opens a page and returns its outline, in which every link, button and field is marked [label](eN). Act on one with feather_click, feather_type or feather_select_option using that ref (or its visible label), then read the result. feather_snapshot re-reads the page, continues a long one, or searches it with contains.
+Typical flow: feather_navigate opens a page and returns its outline, in which every link, button and field (including inside same-origin iframes) is marked [label](eN). Act on controls with feather_click, feather_hover, feather_drag, feather_type, feather_select_option, feather_fill_form or feather_upload_file using that ref (or visible label). Use feather_snapshot to re-read, page through, or search a page with contains.
 
-Things to know about Feather's engine:
-- It is young. Plain and server-rendered pages work well; script-heavy web apps may render partly or not at all. If a page comes back empty or broken, say so rather than retrying.
-- If content is still loading asynchronously, call feather_wait_for with the text you expect.
+Debugging, emulation & session tools:
+- feather_console_messages reads console.log/warn/error output and uncaught JS errors captured via CDP.
+- feather_network_requests and feather_get_network_request inspect HTTP/HTTPS requests, headers, timings and response body previews captured via CDP.
+- feather_mock_network intercepts matching requests to fulfill with synthetic responses or abort them.
+- feather_emulate configures media/color-scheme/reduced-motion, User-Agent/platform, timezone, locale, geolocation, JavaScript toggle, and cache bypass.
+- feather_set_content loads raw HTML directly into a tab; feather_pdf exports the page to PDF.
+- feather_set_cookie and feather_delete_cookies manage individual cookies; feather_handle_dialog configures alert()/confirm()/prompt() answers.
+- feather_set_headers attaches custom HTTP headers per tab; feather_resize changes viewport size for responsive testing and screenshots.
+
+Things to know:
+- If content is still loading asynchronously, call feather_wait_for with the text or selector you expect.
 - Each run starts with a fresh, private profile (no cookies or logins), separate from any Feather window the user has open.`;
 
 const config = loadConfig();
 const engine = new Engine(config);
 
 function createServer(): McpServer {
-  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions: INSTRUCTIONS });
-  registerTools(server, engine);
+  const parts: string[] = [];
+  const includeFeather = config.compat === "feather" || config.compat === "both" || config.compat === "all";
+  const includePlaywright = config.compat === "playwright" || config.compat === "both" || config.compat === "all";
+  const includeDevtools = config.compat === "devtools" || config.compat === "all";
+  if (includeFeather) parts.push(INSTRUCTIONS);
+  if (includePlaywright) parts.push(PLAYWRIGHT_COMPAT_INSTRUCTIONS);
+  if (includeDevtools) parts.push(DEVTOOLS_COMPAT_INSTRUCTIONS);
+  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions: parts.join("\n\n") });
+  if (includeFeather) registerTools(server, engine);
+  if (includePlaywright) registerPlaywrightCompatTools(server, engine);
+  if (includeDevtools) registerDevtoolsCompatTools(server, engine);
   return server;
 }
 
@@ -61,4 +80,4 @@ process.on("unhandledRejection", reason => {
 // If anything exits the process without going through shutdown(), still take Feather down.
 process.on("exit", () => engine.killNow());
 
-console.error(`${SERVER_NAME} ${SERVER_VERSION} running on stdio`);
+console.error(`${SERVER_NAME} ${SERVER_VERSION} running on stdio${config.compat === "feather" ? "" : ` (compat=${config.compat})`}`);

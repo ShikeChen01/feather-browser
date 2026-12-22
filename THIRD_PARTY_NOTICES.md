@@ -8,11 +8,38 @@ the property of their authors.
 
 ## Built-in Ad & Tracker Blocklist (`assets/blocklist.txt`)
 
-- **Peter Lowe's Ad and Tracking Server List** (`https://pgl.yoyo.org/adservers/`)
-  Used with attribution; compiled, deduplicated, and parent-pruned into
-  `assets/blocklist.txt`.
-- **Disconnect.me Simple Ad List** (`https://disconnect.me/trackerprotection`)
-  Curated advertising domain list used alongside Feather's built-in baseline.
+Built by `tools/build-blocklist.py` from Feather's own domain list and **Anudeep's
+Blacklist** (`https://github.com/anudeepND/blacklist`), which is used under this
+license:
+
+```text
+MIT License
+
+Copyright (c) 2018 Anudeep ND <anudeep@protonmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Linux & macOS Dependencies
+
+- **signal-hook** (`https://github.com/vorner/signal-hook`) — MIT / Apache-2.0
+- **serde_json** (`https://github.com/serde-rs/json`) — MIT / Apache-2.0
 
 ## Windows Runtime & Shell Dependencies
 
@@ -25,7 +52,5 @@ the property of their authors.
 
 ## Microsoft Edge WebView2 Runtime (OS Component)
 
-Feather Browser Full (`--engine webview2`) uses the Microsoft Edge WebView2
-Runtime provided by Windows 10/11 (not redistributed inside Feather's binaries).
-Feather Browser Lite (`--engine feather --native-ui`) runs exclusively on
-Feather's clean-room Rust engine and spawns zero WebView2 processes.
+On Windows, Feather uses the Microsoft Edge WebView2 Runtime provided by
+Windows 10/11. It is not redistributed inside Feather's binaries.

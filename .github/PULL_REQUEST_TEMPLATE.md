@@ -21,9 +21,9 @@
 <!-- List the exact commands and tests you ran locally. -->
 - [ ] `cargo fmt --check`
 - [ ] `cargo clippy --all-targets -- -D warnings`
-- [ ] Unit / integration tests pass (`cargo test` / `cargo test -- --test-threads=1` on Windows)
-- [ ] Engine tests pass (if touching `engine/`: `cargo test -p feather-runtime` and `cargo test -p feather-viewer`)
-- [ ] MCP server builds and passes smoke tests (if touching `mcp/`: `npm run build && npm run smoke`)
+- [ ] Unit / integration tests pass (`cargo test` on Linux/macOS, `cargo test -- --test-threads=1` on Windows)
+- [ ] Windows installer clippy & tests pass (if touching `installer/`)
+- [ ] MCP server builds (`cd mcp && npm ci && npm run build`)
 
 ## Checklist
 

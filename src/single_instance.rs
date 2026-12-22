@@ -1,14 +1,14 @@
-//! Single-instance IPC (per profile `data_dir`) and Win32 Save-As file dialog.
+//! Single-instance IPC (per profile `data_dir`).
 //!
-//! When a user clicks an external link or launches a second copy of the same
-//! Feather edition, [`try_forward_to_existing`] forwards the URLs over
-//! `WM_COPYDATA` to the already-running instance so they open cleanly as new
-//! tabs instead of racing on `session.json`. Distinct editions (Lite vs Full)
-//! and isolated `FEATHER_DATA_DIR` test/benchmark profiles have distinct keys
-//! so they run side-by-side without interfering.
+//! When a user clicks an external link or launches a second copy of Feather
+//! sharing the same profile folder, [`try_forward_to_existing`] forwards the
+//! URLs over `WM_COPYDATA` to the already-running instance so they open
+//! cleanly as new tabs instead of racing on `session.json`. Isolated
+//! `--data-dir` / `FEATHER_DATA_DIR` headless, test, and benchmark profiles
+//! have distinct keys so they run side-by-side without interfering.
 
 use std::ffi::{CString, c_char, c_void};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr::NonNull;
 
 use tao::event_loop::EventLoopProxy;
@@ -41,14 +41,6 @@ mod ffi {
             user_data: *mut c_void,
         ) -> *mut FeatherSingleInstance;
         pub fn feather_single_instance_destroy(handle: *mut FeatherSingleInstance);
-        pub fn feather_save_file_dialog(
-            owner_hwnd: *mut c_void,
-            default_name_utf8: *const u8,
-            name_len: usize,
-            out_path_utf8: *mut u8,
-            out_cap: usize,
-            out_len: *mut usize,
-        ) -> i32;
     }
 }
 
@@ -173,42 +165,18 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-/// Prompts the user with a native Windows Save-As dialog pre-filled with
-/// `default_name` inside the user's Downloads folder.
-pub fn prompt_save_file(window: &Window, default_name: &str) -> Option<PathBuf> {
-    let mut out = vec![0u8; 4096];
-    let mut out_len: usize = 0;
-    let owner = window.hwnd() as *mut c_void;
-    // SAFETY: All pointers and lengths are valid for the synchronous Win32 dialog call.
-    let ok = unsafe {
-        ffi::feather_save_file_dialog(
-            owner,
-            default_name.as_ptr(),
-            default_name.len(),
-            out.as_mut_ptr(),
-            out.len(),
-            &mut out_len,
-        )
-    };
-    if ok == 0 || out_len == 0 || out_len > out.len() {
-        return None;
-    }
-    let path_str = std::str::from_utf8(&out[..out_len]).ok()?;
-    Some(PathBuf::from(path_str))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn instance_key_distinguishes_editions_and_normalizes_case() {
-        let lite_a = instance_key(Path::new(r"C:\Users\Alice\AppData\Local\Feather Lite"));
-        let lite_b = instance_key(Path::new("c:/users/alice/appdata/local/feather lite\\"));
-        let full = instance_key(Path::new(r"C:\Users\Alice\AppData\Local\Feather Full"));
-        assert_eq!(lite_a, lite_b);
-        assert_ne!(lite_a, full);
-        assert!(lite_a.starts_with("FeatherIpc_"));
+    fn instance_key_distinguishes_profiles_and_normalizes_case() {
+        let prof_a = instance_key(Path::new(r"C:\Users\Alice\AppData\Local\Feather"));
+        let prof_b = instance_key(Path::new("c:/users/alice/appdata/local/feather\\"));
+        let other = instance_key(Path::new(r"C:\Temp\FeatherHeadless1"));
+        assert_eq!(prof_a, prof_b);
+        assert_ne!(prof_a, other);
+        assert!(prof_a.starts_with("FeatherIpc_"));
     }
 
     #[test]

@@ -13,24 +13,11 @@ pub const MAX_DISCARD_SECS: u64 = 604_800;
 pub const MAX_MEMORY_BUDGET_MB: u64 = 65_536;
 const MAX_SEARCH_URL_LEN: usize = 2048;
 
-/// Rendering engine backend for content tabs.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum EngineKind {
-    /// Feather's experimental sandboxed pure-Rust browser engine (`--engine feather`).
-    Feather,
-    /// Memory-tuned Windows WebView2 runtime with native Win32 toolbar (flagship default).
-    #[default]
-    WebView2,
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
-    /// Rendering engine used for content tabs (`webview2` or `feather`).
-    pub engine: EngineKind,
-    /// Use Feather Lite's pure-Win32 native toolbar (zero `msedgewebview2.exe`
-    /// processes) when `engine == EngineKind::Feather`.
+    /// Use Feather's pure-Win32 native toolbar (flagship default; avoids a
+    /// separate WebView2 toolbar process).
     pub native_ui: bool,
     /// Search engine; `{}` is replaced with the query.
     pub search_url: String,
@@ -60,7 +47,6 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            engine: EngineKind::WebView2,
             native_ui: true,
             search_url: DEFAULT_SEARCH_URL.into(),
             suspend_after_secs: 30,
@@ -78,7 +64,6 @@ impl Default for Config {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SettingsUpdate {
     pub search_url: Option<String>,
-    pub engine: Option<String>,
     pub block_trackers: Option<bool>,
     pub restore_session: Option<bool>,
     pub suspend_secs: Option<u64>,
@@ -93,10 +78,6 @@ impl SettingsUpdate {
         Self {
             search_url: value
                 .get("searchUrl")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
-            engine: value
-                .get("engine")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
             block_trackers: value
@@ -143,9 +124,8 @@ pub fn is_valid_search_url(raw: &str) -> bool {
 impl Config {
     /// Applies a validated partial settings update in place.
     ///
-    /// Invalid search URLs or unknown engine identifiers are safely ignored,
-    /// and numeric fields are clamped to safe bounds. Returns `true` if at
-    /// least one valid field was applied.
+    /// Invalid search URLs are safely ignored, and numeric fields are clamped
+    /// to safe bounds. Returns `true` if at least one valid field was applied.
     pub fn apply_settings_update(&mut self, update: &SettingsUpdate) -> bool {
         let mut applied = false;
         if let Some(raw_url) = update.search_url.as_deref()
@@ -153,15 +133,6 @@ impl Config {
         {
             self.search_url = raw_url.trim().to_owned();
             applied = true;
-        }
-        if let Some(engine) = update.engine.as_deref() {
-            if engine.eq_ignore_ascii_case("feather") {
-                self.engine = EngineKind::Feather;
-                applied = true;
-            } else if engine.eq_ignore_ascii_case("webview2") {
-                self.engine = EngineKind::WebView2;
-                applied = true;
-            }
         }
         if let Some(block) = update.block_trackers {
             self.block_trackers = block;
@@ -256,62 +227,26 @@ pub fn save_window(dir: &Path, place: &WindowPlace) {
     }
 }
 
-/// Resolves the per-edition user data directory under `%LOCALAPPDATA%` so
-/// Feather Lite and Feather Full never overwrite each other's config, session,
-/// bookmarks, or history when installed side-by-side.
+/// Resolves the user data directory under `%LOCALAPPDATA%\Feather`.
 ///
-/// Always honors `FEATHER_DATA_DIR` when explicitly set (for portable installs,
-/// benchmarks, and tests).
-pub fn data_dir_for(engine: Option<EngineKind>) -> PathBuf {
+/// Honors an explicit CLI `--data-dir` / `--user-data-dir` first, then
+/// `FEATHER_DATA_DIR` (for portable installs, headless agents, benchmarks,
+/// and tests), falling back to `%LOCALAPPDATA%\Feather`.
+pub fn data_dir(cli_override: Option<&Path>) -> PathBuf {
+    if let Some(dir) = cli_override.filter(|p| !p.as_os_str().is_empty()) {
+        return dir.to_path_buf();
+    }
     if let Some(dir) = std::env::var_os("FEATHER_DATA_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    edition_data_dir_from(&base, engine)
+    edition_data_dir_from(&base)
 }
 
-pub fn edition_data_dir_from(local_app_data: &Path, engine: Option<EngineKind>) -> PathBuf {
-    match engine {
-        Some(EngineKind::Feather) => local_app_data.join("Feather Lite"),
-        Some(EngineKind::WebView2) | None => local_app_data.join("Feather"),
-    }
-}
-
-/// On first launch of an edition's dedicated profile folder, migrates `config.json`
-/// and `bookmarks.json` from the legacy `%LOCALAPPDATA%\Feather` directory if its
-/// configured engine matches `engine`.
-pub fn migrate_legacy_config_if_needed(target_dir: &Path, engine: EngineKind) {
-    if std::env::var_os("FEATHER_DATA_DIR").is_some_and(|v| !v.is_empty()) {
-        return;
-    }
-    if target_dir.join("config.json").is_file() {
-        return;
-    }
-    let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
-        return;
-    };
-    let legacy_dir = base.join("Feather");
-    if legacy_dir == target_dir {
-        return;
-    }
-    let legacy_cfg_path = legacy_dir.join("config.json");
-    let Ok(text) = std::fs::read_to_string(&legacy_cfg_path) else {
-        return;
-    };
-    let Ok(parsed) = serde_json::from_str::<Config>(&text) else {
-        return;
-    };
-    if parsed.engine != engine {
-        return;
-    }
-    let _ = std::fs::create_dir_all(target_dir);
-    let _ = std::fs::copy(&legacy_cfg_path, target_dir.join("config.json"));
-    let legacy_bm = legacy_dir.join("bookmarks.json");
-    if legacy_bm.is_file() && !target_dir.join("bookmarks.json").exists() {
-        let _ = std::fs::copy(legacy_bm, target_dir.join("bookmarks.json"));
-    }
+pub fn edition_data_dir_from(local_app_data: &Path) -> PathBuf {
+    local_app_data.join("Feather")
 }
 
 // ---- Bookmarks & visited history -------------------------------------------
@@ -341,8 +276,7 @@ fn default_visits() -> u32 {
 
 fn is_persistable_url(url: &str) -> bool {
     let trimmed = url.trim();
-    !trimmed.is_empty()
-        && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+    !trimmed.is_empty() && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
 }
 
 pub fn load_bookmarks(dir: &Path) -> Vec<Bookmark> {
@@ -529,41 +463,34 @@ pub fn save_session(dir: &Path, session: &Session) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Config, DEFAULT_SEARCH_URL, EngineKind, MAX_DISCARD_SECS, MAX_MEMORY_BUDGET_MB,
-        MAX_SUSPEND_SECS, SettingsUpdate, WindowPlace, edition_data_dir_from, is_bookmarked,
-        is_valid_search_url, load_bookmarks, load_config, load_history, record_history,
-        save_bookmarks, save_config, save_history, toggle_bookmark, top_suggestions,
+        Config, DEFAULT_SEARCH_URL, MAX_DISCARD_SECS, MAX_MEMORY_BUDGET_MB, MAX_SUSPEND_SECS,
+        SettingsUpdate, WindowPlace, edition_data_dir_from, is_bookmarked, is_valid_search_url,
+        load_bookmarks, load_config, load_history, record_history, save_bookmarks, save_config,
+        save_history, toggle_bookmark, top_suggestions,
     };
 
     const MONITORS: [(i32, i32, u32, u32); 2] = [(0, 0, 1920, 1080), (1920, 0, 2560, 1440)];
 
     #[test]
-    fn config_defaults_to_feather_and_duckduckgo_and_parses_webview2() {
+    fn config_defaults_to_native_ui_and_duckduckgo() {
         let default = Config::default();
-        assert_eq!(default.engine, EngineKind::WebView2);
         assert!(default.native_ui);
         assert_eq!(default.search_url, DEFAULT_SEARCH_URL);
         assert_eq!(default.search_url, "https://html.duckduckgo.com/html/?q={}");
 
-        // Config JSON omitting `engine` and `search_url` defaults to WebView2 + native UI + DuckDuckGo.
-        let minimal = r#"{"block_trackers": false, "remote_debugging_port": 9222}"#;
+        // Config JSON omitting optional fields (or containing legacy keys like `engine`) parses cleanly.
+        let minimal =
+            r#"{"engine": "webview2", "block_trackers": false, "remote_debugging_port": 9222}"#;
         let parsed: Config = serde_json::from_str(minimal).expect("minimal config JSON");
-        assert_eq!(parsed.engine, EngineKind::WebView2);
         assert!(parsed.native_ui);
         assert_eq!(parsed.search_url, DEFAULT_SEARCH_URL);
         assert!(!parsed.block_trackers);
         assert_eq!(parsed.remote_debugging_port, 9222);
 
-        // Explicit `"engine": "feather"` round-trips cleanly.
-        let rust_json = r#"{"engine": "feather", "remote_debugging_port": 9333}"#;
-        let rust_cfg: Config = serde_json::from_str(rust_json).expect("feather config JSON");
-        assert_eq!(rust_cfg.engine, EngineKind::Feather);
-        assert_eq!(rust_cfg.remote_debugging_port, 9333);
-
-        let serialized = serde_json::to_string(&rust_cfg).expect("serialize config");
-        assert!(serialized.contains(r#""engine":"feather""#));
+        let serialized = serde_json::to_string(&parsed).expect("serialize config");
         let roundtrip: Config = serde_json::from_str(&serialized).expect("roundtrip config");
-        assert_eq!(roundtrip.engine, EngineKind::Feather);
+        assert_eq!(roundtrip.remote_debugging_port, 9222);
+        assert!(!roundtrip.block_trackers);
     }
 
     #[test]
@@ -573,7 +500,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         let initial = Config {
-            engine: EngineKind::Feather,
             search_url: "https://lite.duckduckgo.com/lite/?q={}".into(),
             suspend_after_secs: 10,
             discard_after_secs: 120,
@@ -586,7 +512,6 @@ mod tests {
         assert!(!dir.join("config.json.tmp").exists());
 
         let loaded = load_config(&dir);
-        assert_eq!(loaded.engine, EngineKind::Feather);
         assert_eq!(loaded.search_url, "https://lite.duckduckgo.com/lite/?q={}");
         assert_eq!(loaded.suspend_after_secs, 10);
         assert_eq!(loaded.discard_after_secs, 120);
@@ -596,14 +521,12 @@ mod tests {
 
         // Second save overwrites existing config.json cleanly.
         let updated = Config {
-            engine: EngineKind::WebView2,
             search_url: "https://www.bing.com/search?q={}".into(),
             ..loaded
         };
         save_config(&dir, &updated);
         assert!(!dir.join("config.json.tmp").exists());
         let reloaded = load_config(&dir);
-        assert_eq!(reloaded.engine, EngineKind::WebView2);
         assert_eq!(reloaded.search_url, "https://www.bing.com/search?q={}");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -630,19 +553,16 @@ mod tests {
 
         let mut cfg = Config::default();
 
-        // Invalid search URL and unknown engine are rejected without mutating config.
+        // Invalid search URL is rejected without mutating config.
         let invalid = SettingsUpdate::from_json(&serde_json::json!({
             "searchUrl": "javascript:alert({})",
-            "engine": "gecko",
         }));
         assert!(!cfg.apply_settings_update(&invalid));
         assert_eq!(cfg.search_url, DEFAULT_SEARCH_URL);
-        assert_eq!(cfg.engine, EngineKind::WebView2);
 
         // Valid fields apply and out-of-range numeric values are capped safely.
         let valid = SettingsUpdate::from_json(&serde_json::json!({
             "searchUrl": "  https://en.wikipedia.org/w/index.php?search={}  ",
-            "engine": "feather",
             "blockTrackers": false,
             "restoreSession": false,
             "suspendSecs": 999_999,
@@ -654,7 +574,6 @@ mod tests {
             cfg.search_url,
             "https://en.wikipedia.org/w/index.php?search={}"
         );
-        assert_eq!(cfg.engine, EngineKind::Feather);
         assert!(!cfg.block_trackers);
         assert!(!cfg.restore_session);
         assert_eq!(cfg.suspend_after_secs, MAX_SUSPEND_SECS);
@@ -665,7 +584,6 @@ mod tests {
     #[test]
     fn reset_user_settings_restores_defaults_and_preserves_cdp_port() {
         let mut cfg = Config {
-            engine: EngineKind::WebView2,
             native_ui: false,
             search_url: "https://www.google.com/search?q={}".into(),
             suspend_after_secs: 120,
@@ -678,7 +596,7 @@ mod tests {
         };
         cfg.reset_user_settings();
 
-        assert_eq!(cfg.engine, EngineKind::WebView2);
+        assert!(!cfg.native_ui);
         assert_eq!(cfg.search_url, DEFAULT_SEARCH_URL);
         assert_eq!(cfg.suspend_after_secs, 30);
         assert_eq!(cfg.discard_after_secs, 600);
@@ -724,13 +642,13 @@ mod tests {
     }
 
     #[test]
-    fn edition_data_dirs_are_isolated_and_bookmarks_and_history_persist() {
+    fn default_data_dir_and_bookmarks_and_history_persist() {
         let base = std::path::Path::new(r"C:\Users\Test\AppData\Local");
-        let lite = edition_data_dir_from(base, Some(EngineKind::Feather));
-        let full = edition_data_dir_from(base, Some(EngineKind::WebView2));
-        let default_dir = edition_data_dir_from(base, None);
-        assert_ne!(lite, full);
-        assert_eq!(full, default_dir);
+        let default_dir = edition_data_dir_from(base);
+        assert_eq!(
+            default_dir,
+            std::path::PathBuf::from(r"C:\Users\Test\AppData\Local\Feather")
+        );
 
         let dir = std::env::temp_dir().join(format!(
             "feather-bookmarks-history-test-{}",

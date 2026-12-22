@@ -426,6 +426,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
+name = "errno"
+version = "0.3.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -433,243 +443,16 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "feather"
-version = "1.1.0"
+version = "1.5.0"
 dependencies = [
  "cc",
- "feather-canvas",
- "feather-cdp",
- "feather-fetch",
- "feather-sandbox",
- "feather-viewer",
  "serde",
  "serde_json",
+ "signal-hook",
  "tao",
  "webview2-com",
  "windows",
  "wry",
-]
-
-[[package]]
-name = "feather-bigint"
-version = "0.1.0"
-
-[[package]]
-name = "feather-canvas"
-version = "0.1.0"
-dependencies = [
- "feather-css",
- "feather-gfx",
-]
-
-[[package]]
-name = "feather-cdp"
-version = "0.1.0"
-dependencies = [
- "feather-wincrypto",
-]
-
-[[package]]
-name = "feather-css"
-version = "0.1.0"
-
-[[package]]
-name = "feather-date"
-version = "0.1.0"
-
-[[package]]
-name = "feather-dom"
-version = "0.1.0"
-
-[[package]]
-name = "feather-encoding"
-version = "0.1.0"
-
-[[package]]
-name = "feather-fetch"
-version = "0.1.0"
-dependencies = [
- "feather-net",
- "feather-security",
- "feather-url",
-]
-
-[[package]]
-name = "feather-forms"
-version = "0.1.0"
-dependencies = [
- "feather-dom",
- "feather-regexp",
- "feather-url",
-]
-
-[[package]]
-name = "feather-gfx"
-version = "0.1.0"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "feather-html"
-version = "0.1.0"
-dependencies = [
- "feather-dom",
-]
-
-[[package]]
-name = "feather-icu"
-version = "0.1.0"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "feather-js"
-version = "0.1.0"
-dependencies = [
- "feather-bigint",
- "feather-date",
- "feather-icu",
- "feather-regexp",
- "unicode-id-start",
-]
-
-[[package]]
-name = "feather-layout"
-version = "0.1.0"
-dependencies = [
- "feather-dom",
- "feather-forms",
- "feather-gfx",
- "feather-style",
-]
-
-[[package]]
-name = "feather-media"
-version = "0.1.0"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "feather-net"
-version = "0.1.0"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "feather-regexp"
-version = "0.1.0"
-
-[[package]]
-name = "feather-runtime"
-version = "0.1.0"
-dependencies = [
- "feather-canvas",
- "feather-css",
- "feather-dom",
- "feather-encoding",
- "feather-fetch",
- "feather-forms",
- "feather-gfx",
- "feather-html",
- "feather-js",
- "feather-media",
- "feather-security",
- "feather-style",
- "feather-url",
- "feather-webcore",
- "feather-wincrypto",
- "feather-xml",
-]
-
-[[package]]
-name = "feather-sandbox"
-version = "0.1.0"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "feather-security"
-version = "0.1.0"
-dependencies = [
- "feather-url",
- "feather-wincrypto",
-]
-
-[[package]]
-name = "feather-style"
-version = "0.1.0"
-dependencies = [
- "feather-css",
- "feather-dom",
- "feather-url",
-]
-
-[[package]]
-name = "feather-svg"
-version = "0.1.0"
-dependencies = [
- "feather-canvas",
- "feather-css",
- "feather-dom",
- "feather-gfx",
- "feather-style",
- "feather-xml",
-]
-
-[[package]]
-name = "feather-url"
-version = "0.1.0"
-
-[[package]]
-name = "feather-viewer"
-version = "0.1.0"
-dependencies = [
- "cc",
- "feather-cdp",
- "feather-css",
- "feather-dom",
- "feather-encoding",
- "feather-fetch",
- "feather-forms",
- "feather-gfx",
- "feather-html",
- "feather-layout",
- "feather-net",
- "feather-runtime",
- "feather-sandbox",
- "feather-security",
- "feather-style",
- "feather-svg",
- "feather-url",
- "feather-webcore",
- "feather-xml",
-]
-
-[[package]]
-name = "feather-webcore"
-version = "0.1.0"
-dependencies = [
- "feather-dom",
- "feather-url",
-]
-
-[[package]]
-name = "feather-wincrypto"
-version = "0.1.0"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "feather-xml"
-version = "0.1.0"
-dependencies = [
- "feather-dom",
- "feather-html",
 ]
 
 [[package]]
@@ -1984,6 +1767,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49f7447afd772ca79ad17ae0a3972a6b0df0cb4b80990fd82707593e9e012a74"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
+
+[[package]]
+name = "signal-hook-registry"
+version = "1.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
+dependencies = [
+ "errno",
+ "libc",
+]
+
+[[package]]
 name = "siphasher"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2339,12 +2142,6 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
-
-[[package]]
-name = "unicode-id-start"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0825d2e09dcae814a4273c1e1435979d414ede25b2ee235b1545da6682483765"
 
 [[package]]
 name = "unicode-ident"

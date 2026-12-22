@@ -1,0 +1,136 @@
+name: CI (Windows, Linux, macOS & MCP)
+
+on:
+  push:
+    branches: [main, v1.5]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-ci:
+    name: Linux (fmt, clippy, test, release)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry & targets
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format, clippy, test & release build (Linux)
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test -- --nocapture
+          cargo build --release
+
+  macos-ci:
+    name: macOS (fmt, clippy, test, release)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry & targets
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format, clippy, test & release build (macOS)
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test -- --nocapture
+          cargo build --release
+
+  windows-ci:
+    name: Windows (fmt, clippy, test, installer, release)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry & targets
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format, clippy, test & release build (Windows)
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test -- --test-threads=1
+          cargo build --release
+
+      - name: Clippy & test Windows installer
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo clippy --manifest-path installer/Cargo.toml --target-dir target/installer --all-targets -- -D warnings
+          cargo test --manifest-path installer/Cargo.toml --target-dir target/installer
+
+  mcp-smoke:
+    name: MCP Server (build & 75 end-to-end checks on Linux)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & targets
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: mcp/package-lock.json
+
+      - name: Build Feather
+        run: cargo build --release
+
+      - name: Install & compile TypeScript
+        working-directory: mcp
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+
+      - name: Run MCP smoke suites against system Chrome
+        working-directory: mcp
+        env:
+          FEATHER_BIN: ${{ github.workspace }}/target/release/feather
+          FEATHER_NO_SANDBOX: '1'
+        run: |
+          set -euo pipefail
+          npm run smoke
+          npm run smoke:compat
+          npm run smoke:devtools

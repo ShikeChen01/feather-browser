@@ -1,0 +1,218 @@
+{
+  "timestamp": "2026-12-22T15:28:47.959Z",
+  "environment": {
+    "kernel": "6.18.33.2-microsoft-standard-WSL2",
+    "wsl": true,
+    "cpu": "12th Gen Intel(R) Core(TM) i5-12600KF",
+    "cpu_threads": 16,
+    "ram_gib": 12,
+    "chrome": "Chrome/159.0.8154.112",
+    "feather": "feather 1.5.0 (linux-x86_64, AI Agent CDP Host)"
+  },
+  "method": {
+    "sites": [
+      "https://duckduckgo.com/?q=rust+browser",
+      "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+      "https://github.com/rust-lang/rust",
+      "https://www.python.org/",
+      "https://www.rust-lang.org/",
+      "https://news.ycombinator.com/",
+      "https://developer.mozilla.org/en-US/docs/Web/CSS",
+      "https://www.bbc.com/news",
+      "https://www.youtube.com/results?search_query=rust",
+      "https://www.linkedin.com/jobs/search?keywords=engineer"
+    ],
+    "runs": 5,
+    "settle_ms": 12000,
+    "samples_per_run": 5,
+    "headless": true,
+    "feather_flags": [
+      "--js-flags=--optimize-for-size",
+      "--renderer-process-limit=6",
+      "--disable-features=BackForwardCache,SpareRendererForSitePerProcess,Prerender2,OptimizationHints,MediaRouter,Translate,InterestFeedContentSuggestions",
+      "--disable-background-networking",
+      "--disable-sync",
+      "--disable-default-apps",
+      "--disable-component-update",
+      "--disable-domain-reliability",
+      "--disable-breakpad",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--metrics-recording-only",
+      "--password-store=basic",
+      "--use-mock-keychain",
+      "--window-size=1280,983",
+      "--disable-gpu",
+      "--hide-scrollbars",
+      "--disable-dev-shm-usage"
+    ]
+  },
+  "summary": [
+    {
+      "setup": "chrome",
+      "private_mib_median": 897,
+      "private_mib_min": 886,
+      "private_mib_max": 918,
+      "pss_mib_median": 1179,
+      "procs_median": 29,
+      "vs_chrome_pct": 0
+    },
+    {
+      "setup": "chrome-flags",
+      "private_mib_median": 826,
+      "private_mib_min": 793,
+      "private_mib_max": 837,
+      "pss_mib_median": 1112,
+      "procs_median": 25,
+      "vs_chrome_pct": -7.9
+    },
+    {
+      "setup": "feather-noblock",
+      "private_mib_median": 831,
+      "private_mib_min": 817,
+      "private_mib_max": 833,
+      "pss_mib_median": 1111,
+      "procs_median": 26,
+      "vs_chrome_pct": -7.4
+    },
+    {
+      "setup": "feather",
+      "private_mib_median": 774,
+      "private_mib_min": 751,
+      "private_mib_max": 786,
+      "pss_mib_median": 1055,
+      "procs_median": 25,
+      "vs_chrome_pct": -13.7
+    }
+  ],
+  "runs": {
+    "chrome": [
+      {
+        "private_mib": 897,
+        "pss_mib": 1182,
+        "procs": 29,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 886,
+        "pss_mib": 1172,
+        "procs": 29,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 898,
+        "pss_mib": 1176,
+        "procs": 28,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 897,
+        "pss_mib": 1179,
+        "procs": 29,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 918,
+        "pss_mib": 1203,
+        "procs": 29,
+        "pages_loaded": 10
+      }
+    ],
+    "chrome-flags": [
+      {
+        "private_mib": 825,
+        "pss_mib": 1109,
+        "procs": 25,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 826,
+        "pss_mib": 1112,
+        "procs": 25,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 793,
+        "pss_mib": 1075,
+        "procs": 24,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 837,
+        "pss_mib": 1120,
+        "procs": 26,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 828,
+        "pss_mib": 1113,
+        "procs": 25,
+        "pages_loaded": 10
+      }
+    ],
+    "feather-noblock": [
+      {
+        "private_mib": 817,
+        "pss_mib": 1101,
+        "procs": 26,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 831,
+        "pss_mib": 1111,
+        "procs": 26,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 833,
+        "pss_mib": 1116,
+        "procs": 26,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 817,
+        "pss_mib": 1102,
+        "procs": 26,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 831,
+        "pss_mib": 1115,
+        "procs": 26,
+        "pages_loaded": 10
+      }
+    ],
+    "feather": [
+      {
+        "private_mib": 774,
+        "pss_mib": 1051,
+        "procs": 25,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 777,
+        "pss_mib": 1061,
+        "procs": 25,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 751,
+        "pss_mib": 1034,
+        "procs": 25,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 770,
+        "pss_mib": 1055,
+        "procs": 25,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 786,
+        "pss_mib": 1070,
+        "procs": 25,
+        "pages_loaded": 10
+      }
+    ]
+  }
+}

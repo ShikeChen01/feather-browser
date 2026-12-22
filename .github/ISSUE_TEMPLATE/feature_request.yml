@@ -6,19 +6,20 @@ body:
   - type: markdown
     attributes:
       value: |
-        For larger architectural changes (new crates, sandbox/IPC protocol changes, or new MCP tool groups), please include enough detail for a Chromium-style design review (see `CONTRIBUTING.md`).
+        For larger architectural changes (new crates, control API changes, or new MCP tool groups), please include enough detail for a Chromium-style design review (see `CONTRIBUTING.md`).
 
   - type: dropdown
     id: area
     attributes:
       label: Area
       options:
-        - Pure-Rust Engine (`engine/`)
+        - Linux & macOS Host (`src/unix_host.rs`)
+        - Windows Host (`src/win_main.rs`, `native/`)
         - Official MCP Server (`mcp/`)
-        - Browser Shell / CLI / Control API (`src/`)
+        - CLI / Control API (`src/`)
         - CDP Protocol Coverage
         - Performance / Memory Optimization
-        - Packaging / Installer / CI
+        - Packaging / Docker / CI
     validations:
       required: true
 

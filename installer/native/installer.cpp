@@ -194,8 +194,7 @@ bool is_inside_directory(const std::wstring& exe_path, const std::wstring& norm_
 }
 
 bool is_feather_process_name(const wchar_t* exe_name) {
-    return _wcsicmp(exe_name, L"feather.exe") == 0 ||
-           _wcsicmp(exe_name, L"feather-viewer.exe") == 0;
+    return _wcsicmp(exe_name, L"feather.exe") == 0;
 }
 
 struct CloseWindowContext {
@@ -610,14 +609,12 @@ extern "C" uint32_t feather_stop_running_processes(
 
 extern "C" uint32_t feather_ui_show_install_dialog(
     const uint16_t* app_name,
-    int32_t edition,
     const uint16_t* install_dir,
     const uint16_t* app_version,
     int32_t install_status,
     const uint16_t* status_summary,
     int32_t* out_choice) {
     if (!app_name || as_wide(app_name)[0] == L'\0' ||
-        (edition != FEATHER_EDITION_LITE && edition != FEATHER_EDITION_FULL) ||
         !install_dir || !app_version || !status_summary || !out_choice) {
         return ERROR_INVALID_PARAMETER;
     }
@@ -637,94 +634,47 @@ extern "C" uint32_t feather_ui_show_install_dialog(
     std::wstring secondary_btn_text;
     int default_button = kBtnInstallPrimary;
 
-    if (edition == FEATHER_EDITION_FULL) {
-        switch (install_status) {
-            case FEATHER_STATUS_OLDER:
-                instruction = L"Older version detected \u2014 update & reinstall " + name + L" v" + ver;
-                primary_btn_text =
-                    L"Update & Reinstall Feather Browser (Native Win32 UI)\n"
-                    L"Recommended \u2014 closes Feather, removes older files, and installs v" + ver +
-                    L" (100% Web Compat + 4,800-Host Blocker + Tab Hibernation)";
-                secondary_btn_text =
-                    L"Update & Reinstall Feather Browser (Classic HTML Toolbar)\n"
-                    L"Closes Feather, removes older files, and installs v" + ver + L" with the classic HTML toolbar";
-                break;
-            case FEATHER_STATUS_WRONG:
-                instruction = L"Wrong or incomplete installation detected \u2014 reinstall " + name + L" v" + ver;
-                primary_btn_text =
-                    L"Clean Reinstall Feather Browser (Native Win32 UI)\n"
-                    L"Recommended \u2014 closes Feather, replaces mismatched files, and installs v" + ver +
-                    L" (100% Web Compat + 4,800-Host Blocker + Tab Hibernation)";
-                secondary_btn_text =
-                    L"Clean Reinstall Feather Browser (Classic HTML Toolbar)\n"
-                    L"Closes Feather, replaces mismatched files, and installs v" + ver + L" with the classic HTML toolbar";
-                break;
-            case FEATHER_STATUS_UP_TO_DATE:
-                instruction = name + L" v" + ver + L" is already up to date";
-                primary_btn_text =
-                    L"Reinstall Feather Browser (Native Win32 UI)\n"
-                    L"Cleanly reinstalls v" + ver + L" with native Win32 toolbar & tuned WebView2 engine";
-                secondary_btn_text =
-                    L"Reinstall Feather Browser (Classic HTML Toolbar)\n"
-                    L"Cleanly reinstalls v" + ver + L" with the classic HTML toolbar";
-                default_button = IDCANCEL;
-                break;
-            case FEATHER_STATUS_FRESH:
-            default:
-                instruction = L"Install " + name + L" v" + ver;
-                primary_btn_text =
-                    L"Install Feather Browser (Recommended \u2014 Native Win32 UI)\n"
-                    L"Ultra-light tuned WebView2 with 100% web compatibility, 4,800-host blocker & auto-hibernation";
-                secondary_btn_text =
-                    L"Install Feather Browser (Classic HTML Toolbar)\n"
-                    L"Uses the embedded HTML toolbar instead of the native Win32 toolbar";
-                break;
-        }
-    } else {
-        switch (install_status) {
-            case FEATHER_STATUS_OLDER:
-                instruction = L"Older version detected \u2014 update & reinstall " + name + L" v" + ver;
-                primary_btn_text =
-                    L"Update & Reinstall Feather Lite (Pure Rust, Zero WebView2 \u2014 ~25 MiB/tab)\n"
-                    L"Recommended \u2014 closes Feather, removes older files, and cleanly installs v" + ver +
-                    L" with native Win32 UI";
-                secondary_btn_text =
-                    L"Update & Reinstall with Feather Rust + HTML Toolbar\n"
-                    L"Closes Feather, removes older files, and cleanly installs v" + ver +
-                    L" with HTML toolbar";
-                break;
-            case FEATHER_STATUS_WRONG:
-                instruction = L"Wrong or incomplete installation detected \u2014 reinstall " + name + L" v" + ver;
-                primary_btn_text =
-                    L"Clean Reinstall Feather Lite (Pure Rust, Zero WebView2 \u2014 ~25 MiB/tab)\n"
-                    L"Recommended \u2014 closes Feather, replaces mismatched files, and installs v" + ver +
-                    L" with native Win32 UI";
-                secondary_btn_text =
-                    L"Clean Reinstall with Feather Rust + HTML Toolbar\n"
-                    L"Closes Feather, replaces mismatched files, and installs v" + ver +
-                    L" with HTML toolbar";
-                break;
-            case FEATHER_STATUS_UP_TO_DATE:
-                instruction = name + L" v" + ver + L" is already up to date";
-                primary_btn_text =
-                    L"Reinstall / Use Feather Lite (Pure Rust, Zero WebView2 \u2014 ~25 MiB/tab)\n"
-                    L"Cleanly reinstalls v" + ver + L" with native Win32 toolbar";
-                secondary_btn_text =
-                    L"Reinstall / Switch to Feather Rust + HTML Toolbar\n"
-                    L"Cleanly reinstalls v" + ver + L" with sandboxed Rust engine + HTML toolbar";
-                default_button = IDCANCEL;
-                break;
-            case FEATHER_STATUS_FRESH:
-            default:
-                instruction = L"Install " + name + L" v" + ver;
-                primary_btn_text =
-                    L"Install Feather Lite (Pure Rust, Zero WebView2 \u2014 ~25 MiB/tab)\n"
-                    L"Recommended \u2014 pure-Rust engine + native Win32 toolbar with Start Menu & Desktop shortcuts";
-                secondary_btn_text =
-                    L"Install with Feather Rust + HTML Toolbar\n"
-                    L"Sandboxed pure-Rust engine with HTML toolbar and Start Menu & Desktop shortcuts";
-                break;
-        }
+    switch (install_status) {
+        case FEATHER_STATUS_OLDER:
+            instruction = L"Older version detected \u2014 update & reinstall " + name + L" v" + ver;
+            primary_btn_text =
+                L"Update & Reinstall Feather Browser (Native Win32 UI)\n"
+                L"Recommended \u2014 closes Feather, removes older files, and installs v" + ver +
+                L" (100% Web Compat + 4,570-Domain Blocker + Tab Hibernation)";
+            secondary_btn_text =
+                L"Update & Reinstall Feather Browser (Classic HTML Toolbar)\n"
+                L"Closes Feather, removes older files, and installs v" + ver + L" with the classic HTML toolbar";
+            break;
+        case FEATHER_STATUS_WRONG:
+            instruction = L"Wrong or incomplete installation detected \u2014 reinstall " + name + L" v" + ver;
+            primary_btn_text =
+                L"Clean Reinstall Feather Browser (Native Win32 UI)\n"
+                L"Recommended \u2014 closes Feather, replaces mismatched files, and installs v" + ver +
+                L" (100% Web Compat + 4,570-Domain Blocker + Tab Hibernation)";
+            secondary_btn_text =
+                L"Clean Reinstall Feather Browser (Classic HTML Toolbar)\n"
+                L"Closes Feather, replaces mismatched files, and installs v" + ver + L" with the classic HTML toolbar";
+            break;
+        case FEATHER_STATUS_UP_TO_DATE:
+            instruction = name + L" v" + ver + L" is already up to date";
+            primary_btn_text =
+                L"Reinstall Feather Browser (Native Win32 UI)\n"
+                L"Cleanly reinstalls v" + ver + L" with native Win32 toolbar & memory-tuned WebView2";
+            secondary_btn_text =
+                L"Reinstall Feather Browser (Classic HTML Toolbar)\n"
+                L"Cleanly reinstalls v" + ver + L" with the classic HTML toolbar";
+            default_button = IDCANCEL;
+            break;
+        case FEATHER_STATUS_FRESH:
+        default:
+            instruction = L"Install " + name + L" v" + ver;
+            primary_btn_text =
+                L"Install Feather Browser (Recommended \u2014 Native Win32 UI)\n"
+                L"Memory-tuned WebView2 with 100% web compatibility, 4,570-domain blocker & auto-hibernation";
+            secondary_btn_text =
+                L"Install Feather Browser (Classic HTML Toolbar)\n"
+                L"Uses the embedded HTML toolbar instead of the native Win32 toolbar";
+            break;
     }
 
     const TASKDIALOG_BUTTON buttons[] = {

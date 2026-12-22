@@ -15,7 +15,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, ContainsFullScreenElementChangedEventHandler,
     CoreWebView2EnvironmentOptions, CreateCoreWebView2EnvironmentCompletedHandler,
-    ExecuteScriptCompletedHandler, FaviconChangedEventHandler, HistoryChangedEventHandler,
+    ExecuteScriptCompletedHandler, FaviconChangedEventHandler,
+    GetProcessExtendedInfosCompletedHandler, HistoryChangedEventHandler,
     IsDocumentPlayingAudioChangedEventHandler, NavigationStartingEventHandler,
     ProcessFailedEventHandler, SourceChangedEventHandler, TrySuspendCompletedHandler,
     WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler,
@@ -235,6 +236,89 @@ pub fn browser_process_id(core: &ICoreWebView2) -> u32 {
     pid
 }
 
+/// One renderer process and the main frames of the tabs it is working for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renderer {
+    pub pid: u32,
+    pub tab_frames: Vec<u32>,
+}
+
+/// Renderers that work only for tabs whose main frame is in `frozen`.
+pub fn renderers_only_for(renderers: &[Renderer], frozen: &[u32]) -> Vec<u32> {
+    renderers
+        .iter()
+        .filter(|r| !r.tab_frames.is_empty() && r.tab_frames.iter().all(|f| frozen.contains(f)))
+        .map(|r| r.pid)
+        .collect()
+}
+
+/// Looks up which renderer serves which tabs; answers with [`Ev::Renderers`].
+/// Does nothing on WebView2 runtimes too old to say.
+pub fn request_renderers(env: &ICoreWebView2Environment, proxy: &EventLoopProxy<Ev>) {
+    let Ok(env) = env.cast::<ICoreWebView2Environment13>() else {
+        return;
+    };
+    let proxy = proxy.clone();
+    let handler =
+        GetProcessExtendedInfosCompletedHandler::create(Box::new(move |result, processes| {
+            if result.is_ok()
+                && let Some(processes) = processes
+                && let Some(renderers) = read_renderers(&processes)
+            {
+                let _ = proxy.send_event(Ev::Renderers(renderers));
+            }
+            Ok(())
+        }));
+    let _ = unsafe { env.GetProcessExtendedInfos(&handler) };
+}
+
+/// `None` if any part cannot be read: a frame that went missing here could be
+/// one the user is looking at.
+fn read_renderers(processes: &ICoreWebView2ProcessExtendedInfoCollection) -> Option<Vec<Renderer>> {
+    let mut renderers = Vec::new();
+    let mut count = 0u32;
+    unsafe { processes.Count(&mut count) }.ok()?;
+    for index in 0..count {
+        let process = unsafe { processes.GetValueAtIndex(index) }.ok()?;
+        let info = unsafe { process.ProcessInfo() }.ok()?;
+        let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
+        unsafe { info.Kind(&mut kind) }.ok()?;
+        if kind != COREWEBVIEW2_PROCESS_KIND_RENDERER {
+            continue;
+        }
+        let mut pid = 0i32;
+        unsafe { info.ProcessId(&mut pid) }.ok()?;
+        let mut tab_frames = Vec::new();
+        let frames =
+            unsafe { process.AssociatedFrameInfos().and_then(|f| f.GetIterator()) }.ok()?;
+        let mut more = BOOL::default();
+        unsafe { frames.HasCurrent(&mut more) }.ok()?;
+        while more.as_bool() {
+            let frame = unsafe { frames.GetCurrent() }.ok()?;
+            let id = main_frame_id(frame.cast().ok()?)?;
+            if !tab_frames.contains(&id) {
+                tab_frames.push(id);
+            }
+            unsafe { frames.MoveNext(&mut more) }.ok()?;
+        }
+        renderers.push(Renderer {
+            pid: u32::try_from(pid).ok()?,
+            tab_frames,
+        });
+    }
+    Some(renderers)
+}
+
+/// Follows an embedded frame up to the page it belongs to.
+fn main_frame_id(mut frame: ICoreWebView2FrameInfo2) -> Option<u32> {
+    while let Ok(parent) = unsafe { frame.ParentFrameInfo() } {
+        frame = parent.cast().ok()?;
+    }
+    let mut id = 0u32;
+    unsafe { frame.FrameId(&mut id) }.ok()?;
+    Some(id)
+}
+
 /// Browser process PID for `env`, or `0` if its browser process is not running yet.
 pub fn environment_browser_process_id(env: &ICoreWebView2Environment) -> u32 {
     let Ok(env8) = env.cast::<ICoreWebView2Environment8>() else {
@@ -387,6 +471,16 @@ impl TabView {
         self.apply_memory_transition(transition);
     }
 
+    /// Unfreezes a hidden tab so a DevTools client can use it. It stays hidden
+    /// and returns to the low-memory level.
+    pub fn unfreeze(&mut self) {
+        if self.memory == MemoryState::Suspended {
+            self.wake();
+            let transition = self.memory.on_background();
+            self.apply_memory_transition(transition);
+        }
+    }
+
     /// Asks WebView2 to freeze the (hidden) tab. Restores normal memory usage
     /// level first so `TrySuspend` never runs on a `Low`-memory webview.
     /// The outcome arrives as [`Ev::Suspended`]; WebView2 may refuse, for
@@ -410,6 +504,14 @@ impl TabView {
             let rollback = self.memory.on_suspend_result(false);
             self.apply_memory_transition(rollback);
         }
+    }
+
+    /// Id of the page's main frame, to match it with [`Renderer::tab_frames`].
+    pub fn main_frame_id(&self) -> Option<u32> {
+        let core = self.webview.webview().cast::<ICoreWebView2_20>().ok()?;
+        let mut id = 0u32;
+        unsafe { core.FrameId(&mut id) }.ok()?;
+        Some(id)
     }
 
     /// Applies the outcome of an in-flight [`Self::try_suspend`].
@@ -548,6 +650,8 @@ unsafe fn hook_page_events(
                     args.ProcessFailedKind(&mut kind)?;
                     if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
                         let _ = failed_proxy.send_event(Ev::RendererGone(id));
+                    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+                        let _ = failed_proxy.send_event(Ev::BrowserExited);
                     }
                 }
                 Ok(())
@@ -838,6 +942,23 @@ mod tests {
         shift: false,
         alt: true,
     };
+
+    #[test]
+    fn only_renderers_without_running_tabs_are_trimmed() {
+        let renderer = |pid, frames: &[u32]| Renderer {
+            pid,
+            tab_frames: frames.to_vec(),
+        };
+        let renderers = [
+            renderer(10, &[1]),    // a frozen tab
+            renderer(11, &[2]),    // the tab on screen
+            renderer(12, &[1, 2]), // shared by both
+            renderer(13, &[1, 3]), // two frozen tabs
+            renderer(14, &[]),     // a spare process, or one with no page yet
+        ];
+        assert_eq!(renderers_only_for(&renderers, &[1, 3]), [10, 13]);
+        assert!(renderers_only_for(&renderers, &[]).is_empty());
+    }
 
     #[test]
     fn tab_shortcuts() {
