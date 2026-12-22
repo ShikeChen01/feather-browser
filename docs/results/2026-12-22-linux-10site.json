@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-22T14:17:07.261Z",
+  "timestamp": "2026-12-22T15:28:47.959Z",
   "environment": {
     "kernel": "6.18.33.2-microsoft-standard-WSL2",
     "wsl": true,
@@ -41,6 +41,7 @@
       "--metrics-recording-only",
       "--password-store=basic",
       "--use-mock-keychain",
+      "--window-size=1280,983",
       "--disable-gpu",
       "--hide-scrollbars",
       "--disable-dev-shm-usage"
@@ -49,166 +50,166 @@
   "summary": [
     {
       "setup": "chrome",
-      "private_mib_median": 869,
-      "private_mib_min": 856,
-      "private_mib_max": 890,
-      "pss_mib_median": 1137,
+      "private_mib_median": 897,
+      "private_mib_min": 886,
+      "private_mib_max": 918,
+      "pss_mib_median": 1179,
       "procs_median": 29,
       "vs_chrome_pct": 0
     },
     {
       "setup": "chrome-flags",
-      "private_mib_median": 813,
-      "private_mib_min": 777,
-      "private_mib_max": 814,
-      "pss_mib_median": 1079,
+      "private_mib_median": 826,
+      "private_mib_min": 793,
+      "private_mib_max": 837,
+      "pss_mib_median": 1112,
       "procs_median": 25,
-      "vs_chrome_pct": -6.4
+      "vs_chrome_pct": -7.9
     },
     {
       "setup": "feather-noblock",
-      "private_mib_median": 809,
-      "private_mib_min": 788,
-      "private_mib_max": 818,
-      "pss_mib_median": 1076,
+      "private_mib_median": 831,
+      "private_mib_min": 817,
+      "private_mib_max": 833,
+      "pss_mib_median": 1111,
       "procs_median": 26,
-      "vs_chrome_pct": -6.9
+      "vs_chrome_pct": -7.4
     },
     {
       "setup": "feather",
-      "private_mib_median": 751,
-      "private_mib_min": 738,
-      "private_mib_max": 768,
-      "pss_mib_median": 1013,
+      "private_mib_median": 774,
+      "private_mib_min": 751,
+      "private_mib_max": 786,
+      "pss_mib_median": 1055,
       "procs_median": 25,
-      "vs_chrome_pct": -13.6
+      "vs_chrome_pct": -13.7
     }
   ],
   "runs": {
     "chrome": [
       {
-        "private_mib": 877,
-        "pss_mib": 1139,
+        "private_mib": 897,
+        "pss_mib": 1182,
+        "procs": 29,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 886,
+        "pss_mib": 1172,
+        "procs": 29,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 898,
+        "pss_mib": 1176,
         "procs": 28,
         "pages_loaded": 10
       },
       {
-        "private_mib": 856,
-        "pss_mib": 1124,
+        "private_mib": 897,
+        "pss_mib": 1179,
         "procs": 29,
         "pages_loaded": 10
       },
       {
-        "private_mib": 860,
-        "pss_mib": 1129,
+        "private_mib": 918,
+        "pss_mib": 1203,
         "procs": 29,
-        "pages_loaded": 10
-      },
-      {
-        "private_mib": 869,
-        "pss_mib": 1137,
-        "procs": 29,
-        "pages_loaded": 10
-      },
-      {
-        "private_mib": 890,
-        "pss_mib": 1152,
-        "procs": 28,
         "pages_loaded": 10
       }
     ],
     "chrome-flags": [
       {
-        "private_mib": 777,
-        "pss_mib": 1040,
-        "procs": 24,
-        "pages_loaded": 10
-      },
-      {
-        "private_mib": 814,
-        "pss_mib": 1081,
+        "private_mib": 825,
+        "pss_mib": 1109,
         "procs": 25,
         "pages_loaded": 10
       },
       {
-        "private_mib": 813,
-        "pss_mib": 1079,
-        "procs": 25,
-        "pages_loaded": 10
-      },
-      {
-        "private_mib": 814,
-        "pss_mib": 1080,
+        "private_mib": 826,
+        "pss_mib": 1112,
         "procs": 25,
         "pages_loaded": 10
       },
       {
         "private_mib": 793,
-        "pss_mib": 1055,
+        "pss_mib": 1075,
         "procs": 24,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 837,
+        "pss_mib": 1120,
+        "procs": 26,
+        "pages_loaded": 10
+      },
+      {
+        "private_mib": 828,
+        "pss_mib": 1113,
+        "procs": 25,
         "pages_loaded": 10
       }
     ],
     "feather-noblock": [
       {
-        "private_mib": 815,
-        "pss_mib": 1083,
+        "private_mib": 817,
+        "pss_mib": 1101,
         "procs": 26,
         "pages_loaded": 10
       },
       {
-        "private_mib": 818,
-        "pss_mib": 1086,
+        "private_mib": 831,
+        "pss_mib": 1111,
         "procs": 26,
         "pages_loaded": 10
       },
       {
-        "private_mib": 809,
-        "pss_mib": 1076,
+        "private_mib": 833,
+        "pss_mib": 1116,
         "procs": 26,
         "pages_loaded": 10
       },
       {
-        "private_mib": 788,
-        "pss_mib": 1055,
+        "private_mib": 817,
+        "pss_mib": 1102,
         "procs": 26,
         "pages_loaded": 10
       },
       {
-        "private_mib": 799,
-        "pss_mib": 1065,
+        "private_mib": 831,
+        "pss_mib": 1115,
         "procs": 26,
         "pages_loaded": 10
       }
     ],
     "feather": [
       {
-        "private_mib": 738,
-        "pss_mib": 1005,
+        "private_mib": 774,
+        "pss_mib": 1051,
         "procs": 25,
         "pages_loaded": 10
       },
       {
-        "private_mib": 763,
-        "pss_mib": 1030,
+        "private_mib": 777,
+        "pss_mib": 1061,
         "procs": 25,
         "pages_loaded": 10
       },
       {
         "private_mib": 751,
-        "pss_mib": 1013,
+        "pss_mib": 1034,
         "procs": 25,
         "pages_loaded": 10
       },
       {
-        "private_mib": 747,
-        "pss_mib": 1011,
+        "private_mib": 770,
+        "pss_mib": 1055,
         "procs": 25,
         "pages_loaded": 10
       },
       {
-        "private_mib": 768,
-        "pss_mib": 1031,
+        "private_mib": 786,
+        "pss_mib": 1070,
         "procs": 25,
         "pages_loaded": 10
       }

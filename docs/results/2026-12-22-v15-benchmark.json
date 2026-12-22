@@ -1,0 +1,784 @@
+{
+  "schema_version": "1.5.0",
+  "timestamp": "2026-12-22T15:30:38.616Z",
+  "config": {
+    "tabs": [
+      1,
+      5,
+      10,
+      25
+    ],
+    "runs": 3,
+    "skip_mcp": false,
+    "no_sandbox": false
+  },
+  "environment": {
+    "platform": "win32",
+    "arch": "x64",
+    "os_release": "10.0.26300",
+    "cpu_model": "12th Gen Intel(R) Core(TM) i5-12600KF",
+    "cpu_cores": 16,
+    "total_ram_gb": 31.8,
+    "node_version": "v24.15.0",
+    "feather_bin": "target\\release\\feather.exe",
+    "feather_version": "Edg/159.0.4402.72",
+    "chrome_bin": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "chrome_version": "Chrome/159.0.8154.108"
+  },
+  "binary_footprint": {
+    "feather": {
+      "feather_bin_path": "target\\release\\feather.exe",
+      "feather_bin_mb": 1.06,
+      "total_mb": 1.06,
+      "runtime_note": "Single native Win32 binary; uses OS pre-installed WebView2 Runtime"
+    },
+    "chrome": {
+      "install_dir": "C:\\Program Files\\Google\\Chrome\\Application",
+      "total_mb": 1057.84
+    }
+  },
+  "pillar1_capability": {
+    "feather": {
+      "version": "Edg/159.0.4402.72",
+      "web_platform": {
+        "passed": 12,
+        "total": 12,
+        "checks": [
+          {
+            "id": "html5_dom",
+            "ok": true,
+            "ms": 1,
+            "detail": "items=3"
+          },
+          {
+            "id": "shadow_dom",
+            "ok": true,
+            "ms": 1.3,
+            "detail": "mode=open, assigned=1"
+          },
+          {
+            "id": "css_flex_grid",
+            "ok": true,
+            "ms": 1.3,
+            "detail": "flex-row + 2x2 grid geometry verified"
+          },
+          {
+            "id": "canvas_2d",
+            "ok": true,
+            "ms": 68.6,
+            "detail": "rgba(225,29,72,255)"
+          },
+          {
+            "id": "svg_inline",
+            "ok": true,
+            "ms": 2.8,
+            "detail": "120x60, circles=2"
+          },
+          {
+            "id": "forms_controls",
+            "ok": true,
+            "ms": 1.1,
+            "detail": "text=agent-query, select=enterprise, radio=b"
+          },
+          {
+            "id": "same_origin_iframe",
+            "ok": true,
+            "ms": 1.6,
+            "detail": "out=frame-clicked"
+          },
+          {
+            "id": "web_storage",
+            "ok": true,
+            "ms": 1.5,
+            "detail": "localStorage + sessionStorage CRUD ok"
+          },
+          {
+            "id": "cookies_http_dom",
+            "ok": true,
+            "ms": 45.9,
+            "detail": "HTTP Set-Cookie + document.cookie ok"
+          },
+          {
+            "id": "fetch_cors_json",
+            "ok": true,
+            "ms": 7.5,
+            "detail": "CORS=*, POST echo ok"
+          },
+          {
+            "id": "websocket_echo",
+            "ok": true,
+            "ms": 6.5,
+            "detail": "echo:hello-ws-v15"
+          },
+          {
+            "id": "es2023_js",
+            "ok": true,
+            "ms": 10.8,
+            "detail": "BigInt+Proxy+Intl($1,234.50)+URL+structuredClone"
+          }
+        ]
+      },
+      "cdp_v15": {
+        "passed": 16,
+        "total": 16,
+        "checks": [
+          {
+            "id": "cdp_navigate_events",
+            "ok": true,
+            "ms": 16.9,
+            "detail": "Page.loadEventFired, title=\"Next Page\""
+          },
+          {
+            "id": "cdp_set_document_content",
+            "ok": true,
+            "ms": 22.9,
+            "detail": "rendered \"CDP Live Content\""
+          },
+          {
+            "id": "cdp_screenshot_png",
+            "ok": true,
+            "ms": 251.2,
+            "detail": "1280x840, 26.5 KB, colors>=113"
+          },
+          {
+            "id": "cdp_print_to_pdf",
+            "ok": true,
+            "ms": 54.6,
+            "detail": "%PDF-1.4, 61.3 KB"
+          },
+          {
+            "id": "cdp_runtime_await_promise",
+            "ok": true,
+            "ms": 32.9,
+            "detail": "resolved { ok: true, value: 42 }"
+          },
+          {
+            "id": "cdp_runtime_call_function_on",
+            "ok": true,
+            "ms": 2.7,
+            "detail": "feather:42"
+          },
+          {
+            "id": "cdp_runtime_console_exception",
+            "ok": true,
+            "ms": 1.3,
+            "detail": "consoleAPICalled + exceptionDetails captured"
+          },
+          {
+            "id": "cdp_dom_describe_focus",
+            "ok": true,
+            "ms": 4,
+            "detail": "describeNode=INPUT, focused=#key-input"
+          },
+          {
+            "id": "cdp_dom_file_upload",
+            "ok": true,
+            "ms": 3.1,
+            "detail": "attached bench-upload.txt"
+          },
+          {
+            "id": "cdp_network_response_body",
+            "ok": true,
+            "ms": 4.6,
+            "detail": "requestId=35168.19, service=feather-bench"
+          },
+          {
+            "id": "cdp_network_cookies_crud",
+            "ok": true,
+            "ms": 10.9,
+            "detail": "setCookie -> getCookies -> deleteCookies ok"
+          },
+          {
+            "id": "cdp_network_extra_headers",
+            "ok": true,
+            "ms": 4.1,
+            "detail": "X-Bench-Suite echoed by server"
+          },
+          {
+            "id": "cdp_fetch_intercept_mock",
+            "ok": true,
+            "ms": 6.9,
+            "detail": "fulfillRequest(201 JSON) + failRequest(abort) ok"
+          },
+          {
+            "id": "cdp_emulation_ua_media",
+            "ok": true,
+            "ms": 2.8,
+            "detail": "ua=FeatherBenchUA/1.5, dark=true"
+          },
+          {
+            "id": "cdp_emulation_tz_locale_geo",
+            "ok": true,
+            "ms": 7.6,
+            "detail": "tz=America/New_York, locale=fr-FR, geo=(37.77,-122.42)"
+          },
+          {
+            "id": "cdp_dialogs_and_input",
+            "ok": true,
+            "ms": 76,
+            "detail": "mouse+key(\"ab\") + dialogs(confirm,prompt)"
+          }
+        ]
+      },
+      "total_passed": 28,
+      "total_checks": 28
+    },
+    "chrome": {
+      "version": "Chrome/159.0.8154.108",
+      "web_platform": {
+        "passed": 12,
+        "total": 12,
+        "checks": [
+          {
+            "id": "html5_dom",
+            "ok": true,
+            "ms": 2.9,
+            "detail": "items=3"
+          },
+          {
+            "id": "shadow_dom",
+            "ok": true,
+            "ms": 1.3,
+            "detail": "mode=open, assigned=1"
+          },
+          {
+            "id": "css_flex_grid",
+            "ok": true,
+            "ms": 1.7,
+            "detail": "flex-row + 2x2 grid geometry verified"
+          },
+          {
+            "id": "canvas_2d",
+            "ok": true,
+            "ms": 57.2,
+            "detail": "rgba(225,29,72,255)"
+          },
+          {
+            "id": "svg_inline",
+            "ok": true,
+            "ms": 3.7,
+            "detail": "120x60, circles=2"
+          },
+          {
+            "id": "forms_controls",
+            "ok": true,
+            "ms": 1.5,
+            "detail": "text=agent-query, select=enterprise, radio=b"
+          },
+          {
+            "id": "same_origin_iframe",
+            "ok": true,
+            "ms": 2.2,
+            "detail": "out=frame-clicked"
+          },
+          {
+            "id": "web_storage",
+            "ok": true,
+            "ms": 2.1,
+            "detail": "localStorage + sessionStorage CRUD ok"
+          },
+          {
+            "id": "cookies_http_dom",
+            "ok": true,
+            "ms": 150.8,
+            "detail": "HTTP Set-Cookie + document.cookie ok"
+          },
+          {
+            "id": "fetch_cors_json",
+            "ok": true,
+            "ms": 11.8,
+            "detail": "CORS=*, POST echo ok"
+          },
+          {
+            "id": "websocket_echo",
+            "ok": true,
+            "ms": 5.9,
+            "detail": "echo:hello-ws-v15"
+          },
+          {
+            "id": "es2023_js",
+            "ok": true,
+            "ms": 11.1,
+            "detail": "BigInt+Proxy+Intl($1,234.50)+URL+structuredClone"
+          }
+        ]
+      },
+      "cdp_v15": {
+        "passed": 16,
+        "total": 16,
+        "checks": [
+          {
+            "id": "cdp_navigate_events",
+            "ok": true,
+            "ms": 21.1,
+            "detail": "Page.loadEventFired, title=\"Next Page\""
+          },
+          {
+            "id": "cdp_set_document_content",
+            "ok": true,
+            "ms": 41.9,
+            "detail": "rendered \"CDP Live Content\""
+          },
+          {
+            "id": "cdp_screenshot_png",
+            "ok": true,
+            "ms": 175.4,
+            "detail": "1008x673, 25.2 KB, colors>=153"
+          },
+          {
+            "id": "cdp_print_to_pdf",
+            "ok": true,
+            "ms": 41.2,
+            "detail": "%PDF-1.4, 61.2 KB"
+          },
+          {
+            "id": "cdp_runtime_await_promise",
+            "ok": true,
+            "ms": 31.2,
+            "detail": "resolved { ok: true, value: 42 }"
+          },
+          {
+            "id": "cdp_runtime_call_function_on",
+            "ok": true,
+            "ms": 2,
+            "detail": "feather:42"
+          },
+          {
+            "id": "cdp_runtime_console_exception",
+            "ok": true,
+            "ms": 1.5,
+            "detail": "consoleAPICalled + exceptionDetails captured"
+          },
+          {
+            "id": "cdp_dom_describe_focus",
+            "ok": true,
+            "ms": 3.8,
+            "detail": "describeNode=INPUT, focused=#key-input"
+          },
+          {
+            "id": "cdp_dom_file_upload",
+            "ok": true,
+            "ms": 2.8,
+            "detail": "attached bench-upload.txt"
+          },
+          {
+            "id": "cdp_network_response_body",
+            "ok": true,
+            "ms": 5.6,
+            "detail": "requestId=30280.19, service=feather-bench"
+          },
+          {
+            "id": "cdp_network_cookies_crud",
+            "ok": true,
+            "ms": 12.8,
+            "detail": "setCookie -> getCookies -> deleteCookies ok"
+          },
+          {
+            "id": "cdp_network_extra_headers",
+            "ok": true,
+            "ms": 4.3,
+            "detail": "X-Bench-Suite echoed by server"
+          },
+          {
+            "id": "cdp_fetch_intercept_mock",
+            "ok": true,
+            "ms": 5.7,
+            "detail": "fulfillRequest(201 JSON) + failRequest(abort) ok"
+          },
+          {
+            "id": "cdp_emulation_ua_media",
+            "ok": true,
+            "ms": 2.8,
+            "detail": "ua=FeatherBenchUA/1.5, dark=true"
+          },
+          {
+            "id": "cdp_emulation_tz_locale_geo",
+            "ok": true,
+            "ms": 7.8,
+            "detail": "tz=America/New_York, locale=fr-FR, geo=(37.77,-122.42)"
+          },
+          {
+            "id": "cdp_dialogs_and_input",
+            "ok": true,
+            "ms": 70.8,
+            "detail": "mouse+key(\"ab\") + dialogs(confirm,prompt)"
+          }
+        ]
+      },
+      "total_passed": 28,
+      "total_checks": 28
+    }
+  },
+  "pillar2_latency": {
+    "runs": 3,
+    "feather": {
+      "cold_start_cdp_ready_ms": 260.3,
+      "cold_start_first_page_ms": 362.8,
+      "agent_e2e_workflow_ms": 144.5,
+      "op_navigate_ms": 15.8,
+      "op_dom_extract_ms": 0.6,
+      "op_screenshot_ms": 66.3,
+      "op_pdf_export_ms": 54,
+      "op_fetch_mock_ms": 5.2,
+      "samples": {
+        "cold_start_cdp_ready_ms": [
+          246.7,
+          271.8,
+          260.3
+        ],
+        "cold_start_first_page_ms": [
+          357.4,
+          378.6,
+          362.8
+        ],
+        "agent_e2e_workflow_ms": [
+          375.1,
+          137.7,
+          144.5
+        ],
+        "op_navigate_ms": [
+          16.5,
+          15.8,
+          14.2
+        ],
+        "op_dom_extract_ms": [
+          1.8,
+          0.6,
+          0.6
+        ],
+        "op_screenshot_ms": [
+          273.5,
+          59.2,
+          66.3
+        ],
+        "op_pdf_export_ms": [
+          68.8,
+          52,
+          54
+        ],
+        "op_fetch_mock_ms": [
+          6,
+          5.2,
+          5.1
+        ]
+      }
+    },
+    "chrome": {
+      "cold_start_cdp_ready_ms": 255.3,
+      "cold_start_first_page_ms": 379.6,
+      "agent_e2e_workflow_ms": 139.2,
+      "op_navigate_ms": 17.5,
+      "op_dom_extract_ms": 1,
+      "op_screenshot_ms": 68.6,
+      "op_pdf_export_ms": 38,
+      "op_fetch_mock_ms": 3.7,
+      "samples": {
+        "cold_start_cdp_ready_ms": [
+          258.9,
+          251.2,
+          255.3
+        ],
+        "cold_start_first_page_ms": [
+          384.8,
+          379.6,
+          367.4
+        ],
+        "agent_e2e_workflow_ms": [
+          375.5,
+          131.8,
+          139.2
+        ],
+        "op_navigate_ms": [
+          32.9,
+          17.1,
+          17.5
+        ],
+        "op_dom_extract_ms": [
+          12.1,
+          1,
+          0.9
+        ],
+        "op_screenshot_ms": [
+          268.4,
+          68.6,
+          65.2
+        ],
+        "op_pdf_export_ms": [
+          38,
+          37.2,
+          47.8
+        ],
+        "op_fetch_mock_ms": [
+          5.1,
+          3.7,
+          3.3
+        ]
+      }
+    }
+  },
+  "pillar3_fleet_scaling": {
+    "tabs": [
+      1,
+      5,
+      10,
+      25
+    ],
+    "feather": {
+      "points": [
+        {
+          "tabs": 1,
+          "private_mb": 63.56,
+          "rss_mb": 306.72,
+          "private_commit_mb": 154.91,
+          "processes": 7,
+          "open_wall_ms": 801.7
+        },
+        {
+          "tabs": 5,
+          "private_mb": 133.5,
+          "rss_mb": 559.35,
+          "private_commit_mb": 338.43,
+          "processes": 11,
+          "open_wall_ms": 1364.9
+        },
+        {
+          "tabs": 10,
+          "private_mb": 177.07,
+          "rss_mb": 645.11,
+          "private_commit_mb": 480.03,
+          "processes": 12,
+          "open_wall_ms": 1310.2
+        },
+        {
+          "tabs": 25,
+          "private_mb": 285.61,
+          "rss_mb": 758.13,
+          "private_commit_mb": 977.42,
+          "processes": 12,
+          "open_wall_ms": 2153.1
+        }
+      ],
+      "after_unload_others": {
+        "tabs": 25,
+        "private_mb": 284.72,
+        "rss_mb": 754.82,
+        "private_commit_mb": 975.77,
+        "processes": 12
+      },
+      "marginal_mb_per_tab": 9.25,
+      "mb_per_tab_at_max": 11.42,
+      "tabs_per_gb_ram": 104,
+      "total_wall_ms": 11746.3
+    },
+    "chrome": {
+      "points": [
+        {
+          "tabs": 1,
+          "private_mb": 136.44,
+          "rss_mb": 539.92,
+          "private_commit_mb": 287.69,
+          "processes": 11,
+          "open_wall_ms": 805.1
+        },
+        {
+          "tabs": 5,
+          "private_mb": 188.29,
+          "rss_mb": 771.52,
+          "private_commit_mb": 395.17,
+          "processes": 15,
+          "open_wall_ms": 1260
+        },
+        {
+          "tabs": 10,
+          "private_mb": 257.12,
+          "rss_mb": 1058.15,
+          "private_commit_mb": 519.55,
+          "processes": 20,
+          "open_wall_ms": 1040.9
+        },
+        {
+          "tabs": 25,
+          "private_mb": 440.54,
+          "rss_mb": 1895.91,
+          "private_commit_mb": 829.43,
+          "processes": 35,
+          "open_wall_ms": 1588.4
+        }
+      ],
+      "after_unload_others": null,
+      "marginal_mb_per_tab": 12.67,
+      "mb_per_tab_at_max": 17.62,
+      "tabs_per_gb_ram": 71,
+      "total_wall_ms": 16782.9
+    },
+    "comparison": {
+      "ram_savings_by_tabs": {
+        "1": 2.15,
+        "5": 1.41,
+        "10": 1.45,
+        "25": 1.54
+      },
+      "max_tabs_ram_ratio": 1.54,
+      "unloaded_bg_ram_ratio": 1.55,
+      "binary_footprint_ratio": 997.96
+    }
+  },
+  "pillar4_archetypes": {
+    "feather": {
+      "archetypes": [
+        {
+          "id": "tech_docs",
+          "label": "Tech Docs Portal",
+          "load_ms": 71.7,
+          "extracted_chars": 1452,
+          "extracted_links": 16,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 86.5,
+          "unique_colors": 203
+        },
+        {
+          "id": "news_editorial",
+          "label": "News Editorial",
+          "load_ms": 27.9,
+          "extracted_chars": 1937,
+          "extracted_links": 15,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 99,
+          "unique_colors": 201
+        },
+        {
+          "id": "ecommerce_catalog",
+          "label": "E-Commerce Catalog",
+          "load_ms": 19.1,
+          "extracted_chars": 2044,
+          "extracted_links": 26,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 84.7,
+          "unique_colors": 186
+        },
+        {
+          "id": "spa_dashboard",
+          "label": "SPA Analytics Dashboard",
+          "load_ms": 13.2,
+          "extracted_chars": 885,
+          "extracted_links": 18,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 62,
+          "unique_colors": 139
+        },
+        {
+          "id": "large_data_table",
+          "label": "500-Row Financial Table",
+          "load_ms": 35.3,
+          "extracted_chars": 24936,
+          "extracted_links": 2,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 80.5,
+          "unique_colors": 75
+        }
+      ],
+      "avg_load_ms": 33.4,
+      "screenshots_valid": 5,
+      "total": 5,
+      "avg_text_parity_pct": 100
+    },
+    "chrome": {
+      "archetypes": [
+        {
+          "id": "tech_docs",
+          "label": "Tech Docs Portal",
+          "load_ms": 110.5,
+          "extracted_chars": 1452,
+          "extracted_links": 16,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 72,
+          "unique_colors": 214
+        },
+        {
+          "id": "news_editorial",
+          "label": "News Editorial",
+          "load_ms": 34.4,
+          "extracted_chars": 1937,
+          "extracted_links": 15,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 78.9,
+          "unique_colors": 306
+        },
+        {
+          "id": "ecommerce_catalog",
+          "label": "E-Commerce Catalog",
+          "load_ms": 23.3,
+          "extracted_chars": 2044,
+          "extracted_links": 26,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 66.8,
+          "unique_colors": 191
+        },
+        {
+          "id": "spa_dashboard",
+          "label": "SPA Analytics Dashboard",
+          "load_ms": 25.4,
+          "extracted_chars": 885,
+          "extracted_links": 18,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 50.5,
+          "unique_colors": 209
+        },
+        {
+          "id": "large_data_table",
+          "label": "500-Row Financial Table",
+          "load_ms": 30.3,
+          "extracted_chars": 24936,
+          "extracted_links": 2,
+          "text_parity_pct": 100,
+          "screenshot_valid": true,
+          "screenshot_kb": 61.2,
+          "unique_colors": 87
+        }
+      ],
+      "avg_load_ms": 44.8,
+      "screenshots_valid": 5,
+      "total": 5,
+      "avg_text_parity_pct": 100
+    }
+  },
+  "mcp_smoke": {
+    "ran": true,
+    "passed": true,
+    "exit_code": 0,
+    "tools_count": 46,
+    "checks_passed": 49,
+    "checks_total": 49,
+    "duration_ms": 36864.1,
+    "error": null,
+    "compat": {
+      "ran": true,
+      "passed": true,
+      "exit_code": 0,
+      "tools_count": null,
+      "checks_passed": 17,
+      "checks_total": 17,
+      "duration_ms": 10373.3,
+      "error": null
+    },
+    "devtools": {
+      "ran": true,
+      "passed": true,
+      "exit_code": 0,
+      "tools_count": null,
+      "checks_passed": 9,
+      "checks_total": 9,
+      "duration_ms": 9969.8,
+      "error": null
+    }
+  }
+}

@@ -17,7 +17,7 @@ Build and test unified **Feather Browser `v1.5.0`** and the official MCP server 
 2. **Official MCP server (`mcp/`):**
    Cross-platform Node.js 22+ TypeScript MCP server (`37` native `feather_*` tools + `21` `@playwright/mcp` `browser_*` compat tools; verified by `npm run smoke` and `npm run smoke:compat`).
 3. **Windows native helpers & installer (`native/`, `installer/`):**
-   Optimize the `1.05 MiB` Win32 native toolbar, flat-arena C++20 ad/tracker blocker, process-tree memory accounting, or `FeatherSetup.exe`.
+   Optimize the `1.1 MiB` Win32 native toolbar, flat-arena C++20 ad/tracker blocker, process-tree memory accounting, or `FeatherSetup.exe`.
 
 ---
 
@@ -193,7 +193,7 @@ When modifying the browser host, blocker, control API, or MCP server, preserve t
   - Installer tests in `installer/`.
   - Native MCP tool tests in `mcp/scripts/smoke.ts` and compatibility tests in `mcp/scripts/smoke-compat.ts`.
 - **Keep tests deterministic and self-contained.** Serve test fixtures from ephemeral local `127.0.0.1:0` servers rather than relying on live external websites.
-- **Guard memory, binary size, and latency.** Feather's defining value is low RAM footprint, tiny Windows host size (`1.05 MiB`), and fast startup for AI agent fleets. Avoid adding heavy third-party dependencies or idle background polling loops. If your change affects memory, startup time, or binary size, include before/after measurements in the PR description.
+- **Guard memory, binary size, and latency.** Feather's defining value is low RAM footprint, tiny Windows host size (`1.1 MiB`), and fast startup for AI agent fleets. Avoid adding heavy third-party dependencies or idle background polling loops. If your change affects memory, startup time, or binary size, include before/after measurements in the PR description.
 
 ---
 

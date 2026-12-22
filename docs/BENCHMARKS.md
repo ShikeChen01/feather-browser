@@ -6,9 +6,9 @@ Feather Browser `v1.5.0` is a lightweight Rust host built primarily for **Linux*
 
 ```bash
 # Reproducible local runners on Linux, macOS, or Windows (Node.js 22+ and Python 3)
-node tools/benchmark-suite.mjs --tabs 1,5,10,25 --runs 3 --out docs/results/2026-12-21-v15-benchmark.json
+node tools/benchmark-suite.mjs --tabs 1,5,10,25 --runs 3 --out docs/results/2026-12-22-v15-benchmark.json
 node tools/bench-tradeoffs.mjs --auto --out docs/results/2026-12-21-tradeoffs.json
-python3 tools/generate-v15-charts.py --input docs/results/2026-12-21-v15-benchmark.json --out-dir docs/benchmarks
+python3 tools/generate-v15-charts.py --input docs/results/2026-12-22-v15-benchmark.json --out-dir docs/benchmarks
 ```
 
 ---
@@ -17,12 +17,12 @@ python3 tools/generate-v15-charts.py --input docs/results/2026-12-21-v15-benchma
 
 | 10 live sites, all tabs open (Linux, headless) | Private memory, median (range) | PSS | Processes | vs. Chrome |
 | --- | ---: | ---: | ---: | ---: |
-| Chrome, default flags | 869 MiB (856–890) | 1137 MiB | 29 | — |
-| Chrome with Feather's flags | 813 MiB (777–814) | 1079 MiB | 25 | −6% |
-| Feather, blocker off | 809 MiB (788–818) | 1076 MiB | 26 | −7% |
-| **Feather, default** | **751 MiB** (738–768) | 1013 MiB | 25 | −14% |
+| Chrome, default flags | 897 MiB (886–918) | 1,179 MiB | 29 | — |
+| Chrome with Feather's flags | 826 MiB (793–837) | 1,112 MiB | 25 | −8% |
+| Feather, blocker off | 831 MiB (817–833) | 1,111 MiB | 26 | −7% |
+| **Feather, default** | **774 MiB** (751–786) | 1,055 MiB | 25 | −14% |
 
-- **Setup:** 5 runs per setup, one browser at a time, fresh profiles, Chrome for Testing `159.0.8154.112`, 12th Gen Intel(R) Core(TM) i5-12600KF, Ubuntu under WSL2. Feather's automatic tab closing was off, so every setup kept all 10 tabs open. Memory is summed over the whole process tree from `/proc/<pid>/smaps_rollup`, 12 s after opening the tabs.
+- **Setup:** 5 runs per setup, one browser at a time, fresh profiles, the same 1280x840 page size, Chrome for Testing `159.0.8154.112`, 12th Gen Intel(R) Core(TM) i5-12600KF, Ubuntu under WSL2. Feather's automatic tab closing was off, so every setup kept all 10 tabs open. Memory is summed over the whole process tree from `/proc/<pid>/smaps_rollup`, 12 s after opening the tabs.
 - **Chrome with Feather's flags** is the same Chrome binary started with the exact flags Feather passes. It shows how much of the difference is flags alone.
 - **Limits:** one machine, under WSL2, logged-out pages, no scrolling. Live pages change between runs.
 - **Raw data:** [`2026-12-22-linux-10site.json`](results/2026-12-22-linux-10site.json)
@@ -31,44 +31,49 @@ python3 tools/generate-v15-charts.py --input docs/results/2026-12-21-v15-benchma
 node tools/bench-linux-live.mjs --feather target/release/feather --chrome /usr/bin/google-chrome --runs 5
 ```
 
-### Why the Windows numbers look so much better
+---
 
-| Windows, headless, same 10 sites (median of 3) | Chrome RAM / commit | Feather RAM / commit | Difference |
-| --- | ---: | ---: | ---: |
-| 15 s after opening | 948 / 1,351 MiB | 810 / 1,182 MiB | −15% / −13% |
-| 65 s after opening (idle tabs suspended at 30 s) | 823 / 1,208 MiB | 309 / 1,035 MiB | −62% / −14% |
+## 1. Memory by Setting on 10 Live Websites (Windows)
 
-Before the 30-second mark, Feather's lead on Windows is about the same size as on Linux. After it, idle tabs are suspended and Windows is asked to move their memory out of RAM, so RAM use drops sharply while committed memory changes far less. Linux has no equivalent step yet. Suspension pauses while an agent is connected, so for agent workloads expect the first row, not the second. Raw data: [`2026-12-22-windows-idle.json`](results/2026-12-22-windows-idle.json), from `tools/bench-windows-idle.mjs`.
+[![The same browsing session in Chrome and three Feather settings, side by side](benchmarks/settings-demo-preview.gif)](benchmarks/settings-demo.mp4)
+
+*One session, four settings, recorded on Windows: open 10 live websites, read one, then switch back to four others. Opening and reading are sped up; switching back plays in real time ([1080p MP4](benchmarks/settings-demo.mp4)).*
+
+| 10 live sites, reading one of them (Windows) | In RAM | Reserved | Back to a tab: median / slowest | Tabs you are not looking at |
+| --- | ---: | ---: | ---: | --- |
+| Chrome 159 | 1,497 MiB | 2,181 MiB | 0.12 s / 0.15 s | Stay loaded |
+| Feather, keep every tab | 723 MiB (−52%) | 1,306 MiB (−40%) | 0.12 s / 0.28 s | Keep running |
+| **Feather, default** | **302 MiB (−80%)** | 1,210 MiB (−45%) | 0.13 s / 0.31 s | Freeze after 30 s. Text you typed, scroll position and page state are all kept |
+| Feather, maximum saving | 221 MiB (−85%) | 442 MiB (−80%) | 0.77 s / 2.50 s | Freeze after 10 s, unload after 30 s. The page reloads where you left it, but text you typed is lost |
+
+- **In RAM** is what the whole browser holds in RAM (private working set). **Reserved** is everything it has claimed from Windows (private commit), including memory moved out of RAM. Freezing a tab mostly lowers the first, unloading lowers both.
+- Chrome ran without extensions, sync or background networking, and none of its tabs were unloaded during the session. Feather's rows include its ad blocker and its limit on renderer processes. Even when it keeps every tab, hidden tabs run in WebView2's low-memory mode.
+- The default setting also unloads tabs after 10 minutes, or when Feather passes 1,200 MiB. This session is too short to show that.
+- Freezing pauses while an agent is connected to the browser, so its tabs always answer. Expect the "keep every tab" row then.
+- Median of 3 rounds, visible windows, fresh profiles, Chrome `159.0.8154.108`, WebView2 `159.0.4402.72`. Raw data: [`2026-12-22-windows-settings.json`](results/2026-12-22-windows-settings.json).
+- **How it was measured:** `tools/record-settings-demo.py` opens the 10 sites, reads BBC News for 38 s, then switches back to Wikipedia, GitHub, YouTube and Hacker News. Memory is the median of the last 8 s of reading, over the whole process tree. A tab counts as back once the picture stays within 5% of how it looks when settled, so late banners count against it. A pass is repeated if anything covers the window. The order of the settings changes each round.
+- **Limits:** one machine, logged-out pages, a one-minute session. Live pages change between runs.
+
+```bash
+python tools/record-settings-demo.py --rounds 3
+python tools/render-settings-demo.py
+```
+
+To choose a setting on Windows, close Feather, change these values in `%LOCALAPPDATA%\Feather\config.json`, and start it again:
+
+```json
+{ "suspend_after_secs": 30, "discard_after_secs": 600, "memory_budget_mb": 1200 }
+```
+
+These are the defaults. `0` turns a step off, so three zeros keep every tab running. Maximum saving is `10`, `30`, `1200`.
 
 ---
 
-## 1. 10 Real Public Websites — 30 FPS Desktop Recording (`v1.5.0` vs. Chrome 159, Windows)
+## 2. An MCP Session on Live Websites (Linux)
 
-[![Feather Browser v1.5.0 vs Google Chrome 159 — 60-Second 30 FPS Desktop Capture (click for 1080p MP4)](benchmarks/feather-vs-chrome-preview.gif)](benchmarks/feather-vs-chrome-60s-demo.mp4)
+[![A real MCP session on Hacker News, Wikipedia and GitHub](benchmarks/agent-session-preview.gif)](benchmarks/agent-session.mp4)
 
-- **Recording:** [`feather-vs-chrome-60s-demo.mp4`](benchmarks/feather-vs-chrome-60s-demo.mp4) (`1920x1080`, `30 fps`, `60.0s`, `7.91 MiB`) captured via `ffmpeg -f gdigrab -framerate 30` on isolated visible `960x860` desktop windows (zero cross-browser memory contention).
-- **Websites (exact same 10 live URLs):** DuckDuckGo, Wikipedia, GitHub, Python.org, Rust-lang, Hacker News, MDN Web Docs, BBC News, YouTube, and LinkedIn Jobs.
-- **Raw telemetry:** [`2026-12-21-v15-desktop-10site.json`](results/2026-12-21-v15-desktop-10site.json) (full OS process-tree Private Working Set, Private Commit, and process count sampled every 250 ms via `PROCESS_MEMORY_COUNTERS_EX2`).
-
-| Milestone (10 Real Public Websites) | Feather `v1.5.0` (Private WS / Commit / Procs) | Google Chrome 159 (Private WS / Commit / Procs) | Notes |
-| --- | ---: | ---: | --- |
-| **Cold Start Page Idle** | **2.6 MiB** / 3.4 MiB (0 WebView2) | ~140 MiB / ~270 MiB (11p) | Native Win32 Start Page spawns zero WebView2 processes until navigation |
-| **1 Tab** (DuckDuckGo) | **148.4 MiB** / 245.2 MiB (8p) | 243.8 MiB / 394.0 MiB (11p) | 1.64× lower Private WS, 1.61× lower Commit |
-| **5 Tabs Open** | **153.8 MiB** / 609.0 MiB (12p) | 510.6 MiB / 749.4 MiB (16p) | 3.32× lower Private WS, 1.23× lower Commit |
-| **10 Tabs Active Tour** (GitHub / Python.org / YouTube) | **299.5–397.4 MiB** / 1,467.7–1,495.9 MiB (20–22p) | 1,490.9–1,566.3 MiB / 2,300.8–2,317.8 MiB (45–52p) | Active scrolling across live sites; 4,570-domain blocker active |
-| **10 Tabs Auto-Frozen** (+34s idle, 30s hibernate) | **146.1 MiB** / 1,262.8 MiB (20p) | 1,403.3 MiB / 2,074.7 MiB (47p) | WebView2 `TrySuspendAsync` + `SetProcessWorkingSetSize` |
-| **Background Tabs Discarded** (`/unload_others`) | **46.7 MiB** / 702.8 MiB (10p) | 1,380.8 MiB / 2,056.8 MiB (47p) | 9 inactive tabs discarded (reloaded on demand with scroll restore); Chrome retains all 10 |
-
----
-
-## 2. Live 3-Act Real-Website AI Agent Workflow (30 FPS Desktop Capture)
-
-[![60s 30 FPS Live LinkedIn Jobs, YouTube & Statistics Canada Agent Demo (click for 1080p MP4)](benchmarks/benchmark-agent-workflow-preview.gif)](benchmarks/benchmark-agent-workflow-60s.mp4)
-
-- **Recording:** [`benchmark-agent-workflow-60s.mp4`](benchmarks/benchmark-agent-workflow-60s.mp4) (`1920x1080`, `30 fps`, `60.0s`, `5.89 MiB`) — isolated visible `840x680` desktop windows (fresh guest profiles) running three live public-website acts. The tool-call text under each browser is a caption added in editing, not a live MCP log:
-  - **Act 1 (0–20s) — Real LinkedIn Jobs (`linkedin.com/jobs/search?keywords=Software%20Engineer&location=Canada`):** `120` public job cards rendered on both browsers, public sign-in modal dismissed cleanly via `×`, `[e1..e4]` cards tagged, live AWS Software Development Engineer posting opened and scrolled, Apply CTA highlighted without submitting personal data — **339.9 MiB** (`10p`) vs. Chrome **466.2 MiB** (`18p`).
-  - **Act 2 (20–40s) — Real YouTube Guest Search (`rust programming`):** Smooth 30 FPS scrolling across 6 live video results — **407.7 MiB** (`9p`) vs. Chrome **575.5 MiB** (`11p`).
-  - **Act 3 (40–60s) — Bank of Canada CPI Dashboard:** Live Bank of Canada Key Inflation Indicators page (`22` visuals). The Statistics Canada CSV shown on screen is downloaded once by the recording script, outside both browsers — **327.4 MiB** (`9p`) vs. Chrome **515.8 MiB** (`12p`).
+*The MCP server driving headless Feather on Linux ([1080p MP4](benchmarks/agent-session.mp4)). The panel on the right is the session's own log: every call that was sent, how long it took, and the first lines of the reply. It plays in real time, with a 1.3 s pause after each call so you can follow. A fixed script picks the calls, not a language model. Record your own with `node tools/record-agent-demo.mjs` and `python tools/render-agent-demo.py`.*
 
 ---
 
@@ -106,7 +111,7 @@ Before the 30-second mark, Feather's lead on Windows is about the same size as o
 
 ## 4. Headless CDP Multi-Tab Scaling & Automated Verification (`benchmark-suite.mjs`)
 
-Raw JSON: [`2026-12-21-v15-benchmark.json`](results/2026-12-21-v15-benchmark.json).
+Raw JSON: [`2026-12-22-v15-benchmark.json`](results/2026-12-22-v15-benchmark.json).
 
 [![60s Fleet Density & Multi-Tab Scaling (click for 1080p MP4)](benchmarks/benchmark-fleet-scaling-preview.gif)](benchmarks/benchmark-fleet-scaling-60s.mp4)
 
@@ -114,21 +119,21 @@ Raw JSON: [`2026-12-21-v15-benchmark.json`](results/2026-12-21-v15-benchmark.jso
 
 | Concurrent Headless Tabs | Feather `v1.5.0` Private WS (RSS / Procs) | Google Chrome 159 Private WS (RSS / Procs) | Delta |
 | --- | ---: | ---: | ---: |
-| **1 Tab** | **66.09 MB** (308.1 MB RSS · 7p) | 136.13 MB (539.0 MB RSS · 11p) | 2.06× lower Private WS |
-| **5 Tabs** | **135.71 MB** (560.1 MB RSS · 11p) | 184.64 MB (767.1 MB RSS · 15p) | 1.36× lower Private WS |
-| **10 Tabs** | **179.66 MB** (646.7 MB RSS · **12p capped**) | 248.93 MB (1,048.0 MB RSS · 20p) | 1.39× lower WS · 1.7× fewer procs |
-| **25 Tabs** | **286.63 MB** (758.0 MB RSS · **12p capped**) | 428.33 MB (1,881.1 MB RSS · 35p) | 1.49× lower WS · 2.48× lower RSS · 2.9× fewer procs |
+| **1 Tab** | **63.6 MB** (306.7 MB RSS · 7p) | 136.4 MB (539.9 MB RSS · 11p) | 2.15× lower Private WS |
+| **5 Tabs** | **133.5 MB** (559.4 MB RSS · 11p) | 188.3 MB (771.5 MB RSS · 15p) | 1.41× lower Private WS |
+| **10 Tabs** | **177.1 MB** (645.1 MB RSS · **12p capped**) | 257.1 MB (1,058.2 MB RSS · 20p) | 1.45× lower Private WS |
+| **25 Tabs** | **285.6 MB** (758.1 MB RSS · **12p capped**) | 440.5 MB (1,895.9 MB RSS · 35p) | 1.54× lower Private WS |
 
 ![Feather Browser v1.5.0 Agent Operations & Cold-Start Latency](benchmarks/v15-agent-latency.png)
 
 | Headless CDP Operation (3-Run Median) | Feather `v1.5.0` | Google Chrome 159 |
 | --- | ---: | ---: |
-| **Warm Navigation (`Page.navigate`)** | **12.8 ms** | 15.6 ms |
-| **DOM Outline Extraction** | **0.6 ms** | 0.8 ms |
-| **Cold Start to CDP Ready / First Page** | **222.7 ms / 338.7 ms** | 228.1 ms / 336.5 ms |
-| **Full 7-Step Warm Agent Workflow** | **130.8 ms** | 122.8 ms |
-| **Live `Fetch.*` API Request Mock** | **4.1 ms** | 3.8 ms |
-| **Viewport PNG Screenshot / PDF 1.4 Export** | **70.7 ms / 44.0 ms** | 68.0 ms / 33.1 ms |
+| **Warm Navigation (`Page.navigate`)** | **15.8 ms** | 17.5 ms |
+| **DOM Outline Extraction** | **0.6 ms** | 1 ms |
+| **Cold Start to CDP Ready / First Page** | **260.3 ms / 362.8 ms** | 255.3 ms / 379.6 ms |
+| **Full 7-Step Warm Agent Workflow** | **144.5 ms** | 139.2 ms |
+| **Live `Fetch.*` API Request Mock** | **5.2 ms** | 3.7 ms |
+| **Viewport PNG Screenshot / PDF 1.4 Export** | **66.3 ms / 54 ms** | 68.6 ms / 38 ms |
 
 ![Feather Browser v1.5.0 Capability & Archetype Parity Scorecard](benchmarks/v15-capability-scorecard.png)
 
@@ -136,6 +141,6 @@ Raw JSON: [`2026-12-21-v15-benchmark.json`](results/2026-12-21-v15-benchmark.jso
 | --- | ---: | --- |
 | **Web Platform Matrix** | **12 / 12 (100%)** | HTML5/DOM, Shadow DOM, CSS Flex/Grid, Canvas 2D, SVG, Forms, same-origin `<iframe>`, Web Storage, HTTP/DOM Cookies, `fetch()`+CORS, RFC 6455 WebSockets, ES2023+ JS |
 | **Chromium CDP `v1.5` Matrix** | **16 / 16 (100%)** | `Page`, `Runtime`, `DOM`, `Network`, `Fetch`, `Emulation`, `Input`, `printToPDF`, dialogs |
-| **5 Deterministic Web Archetypes** | **100.0% text parity · 5/5 PNGs** | `37.5 ms` avg load vs. Chrome `37.8 ms` |
+| **5 Deterministic Web Archetypes** | **100.0% text parity · 5/5 PNGs** | `33.4 ms` avg load vs. Chrome `44.8 ms` |
 | **MCP Automated Smoke Suites (`mcp/`)** | **75 / 75 (100%)** | `49/49` native (46 tools) + `17/17` Playwright compat (57 tools) + `9/9` DevTools compat (32 tools) |
 | **Playwright Page Test Suite (136 specs)** | **2,544 pass (98.2%)** | Run on a 2026-11-24 Windows build, not yet repeated on `v1.5.0`; Chrome passed all 2,620 it ran. Full triage in [`2026-11-24-playwright-full-triage.md`](results/2026-11-24-playwright-full-triage.md); plus `18 / 18` [`tools/cdp-probe.mjs`](../tools/cdp-probe.mjs) |

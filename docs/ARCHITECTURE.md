@@ -1,6 +1,6 @@
 # Feather Browser `v1.5.0` — Architecture
 
-Feather Browser `v1.5.0` is a native Rust host built primarily for **Linux** servers, containers, headless agent pools, and workstations — with support for **macOS** and **Windows**. On Linux and macOS, a `#![forbid(unsafe_code)]` Rust host (`src/unix_host.rs`) wraps system Chromium/Chrome/Brave/Edge; on Windows, a `1.05 MiB` Rust + Win32 host (`src/win_main.rs` + `native/`) wraps the OS-provided WebView2 runtime. Across all three platforms, Feather keeps full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, process caps, tracker blocking, and idle-tab suspension (Windows) or closing (Linux/macOS) over standard Chrome DevTools Protocol (CDP), a loopback HTTP control API, and a stdio Model Context Protocol (MCP) server (`mcp/`).
+Feather Browser `v1.5.0` is a native Rust host built primarily for **Linux** servers, containers, headless agent pools, and workstations — with support for **macOS** and **Windows**. On Linux and macOS, a `#![forbid(unsafe_code)]` Rust host (`src/unix_host.rs`) wraps system Chromium/Chrome/Brave/Edge; on Windows, a `1.1 MiB` Rust + Win32 host (`src/win_main.rs` + `native/`) wraps the OS-provided WebView2 runtime. Across all three platforms, Feather keeps full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, process caps, tracker blocking, and idle-tab suspension (Windows) or closing (Linux/macOS) over standard Chrome DevTools Protocol (CDP), a loopback HTTP control API, and a stdio Model Context Protocol (MCP) server (`mcp/`).
 
 ```mermaid
 flowchart LR
@@ -13,7 +13,7 @@ flowchart LR
 
     subgraph FEATHER["Feather Browser v1.5.0 (feather / feather.exe)"]
         UNIX["Linux & macOS Host (#![forbid(unsafe_code)] Rust)\nO(1) Loopback PAC 4,570-Domain Blocker + 403 Sink\n/proc smaps_rollup RAM Watchdog · Idle Tab Discarding"]
-        WIN["Windows Host (1.05 MiB Rust + Win32 UI)\nFlat-Arena 4,570-Domain C++ Blocker\nLazy WebView2 · TrySuspend · EmptyWorkingSet"]
+        WIN["Windows Host (1.1 MiB Rust + Win32 UI)\nFlat-Arena 4,570-Domain C++ Blocker\nLazy WebView2 · TrySuspend · EmptyWorkingSet"]
         TUN["Shared Chromium / V8 Runtime Policy\nV8 --optimize-for-size · No BFCache/Prerender2/SpareRenderer\n--renderer-process-limit=6 · Full --headless CDP"]
         UNIX --- TUN
         WIN --- TUN
@@ -37,7 +37,7 @@ Feather for Linux and macOS is a `#![forbid(unsafe_code)]` Rust host targeting `
 
 ## 2. Windows Host (`src/win_main.rs` + `native/`)
 
-On Windows, Feather compiles to a `1.05 MiB` native Rust + Win32 executable wrapping the OS-provided Microsoft Edge WebView2 runtime:
+On Windows, Feather compiles to a `1.1 MiB` native Rust + Win32 executable wrapping the OS-provided Microsoft Edge WebView2 runtime:
 
 - **Native Win32 Toolbar & Lazy WebView2 (`native/toolbar_host.cpp`, `src/native_ui.rs`):** The tab strip, address bar, and start page are rendered in Win32 rather than an HTML/Electron chrome process. No WebView2 renderer process starts until a URL is opened (`2.7 MB` cold-idle host footprint).
 - **Flat-Arena C++ Domain Blocker (`native/blocker.cpp`):** An open-addressed FNV-1a hash table stored in a single contiguous byte buffer holds **4,570** ad and tracker domains (`< 0.5 MB` total, zero per-entry heap allocations). Matching subresource requests are cancelled inside WebView2's `WebResourceRequested` hook before third-party subframes and additional renderer processes spawn.

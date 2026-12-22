@@ -1,6 +1,6 @@
 # Feather Browser `v1.5.0` — Developer & Release Guide
 
-Build, test, and release Feather Browser `v1.5.0` across **Linux, macOS, and Windows**. Feather is primarily a `#![forbid(unsafe_code)]` Rust host for Linux and macOS (`src/unix_host.rs`) wrapping system Chromium/Chrome/Brave/Edge, paired with a `1.05 MiB` Rust + Win32 host for Windows (`src/win_main.rs` + C++20 helpers in `native/` wrapping system WebView2) and a Node.js 22+ stdio MCP server in `mcp/`. Before opening a pull request, read [`CONTRIBUTING.md`](../CONTRIBUTING.md) for contributor setup, commit conventions, security invariants, and testing standards.
+Build, test, and release Feather Browser `v1.5.0` across **Linux, macOS, and Windows**. Feather is primarily a `#![forbid(unsafe_code)]` Rust host for Linux and macOS (`src/unix_host.rs`) wrapping system Chromium/Chrome/Brave/Edge, paired with a `1.1 MiB` Rust + Win32 host for Windows (`src/win_main.rs` + C++20 helpers in `native/` wrapping system WebView2) and a Node.js 22+ stdio MCP server in `mcp/`. Before opening a pull request, read [`CONTRIBUTING.md`](../CONTRIBUTING.md) for contributor setup, commit conventions, security invariants, and testing standards.
 
 ---
 
@@ -56,7 +56,7 @@ cargo build --release
 cargo clippy --manifest-path installer\Cargo.toml --target-dir target\installer --all-targets -- -D warnings
 cargo test --manifest-path installer\Cargo.toml --target-dir target\installer
 
-# 3. Full release package (1.05 MiB feather.exe, FeatherSetup.exe, Feather-win64.zip, SHA256SUMS.txt)
+# 3. Full release package (1.1 MiB feather.exe, FeatherSetup.exe, Feather-win64.zip, SHA256SUMS.txt)
 .\tools\pack-release.ps1 -Build
 ```
 

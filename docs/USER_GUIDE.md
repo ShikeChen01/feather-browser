@@ -1,10 +1,10 @@
 # Feather Browser `v1.5.0` — CLI & Agent User Guide
 
-Feather Browser `v1.5.0` is a native Rust host built primarily for **Linux** servers, Docker containers, headless agent pools, and Linux workstations — with full support for **macOS** and **Windows**. It wraps system Chromium on Linux and macOS (`#![forbid(unsafe_code)]` Rust host) and the OS-provided WebView2 runtime on Windows (`1.05 MiB` Rust + Win32 host) to keep full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, process caps, tracker blocking, and idle-tab suspension (Windows) or closing (Linux/macOS) over standard Chrome DevTools Protocol (CDP), a loopback HTTP control API, and stdio MCP.
+Feather Browser `v1.5.0` is a native Rust host built primarily for **Linux** servers, Docker containers, headless agent pools, and Linux workstations — with full support for **macOS** and **Windows**. It wraps system Chromium on Linux and macOS (`#![forbid(unsafe_code)]` Rust host) and the OS-provided WebView2 runtime on Windows (`1.1 MiB` Rust + Win32 host) to keep full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, process caps, tracker blocking, and idle-tab suspension (Windows) or closing (Linux/macOS) over standard Chrome DevTools Protocol (CDP), a loopback HTTP control API, and stdio MCP.
 
 Platform implementation:
 - **Linux & macOS:** A `#![forbid(unsafe_code)]` Rust host (`src/unix_host.rs`) wrapping system Chromium/Chrome/Brave/Edge with a **4,570-domain** blocklist via an `O(1)` loopback PAC script + HTTP `403` sink, V8 `--optimize-for-size`, disabled BFCache/Prerender2/SpareRenderer, `--renderer-limit` process capping, a `--memory-budget-mb` watchdog (`/proc/<pid>/smaps_rollup` on Linux, `ps` on macOS) that closes unused tabs, `--no-sandbox` container support, `--headless` CDP, and the loopback HTTP control API.
-- **Windows:** A `1.05 MiB` Rust host with a native Win32 toolbar (`native/toolbar_host.cpp`) instead of an HTML/Electron chrome process, wrapping system Microsoft Edge WebView2 with the same **4,570-domain** blocklist as a flat-arena C++ table, V8 `--optimize-for-size`, WebView2 `TrySuspend` (`TrySuspendAsync`) + `EmptyWorkingSet` (`SetProcessWorkingSetSize`), scroll-preserving background tab discarding, `--headless` CDP, and the loopback HTTP control API.
+- **Windows:** A `1.1 MiB` Rust host with a native Win32 toolbar (`native/toolbar_host.cpp`) instead of an HTML/Electron chrome process, wrapping system Microsoft Edge WebView2 with the same **4,570-domain** blocklist as a flat-arena C++ table, V8 `--optimize-for-size`, WebView2 `TrySuspend` (`TrySuspendAsync`) + `EmptyWorkingSet` (`SetProcessWorkingSetSize`), scroll-preserving background tab discarding, `--headless` CDP, and the loopback HTTP control API.
 - **Web Platform Compatibility:** 3D WebGL/WebGPU (`60.2 FPS` on HexGL), WebSockets, WebAssembly (WASM), Shadow DOM, modern Forms, iframes, and Service Workers run directly on the underlying Chromium / WebView2 engine.
 
 ---
@@ -39,7 +39,7 @@ curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/downlo
 
 ### Windows 10/11 (x64)
 - **[Download `FeatherSetup.exe`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/FeatherSetup.exe)** (per-user install, no admin rights required) or **[`Feather-win64.zip`](https://github.com/ShikeChen01/feather-browser/releases/latest/download/Feather-win64.zip)**.
-- Ships the `1.05 MiB` `feather.exe` Rust + Win32 host wrapping the OS-provided Microsoft Edge WebView2 runtime (pre-installed on Windows 10/11).
+- Ships the `1.1 MiB` `feather.exe` Rust + Win32 host wrapping the OS-provided Microsoft Edge WebView2 runtime (pre-installed on Windows 10/11).
 - Silent/CI install: `FeatherSetup.exe --silent` · uninstall: `FeatherSetup.exe --uninstall --silent`.
 
 ---
@@ -152,4 +152,12 @@ Routes that change something require `POST`. Requests made by web pages, or with
 
 Set both flags to `0` to turn this off.
 
-On Windows, idle tabs are suspended after 30 s and unloaded after 10 min (`suspend_after_secs` and `discard_after_secs` in `config.json`). That also pauses while another program is connected to the DevTools port.
+On Windows, idle tabs are recycled instead of closed. These settings are in `%LOCALAPPDATA%\Feather\config.json`; close Feather before changing them, and use `0` to turn one off:
+
+| Setting | Default | What happens |
+| --- | ---: | --- |
+| `suspend_after_secs` | `30` | An unused tab freezes and its memory leaves RAM. Typed text, scroll position and page state are kept. |
+| `discard_after_secs` | `600` | An unused tab is unloaded. It reloads where you left it, but typed text is lost. |
+| `memory_budget_mb` | `1200` | Above this, the tab unused for longest is unloaded. |
+
+Tabs playing sound are left alone. Freezing and unloading also pause while another program is connected to the DevTools port. The README shows [memory use and switching times for each setting](../README.md#memory-by-setting-and-what-it-feels-like).

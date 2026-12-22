@@ -57,6 +57,8 @@ const freePort = () =>
 
 const chromeArgs = (port, dir) => [
   '--headless=new',
+  // The page size Feather uses, so every setup lays out and paints the same pages.
+  '--window-size=1280,983',
   `--remote-debugging-port=${port}`,
   `--user-data-dir=${dir}`,
   '--no-first-run',
