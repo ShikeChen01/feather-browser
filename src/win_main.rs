@@ -1062,12 +1062,27 @@ impl App {
         };
         let selected = self.active;
         let mut unloaded_any = false;
+        // WebView2 reports every page as attached, so look for a connection to the
+        // DevTools port instead. If that cannot be read, leave the tabs alone.
+        let cdp_port = self.config.remote_debugging_port;
+        let devtools_in_use = cdp_port != 0
+            && native::loopback_port_has_client(cdp_port, std::process::id()).unwrap_or(true);
 
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             let (Some(hidden_since), false) = (tab.hidden_since, index == on_screen) else {
                 continue;
             };
             if tab.view.is_none() || tab.audible {
+                continue;
+            }
+            if devtools_in_use {
+                // A client may be working in this hidden tab. Keep it running, and
+                // start counting idle time only once the client has gone.
+                tab.hidden_since = Some(now);
+                tab.suspend_tried = None;
+                if let Some(view) = tab.view.as_mut() {
+                    view.unfreeze();
+                }
                 continue;
             }
             let hidden = now.duration_since(hidden_since);
@@ -1104,6 +1119,7 @@ impl App {
         if self.budget_cooldown > 0 {
             self.budget_cooldown -= 1;
         } else if budget > 0
+            && !devtools_in_use
             && used > budget
             && !still_falling
             && let Some(index) = self.unload_candidate()
@@ -1761,7 +1777,11 @@ fn environment_plan(
                 remote_allow_origins.join(",")
             ));
         } else if headless {
-            tab_args.push_str(" --remote-allow-origins=*");
+            // Clients that send the endpoint as their Origin; web pages stay locked out.
+            let port = config.remote_debugging_port;
+            tab_args.push_str(&format!(
+                " --remote-allow-origins=http://127.0.0.1:{port},http://localhost:{port}"
+            ));
         }
         EnvironmentPlan {
             ui_data_dir: data_dir.join("ui-profile"),
@@ -2190,14 +2210,14 @@ mod tests {
             })
         );
 
-        // Headless mode defaults `--remote-allow-origins=*` when none specified.
+        // Headless mode allows only the endpoint's own origins when none are specified.
         let headless_plan = environment_plan(data_dir, &config, &[], true, false);
         assert_eq!(
             headless_plan.tabs_env,
             Some(TabsEnvironmentPlan {
                 data_dir: data_dir.join("profile"),
                 browser_args: format!(
-                    "{BASE_BROWSER_ARGS} --process-per-site --remote-debugging-port=9811 --remote-allow-origins=*"
+                    "{BASE_BROWSER_ARGS} --process-per-site --remote-debugging-port=9811 --remote-allow-origins=http://127.0.0.1:9811,http://localhost:9811"
                 ),
                 extensions_enabled: false,
             })

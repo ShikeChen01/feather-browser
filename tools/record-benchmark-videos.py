@@ -1319,7 +1319,7 @@ class BrowserHandle:
     async def open_tab(self, url: str) -> None:
         if self.ctrl_port is not None:
             enc = urllib.parse.quote(url, safe="")
-            with urllib.request.urlopen(f"http://127.0.0.1:{self.ctrl_port}/open?url={enc}", timeout=10) as r:
+            with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{self.ctrl_port}/open?url={enc}", method="POST"), timeout=10) as r:
                 r.read()
         else:
             assert self.browser_cdp is not None
@@ -1328,7 +1328,7 @@ class BrowserHandle:
     def unload_others(self) -> dict:
         if self.ctrl_port is None:
             return {}
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.ctrl_port}/unload_others", timeout=10) as r:
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{self.ctrl_port}/unload_others", method="POST"), timeout=10) as r:
             return json.loads(r.read().decode("utf-8"))
 
     async def sample_ram(self) -> dict:

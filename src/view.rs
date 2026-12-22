@@ -387,6 +387,16 @@ impl TabView {
         self.apply_memory_transition(transition);
     }
 
+    /// Unfreezes a hidden tab so a DevTools client can use it. It stays hidden
+    /// and returns to the low-memory level.
+    pub fn unfreeze(&mut self) {
+        if self.memory == MemoryState::Suspended {
+            self.wake();
+            let transition = self.memory.on_background();
+            self.apply_memory_transition(transition);
+        }
+    }
+
     /// Asks WebView2 to freeze the (hidden) tab. Restores normal memory usage
     /// level first so `TrySuspend` never runs on a `Low`-memory webview.
     /// The outcome arrives as [`Ev::Suspended`]; WebView2 may refuse, for

@@ -554,8 +554,10 @@ export class Engine {
     this.stderrTail = "";
     this.stopping = false;
     const args = ["--headless", "--remote-debugging-port", "0", "--remote-allow-origins", "*", "--data-dir", dataDir];
-    if (process.platform !== "win32" && this.cfg.noSandbox) {
-      args.push("--no-sandbox");
+    if (process.platform !== "win32") {
+      // Tabs here belong to the agent, which closes them itself.
+      args.push("--discard-after-secs", "0");
+      if (this.cfg.noSandbox) args.push("--no-sandbox");
     }
     const proc = spawn(exe, args, {
       env: { ...process.env, FEATHER_DATA_DIR: dataDir },

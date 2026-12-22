@@ -822,7 +822,9 @@ async def wait_for_cdp_endpoints(port: int, timeout: float = 25.0) -> tuple[dict
 
 
 def ctrl_call(port: int, path: str, timeout: float = 20.0) -> dict:
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout) as resp:
+    method = "GET" if path in ("/state", "/memory") else "POST"
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 

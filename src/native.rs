@@ -2,6 +2,12 @@
 
 use std::ffi::c_char;
 
+use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, TCP_TABLE_OWNER_PID_CONNECTIONS,
+};
+use windows::Win32::Networking::WinSock::AF_INET;
+
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub struct MemStats {
@@ -34,6 +40,48 @@ pub fn trim_tree(roots: &[u32], exclude_pid: u32) -> u32 {
 
 /// Adds domains (plain list or hosts-file format) to the blocker.
 /// Must only be called before the first page loads.
+/// Whether a process other than `ignore_pid` has a connection open to `port` on
+/// `127.0.0.1`. `None` if Windows would not say.
+pub fn loopback_port_has_client(port: u16, ignore_pid: u32) -> Option<bool> {
+    const ESTABLISHED: u32 = 5;
+    // One row: state, local address, local port, remote address, remote port, owner.
+    const ROW_WORDS: usize = 6;
+    let mut table: Vec<u32> = vec![0; 4096];
+    for _ in 0..4 {
+        let mut bytes = u32::try_from(table.len() * size_of::<u32>()).ok()?;
+        // SAFETY: `table` is writable for `bytes` bytes and aligned for a table of `u32`s.
+        let status = unsafe {
+            GetExtendedTcpTable(
+                Some(table.as_mut_ptr().cast()),
+                &mut bytes,
+                false,
+                u32::from(AF_INET.0),
+                TCP_TABLE_OWNER_PID_CONNECTIONS,
+                0,
+            )
+        };
+        if status == ERROR_INSUFFICIENT_BUFFER.0 {
+            // Leave room for connections opened before the next try.
+            table.resize(bytes as usize / size_of::<u32>() + 1024, 0);
+            continue;
+        }
+        if status != 0 {
+            return None;
+        }
+        let rows = table[1..].chunks_exact(ROW_WORDS).take(table[0] as usize);
+        // Addresses and ports are stored in network byte order.
+        let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
+        let port = u32::from(port.to_be());
+        return Some(rows.into_iter().any(|row| {
+            row[0] == ESTABLISHED
+                && row[3] == loopback
+                && row[4] & 0xFFFF == port
+                && row[5] != ignore_pid
+        }));
+    }
+    None
+}
+
 pub fn blocker_load(text: &str) -> usize {
     unsafe { feather_blocker_load(text.as_ptr().cast(), text.len()) }
 }
@@ -84,6 +132,19 @@ mod tests {
         assert!(!blocked("data:text/html,tracker.test"));
         assert!(!blocked("https://[::1]/"));
         assert!(!blocked(""));
+    }
+
+    #[test]
+    fn sees_clients_of_a_loopback_port_except_the_ignored_process() {
+        let me = std::process::id();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("address");
+        assert_eq!(loopback_port_has_client(addr.port(), 0), Some(false));
+        let client = std::net::TcpStream::connect(addr).expect("connect");
+        let _server = listener.accept().expect("accept");
+        assert_eq!(loopback_port_has_client(addr.port(), 0), Some(true));
+        assert_eq!(loopback_port_has_client(addr.port(), me), Some(false));
+        drop(client);
     }
 
     #[test]

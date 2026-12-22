@@ -2011,7 +2011,7 @@ async function createPageTarget(ws, inst, url) {
     const beforeIds = new Set(
       ((await ws.send('Target.getTargets')).targetInfos ?? []).filter(isBrowsablePageTarget).map((t) => t.targetId),
     );
-    await fetch(`http://127.0.0.1:${inst.controlPort}/open?url=${encodeURIComponent(url)}`);
+    await fetch(`http://127.0.0.1:${inst.controlPort}/open?url=${encodeURIComponent(url)}`, { method: 'POST' });
     const deadline = Date.now() + 10000;
     while (Date.now() < deadline) {
       const cur = ((await ws.send('Target.getTargets')).targetInfos ?? []).filter(isBrowsablePageTarget);
@@ -2912,7 +2912,7 @@ async function runPillar3ForBrowser(kind, binPath, server, sampler, opts) {
     // For Feather Browser v1.5.0 with >1 tab and control port active, also measure 1-click background tab unloading
     if (kind === 'feather' && inst.controlPort && currentTabs > 1) {
       try {
-        const r = await fetch(`http://127.0.0.1:${inst.controlPort}/unload_others`);
+        const r = await fetch(`http://127.0.0.1:${inst.controlPort}/unload_others`, { method: 'POST' });
         if (r.ok) {
           await sleep(1200);
           const rootPids = [inst.pid, ...(await getCdpProcessIds(ws))];

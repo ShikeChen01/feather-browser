@@ -4,9 +4,9 @@
 //! ad/tracker blocker (zero-overhead O(1) loopback PAC + instant sink),
 //! exposes Chrome DevTools Protocol (`--remote-debugging-port`) cleanly for
 //! Playwright / Puppeteer / Browser-Use / MCP agents, provides Feather's
-//! loopback JSON tab-control API (`--control-port`), tracks exact full
-//! process-tree RAM, and automatically reaps excess idle background tabs to
-//! stay inside `--memory-budget-mb`.
+//! loopback JSON tab-control API (`--control-port`), tracks process-tree RAM,
+//! and closes background tabs nobody is using to stay inside
+//! `--memory-budget-mb`.
 
 #![forbid(unsafe_code)]
 
@@ -14,18 +14,29 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::Arc;
+use std::process::{Child, ChildStderr, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::blocklist::DomainBlocklist;
+use crate::cdp_ws::CdpSocket;
+use crate::http_guard::RequestHead;
+use crate::tab_reaper::{Tab, TabReaper};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUILTIN_BLOCKLIST: &str = include_str!("../assets/blocklist.txt");
+
+/// How often memory and idle tabs are checked.
+const TAB_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// Over budget, a tab must still have been out of use this long before it is closed.
+const BUDGET_IDLE_GRACE: Duration = Duration::from_secs(30);
+/// How much of Chromium's error output is kept to explain a failed start.
+const STDERR_TAIL_BYTES: usize = 4096;
 
 fn push_csv_origins(out: &mut Vec<String>, raw: &str) {
     for part in raw.split(',') {
@@ -281,8 +292,9 @@ Options:
   --control-port <PORT>          Enable loopback HTTP tab-control API (/state, /open, /unload_others, /memory, /quit)
   --browser-bin <PATH>           Path to Chromium/Chrome binary (or set FEATHER_BROWSER_BIN)
   --data-dir <PATH>              Profile directory (alias: --user-data-dir; or set FEATHER_DATA_DIR)
-  --memory-budget-mb <MB>        Auto-close idle background tabs above budget (default: 1200, 0 = off)
-  --discard-after-secs <SECS>    Auto-close idle background tabs after SECS (default: 600, 0 = off)
+  --memory-budget-mb <MB>        Above this, close unused background tabs, longest idle first (default: 1200, 0 = off)
+  --discard-after-secs <SECS>    Close background tabs unused for SECS (default: 600, 0 = off)
+                                 Tabs with a DevTools client attached (Playwright, MCP) are never closed
   --renderer-limit <N>           Cap Chromium renderer processes (default: 6)
   --no-blocker                   Disable built-in 4,805-domain ad/tracker blocker
   --no-sandbox                   Pass --no-sandbox to Chromium (for Docker / Linux CI containers)
@@ -553,7 +565,11 @@ fn build_chromium_args(
             opts.remote_allow_origins.join(",")
         ));
     } else if opts.headless {
-        args.push("--remote-allow-origins=*".to_owned());
+        // Some WebSocket clients send the endpoint itself as their Origin. Web pages
+        // send their own, so they stay locked out.
+        args.push(format!(
+            "--remote-allow-origins=http://127.0.0.1:{cdp_port},http://localhost:{cdp_port}"
+        ));
     }
     if opts.headless {
         args.push("--headless=new".to_owned());
@@ -629,21 +645,74 @@ fn cdp_http_request(cdp_port: u16, method: &str, path: &str) -> Result<String, S
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-fn wait_for_cdp_ready(cdp_port: u16, timeout: Duration) -> Result<Value, String> {
+/// Keeps reading Chromium's stderr so it never blocks, remembering only the end.
+fn keep_stderr_tail(mut stderr: ChildStderr) -> Arc<Mutex<Vec<u8>>> {
+    let tail = Arc::new(Mutex::new(Vec::new()));
+    let shared = Arc::clone(&tail);
+    thread::spawn(move || {
+        let mut chunk = [0u8; 1024];
+        while let Ok(n) = stderr.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            let mut tail = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            tail.extend_from_slice(&chunk[..n]);
+            let excess = tail.len().saturating_sub(STDERR_TAIL_BYTES);
+            tail.drain(..excess);
+        }
+    });
+    tail
+}
+
+/// Describes a failed start using Chromium's own last words.
+fn describe_failed_start(what: &str, stderr_tail: Option<&Mutex<Vec<u8>>>) -> String {
+    let said = stderr_tail
+        .map(|tail| tail.lock().unwrap_or_else(PoisonError::into_inner).clone())
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned())
+        .unwrap_or_default();
+    if said.is_empty() {
+        return what.to_owned();
+    }
+    let hint = if said.contains("--no-sandbox") || said.contains("No usable sandbox") {
+        "\nhint: when running as root or in a container, start feather with --no-sandbox"
+    } else {
+        ""
+    };
+    format!("{what}. Chromium said:\n{said}{hint}")
+}
+
+/// Waits for DevTools to answer. Returns `None` if Feather was asked to stop first.
+fn wait_for_cdp_ready(
+    cdp_port: u16,
+    child: &mut Child,
+    stderr_tail: Option<&Mutex<Vec<u8>>>,
+    stop: &AtomicBool,
+    timeout: Duration,
+) -> Result<Option<Value>, String> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        if stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            // Give the reader thread a moment to pick up the final lines.
+            thread::sleep(Duration::from_millis(100));
+            let what = format!("Chromium exited while starting ({status})");
+            return Err(describe_failed_start(&what, stderr_tail));
+        }
         if let Ok(body) = cdp_http_request(cdp_port, "GET", "/json/version")
             && let Ok(val) = serde_json::from_str::<Value>(&body)
             && val.get("webSocketDebuggerUrl").is_some()
         {
-            return Ok(val);
+            return Ok(Some(val));
         }
         thread::sleep(Duration::from_millis(120));
     }
-    Err(format!(
+    let what = format!(
         "Chromium CDP endpoint on 127.0.0.1:{cdp_port} did not become ready within {}s",
         timeout.as_secs()
-    ))
+    );
+    Err(describe_failed_start(&what, stderr_tail))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -831,6 +900,21 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Encodes everything except unreserved characters. Chromium decodes the query of
+/// `/json/new` once, so this delivers the URL unchanged (and keeps line breaks out
+/// of the request).
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -851,13 +935,12 @@ fn query_param(query: &str, key: &str) -> Option<String> {
 }
 
 fn handle_control_request(
-    req_line: &str,
+    head: &RequestHead,
     cdp_port: u16,
     root_pid: u32,
     stop: &Arc<AtomicBool>,
 ) -> Value {
-    let target = req_line.split_whitespace().nth(1).unwrap_or("/");
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (path, query) = head.path_and_query();
     match path {
         "/state" => {
             let pages = list_page_targets(cdp_port);
@@ -887,7 +970,7 @@ fn handle_control_request(
         }
         "/open" => {
             let url = query_param(query, "url").unwrap_or_else(|| "about:blank".to_owned());
-            let encoded = url.replace(' ', "%20");
+            let encoded = percent_encode(&url);
             match cdp_http_request(cdp_port, "PUT", &format!("/json/new?{encoded}")) {
                 Ok(body) => {
                     let target_id = serde_json::from_str::<Value>(&body)
@@ -966,12 +1049,22 @@ fn start_control_server(
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut line = String::new();
-                    let mut reader = BufReader::new(&stream);
-                    let _ = reader.read_line(&mut line);
-                    let body = handle_control_request(&line, cdp_port, root_pid, &stop).to_string();
+                    let Some(head) = RequestHead::read(&mut BufReader::new(&stream)) else {
+                        continue;
+                    };
+                    let (status, body) = match head.check() {
+                        Ok(()) => (
+                            "200 OK",
+                            handle_control_request(&head, cdp_port, root_pid, &stop),
+                        ),
+                        Err(refusal) => (
+                            refusal.status,
+                            json!({ "ok": false, "error": refusal.message }),
+                        ),
+                    };
+                    let body = body.to_string();
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
@@ -987,17 +1080,143 @@ fn start_control_server(
     Ok(())
 }
 
+/// Closes unused background tabs when they time out or memory runs over budget.
+struct TabKeeper {
+    cdp_port: u16,
+    ws_url: String,
+    root_pid: u32,
+    socket: Option<CdpSocket>,
+    reaper: TabReaper,
+    warned_over_budget: bool,
+}
+
+impl TabKeeper {
+    fn new(cdp_port: u16, ws_url: String, root_pid: u32) -> Self {
+        Self {
+            cdp_port,
+            ws_url,
+            root_pid,
+            socket: None,
+            reaper: TabReaper::default(),
+            warned_over_budget: false,
+        }
+    }
+
+    fn check(&mut self, memory_budget_mb: u64, discard_after_secs: u64) {
+        if memory_budget_mb == 0 && discard_after_secs == 0 {
+            return;
+        }
+        // If it is unclear which tabs are in use, leave them all alone.
+        let Ok(tabs) = self.list_tabs() else {
+            self.socket = None;
+            return;
+        };
+        let now = Instant::now();
+        self.reaper.observe(&tabs, now);
+
+        if discard_after_secs > 0 {
+            let limit = Duration::from_secs(discard_after_secs);
+            for id in self.reaper.idle_tabs(&tabs, limit, now) {
+                self.close(&id);
+            }
+        }
+
+        let used_mb = sample_tree_memory(self.root_pid).rss_kb / 1024;
+        if memory_budget_mb == 0 || used_mb <= memory_budget_mb {
+            self.warned_over_budget = false;
+            return;
+        }
+        // One tab per check: the next check sees how much memory that gave back.
+        let idle = self.reaper.idle_tabs(&tabs, BUDGET_IDLE_GRACE, now);
+        if let Some(id) = idle.first() {
+            self.close(id);
+        } else if !self.warned_over_budget {
+            self.warned_over_budget = true;
+            eprintln!(
+                "feather: using {used_mb} MiB, over the {memory_budget_mb} MiB budget, \
+                 but every tab is in use so none was closed"
+            );
+        }
+    }
+
+    /// Open tabs, most recently used first.
+    fn list_tabs(&mut self) -> Result<Vec<Tab>, String> {
+        if self.socket.is_none() {
+            self.socket = Some(CdpSocket::connect(self.cdp_port, &self.ws_url)?);
+        }
+        let socket = self.socket.as_mut().ok_or("no DevTools connection")?;
+        let unattached: HashSet<String> = socket
+            .pages()?
+            .into_iter()
+            .filter(|page| !page.attached)
+            .map(|page| page.id)
+            .collect();
+        Ok(list_page_targets(self.cdp_port)
+            .iter()
+            .filter_map(|page| {
+                let id = page["id"].as_str()?;
+                Some(Tab {
+                    id: id.to_owned(),
+                    url: page["url"].as_str().unwrap_or("").to_owned(),
+                    attached: !unattached.contains(id),
+                })
+            })
+            .collect())
+    }
+
+    fn close(&self, id: &str) {
+        let _ = cdp_http_request(self.cdp_port, "GET", &format!("/json/close/{id}"));
+    }
+}
+
 struct ChildGuard {
     child: Child,
+    /// DevTools port and browser WebSocket URL, once known.
+    devtools: Option<(u16, String)>,
     cleanup_dir: Option<PathBuf>,
+}
+
+impl ChildGuard {
+    /// Asks Chromium to quit so it saves cookies and stops its child processes.
+    fn close_gracefully(&mut self) -> bool {
+        let Some((port, ws_url)) = &self.devtools else {
+            return false;
+        };
+        let Ok(mut socket) = CdpSocket::connect(*port, ws_url) else {
+            return false;
+        };
+        // The connection may drop before the reply arrives; the exit is what counts.
+        let _ = socket.call("Browser.close", &json!({}));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        false
+    }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let exited = matches!(self.child.try_wait(), Ok(Some(_)));
+        if !exited && !self.close_gracefully() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
         if let Some(dir) = &self.cleanup_dir {
-            let _ = std::fs::remove_dir_all(dir);
+            // Helper processes can outlive the browser for a moment and write the
+            // folder back, so stop only once it has stayed gone.
+            let mut checks_gone = 0;
+            for _ in 0..30 {
+                let _ = std::fs::remove_dir_all(dir);
+                thread::sleep(Duration::from_millis(100));
+                checks_gone = if dir.exists() { 0 } else { checks_gone + 1 };
+                if checks_gone == 3 {
+                    break;
+                }
+            }
         }
     }
 }
@@ -1033,6 +1252,14 @@ fn run(opts: CliOptions) -> Result<(), String> {
     let cdp_port = if opts.remote_debugging_port == 0 {
         find_free_port()?
     } else {
+        // Without this check Feather would attach to, and close tabs in, whatever
+        // browser already owns the port.
+        TcpListener::bind(("127.0.0.1", opts.remote_debugging_port)).map_err(|e| {
+            format!(
+                "--remote-debugging-port {} is not available: {e}",
+                opts.remote_debugging_port
+            )
+        })?;
         opts.remote_debugging_port
     };
 
@@ -1046,11 +1273,21 @@ fn run(opts: CliOptions) -> Result<(), String> {
     })?;
 
     let stop = Arc::new(AtomicBool::new(false));
+    // On these signals the main loop ends normally, which closes the browser and
+    // removes the temporary profile.
+    for signal in [SIGTERM, SIGINT, SIGHUP] {
+        signal_hook::flag::register(signal, Arc::clone(&stop))
+            .map_err(|e| format!("failed to handle signal {signal}: {e}"))?;
+    }
     let pac_url = if opts.block_trackers {
         let mut blocklist = DomainBlocklist::parse(BUILTIN_BLOCKLIST);
-        if let Some(extra_path) = &opts.extra_blocklist
-            && let Ok(extra_text) = std::fs::read_to_string(extra_path)
-        {
+        if let Some(extra_path) = &opts.extra_blocklist {
+            let extra_text = std::fs::read_to_string(extra_path).map_err(|e| {
+                format!(
+                    "failed to read --extra-blocklist {}: {e}",
+                    extra_path.display()
+                )
+            })?;
             blocklist.extend_from_str(&extra_text);
         }
         Some(start_blocker_servers(
@@ -1062,25 +1299,38 @@ fn run(opts: CliOptions) -> Result<(), String> {
     };
 
     let args = build_chromium_args(&opts, cdp_port, &profile_dir, pac_url.as_deref());
-    let child = Command::new(&browser_bin)
+    let mut child = Command::new(&browser_bin)
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to launch {}: {e}", browser_bin.display()))?;
 
     let root_pid = child.id();
+    let stderr_tail = child.stderr.take().map(keep_stderr_tail);
     let mut guard = ChildGuard {
         child,
+        devtools: None,
         cleanup_dir: is_temp_profile.then_some(profile_dir),
     };
 
-    let version_info = wait_for_cdp_ready(cdp_port, Duration::from_secs(20))?;
+    let Some(version_info) = wait_for_cdp_ready(
+        cdp_port,
+        &mut guard.child,
+        stderr_tail.as_deref(),
+        &stop,
+        Duration::from_secs(20),
+    )?
+    else {
+        return Ok(());
+    };
     let ws_url = version_info
         .get("webSocketDebuggerUrl")
         .and_then(Value::as_str)
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_owned();
+    guard.devtools = Some((cdp_port, ws_url.clone()));
     eprintln!("DevTools listening on {ws_url}");
     let _ = std::io::stderr().flush();
     println!("HTTP discovery at http://127.0.0.1:{cdp_port}/json/version");
@@ -1093,8 +1343,8 @@ fn run(opts: CliOptions) -> Result<(), String> {
     }
 
     let start_time = Instant::now();
-    let mut last_budget_check = Instant::now();
-    let mut tab_first_seen: HashMap<String, Instant> = HashMap::new();
+    let mut last_tab_check = Instant::now();
+    let mut tabs = TabKeeper::new(cdp_port, ws_url, root_pid);
 
     loop {
         if stop.load(Ordering::Acquire) {
@@ -1109,46 +1359,9 @@ fn run(opts: CliOptions) -> Result<(), String> {
             break;
         }
 
-        // Periodic memory budget & idle background tab enforcement for long-running AI agent fleets.
-        if last_budget_check.elapsed() >= Duration::from_secs(5) {
-            last_budget_check = Instant::now();
-            let pages = list_page_targets(cdp_port);
-            let now = Instant::now();
-            let active_ids: HashSet<String> = pages
-                .iter()
-                .filter_map(|p| p.get("id").and_then(Value::as_str).map(str::to_owned))
-                .collect();
-            tab_first_seen.retain(|id, _| active_ids.contains(id));
-            for id in &active_ids {
-                tab_first_seen.entry(id.clone()).or_insert(now);
-            }
-
-            if pages.len() > 1 {
-                let over_budget = opts.memory_budget_mb > 0
-                    && sample_tree_memory(root_pid).rss_kb / 1024 > opts.memory_budget_mb;
-                if over_budget {
-                    if let Some(oldest_bg) = pages
-                        .iter()
-                        .skip(1)
-                        .filter_map(|p| p.get("id").and_then(Value::as_str))
-                        .min_by_key(|id| tab_first_seen.get(*id).copied().unwrap_or(now))
-                    {
-                        let _ =
-                            cdp_http_request(cdp_port, "GET", &format!("/json/close/{oldest_bg}"));
-                    }
-                } else if opts.discard_after_secs > 0 {
-                    let cutoff = Duration::from_secs(opts.discard_after_secs);
-                    for page in pages.iter().skip(1) {
-                        if let Some(id) = page.get("id").and_then(Value::as_str)
-                            && tab_first_seen
-                                .get(id)
-                                .is_some_and(|t| now.duration_since(*t) >= cutoff)
-                        {
-                            let _ = cdp_http_request(cdp_port, "GET", &format!("/json/close/{id}"));
-                        }
-                    }
-                }
-            }
+        if last_tab_check.elapsed() >= TAB_CHECK_INTERVAL {
+            last_tab_check = Instant::now();
+            tabs.check(opts.memory_budget_mb, opts.discard_after_secs);
         }
 
         thread::sleep(Duration::from_millis(100));
@@ -1254,7 +1467,9 @@ mod tests {
         );
         assert!(args.iter().any(|a| a == "--headless=new"));
         assert!(args.iter().any(|a| a == "--no-sandbox"));
-        assert!(args.iter().any(|a| a == "--remote-allow-origins=*"));
+        assert!(args.iter().any(|a| {
+            a == "--remote-allow-origins=http://127.0.0.1:9222,http://localhost:9222"
+        }));
         assert!(args.iter().any(|a| a == "--js-flags=--optimize-for-size"));
         assert!(args.iter().any(|a| a == "--renderer-process-limit=4"));
         assert!(args.iter().any(|a| a.contains("BackForwardCache")));
@@ -1286,5 +1501,13 @@ mod tests {
         );
         assert_eq!(query_param("index=3", "index").as_deref(), Some("3"));
         assert_eq!(query_param("index=3", "missing"), None);
+    }
+
+    #[test]
+    fn percent_encode_round_trips_and_keeps_requests_on_one_line() {
+        let url = "https://example.com/a?q=x%26y&z=é #top\r\nHost: evil";
+        let encoded = percent_encode(url);
+        assert!(encoded.bytes().all(|b| b.is_ascii_graphic()));
+        assert_eq!(percent_decode(&encoded), url);
     }
 }
