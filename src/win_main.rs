@@ -347,6 +347,8 @@ pub enum Ev {
     Audio(u32, bool),
     Fullscreen(u32, bool),
     Suspended(u32, bool),
+    /// Which renderer process serves which tabs.
+    Renderers(Vec<view::Renderer>),
     /// Saved `(scrollX, scrollY)` for a background WebView2 tab before hibernation.
     ScrollSaved(u32, i32, i32),
     /// The page called `window.close()`.
@@ -1005,16 +1007,17 @@ impl App {
         roots
     }
 
-    fn trim_webview_memory(&self) {
-        let self_pid = std::process::id();
-        let roots: Vec<u32> = self
-            .memory_roots()
-            .into_iter()
-            .filter(|&pid| pid != 0 && pid != self_pid)
+    /// Moves frozen tabs out of RAM. Processes that also serve a running tab are
+    /// left alone, or the page being read would have to fetch its memory back.
+    fn trim_frozen_tabs(&self, renderers: &[view::Renderer]) {
+        let frozen: Vec<u32> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| tab.view.as_ref())
+            .filter(|view| view.is_suspended())
+            .filter_map(|view| view.main_frame_id())
             .collect();
-        if !roots.is_empty() {
-            let _ = native::trim_tree(&roots, self_pid);
-        }
+        native::trim_processes(&view::renderers_only_for(renderers, &frozen));
     }
 
     fn sample_memory(&mut self) {
@@ -1037,15 +1040,10 @@ impl App {
 
     fn unload_background_tabs(&mut self) {
         let active = self.active;
-        let mut unloaded = false;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             if index != active && tab.view.is_some() && !tab.audible {
                 tab.unload();
-                unloaded = true;
             }
-        }
-        if unloaded {
-            self.trim_webview_memory();
         }
         self.dirty = true;
     }
@@ -1061,7 +1059,6 @@ impl App {
             self.active
         };
         let selected = self.active;
-        let mut unloaded_any = false;
         // WebView2 reports every page as attached, so look for a connection to the
         // DevTools port instead. If that cannot be read, leave the tabs alone.
         let cdp_port = self.config.remote_debugging_port;
@@ -1089,7 +1086,6 @@ impl App {
 
             if self.config.discard_after_secs > 0 && hidden >= discard_after && index != selected {
                 tab.unload();
-                unloaded_any = true;
                 continue;
             }
             if let Some(view) = tab.view.as_mut() {
@@ -1125,13 +1121,9 @@ impl App {
             && let Some(index) = self.unload_candidate()
         {
             self.tabs[index].unload();
-            unloaded_any = true;
             self.budget_cooldown = 2;
         }
 
-        if unloaded_any {
-            self.trim_webview_memory();
-        }
         if self.session_dirty && !self.headless {
             self.save_session();
         }
@@ -1628,10 +1620,11 @@ impl App {
                     view.on_suspend_result(ok);
                     self.dirty = true;
                 }
-                if ok {
-                    self.trim_webview_memory();
+                if ok && let Some(env) = &self.env {
+                    view::request_renderers(env, &self.proxy);
                 }
             }
+            Ev::Renderers(renderers) => self.trim_frozen_tabs(&renderers),
             Ev::ScrollSaved(id, x, y) => {
                 if let Some(tab) = self.tab_mut(id) {
                     tab.saved_scroll = (x > 0 || y > 0).then_some((x, y));

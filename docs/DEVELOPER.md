@@ -8,7 +8,7 @@ Build, test, and release Feather Browser `v1.5.0` across **Linux, macOS, and Win
 
 - **Rust 1.88+ (Edition 2024)** with `rustfmt` and `clippy` (`rustup component add rustfmt clippy`).
 - **Linux & macOS:** Standard Rust toolchain only (the Unix host in `src/unix_host.rs` is `#![forbid(unsafe_code)]` with `serde_json` and `signal-hook` as its only direct Cargo dependencies; runtime wraps system Chromium/Chrome/Brave/Edge).
-- **Windows x64:** Visual Studio 2022 C++20 Build Tools (compiles `native/` C++20 helpers for the native Win32 toolbar in `native/toolbar_host.cpp`, process-tree memory accounting/working-set trimming in `native/memstat.cpp`, and the 4,570-domain flat-arena blocker in `native/blocker.cpp`).
+- **Windows x64:** Visual Studio 2022 C++20 Build Tools (compiles `native/` C++20 helpers for the native Win32 toolbar in `native/toolbar_host.cpp`, process-tree memory accounting and frozen-tab trimming in `native/memstat.cpp`, and the 4,570-domain flat-arena blocker in `native/blocker.cpp`).
 - **Node.js 22+:** For the stdio MCP server in `mcp/`.
 
 ---

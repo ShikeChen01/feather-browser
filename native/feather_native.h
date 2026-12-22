@@ -25,10 +25,10 @@ typedef struct FeatherMemStats {
 // Returns 1 on success, 0 if the process snapshot could not be taken.
 int feather_mem_tree(const uint32_t* roots, size_t root_count, FeatherMemStats* out);
 
-// Trims cold working-set pages (via Windows `EmptyWorkingSet`) across every
-// process in the trees rooted at `roots`, skipping `exclude_pid` (when non-0).
+// Moves the memory of the given processes out of RAM (Windows `EmptyWorkingSet`).
+// Pages come back as they are used, so only pass processes that are idle.
 // Returns the number of processes successfully trimmed.
-uint32_t feather_trim_tree(const uint32_t* roots, size_t root_count, uint32_t exclude_pid);
+uint32_t feather_trim_processes(const uint32_t* pids, size_t count);
 
 // ---- Request blocker -------------------------------------------------------
 

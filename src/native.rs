@@ -18,7 +18,7 @@ pub struct MemStats {
 
 unsafe extern "C" {
     fn feather_mem_tree(roots: *const u32, root_count: usize, out: *mut MemStats) -> i32;
-    fn feather_trim_tree(roots: *const u32, root_count: usize, exclude_pid: u32) -> u32;
+    fn feather_trim_processes(pids: *const u32, count: usize) -> u32;
     fn feather_blocker_load(data: *const c_char, len: usize) -> usize;
     fn feather_blocker_count() -> usize;
     fn feather_blocker_match_url(url: *const u16) -> i32;
@@ -31,15 +31,12 @@ pub fn mem_tree(roots: &[u32]) -> Option<MemStats> {
     (ok != 0).then_some(stats)
 }
 
-/// Trims cold working-set pages across all processes in the trees rooted at
-/// `roots` (skipping `exclude_pid` when non-zero). Returns how many processes
-/// were trimmed.
-pub fn trim_tree(roots: &[u32], exclude_pid: u32) -> u32 {
-    unsafe { feather_trim_tree(roots.as_ptr(), roots.len(), exclude_pid) }
+/// Moves the memory of these processes out of RAM. It comes back page by page
+/// as they use it, so only pass idle ones. Returns how many were trimmed.
+pub fn trim_processes(pids: &[u32]) -> u32 {
+    unsafe { feather_trim_processes(pids.as_ptr(), pids.len()) }
 }
 
-/// Adds domains (plain list or hosts-file format) to the blocker.
-/// Must only be called before the first page loads.
 /// Whether a process other than `ignore_pid` has a connection open to `port` on
 /// `127.0.0.1`. `None` if Windows would not say.
 pub fn loopback_port_has_client(port: u16, ignore_pid: u32) -> Option<bool> {
@@ -82,6 +79,8 @@ pub fn loopback_port_has_client(port: u16, ignore_pid: u32) -> Option<bool> {
     None
 }
 
+/// Adds domains (plain list or hosts-file format) to the blocker.
+/// Must only be called before the first page loads.
 pub fn blocker_load(text: &str) -> usize {
     unsafe { feather_blocker_load(text.as_ptr().cast(), text.len()) }
 }
@@ -153,7 +152,7 @@ mod tests {
         assert!(stats.process_count >= 1);
         assert!(stats.private_commit > 0);
         assert!(stats.private_working_set > 0);
-        // `exclude_pid` skips the current process without crashing.
-        assert_eq!(trim_tree(&[std::process::id()], std::process::id()), 0);
+        assert_eq!(trim_processes(&[]), 0);
+        assert_eq!(trim_processes(&[std::process::id()]), 1);
     }
 }
