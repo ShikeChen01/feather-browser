@@ -124,6 +124,8 @@ Raw JSON: [`2026-12-22-v15-benchmark.json`](results/2026-12-22-v15-benchmark.jso
 | **10 Tabs** | **177.1 MB** (645.1 MB RSS · **12p capped**) | 257.1 MB (1,058.2 MB RSS · 20p) | 1.45× lower Private WS |
 | **25 Tabs** | **285.6 MB** (758.1 MB RSS · **12p capped**) | 440.5 MB (1,895.9 MB RSS · 35p) | 1.54× lower Private WS |
 
+**Private commit for the same runs (MB):** Feather `154.9` → `338.4` → `480.0` → `977.4` vs. Chrome `287.7` → `395.2` → `519.5` → `829.4`. At 25 tabs Feather commits **more** than Chrome.
+
 ![Feather Browser v1.5.0 Agent Operations & Cold-Start Latency](benchmarks/v15-agent-latency.png)
 
 | Headless CDP Operation (3-Run Median) | Feather `v1.5.0` | Google Chrome 159 |
@@ -143,4 +145,5 @@ Raw JSON: [`2026-12-22-v15-benchmark.json`](results/2026-12-22-v15-benchmark.jso
 | **Chromium CDP `v1.5` Matrix** | **16 / 16 (100%)** | `Page`, `Runtime`, `DOM`, `Network`, `Fetch`, `Emulation`, `Input`, `printToPDF`, dialogs |
 | **5 Deterministic Web Archetypes** | **100.0% text parity · 5/5 PNGs** | `33.4 ms` avg load vs. Chrome `44.8 ms` |
 | **MCP Automated Smoke Suites (`mcp/`)** | **75 / 75 (100%)** | `49/49` native (46 tools) + `17/17` Playwright compat (57 tools) + `9/9` DevTools compat (32 tools) |
-| **Playwright Page Test Suite (136 specs)** | **2,544 pass (98.2%)** | Run on a 2026-11-24 Windows build, not yet repeated on `v1.5.0`; Chrome passed all 2,620 it ran. Full triage in [`2026-11-24-playwright-full-triage.md`](results/2026-11-24-playwright-full-triage.md); plus `18 / 18` [`tools/cdp-probe.mjs`](../tools/cdp-probe.mjs) |
+| **Playwright page tests, Linux** | **2,640 of 2,654 that ran (99.5%)** | `v1.5.0` source build, headless, 2026-12-29, Playwright `1bfb790`, in a container with `--no-sandbox`. Chrome was not run on the same machine for comparison. [Results and failures](results/2026-12-29-playwright-linux.txt) |
+| **Playwright page tests, Windows (136 specs)** | **2,544 pass (98.2%)** | Run on a 2026-11-24 Windows build, not yet repeated on `v1.5.0`; Chrome passed all 2,620 it ran. Full triage in [`2026-11-24-playwright-full-triage.md`](results/2026-11-24-playwright-full-triage.md); plus `18 / 18` [`tools/cdp-probe.mjs`](../tools/cdp-probe.mjs) |

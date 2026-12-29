@@ -19,8 +19,6 @@ export { expect, selectors } from '@playwright/test';
 export type FeatherApp = {
   browser: Browser;
   context: BrowserContext;
-  /** Active rendering engine (`'webview2'` or `'feather'`). */
-  engine: 'webview2' | 'feather';
   dataDir: string;
   /** Opens a new content tab over CDP (`Target.createTarget`) and returns its page. */
   newTab: () => Promise<Page>;
@@ -34,7 +32,9 @@ type FeatherWorkerFixtures = PageWorkerFixtures & {
   feather: FeatherApp;
 };
 
-const FEATHER_EXE = process.env.FEATHER_EXE ?? path.join(__dirname, '..', '..', '..', '..', 'target', 'release', 'feather.exe');
+const WINDOWS = process.platform === 'win32';
+const FEATHER_EXE = process.env.FEATHER_EXE
+  ?? path.join(__dirname, '..', '..', '..', '..', 'target', 'release', WINDOWS ? 'feather.exe' : 'feather');
 const CONTENT = { width: 1280, height: 720 };
 const TOOLBAR_HEIGHT = 80;
 // window.json holds the outer frame. Title bar and borders take about 16 by
@@ -77,13 +77,9 @@ export const featherTest = baseTest
       featherConfig: [{}, { option: true, scope: 'worker' }],
 
       feather: [async ({ playwright, featherConfig }, use, workerInfo) => {
-        const engine: 'webview2' | 'feather' =
-          process.env.FEATHER_ENGINE?.toLowerCase() === 'feather' ? 'feather' : 'webview2';
         const port = 9820 + workerInfo.parallelIndex;
         const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'feather-pwtest-'));
         await fs.promises.writeFile(path.join(dataDir, 'config.json'), JSON.stringify({
-          // Feather defaults to `feather`, so explicitly select `webview2` when FEATHER_ENGINE !== 'feather'.
-          engine,
           restore_session: false,
           block_trackers: false,
           // Nothing may freeze or unload a tab in the middle of a test.
@@ -103,17 +99,25 @@ export const featherTest = baseTest
           }));
         }
 
-        const spawnArgs = engine === 'feather'
-          ? [
-              '--engine', 'feather',
+        // Linux and macOS take these settings as flags instead of config.json.
+        // FEATHER_NO_SANDBOX=1 is for containers without user namespaces.
+        const spawnArgs = WINDOWS
+          ? ['about:blank']
+          : [
               '--headless',
               '--remote-debugging-port', String(port),
-              '--remote-allow-origins', '*',
-            ]
-          : ['about:blank'];
+              '--data-dir', dataDir,
+              '--no-blocker',
+              '--memory-budget-mb', '0',
+              '--discard-after-secs', '0',
+              ...(process.env.FEATHER_NO_SANDBOX === '1' ? ['--no-sandbox'] : []),
+              'about:blank',
+            ];
         const app = childProcess.spawn(FEATHER_EXE, spawnArgs, {
           env: { ...process.env, FEATHER_DATA_DIR: dataDir },
           stdio: 'ignore',
+          // Its own process group, so the whole tree can be stopped below.
+          detached: !WINDOWS,
         });
         try {
           const wsEndpoint = await waitForPort(port);
@@ -150,12 +154,18 @@ export const featherTest = baseTest
               throw new Error('Security violation: newTab() attached to Feather\'s toolbar page');
             return page;
           };
-          await use({ browser, context, engine, dataDir, newTab, tabs });
+          await use({ browser, context, dataDir, newTab, tabs });
           await browserSession.detach().catch(() => {});
           await browser.close().catch(() => {});
         } finally {
-          if (app.pid)
+          if (app.pid && WINDOWS) {
             childProcess.spawnSync('taskkill', ['/pid', String(app.pid), '/T', '/F']);
+          } else if (app.pid) {
+            try {
+              process.kill(-app.pid, 'SIGKILL');
+            } catch {
+            }
+          }
           await fs.promises.rm(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
         }
       }, { scope: 'worker' }],

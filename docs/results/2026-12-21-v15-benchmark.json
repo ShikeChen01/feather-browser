@@ -20,14 +20,14 @@
     "cpu_cores": 16,
     "total_ram_gb": 31.8,
     "node_version": "v24.15.0",
-    "feather_bin": "C:\\Users\\doubi\\feather-browser\\target\\release\\feather.exe",
+    "feather_bin": "target\\release\\feather.exe",
     "feather_version": "Edg/159.0.4402.72",
     "chrome_bin": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
     "chrome_version": "Chrome/159.0.8154.108"
   },
   "binary_footprint": {
     "feather": {
-      "feather_bin_path": "C:\\Users\\doubi\\feather-browser\\target\\release\\feather.exe",
+      "feather_bin_path": "target\\release\\feather.exe",
       "feather_bin_mb": 1.05,
       "total_mb": 1.05,
       "runtime_note": "Single native Win32 binary; uses OS pre-installed WebView2 Runtime"
