@@ -124,6 +124,8 @@ Raw JSON: [`2026-12-22-v15-benchmark.json`](results/2026-12-22-v15-benchmark.jso
 | **10 Tabs** | **177.1 MB** (645.1 MB RSS · **12p capped**) | 257.1 MB (1,058.2 MB RSS · 20p) | 1.45× lower Private WS |
 | **25 Tabs** | **285.6 MB** (758.1 MB RSS · **12p capped**) | 440.5 MB (1,895.9 MB RSS · 35p) | 1.54× lower Private WS |
 
+**Private commit for the same runs (MB):** Feather `154.9` → `338.4` → `480.0` → `977.4` vs. Chrome `287.7` → `395.2` → `519.5` → `829.4`. At 25 tabs Feather commits **more** than Chrome.
+
 ![Feather Browser v1.5.0 Agent Operations & Cold-Start Latency](benchmarks/v15-agent-latency.png)
 
 | Headless CDP Operation (3-Run Median) | Feather `v1.5.0` | Google Chrome 159 |

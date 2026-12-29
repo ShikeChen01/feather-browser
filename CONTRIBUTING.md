@@ -15,7 +15,7 @@ Build and test unified **Feather Browser `v1.5.0`** and the official MCP server 
 1. **Cross-platform browser host (`src/unix_host.rs`, `src/win_main.rs`, `src/blocklist.rs`, `src/control.rs`):**
    Improve CLI ergonomics, memory governance, 4,570-domain blocking, Docker workflows, CDP discovery, or the loopback fleet control API.
 2. **Official MCP server (`mcp/`):**
-   Cross-platform Node.js 22+ TypeScript MCP server (`37` native `feather_*` tools + `21` `@playwright/mcp` `browser_*` compat tools; verified by `npm run smoke` and `npm run smoke:compat`).
+   Cross-platform Node.js 22+ TypeScript MCP server (`46` native `feather_*` tools, plus `57` `@playwright/mcp` and `32` `chrome-devtools-mcp` compat tools; verified by `npm run smoke`, `npm run smoke:compat` and `npm run smoke:devtools`).
 3. **Windows native helpers & installer (`native/`, `installer/`):**
    Optimize the `1.1 MiB` Win32 native toolbar, flat-arena C++20 ad/tracker blocker, process-tree memory accounting, or `FeatherSetup.exe`.
 
@@ -40,7 +40,7 @@ Build and test unified **Feather Browser `v1.5.0`** and the official MCP server 
 | --- | --- |
 | `src/` | Unified Rust browser host, CLI, 4,570-domain blocklist, loopback fleet control API, and OS hosts (`unix_host.rs` for Linux/macOS, `win_main.rs` + `view.rs` + `native_ui.rs` for Windows) |
 | `native/` | Windows C++20 native helpers (Win32 toolbar host, flat-arena 4,570-domain blocker, process-tree memory accounting) |
-| `mcp/` | Official `v1.5.0` cross-platform Model Context Protocol server (`feather-mcp-server`) — 37 native tools + 21 Playwright compat tools |
+| `mcp/` | Official `v1.5.0` cross-platform Model Context Protocol server (`feather-mcp-server`) — 46 native tools, plus 57 Playwright and 32 DevTools compat tools |
 | `installer/` | Windows native installer (`FeatherSetup.exe`) and uninstaller |
 | `ui/` | Isolated browser chrome UI assets |
 | `assets/` | Built-in 4,570-domain blocklist (`blocklist.txt`) and icons |
@@ -86,8 +86,9 @@ cargo test --manifest-path installer\Cargo.toml --target-dir target\installer
 cd mcp
 npm ci
 npm run build
-npm run smoke          # 44/44 end-to-end checks across all 37 native feather_* tools
-npm run smoke:compat   # 13/13 end-to-end checks for --compat playwright (21 tools) & --compat both (58 tools)
+npm run smoke           # 49 checks across all 46 native feather_* tools
+npm run smoke:compat    # 17 checks for --compat playwright (57 tools) and --compat both (103 tools)
+npm run smoke:devtools  # 9 checks for --compat devtools (32 tools) and --compat all (135 tools)
 ```
 
 ---

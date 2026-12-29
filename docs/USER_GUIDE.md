@@ -12,7 +12,7 @@ Platform implementation:
 ## 1. Install
 
 ### Linux (x64) — Servers, CI & Docker
-Download the native binary archive (pairs automatically with system Chromium, Chrome, Brave, Edge, or Playwright Chromium):
+**Install Chrome or Chromium first.** Feather does not include a browser engine. It finds an installed Chromium, Chrome, Brave, Edge or Playwright Chromium (or set `--browser-bin`). Then download Feather:
 
 ```bash
 curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/download/feather-linux-x64.tar.gz | tar -xz
@@ -160,4 +160,4 @@ On Windows, idle tabs are recycled instead of closed. These settings are in `%LO
 | `discard_after_secs` | `600` | An unused tab is unloaded. It reloads where you left it, but typed text is lost. |
 | `memory_budget_mb` | `1200` | Above this, the tab unused for longest is unloaded. |
 
-Tabs playing sound are left alone. Freezing and unloading also pause while another program is connected to the DevTools port. The README shows [memory use and switching times for each setting](../README.md#memory-by-setting-and-what-it-feels-like).
+Tabs playing sound are left alone. Freezing and unloading also pause while another program is connected to the DevTools port. The README shows [memory use and switching times for each setting](../README.md#windows-10-live-sites).
