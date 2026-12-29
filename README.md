@@ -78,7 +78,7 @@ It has 46 tools of its own. `--compat playwright` and `--compat devtools` offer 
 
 - **Automatic tab closing does nothing while an agent is connected.** On Linux and macOS, going over `--memory-budget-mb` then only prints a warning.
 - **On Linux and macOS, closed tabs are gone.** With no client connected, idle tabs close after 10 minutes, or sooner over 1,200 MB. Set `--discard-after-secs 0 --memory-budget-mb 0` to turn this off.
-- **Windows does not report popups to DevTools clients**, so Playwright's `popup` event never fires there.
+- **Windows does not report popups to DevTools clients**, so Playwright's `popup` event never fires there. On Linux, 2,640 of 2,654 Playwright page tests pass ([details](docs/BENCHMARKS.md)).
 - **DevTools and the control API have no password.** They listen on `127.0.0.1` only, but any program on your machine can use them. See [SECURITY.md](SECURITY.md).
 
 ## More
