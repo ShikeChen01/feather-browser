@@ -75,6 +75,13 @@ const webPage = async () =>
 // A local page for the browser to load, and the first tab pointed at it.
 const server = createServer((request, response) => {
   response.setHeader('content-type', 'text/html');
+  if (request.url === '/paints-nothing') {
+    return void response.end(
+      '<!doctype html><title>Paints nothing</title><script>window.got = [];' +
+        'addEventListener("keydown", (e) => got.push(e.key)); addEventListener("click", () => got.push("click"))</script>' +
+        '<body style="margin:0"><div style="height:400px"></div>'
+    );
+  }
   response.end(`<!doctype html><title>Probe page</title><h1>Probe page</h1><p>Served locally for ${request.url}</p>`);
 });
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -154,6 +161,24 @@ async function cdpChecks() {
     );
     await page.send('Input.insertText', { text: 'hello from cdp' });
     return page.evaluate('document.getElementById("probe").value');
+  });
+  // Chromium holds a new page's first frame for up to 500 ms, and without
+  // --allow-pre-commit-input it drops input until then while reporting success.
+  // This page paints nothing, so it is held for the full time.
+  await check('page: keys and clicks sent before the first frame arrive', async () => {
+    page.events.length = 0;
+    await page.send('Page.navigate', { url: site + '/paints-nothing' });
+    for (let i = 0; i < 2000 && !page.events.some((event) => event.method === 'Page.loadEventFired'); i++) await sleep(1);
+    for (const key of ['a', 'b', 'c']) {
+      await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key, text: key });
+      await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key });
+    }
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await page.send('Input.dispatchMouseEvent', { type, x: 100, y: 100, button: 'left', clickCount: 1 });
+    }
+    const got = await page.evaluate('window.got.join(" ")');
+    if (got !== 'a b c click') throw new Error(`only received "${got}"`);
+    return got;
   });
   await check('page: cookies', async () => (await page.send('Network.getCookies')).cookies.length + ' cookies');
   await check('page: memory counters', async () => {

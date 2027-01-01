@@ -1,6 +1,6 @@
-# Feather MCP Server (`feather-mcp-server` v1.5.1)
+# Feather MCP Server (`feather-mcp-server` v1.5.2)
 
-Stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for [Feather Browser `v1.5.1`](https://github.com/ShikeChen01/feather-browser) (`feather` / `feather.exe --headless`). Built primarily for Linux servers, containers, and workstations (`#![forbid(unsafe_code)]` Rust host wrapping system Chromium, with `FEATHER_NO_SANDBOX=1` container support), Feather also supports macOS (system Chromium) and Windows (`1.1 MiB` Rust + Win32 host wrapping OS-provided WebView2) — keeping full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, renderer process caps, a `4,570`-domain tracker blocker, and idle-tab suspension on Windows.
+Stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for [Feather Browser `v1.5.2`](https://github.com/ShikeChen01/feather-browser) (`feather` / `feather.exe --headless`). Built primarily for Linux servers, containers, and workstations (`#![forbid(unsafe_code)]` Rust host wrapping system Chromium, with `FEATHER_NO_SANDBOX=1` container support), Feather also supports macOS (system Chromium) and Windows (`1.1 MiB` Rust + Win32 host wrapping OS-provided WebView2) — keeping full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, renderer process caps, a `4,570`-domain tracker blocker, and idle-tab suspension on Windows.
 
 - **Native mode (`--compat feather`, default):** **46** native `feather_*` tools (**49/49** `npm run smoke` checks)
 - **Playwright schema mode (`--compat playwright`):** **57** `@playwright/mcp` `browser_*` tools (**17/17** `npm run smoke:compat` checks)
@@ -12,7 +12,7 @@ Stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for
 ## Requirements & Supported Platforms
 
 - **Node.js 22** or later.
-- **Linux, macOS, and Windows:** Native **Feather Browser `v1.5.1`** (`feather` / `feather.exe`) installed from [GitHub Releases](https://github.com/ShikeChen01/feather-browser/releases/latest) or built locally from this repository (pairs with system Chromium/Chrome on Linux and macOS, or system WebView2 on Windows).
+- **Linux, macOS, and Windows:** Native **Feather Browser `v1.5.2`** (`feather` / `feather.exe`) installed from [GitHub Releases](https://github.com/ShikeChen01/feather-browser/releases/latest) or built locally from this repository (pairs with system Chromium/Chrome on Linux and macOS, or system WebView2 on Windows).
 
 Executable lookup order:
 1. `FEATHER_BIN` environment variable (if set).
@@ -31,28 +31,20 @@ mkdir -p ~/.local/bin && cp feather-linux-x64/feather ~/.local/bin/
 
 ## Install & Register
 
-From the `mcp/` directory of this repository:
-
-```sh
-cd mcp
-npm install
-npm run build
-```
-
-Register the built server with your MCP client (replace `<path-to-feather-browser>` with your local checkout path):
+Register the server with your MCP client. `npx` downloads it from npm the first time, so there is nothing to clone or build:
 
 ```sh
 # Claude Code — Native 46 feather_* tools (default)
-claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/index.js
+claude mcp add --scope user feather -- npx -y feather-mcp-server
 
 # Claude Code — @playwright/mcp schema (57 browser_* tools)
-claude mcp add --scope user playwright -- node <path-to-feather-browser>/mcp/dist/index.js --compat playwright
+claude mcp add --scope user playwright -- npx -y feather-mcp-server --compat playwright
 
 # Claude Code — chrome-devtools-mcp schema (32 tools)
-claude mcp add --scope user chrome-devtools -- node <path-to-feather-browser>/mcp/dist/index.js --compat devtools
+claude mcp add --scope user chrome-devtools -- npx -y feather-mcp-server --compat devtools
 
 # Antigravity CLI
-agy mcp add feather node <path-to-feather-browser>/mcp/dist/index.js
+agy mcp add feather npx -y feather-mcp-server
 ```
 
 For Cursor, Windsurf, Claude Desktop, or any other stdio MCP client:
@@ -61,8 +53,8 @@ For Cursor, Windsurf, Claude Desktop, or any other stdio MCP client:
 {
   "mcpServers": {
     "feather": {
-      "command": "node",
-      "args": ["<path-to-feather-browser>/mcp/dist/index.js"]
+      "command": "npx",
+      "args": ["-y", "feather-mcp-server"]
     }
   }
 }
@@ -163,9 +155,9 @@ All environment variables and CLI flags are optional:
 With Claude Code, pass environment variables during registration:
 
 ```sh
-claude mcp add --scope user \
+claude mcp add --scope user feather \
   --env FEATHER_MCP_PROFILE_DIR=/path/to/feather-agent-profile \
-  feather -- node <path-to-feather-browser>/mcp/dist/index.js
+  -- npx -y feather-mcp-server
 ```
 
 ## Development & Testing (75 / 75 Checks)
@@ -178,6 +170,8 @@ npm run smoke           # 49/49 end-to-end checks across all 46 native feather_*
 npm run smoke:compat    # 17/17 end-to-end checks for --compat playwright (57 tools) & --compat both (103 tools)
 npm run smoke:devtools  #  9/9  end-to-end checks for --compat devtools (32 tools) & --compat all (135 tools)
 ```
+
+To use your own build in a client, run `node <path-to-feather-browser>/mcp/dist/index.js` instead of `npx -y feather-mcp-server`.
 
 ### Package Layout
 

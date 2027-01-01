@@ -1,6 +1,6 @@
-# Feather Browser `v1.5.1` — Developer & Release Guide
+# Feather Browser `v1.5.2` — Developer & Release Guide
 
-Build, test, and release Feather Browser `v1.5.1` across **Linux, macOS, and Windows**. Feather is primarily a `#![forbid(unsafe_code)]` Rust host for Linux and macOS (`src/unix_host.rs`) wrapping system Chromium/Chrome/Brave/Edge, paired with a `1.1 MiB` Rust + Win32 host for Windows (`src/win_main.rs` + C++20 helpers in `native/` wrapping system WebView2) and a Node.js 22+ stdio MCP server in `mcp/`. Before opening a pull request, read [`CONTRIBUTING.md`](../CONTRIBUTING.md) for contributor setup, commit conventions, security invariants, and testing standards.
+Build, test, and release Feather Browser `v1.5.2` across **Linux, macOS, and Windows**. Feather is primarily a `#![forbid(unsafe_code)]` Rust host for Linux and macOS (`src/unix_host.rs`) wrapping system Chromium/Chrome/Brave/Edge, paired with a `1.1 MiB` Rust + Win32 host for Windows (`src/win_main.rs` + C++20 helpers in `native/` wrapping system WebView2) and a Node.js 22+ stdio MCP server in `mcp/`. Before opening a pull request, read [`CONTRIBUTING.md`](../CONTRIBUTING.md) for contributor setup, commit conventions, security invariants, and testing standards.
 
 ---
 
@@ -21,7 +21,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test -- --nocapture
 cargo build --release
 
-# Launch headless Feather v1.5.1 over CDP (add --no-sandbox inside unprivileged Docker containers)
+# Launch headless Feather v1.5.2 over CDP (add --no-sandbox inside unprivileged Docker containers)
 ./target/release/feather --headless --remote-debugging-port 9222 --memory-budget-mb 800
 ```
 
@@ -35,7 +35,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test -- --nocapture
 cargo build --release
 
-# Launch headless Feather v1.5.1 over CDP
+# Launch headless Feather v1.5.2 over CDP
 ./target/release/feather --headless --remote-debugging-port 9222 --memory-budget-mb 800
 ```
 
@@ -62,9 +62,9 @@ cargo test --manifest-path installer\Cargo.toml --target-dir target\installer
 
 ---
 
-## 5. MCP Server (`mcp/` — `v1.5.1`, Node.js 22+)
+## 5. MCP Server (`mcp/` — `v1.5.2`, Node.js 22+)
 
-Builds and runs all three end-to-end verification suites (**75/75 checks**) against headless Feather Browser `v1.5.1` on **Linux, macOS, and Windows** (see [`docs/MCP.md`](MCP.md) and [`mcp/README.md`](../mcp/README.md)):
+Builds and runs all three end-to-end verification suites (**75/75 checks**) against headless Feather Browser `v1.5.2` on **Linux, macOS, and Windows** (see [`docs/MCP.md`](MCP.md) and [`mcp/README.md`](../mcp/README.md)):
 
 ```bash
 cd mcp
