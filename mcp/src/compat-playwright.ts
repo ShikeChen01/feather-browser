@@ -4,7 +4,7 @@
  *
  * Exposes all 57 `@playwright/mcp` `browser_*` tools (core + vision/mouse +
  * cookies/storage + routing/network + testing/verify + tracing + pdf) backed by
- * Feather Browser v1.5.1 (lightweight, low-RAM, Chromium/CDP-compatible) and
+ * Feather Browser v1.5.2 (lightweight, low-RAM, Chromium/CDP-compatible) and
  * its compact `[label](eN)` page outline.
  */
 import { randomBytes } from "node:crypto";

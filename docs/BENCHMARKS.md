@@ -147,3 +147,19 @@ Raw JSON: [`2026-12-22-v15-benchmark.json`](results/2026-12-22-v15-benchmark.jso
 | **MCP Automated Smoke Suites (`mcp/`)** | **75 / 75 (100%)** | `49/49` native (46 tools) + `17/17` Playwright compat (57 tools) + `9/9` DevTools compat (32 tools) |
 | **Playwright page tests, Linux** | **2,640 of 2,654 that ran (99.5%)** | `v1.5.0` source build, headless, 2026-12-29, Playwright `1bfb790`, in a container with `--no-sandbox`. Chrome was not run on the same machine for comparison. [Results and failures](results/2026-12-29-playwright-linux.txt) |
 | **Playwright page tests, Windows** | **2,539 of 2,590 that ran (98.0%)** | `v1.5.1` release build, visible windows, four at a time, 2027-01-01, Playwright `0caa804`, WebView2 `159.0.4402.78`. Of the 51 failures, 35 wait for a popup, which WebView2 does not report to DevTools clients. 7 are keyboard tests that lose their first key presses; which ones fail changes from run to run. In a separate check, keys sent straight after resizing the page and loading a new one were lost in 4 of 560 loads (none of 400 in Chrome), and in none of 520 loads without the resize. 3 are screenshots that differ because of the test screen's color profile, 3 are uploads over 50 MB that Playwright refuses over DevTools, and 3 are single cases. [Results and failures](results/2027-01-01-playwright-windows.txt). Chrome passed all 2,620 it ran on [2026-11-24](results/2026-11-24-playwright-full-triage.md); plus `18 / 18` [`tools/cdp-probe.mjs`](../tools/cdp-probe.mjs) |
+
+### Lost Key Presses on Windows (Fixed in `v1.5.2`)
+
+Up to `v1.5.1`, keys and clicks sent over DevTools right after a page loaded could vanish. Chromium holds back a new page's first frame until something is painted, for up to 500 ms, and drops key presses and clicks during that time while telling DevTools they were delivered. This is Chromium's own behavior: a bare WebView2 host without Feather's flags or window code loses the same keys, and so does visible Chrome. `v1.5.2` starts WebView2 with `--allow-pre-commit-input` whenever the DevTools port is open, as Playwright, Puppeteer and ChromeDriver do for Chromium they start themselves.
+
+| Page loads that lost keys | Without the switch | With the switch |
+| --- | ---: | ---: |
+| Small page, tab resized first, headless, many cold starts at once | 33 of 1,080 (`v1.5.1`) | 0 of 1,016 (same build plus the fix, run alongside) |
+| The same, four browsers at once | not run | **0 of 1,080 (`v1.5.2`)** |
+| The same, visible window | 1 of 135 | 0 of 135 |
+| Page that paints nothing in view, held for the full 500 ms: Feather | 10 of 10 | 0 of 10 |
+| The same page: bare WebView2 host | 10 of 10 | 0 of 10 |
+| The same page: Chrome 159, visible | 10 of 10 | 0 of 10 |
+| The same page: Chrome 159, headless | 0 of 10 | 0 of 10 |
+
+Headless Chrome loses nothing because it turns the hold off for itself (`--disable-features=PaintHolding`). The first row overstates how often this happens in ordinary use: 72 fresh browsers were started up to twelve at a time, and a slow first paint is what exposes the problem. That run also used up the test PC's memory for a moment; on the fixed side one tab crashed, one launch timed out and three wrote no result, so only the 1,016 loads that finished are counted. None of the 72 `v1.5.2` launches did. WebView2 `159.0.4402.78`, 2027-01-01. [Every launch, with Chromium's own "Input Suppressed" trace events](results/2027-01-01-windows-early-input.json).

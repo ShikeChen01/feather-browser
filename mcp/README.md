@@ -1,6 +1,6 @@
-# Feather MCP Server (`feather-mcp-server` v1.5.1)
+# Feather MCP Server (`feather-mcp-server` v1.5.2)
 
-Stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for [Feather Browser `v1.5.1`](https://github.com/ShikeChen01/feather-browser) (`feather` / `feather.exe --headless`). Built primarily for Linux servers, containers, and workstations (`#![forbid(unsafe_code)]` Rust host wrapping system Chromium, with `FEATHER_NO_SANDBOX=1` container support), Feather also supports macOS (system Chromium) and Windows (`1.1 MiB` Rust + Win32 host wrapping OS-provided WebView2) — keeping full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, renderer process caps, a `4,570`-domain tracker blocker, and idle-tab suspension on Windows.
+Stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for [Feather Browser `v1.5.2`](https://github.com/ShikeChen01/feather-browser) (`feather` / `feather.exe --headless`). Built primarily for Linux servers, containers, and workstations (`#![forbid(unsafe_code)]` Rust host wrapping system Chromium, with `FEATHER_NO_SANDBOX=1` container support), Feather also supports macOS (system Chromium) and Windows (`1.1 MiB` Rust + Win32 host wrapping OS-provided WebView2) — keeping full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, renderer process caps, a `4,570`-domain tracker blocker, and idle-tab suspension on Windows.
 
 - **Native mode (`--compat feather`, default):** **46** native `feather_*` tools (**49/49** `npm run smoke` checks)
 - **Playwright schema mode (`--compat playwright`):** **57** `@playwright/mcp` `browser_*` tools (**17/17** `npm run smoke:compat` checks)
@@ -12,7 +12,7 @@ Stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for
 ## Requirements & Supported Platforms
 
 - **Node.js 22** or later.
-- **Linux, macOS, and Windows:** Native **Feather Browser `v1.5.1`** (`feather` / `feather.exe`) installed from [GitHub Releases](https://github.com/ShikeChen01/feather-browser/releases/latest) or built locally from this repository (pairs with system Chromium/Chrome on Linux and macOS, or system WebView2 on Windows).
+- **Linux, macOS, and Windows:** Native **Feather Browser `v1.5.2`** (`feather` / `feather.exe`) installed from [GitHub Releases](https://github.com/ShikeChen01/feather-browser/releases/latest) or built locally from this repository (pairs with system Chromium/Chrome on Linux and macOS, or system WebView2 on Windows).
 
 Executable lookup order:
 1. `FEATHER_BIN` environment variable (if set).

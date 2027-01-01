@@ -1,0 +1,2113 @@
+{
+ "date": "2027-01-01",
+ "question": "Why does Feather on Windows lose keys sent over DevTools right after a page loads?",
+ "webview2": "159.0.4402.78",
+ "method": {
+  "natural_page": "Each launch starts a fresh browser and opens 15 tabs one after another: Target.createTarget, Playwright setViewportSize(1280x720), goto a small local page with one textarea, focus it, press a, b, c, d. A load counts as good only if the page saw all four keydown events and the field holds \"abcd\".",
+  "held_page": "The same, 10 loads per launch, but nothing on the page is painted in view, so Chromium holds the first frame for its full 500 ms. Chromium trace category \"input\" was recorded; \"Input Suppressed\" is its own event for dropping an input event.",
+  "switch": "--allow-pre-commit-input. v1.5.2 passes it itself; for other builds it was added from outside (WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS, or the command line).",
+  "bare_host": "A 60-line WebView2 host with a hidden window, no browser flags except the DevTools port, and no resize, focus or visibility code.",
+  "notes": "The two 12-browser rows were taken side by side. Partway through, that run and two release builds used up the PC's memory: one tab crashed, one connection timed out and three launches wrote no result, all on the fixed side; loads that finished are counted. None of this happened in the 72 launches of v1.5.2 at 4 browsers at once. Two launches of the traced v1.5.1 run also wrote no result. The cause of the empty results was not found. Rows marked 'source plus the fix' used a build made before the version number was raised."
+ },
+ "natural_page": [
+  {
+   "what": "v1.5.1, headless, 3 loads per launch, 8 browsers at once, with Chromium tracing on: the one launch that lost a key is the one where Chromium logged that it dropped input",
+   "launches": 40,
+   "loads": 114,
+   "all_keys_arrived": 113,
+   "some_keys_lost": 1,
+   "all_keys_lost": 0,
+   "launches_that_failed_or_gave_no_result": 2,
+   "per_launch": [
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "error": "no result written"
+    },
+    {
+     "loads": 3,
+     "ok": 2,
+     "chromium_input_suppressed_events": {
+      "X {\"suppress_input\":{\"DeferCommits\":true,\"DeferMainFrameUpdates\":false,\"HasNotPainted\":false}}": 1
+     },
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "bcd",
+       "ms_from_first_key_to_first_paint": 108,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        93.8,
+        91.1,
+        89.5,
+        88
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "loads": 3,
+     "ok": 3,
+     "chromium_input_suppressed_events": {}
+    },
+    {
+     "error": "no result written"
+    }
+   ]
+  },
+  {
+   "what": "v1.5.1, headless, up to 12 browsers at once",
+   "launches": 72,
+   "loads": 1080,
+   "all_keys_arrived": 1047,
+   "some_keys_lost": 6,
+   "all_keys_lost": 27,
+   "launches_that_failed_or_gave_no_result": 0,
+   "per_launch": [
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 418.7,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        413.2,
+        404.7,
+        391.3,
+        376.7
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 1723.9,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        1716.5,
+        1712,
+        1708.9,
+        1705.3
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 164.2,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        151.9,
+        143.8,
+        133.4,
+        128
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 191.5,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        167.9,
+        162.1,
+        157,
+        148.6
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 7,
+       "keys_received": "bcd",
+       "ms_from_first_key_to_first_paint": 4947.5,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        2043.1,
+        2037.6,
+        2033,
+        2028.2
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 6,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 513.5,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        499.6,
+        486.3,
+        480.7,
+        468.4
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "cd",
+       "ms_from_first_key_to_first_paint": 402.1,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        374.1,
+        364.6,
+        248.6,
+        179.5
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "d",
+       "ms_from_first_key_to_first_paint": 490.4,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        456.5,
+        424.9,
+        406.8,
+        302.8
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 207.3,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        197.6,
+        189.2,
+        173.2,
+        160.2
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 219.8,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        210.1,
+        200.1,
+        188.2,
+        175.5
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 11,
+       "keys_received": "bcd",
+       "ms_from_first_key_to_first_paint": 186.2,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        102.5,
+        49.7,
+        38.1,
+        29.3
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 9,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 140.5,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        133.7,
+        130.6,
+        122.6,
+        115.1
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 13,
+     "lost": [
+      {
+       "load": 7,
+       "keys_received": ""
+      },
+      {
+       "load": 8,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 2412,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        2408.5,
+        2405.9,
+        2401.9,
+        2398.8
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 224.1,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        194,
+        163.1,
+        141.1,
+        131.3
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 1,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 202.3,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        198.5,
+        194.1,
+        190.4,
+        187.8
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 597.4,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        589,
+        580.8,
+        575,
+        564.5
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 111.2,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        93.6,
+        85.1,
+        62.7,
+        53.4
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 13,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 629.5,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        625.1,
+        620.7,
+        616.3,
+        613.4
+       ]
+      },
+      {
+       "load": 2,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 5083.7,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        5080.6,
+        5076.6,
+        5074.1,
+        5071.3
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 5,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 359.8,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        357.5,
+        350.6,
+        344.5,
+        337.8
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 139.8,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        102.2,
+        85.8,
+        60,
+        43.8
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 255.9,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        237.6,
+        213.1,
+        196.9,
+        165.7
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 137.9,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        123.7,
+        110.8,
+        102.4,
+        92.8
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 667.3,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        624.2,
+        607.3,
+        589.1,
+        546.9
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 13,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 156,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        147,
+        142.5,
+        137.8,
+        126.8
+       ]
+      },
+      {
+       "load": 5,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 367,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        362.7,
+        357.5,
+        354.3,
+        350.4
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 1532.9,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        1528.7,
+        1518.8,
+        1514,
+        1511.7
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "cd",
+       "ms_from_first_key_to_first_paint": 57.1,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        43.8,
+        28.3,
+        -6,
+        -17.9
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 226.8,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        217.4,
+        209.8,
+        202.8,
+        192.8
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "bcd",
+       "ms_from_first_key_to_first_paint": 5030.5,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        2127.8,
+        2121.1,
+        2116.4,
+        2111.8
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 109.2,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        97.5,
+        85.9,
+        76.4,
+        67.8
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 12,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 376.6,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        364.5,
+        344,
+        331,
+        279.6
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "what": "v1.5.1 source plus the fix, headless, run at the same time as the row above",
+   "launches": 72,
+   "loads": 1016,
+   "all_keys_arrived": 1016,
+   "some_keys_lost": 0,
+   "all_keys_lost": 0,
+   "launches_that_failed_or_gave_no_result": 5,
+   "per_launch": [
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 0,
+     "ok": 0,
+     "error": "browserType.connectOverCDP: Timeout 30000ms exceeded."
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "error": "no result written"
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "error": "no result written"
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "error": "no result written"
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 11,
+     "ok": 11,
+     "error": "page.setViewportSize: Target crashed "
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    }
+   ]
+  },
+  {
+   "what": "v1.5.2 release build, headless, 4 browsers at once",
+   "launches": 72,
+   "loads": 1080,
+   "all_keys_arrived": 1080,
+   "some_keys_lost": 0,
+   "all_keys_lost": 0,
+   "launches_that_failed_or_gave_no_result": 0,
+   "per_launch": [
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    }
+   ]
+  },
+  {
+   "what": "v1.5.1, visible window, 6 browsers at once",
+   "launches": 9,
+   "loads": 135,
+   "all_keys_arrived": 134,
+   "some_keys_lost": 0,
+   "all_keys_lost": 1,
+   "launches_that_failed_or_gave_no_result": 0,
+   "per_launch": [
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 14,
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "",
+       "ms_from_first_key_to_first_paint": 185.9,
+       "ms_from_each_key_acknowledged_to_first_paint": [
+        165.6,
+        159,
+        144.1,
+        130.7
+       ]
+      }
+     ]
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    }
+   ]
+  },
+  {
+   "what": "v1.5.1 source plus the fix, visible window, run at the same time as the row above",
+   "launches": 9,
+   "loads": 135,
+   "all_keys_arrived": 135,
+   "some_keys_lost": 0,
+   "all_keys_lost": 0,
+   "launches_that_failed_or_gave_no_result": 0,
+   "per_launch": [
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    },
+    {
+     "loads": 15,
+     "ok": 15
+    }
+   ]
+  }
+ ],
+ "held_page": [
+  {
+   "what": "v1.5.1 headless",
+   "launches": 1,
+   "loads": 10,
+   "all_keys_arrived": 0,
+   "some_keys_lost": 1,
+   "all_keys_lost": 9,
+   "launches_that_failed_or_gave_no_result": 0,
+   "per_launch": [
+    {
+     "loads": 10,
+     "ok": 0,
+     "chromium_input_suppressed_events": {
+      "X {\"suppress_input\":{\"DeferCommits\":true,\"DeferMainFrameUpdates\":false,\"HasNotPainted\":false}}": 78
+     },
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": "d"
+      },
+      {
+       "load": 1,
+       "keys_received": ""
+      },
+      {
+       "load": 2,
+       "keys_received": ""
+      },
+      {
+       "load": 3,
+       "keys_received": ""
+      },
+      {
+       "load": 4,
+       "keys_received": ""
+      },
+      {
+       "load": 5,
+       "keys_received": ""
+      },
+      {
+       "load": 6,
+       "keys_received": ""
+      },
+      {
+       "load": 7,
+       "keys_received": ""
+      },
+      {
+       "load": 8,
+       "keys_received": ""
+      },
+      {
+       "load": 9,
+       "keys_received": ""
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "what": "v1.5.1 headless, without setViewportSize",
+   "launches": 1,
+   "loads": 10,
+   "all_keys_arrived": 0,
+   "some_keys_lost": 0,
+   "all_keys_lost": 10,
+   "launches_that_failed_or_gave_no_result": 0,
+   "per_launch": [
+    {
+     "loads": 10,
+     "ok": 0,
+     "chromium_input_suppressed_events": {
+      "X {\"suppress_input\":{\"DeferCommits\":true,\"DeferMainFrameUpdates\":false,\"HasNotPainted\":false}}": 84
+     },
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": ""
+      },
+      {
+       "load": 1,
+       "keys_received": ""
+      },
+      {
+       "load": 2,
+       "keys_received": ""
+      },
+      {
+       "load": 3,
+       "keys_received": ""
+      },
+      {
+       "load": 4,
+       "keys_received": ""
+      },
+      {
+       "load": 5,
+       "keys_received": ""
+      },
+      {
+       "load": 6,
+       "keys_received": ""
+      },
+      {
+       "load": 7,
+       "keys_received": ""
+      },
+      {
+       "load": 8,
+       "keys_received": ""
+      },
+      {
+       "load": 9,
+       "keys_received": ""
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "what": "v1.5.1 headless + switch",
+   "launches": 1,
+   "loads": 10,
+   "all_keys_arrived": 10,
+   "some_keys_lost": 0,
+   "all_keys_lost": 0,
+   "launches_that_failed_or_gave_no_result": 0,
+   "per_launch": [
+    {
+     "loads": 10,
+     "ok": 10,
+     "chromium_input_suppressed_events": {}
+    }
+   ]
+  },
+  {
+   "what": "v1.5.1 visible",
+   "launches": 1,
+   "loads": 10,
+   "all_keys_arrived": 0,
+   "some_keys_lost": 0,
+   "all_keys_lost": 10,
+   "launches_that_failed_or_gave_no_result": 0,
+   "per_launch": [
+    {
+     "loads": 10,
+     "ok": 0,
+     "chromium_input_suppressed_events": {
+      "X {\"suppress_input\":{\"DeferCommits\":true,\"DeferMainFrameUpdates\":false,\"HasNotPainted\":false}}": 89
+     },
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": ""
+      },
+      {
+       "load": 1,
+       "keys_received": ""
+      },
+      {
+       "load": 2,
+       "keys_received": ""
+      },
+      {
+       "load": 3,
+       "keys_received": ""
+      },
+      {
+       "load": 4,
+       "keys_received": ""
+      },
+      {
+       "load": 5,
+       "keys_received": ""
+      },
+      {
+       "load": 6,
+       "keys_received": ""
+      },
+      {
+       "load": 7,
+       "keys_received": ""
+      },
+      {
+       "load": 8,
+       "keys_received": ""
+      },
+      {
+       "load": 9,
+       "keys_received": ""
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "what": "v1.5.1 visible + switch",
+   "launches": 1,
+   "loads": 10,
+   "all_keys_arrived": 10,
+   "some_keys_lost": 0,
+   "all_keys_lost": 0,
+   "launches_that_failed_or_gave_no_result": 0,
+   "per_launch": [
+    {
+     "loads": 10,
+     "ok": 10,
+     "chromium_input_suppressed_events": {}
+    }
+   ]
+  },
+  {
+   "what": "bare WebView2 host",
+   "launches": 1,
+   "loads": 10,
+   "all_keys_arrived": 0,
+   "some_keys_lost": 0,
+   "all_keys_lost": 10,
+   "launches_that_failed_or_gave_no_result": 0,
+   "per_launch": [
+    {
+     "loads": 10,
+     "ok": 0,
+     "chromium_input_suppressed_events": {
+      "X {\"suppress_input\":{\"DeferCommits\":true,\"DeferMainFrameUpdates\":false,\"HasNotPainted\":false}}": 80
+     },
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": ""
+      },
+      {
+       "load": 1,
+       "keys_received": ""
+      },
+      {
+       "load": 2,
+       "keys_received": ""
+      },
+      {
+       "load": 3,
+       "keys_received": ""
+      },
+      {
+       "load": 4,
+       "keys_received": ""
+      },
+      {
+       "load": 5,
+       "keys_received": ""
+      },
+      {
+       "load": 6,
+       "keys_received": ""
+      },
+      {
+       "load": 7,
+       "keys_received": ""
+      },
+      {
+       "load": 8,
+       "keys_received": ""
+      },
+      {
+       "load": 9,
+       "keys_received": ""
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "what": "bare WebView2 host, without setViewportSize",
+   "launches": 1,
+   "loads": 10,
+   "all_keys_arrived": 0,
+   "some_keys_lost": 0,
+   "all_keys_lost": 10,
+   "launches_that_failed_or_gave_no_result": 0,
+   "per_launch": [
+    {
+     "loads": 10,
+     "ok": 0,
+     "chromium_input_suppressed_events": {
+      "X {\"suppress_input\":{\"DeferCommits\":true,\"DeferMainFrameUpdates\":false,\"HasNotPainted\":false}}": 80
+     },
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": ""
+      },
+      {
+       "load": 1,
+       "keys_received": ""
+      },
+      {
+       "load": 2,
+       "keys_received": ""
+      },
+      {
+       "load": 3,
+       "keys_received": ""
+      },
+      {
+       "load": 4,
+       "keys_received": ""
+      },
+      {
+       "load": 5,
+       "keys_received": ""
+      },
+      {
+       "load": 6,
+       "keys_received": ""
+      },
+      {
+       "load": 7,
+       "keys_received": ""
+      },
+      {
+       "load": 8,
+       "keys_received": ""
+      },
+      {
+       "load": 9,
+       "keys_received": ""
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "what": "bare WebView2 host + switch",
+   "launches": 1,
+   "loads": 10,
+   "all_keys_arrived": 10,
+   "some_keys_lost": 0,
+   "all_keys_lost": 0,
+   "launches_that_failed_or_gave_no_result": 0,
+   "per_launch": [
+    {
+     "loads": 10,
+     "ok": 10,
+     "chromium_input_suppressed_events": {}
+    }
+   ]
+  },
+  {
+   "what": "Chrome 159 visible",
+   "launches": 1,
+   "loads": 10,
+   "all_keys_arrived": 0,
+   "some_keys_lost": 0,
+   "all_keys_lost": 10,
+   "launches_that_failed_or_gave_no_result": 0,
+   "per_launch": [
+    {
+     "loads": 10,
+     "ok": 0,
+     "chromium_input_suppressed_events": {
+      "X {\"suppress_input\":{\"DeferCommits\":true,\"DeferMainFrameUpdates\":false,\"HasNotPainted\":false}}": 80
+     },
+     "lost": [
+      {
+       "load": 0,
+       "keys_received": ""
+      },
+      {
+       "load": 1,
+       "keys_received": ""
+      },
+      {
+       "load": 2,
+       "keys_received": ""
+      },
+      {
+       "load": 3,
+       "keys_received": ""
+      },
+      {
+       "load": 4,
+       "keys_received": ""
+      },
+      {
+       "load": 5,
+       "keys_received": ""
+      },
+      {
+       "load": 6,
+       "keys_received": ""
+      },
+      {
+       "load": 7,
+       "keys_received": ""
+      },
+      {
+       "load": 8,
+       "keys_received": ""
+      },
+      {
+       "load": 9,
+       "keys_received": ""
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "what": "Chrome 159 visible + switch",
+   "launches": 1,
+   "loads": 10,
+   "all_keys_arrived": 10,
+   "some_keys_lost": 0,
+   "all_keys_lost": 0,
+   "launches_that_failed_or_gave_no_result": 0,
+   "per_launch": [
+    {
+     "loads": 10,
+     "ok": 10,
+     "chromium_input_suppressed_events": {}
+    }
+   ]
+  },
+  {
+   "what": "Chrome 159 headless (Chrome turns this hold off in headless mode: its renderers run with --disable-features=PaintHolding)",
+   "launches": 1,
+   "loads": 10,
+   "all_keys_arrived": 10,
+   "some_keys_lost": 0,
+   "all_keys_lost": 0,
+   "launches_that_failed_or_gave_no_result": 0,
+   "per_launch": [
+    {
+     "loads": 10,
+     "ok": 10,
+     "chromium_input_suppressed_events": {}
+    }
+   ]
+  },
+  {
+   "what": "Chrome 159 headless + switch",
+   "launches": 1,
+   "loads": 10,
+   "all_keys_arrived": 10,
+   "some_keys_lost": 0,
+   "all_keys_lost": 0,
+   "launches_that_failed_or_gave_no_result": 0,
+   "per_launch": [
+    {
+     "loads": 10,
+     "ok": 10,
+     "chromium_input_suppressed_events": {}
+    }
+   ]
+  }
+ ]
+}
