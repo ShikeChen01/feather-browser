@@ -124,10 +124,17 @@ jobs:
           npm ci
           npm run build
 
+      # No FEATHER_BIN and no build left in target/, so the server has to find
+      # Feather through this step alone, as it does for someone using a download.
+      - name: Install Feather the way the README says
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.local/bin && cp target/release/feather ~/.local/bin/
+          rm target/release/feather
+
       - name: Run MCP smoke suites against system Chrome
         working-directory: mcp
         env:
-          FEATHER_BIN: ${{ github.workspace }}/target/release/feather
           FEATHER_NO_SANDBOX: '1'
         run: |
           set -euo pipefail

@@ -1,6 +1,6 @@
 /**
  * One browser tab: everything the tools do to a page goes through here via
- * standard Chrome DevTools Protocol (CDP) over Feather Browser v1.5.0
+ * standard Chrome DevTools Protocol (CDP) over Feather Browser v1.5.1
  * (memory-tuned WebView2 on Windows, memory-tuned Chromium on Linux/macOS).
  */
 import { randomBytes } from "node:crypto";

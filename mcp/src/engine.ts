@@ -1,5 +1,5 @@
 /**
- * Owns the Feather Browser (v1.5.0) process: finds the Feather executable,
+ * Owns the Feather Browser (v1.5.1) process: finds the Feather executable,
  * starts it headless (memory-tuned WebView2 on Windows, memory-tuned Chromium
  * on Linux/macOS), keeps the list of tabs, accounts for full process-tree RAM,
  * and makes sure nothing is left running.
@@ -439,7 +439,7 @@ export function findFeather(cfg: Config): string {
   for (const candidate of candidates) if (existsSync(candidate)) return candidate;
   const installHint = isWin
     ? `Install it from ${RELEASES_URL} (FeatherSetup.exe installs per user, no admin rights needed)`
-    : `Install it from ${RELEASES_URL} or build from source`;
+    : `Download it from ${RELEASES_URL} and copy the ${binName} program to ${path.join(home, ".local", "bin")}, or build from source`;
   throw new ToolError(
     `Feather is not installed or could not be found on this system, so there is no browser to drive. ${installHint}, or set FEATHER_BIN to the full path of ${binName}.`
   );
@@ -640,8 +640,8 @@ export class Engine {
         proc.once("exit", code => {
           const runtimeHint =
             process.platform === "win32"
-              ? "Ensure Feather Browser v1.5.0+ and Microsoft Edge WebView2 Runtime are installed."
-              : "Ensure Feather Browser v1.5.0+ and a Chromium-based browser runtime are installed.";
+              ? "Ensure Feather Browser v1.5.1+ and Microsoft Edge WebView2 Runtime are installed."
+              : "Ensure Feather Browser v1.5.1+ and a Chromium-based browser runtime are installed.";
           finish(() =>
             reject(new ToolError(`Feather (${exe}) exited while starting (code ${code ?? "unknown"}).${this.diagnostics()} ${runtimeHint}`))
           );

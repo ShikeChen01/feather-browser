@@ -849,7 +849,7 @@ struct FeatherToolbarHost {
         RECT subrc{s(20), base_y + s(52), w - s(20), base_y + s(76)};
         DrawTextW(
             mem,
-            L"Fast, Ultra-Light Windows Browser  \u00B7  100% Web Compatibility  \u00B7  Ctrl+L to search",
+            L"A low-memory browser for Windows  \u00B7  Runs on WebView2  \u00B7  Ctrl+L to search",
             -1,
             &subrc,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE);

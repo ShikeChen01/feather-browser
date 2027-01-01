@@ -1,8 +1,8 @@
 //! Feather Browser for Windows: memory-tuned WebView2 + pure-Win32 native UI.
 //!
 //! The Rust shell owns the window, the tab strip, and the memory policy; pages
-//! are rendered by Windows WebView2 with memory-saving Chromium flags while
-//! preserving 100% web compatibility; the C++ module in `native/` does
+//! are rendered by Windows WebView2 with memory-saving Chromium flags that leave
+//! web platform features on; the C++ module in `native/` does
 //! process-tree memory accounting, request blocking, and the pure-Win32 native
 //! toolbar.
 //!
@@ -49,8 +49,8 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CHROME_HEIGHT: f64 = 80.0;
 /// WebView2 profile that holds nothing but the optional classic HTML toolbar.
 const UI_PROFILE: &str = "FeatherUI";
-/// Memory-tuned Chromium flags passed to every WebView2 environment while
-/// preserving 100% web compatibility (YouTube 4K, DRM, WebGL, Figma, Google).
+/// Memory-saving Chromium flags passed to every WebView2 environment. They leave
+/// web platform features (video, DRM, WebGL) on.
 const BASE_BROWSER_ARGS: &str = concat!(
     "--disable-features=",
     "msWebOOUI,msPdfOOUI,",

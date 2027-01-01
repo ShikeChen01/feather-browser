@@ -27,11 +27,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build when this version is unreleased or its code changed
+      - name: Build when this version is unreleased
         id: filter
         env:
           GH_TOKEN: ${{ github.token }}
-          BEFORE: ${{ github.event.before }}
         run: bash tools/release-check.sh
 
   build-windows:
@@ -223,13 +222,28 @@ jobs:
           sha256sum FeatherSetup.exe Feather-win64.zip feather-linux-x64.tar.gz feather-macos-arm64.tar.gz feather-macos-x64.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Pick the release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check-changes.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -f "docs/release-notes/$TAG.md" ]]; then
+            cp "docs/release-notes/$TAG.md" release-notes.md
+          else
+            gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+              -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" --jq .body > release-notes.md
+          fi
+          cat release-notes.md
+
       - name: Attach all OS binaries & demos to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.check-changes.outputs.tag }}
           target_commitish: ${{ github.sha }}
           make_latest: 'true'
-          generate_release_notes: true
+          # docs/release-notes/<tag>.md, or GitHub's own list when there is no such file.
+          body_path: release-notes.md
           fail_on_unmatched_files: true
           files: |
             release-assets/FeatherSetup.exe
