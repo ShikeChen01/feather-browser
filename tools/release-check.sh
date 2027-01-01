@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # Decides whether .github/workflows/release.yml should build, and for which tag.
 #
-# A push to main is released when its version has no published release yet, whatever
-# the push contains. Once that release exists, only pushes that change more than
-# documentation rebuild it. Tags and manual runs always build.
+# A push to main is released when its version has no published release yet. Once a
+# version is out, its files and checksums stay as they are: ship later changes by
+# raising the version in Cargo.toml. Tags and manual runs always build.
 #
-# Needs GITHUB_REF, GITHUB_EVENT_NAME, GITHUB_OUTPUT and GH_TOKEN. BEFORE is the
-# commit main pointed to before the push.
+# Needs GITHUB_REF, GITHUB_EVENT_NAME, GITHUB_OUTPUT and GH_TOKEN.
 set -euo pipefail
 
 decide() {
@@ -34,13 +33,4 @@ if [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || true
   decide true "$TAG is not released yet: building."
 fi
 
-if [[ -z "${BEFORE:-}" ]] || ! git fetch --quiet --depth=1 origin "$BEFORE" 2>/dev/null; then
-  decide true "Cannot tell what changed: building."
-fi
-CHANGED="$(git diff --name-only "$BEFORE" HEAD)"
-echo "Changed files:"
-echo "$CHANGED"
-if [[ -n "$(grep -vE '^(docs/|\.github/ISSUE_TEMPLATE/|.*\.md$|LICENSE$)' <<< "$CHANGED" || true)" ]]; then
-  decide true "Code changed since $TAG was last built: building."
-fi
-decide false "Only documentation changed: skipping."
+decide false "::notice::$TAG is already published, so nothing was built. Raise the version in Cargo.toml to release this change."
