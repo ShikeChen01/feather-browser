@@ -67,7 +67,7 @@ flowchart LR
 
 ## Quickstart
 
-### 1. Prerequisites & Build
+### 1. Prerequisites
 
 Requires **Node.js 22+** and **Feather Browser `v1.5.2`** from [GitHub Releases](https://github.com/ShikeChen01/feather-browser/releases/latest) or a local `cargo build --release` checkout (uses system Chromium/Chrome on Linux and macOS, or system WebView2 on Windows).
 
@@ -77,29 +77,21 @@ On Linux and macOS, put the unpacked program where the server looks for it (on m
 mkdir -p ~/.local/bin && cp feather-linux-x64/feather ~/.local/bin/
 ```
 
-Then build the server:
-
-```sh
-cd mcp
-npm install
-npm run build
-```
-
 ### 2. Register with Your MCP Client
 
-Replace `<path-to-feather-browser>` with your absolute checkout path.
+The server is on npm as [`feather-mcp-server`](https://www.npmjs.com/package/feather-mcp-server). `npx` downloads it the first time, so there is nothing to clone or build.
 
 #### Claude Code
 
 ```sh
 # Native mode (46 feather_* tools)
-claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/index.js
+claude mcp add --scope user feather -- npx -y feather-mcp-server
 ```
 
 #### Antigravity (`agy`)
 
 ```sh
-agy mcp add feather node <path-to-feather-browser>/mcp/dist/index.js
+agy mcp add feather npx -y feather-mcp-server
 ```
 
 #### Cursor / Windsurf / Claude Desktop (`mcpServers` JSON)
@@ -108,8 +100,8 @@ agy mcp add feather node <path-to-feather-browser>/mcp/dist/index.js
 {
   "mcpServers": {
     "feather": {
-      "command": "node",
-      "args": ["<path-to-feather-browser>/mcp/dist/index.js"]
+      "command": "npx",
+      "args": ["-y", "feather-mcp-server"]
     }
   }
 }
@@ -125,8 +117,8 @@ In unprivileged Linux containers where Chromium's user-namespace sandbox is unav
 {
   "mcpServers": {
     "feather": {
-      "command": "node",
-      "args": ["/opt/feather-browser/mcp/dist/index.js", "--no-sandbox"],
+      "command": "npx",
+      "args": ["-y", "feather-mcp-server", "--no-sandbox"],
       "env": {
         "FEATHER_BIN": "/usr/local/bin/feather",
         "FEATHER_NO_SANDBOX": "1"
@@ -139,9 +131,9 @@ In unprivileged Linux containers where Chromium's user-namespace sandbox is unav
 #### Persistent Profile (retain cookies and session storage across runs)
 
 ```sh
-claude mcp add --scope user \
+claude mcp add --scope user feather \
   --env FEATHER_MCP_PROFILE_DIR=/path/to/feather-agent-profile \
-  feather -- node <path-to-feather-browser>/mcp/dist/index.js
+  -- npx -y feather-mcp-server
 ```
 
 ---
@@ -177,8 +169,8 @@ Existing `@playwright/mcp` or `chrome-devtools-mcp` setups can point to `feather
 {
   "mcpServers": {
     "playwright": {
-      "command": "node",
-      "args": ["<path-to-feather-browser>/mcp/dist/index.js", "--compat", "playwright"]
+      "command": "npx",
+      "args": ["-y", "feather-mcp-server", "--compat", "playwright"]
     }
   }
 }
@@ -186,7 +178,7 @@ Existing `@playwright/mcp` or `chrome-devtools-mcp` setups can point to `feather
 
 ```sh
 # Claude Code (CLI flag or FEATHER_MCP_COMPAT=playwright)
-claude mcp add --scope user playwright -- node <path-to-feather-browser>/mcp/dist/index.js --compat playwright
+claude mcp add --scope user playwright -- npx -y feather-mcp-server --compat playwright
 ```
 
 #### All 57 `@playwright/mcp` Tools Supported (`--compat playwright`)
@@ -221,8 +213,8 @@ claude mcp add --scope user playwright -- node <path-to-feather-browser>/mcp/dis
 {
   "mcpServers": {
     "chrome-devtools": {
-      "command": "node",
-      "args": ["<path-to-feather-browser>/mcp/dist/index.js", "--compat", "devtools"]
+      "command": "npx",
+      "args": ["-y", "feather-mcp-server", "--compat", "devtools"]
     }
   }
 }
@@ -230,10 +222,10 @@ claude mcp add --scope user playwright -- node <path-to-feather-browser>/mcp/dis
 
 ```sh
 # Claude Code (CLI flag or FEATHER_MCP_COMPAT=devtools)
-claude mcp add --scope user chrome-devtools -- node <path-to-feather-browser>/mcp/dist/index.js --compat devtools
+claude mcp add --scope user chrome-devtools -- npx -y feather-mcp-server --compat devtools
 
 # Or expose all 135 tools (feather + playwright + devtools) simultaneously
-claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/index.js --compat all
+claude mcp add --scope user feather -- npx -y feather-mcp-server --compat all
 ```
 
 #### All 32 `chrome-devtools-mcp` Tools Supported (`--compat devtools`)
@@ -553,6 +545,8 @@ npm run smoke           # 49/49 checks across all 46 native feather_* tools
 npm run smoke:compat    # 17/17 checks across all 57 @playwright/mcp browser_* tools & --compat both (103 tools)
 npm run smoke:devtools  #  9/9  checks across all 32 chrome-devtools-mcp tools & --compat all (135 tools)
 ```
+
+To use your own build in a client, run `node <path-to-feather-browser>/mcp/dist/index.js` instead of `npx -y feather-mcp-server`.
 
 Set `SMOKE_VERBOSE=1` to print every tool request and response during any smoke run.
 

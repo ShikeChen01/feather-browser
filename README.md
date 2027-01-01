@@ -70,15 +70,15 @@ Needs Node.js 22 or later. On Linux and macOS, first put the program you unpacke
 mkdir -p ~/.local/bin && cp feather-linux-x64/feather ~/.local/bin/
 ```
 
-Or set `FEATHER_BIN` to its full path. On Windows, the installer is enough. Then:
+Or set `FEATHER_BIN` to its full path. On Windows, the installer is enough. Then, for Claude Code:
 
 ```bash
-git clone https://github.com/ShikeChen01/feather-browser
-cd feather-browser/mcp && npm install && npm run build
-claude mcp add --scope user feather -- node "$PWD/dist/index.js"
+claude mcp add --scope user feather -- npx -y feather-mcp-server
 ```
 
-It has 46 tools of its own. `--compat playwright` and `--compat devtools` offer the tool names of `@playwright/mcp` and `chrome-devtools-mcp` instead. See the [MCP guide](docs/MCP.md) for other clients.
+In any other client, add a server that runs `npx -y feather-mcp-server`.
+
+It has 46 tools of its own. `--compat playwright` and `--compat devtools` offer the tool names of `@playwright/mcp` and `chrome-devtools-mcp` instead. See the [MCP guide](docs/MCP.md) for the details.
 
 ## Limits
 

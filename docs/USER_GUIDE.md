@@ -94,22 +94,20 @@ On Linux and macOS, put the unpacked program where the server looks for it (on m
 mkdir -p ~/.local/bin && cp feather-linux-x64/feather ~/.local/bin/
 ```
 
-```bash
-cd mcp
-npm install
-npm run build
+Then register the server, which `npx` downloads from npm (to run it from a checkout instead, see [`docs/MCP.md`](MCP.md#end-to-end-verification-75--75-automated-checks)):
 
+```bash
 # Register with Claude Code (46 native feather_* tools)
-claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/index.js
+claude mcp add --scope user feather -- npx -y feather-mcp-server
 
 # Or @playwright/mcp compatibility schema (57 browser_* tools)
-claude mcp add --scope user playwright -- node <path-to-feather-browser>/mcp/dist/index.js --compat playwright
+claude mcp add --scope user playwright -- npx -y feather-mcp-server --compat playwright
 
 # Or chrome-devtools-mcp compatibility schema (32 tools)
-claude mcp add --scope user chrome-devtools -- node <path-to-feather-browser>/mcp/dist/index.js --compat devtools
+claude mcp add --scope user chrome-devtools -- npx -y feather-mcp-server --compat devtools
 
 # Register with Antigravity CLI
-agy mcp add feather node <path-to-feather-browser>/mcp/dist/index.js
+agy mcp add feather npx -y feather-mcp-server
 ```
 
 Each MCP server lazily spawns a private headless Feather process with an isolated temporary profile (or a persistent profile via `FEATHER_MCP_PROFILE_DIR`) and shuts it down on disconnect. See [`docs/MCP.md`](MCP.md) for the comparison with `@playwright/mcp` and `chrome-devtools-mcp`, `--compat` configuration examples, architecture diagram, complete 46-tool reference, and example workflows, or [`mcp/README.md`](../mcp/README.md) for package layout and smoke test commands.

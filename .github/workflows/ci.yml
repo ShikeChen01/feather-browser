@@ -132,6 +132,24 @@ jobs:
           mkdir -p ~/.local/bin && cp target/release/feather ~/.local/bin/
           rm target/release/feather
 
+      # A version can't be tested from npm before it is published, so this packs
+      # the same files and runs them through npx from an empty folder.
+      - name: Start the MCP server with npx the way the README says
+        env:
+          FEATHER_NO_SANDBOX: '1'
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d)"
+          (cd mcp && npm pack --pack-destination "$dir")
+          mkdir "$dir/empty" && cd "$dir/empty"
+          {
+            echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}'
+            echo '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+            echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"feather_set_content","arguments":{"html":"<h1>Opened through npx</h1>"}}}'
+            timeout 60 sh -c 'until grep -qs "\"id\":2" replies.txt; do sleep 1; done'
+          } | npx -y --package="$(echo "$dir"/feather-mcp-server-*.tgz)" feather-mcp-server | tee replies.txt
+          grep '"id":2' replies.txt | grep -q '# Opened through npx'
+
       - name: Run MCP smoke suites against system Chrome
         working-directory: mcp
         env:
