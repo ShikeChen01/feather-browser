@@ -1,6 +1,6 @@
-# Feather Browser `v1.5.0` — Developer & Release Guide
+# Feather Browser `v1.5.1` — Developer & Release Guide
 
-Build, test, and release Feather Browser `v1.5.0` across **Linux, macOS, and Windows**. Feather is primarily a `#![forbid(unsafe_code)]` Rust host for Linux and macOS (`src/unix_host.rs`) wrapping system Chromium/Chrome/Brave/Edge, paired with a `1.1 MiB` Rust + Win32 host for Windows (`src/win_main.rs` + C++20 helpers in `native/` wrapping system WebView2) and a Node.js 22+ stdio MCP server in `mcp/`. Before opening a pull request, read [`CONTRIBUTING.md`](../CONTRIBUTING.md) for contributor setup, commit conventions, security invariants, and testing standards.
+Build, test, and release Feather Browser `v1.5.1` across **Linux, macOS, and Windows**. Feather is primarily a `#![forbid(unsafe_code)]` Rust host for Linux and macOS (`src/unix_host.rs`) wrapping system Chromium/Chrome/Brave/Edge, paired with a `1.1 MiB` Rust + Win32 host for Windows (`src/win_main.rs` + C++20 helpers in `native/` wrapping system WebView2) and a Node.js 22+ stdio MCP server in `mcp/`. Before opening a pull request, read [`CONTRIBUTING.md`](../CONTRIBUTING.md) for contributor setup, commit conventions, security invariants, and testing standards.
 
 ---
 
@@ -21,7 +21,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test -- --nocapture
 cargo build --release
 
-# Launch headless Feather v1.5.0 over CDP (add --no-sandbox inside unprivileged Docker containers)
+# Launch headless Feather v1.5.1 over CDP (add --no-sandbox inside unprivileged Docker containers)
 ./target/release/feather --headless --remote-debugging-port 9222 --memory-budget-mb 800
 ```
 
@@ -35,7 +35,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test -- --nocapture
 cargo build --release
 
-# Launch headless Feather v1.5.0 over CDP
+# Launch headless Feather v1.5.1 over CDP
 ./target/release/feather --headless --remote-debugging-port 9222 --memory-budget-mb 800
 ```
 
@@ -62,9 +62,9 @@ cargo test --manifest-path installer\Cargo.toml --target-dir target\installer
 
 ---
 
-## 5. MCP Server (`mcp/` — `v1.5.0`, Node.js 22+)
+## 5. MCP Server (`mcp/` — `v1.5.1`, Node.js 22+)
 
-Builds and runs all three end-to-end verification suites (**75/75 checks**) against headless Feather Browser `v1.5.0` on **Linux, macOS, and Windows** (see [`docs/MCP.md`](MCP.md) and [`mcp/README.md`](../mcp/README.md)):
+Builds and runs all three end-to-end verification suites (**75/75 checks**) against headless Feather Browser `v1.5.1` on **Linux, macOS, and Windows** (see [`docs/MCP.md`](MCP.md) and [`mcp/README.md`](../mcp/README.md)):
 
 ```bash
 cd mcp
@@ -84,7 +84,6 @@ Benchmark harnesses and chart generators live in [`tools/`](../tools/):
 ```powershell
 python tools\record-2way-demo.py       # Isolated Feather vs Chrome 10-site benchmark run + JSON/CSV
 python tools\generate-v15-charts.py    # Regenerate v1.5.0 benchmark charts in docs/benchmarks/
-python tools\build-60s-demo.py         # Build 60-second v1.5.0 demo video
 ```
 
 ---
@@ -96,6 +95,6 @@ python tools\build-60s-demo.py         # Build 60-second v1.5.0 demo video
   2. **`macos-ci` (`macos-latest`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test -- --nocapture`, and `cargo build --release`.
   3. **`windows-ci` (`windows-latest`):** Root `fmt`/`clippy`/`test -- --test-threads=1`/`build --release` plus `installer/` `clippy` and `test`.
   4. **`mcp-smoke` (`ubuntu-latest`, Node.js 22):** builds Feather and the MCP server, then runs all three smoke suites (`75` checks) against system Chrome.
-- **Automatic releases from `main` ([`.github/workflows/release.yml`](../.github/workflows/release.yml)):** Merging into `main` publishes `v<version in Cargo.toml>` if that version has no release yet, and creates the tag. After that, every push to `main` that changes code rebuilds the files of that same release; doc-only pushes are skipped ([`tools/release-check.sh`](../tools/release-check.sh) decides). Each run builds and tests **Linux x64** (`feather-linux-x64.tar.gz`), **macOS arm64 + x64** (`feather-macos-*.tar.gz`) and **Windows x64** (`FeatherSetup.exe`, `Feather-win64.zip` + automated install/SHA-256/repair/headless/uninstall smoke test) and writes `SHA256SUMS.txt`. Nothing is published unless all three pass.
+- **Automatic releases from `main` ([`.github/workflows/release.yml`](../.github/workflows/release.yml)):** Merging into `main` publishes `v<version in Cargo.toml>` if that version has no release yet, and creates the tag. Once a version is published, later pushes to `main` leave its files and checksums alone ([`tools/release-check.sh`](../tools/release-check.sh) decides), so ship later changes as a new version. Each run builds and tests **Linux x64** (`feather-linux-x64.tar.gz`), **macOS arm64 + x64** (`feather-macos-*.tar.gz`) and **Windows x64** (`FeatherSetup.exe`, `Feather-win64.zip` + automated install/SHA-256/repair/headless/uninstall smoke test) and writes `SHA256SUMS.txt`. Nothing is published unless all three pass.
 - **Trying a release without publishing:** `gh workflow run release.yml --ref <branch>` builds, tests and packages everything. Only `main` and `v*` tags publish.
-- **Cutting a new version:** Bump `version` in `Cargo.toml`, `installer/Cargo.toml`, and `mcp/package.json` (`mcp/src/config.ts`) together and merge into `main` (or push a matching `vX.Y.Z` tag).
+- **Cutting a new version:** Bump `version` in `Cargo.toml`, `installer/Cargo.toml`, and `mcp/package.json` (`mcp/src/config.ts`) together, write `docs/release-notes/vX.Y.Z.md`, and merge into `main` (or push a matching `vX.Y.Z` tag).

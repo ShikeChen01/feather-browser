@@ -64,7 +64,13 @@ await page.goto('https://example.com');
 
 ## MCP server
 
-Needs Node.js 22 or later, and Feather installed or built in this checkout.
+Needs Node.js 22 or later. On Linux and macOS, first put the program you unpacked where the server looks for it (on macOS the folder is `feather-macos-arm64` or `feather-macos-x64`):
+
+```bash
+mkdir -p ~/.local/bin && cp feather-linux-x64/feather ~/.local/bin/
+```
+
+Or set `FEATHER_BIN` to its full path. On Windows, the installer is enough. Then:
 
 ```bash
 git clone https://github.com/ShikeChen01/feather-browser

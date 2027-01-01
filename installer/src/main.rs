@@ -171,7 +171,11 @@ fn default_launch_profile() -> LaunchProfile {
     LaunchProfile {
         native_ui: true,
         launch_args: "--native-ui",
-        display_label: "Feather Browser v1.5.0 (Memory-Tuned WebView2 + Native Win32 UI)",
+        display_label: concat!(
+            "Feather Browser v",
+            env!("CARGO_PKG_VERSION"),
+            " (WebView2 + Native Win32 UI)"
+        ),
     }
 }
 
@@ -179,7 +183,11 @@ fn classic_toolbar_profile() -> LaunchProfile {
     LaunchProfile {
         native_ui: false,
         launch_args: "--webview-ui",
-        display_label: "Feather Browser v1.5.0 (Memory-Tuned WebView2 + Classic HTML Toolbar)",
+        display_label: concat!(
+            "Feather Browser v",
+            env!("CARGO_PKG_VERSION"),
+            " (WebView2 + Classic HTML Toolbar)"
+        ),
     }
 }
 
@@ -636,10 +644,11 @@ impl ExistingInstall {
     fn dialog_summary(&self, app_version: &str) -> String {
         match self.status {
             InstallStatus::Fresh => {
-                "Feather Browser v1.5.0 \u{2014} memory-tuned Windows WebView2 + pure-Win32 native \
-                 UI with 100% web compatibility, 4,570-domain ad/tracker blocker, automatic tab \
-                 hibernation, and full Chrome DevTools Protocol (CDP) for AI agents."
-                    .to_owned()
+                format!(
+                    "{APP_NAME} v{app_version} \u{2014} a small browser on Windows WebView2 with a \
+                     native Win32 toolbar, a 4,570-domain ad/tracker blocker, idle-tab freezing, \
+                     and Chrome DevTools Protocol (CDP) access for AI agents."
+                )
             }
             InstallStatus::OlderVersion => format!(
                 "{}.\nSetup will automatically close any running {APP_NAME} windows, remove \
