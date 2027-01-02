@@ -70,21 +70,21 @@ Needs Node.js 22 or later. On Linux and macOS, first put the program you unpacke
 mkdir -p ~/.local/bin && cp feather-linux-x64/feather ~/.local/bin/
 ```
 
-Or set `FEATHER_BIN` to its full path. On Windows, the installer is enough. Then:
+Or set `FEATHER_BIN` to its full path. On Windows, the installer is enough. Then, for Claude Code:
 
 ```bash
-git clone https://github.com/ShikeChen01/feather-browser
-cd feather-browser/mcp && npm install && npm run build
-claude mcp add --scope user feather -- node "$PWD/dist/index.js"
+claude mcp add --scope user feather -- npx -y feather-mcp-server
 ```
 
-It has 46 tools of its own. `--compat playwright` and `--compat devtools` offer the tool names of `@playwright/mcp` and `chrome-devtools-mcp` instead. See the [MCP guide](docs/MCP.md) for other clients.
+In any other client, add a server that runs `npx -y feather-mcp-server`.
+
+It has 46 tools of its own. `--compat playwright` and `--compat devtools` offer the tool names of `@playwright/mcp` and `chrome-devtools-mcp` instead. See the [MCP guide](docs/MCP.md) for the details.
 
 ## Limits
 
 - **Automatic tab closing does nothing while an agent is connected.** On Linux and macOS, going over `--memory-budget-mb` then only prints a warning.
 - **On Linux and macOS, closed tabs are gone.** With no client connected, idle tabs close after 10 minutes, or sooner over 1,200 MB. Set `--discard-after-secs 0 --memory-budget-mb 0` to turn this off.
-- **Windows does not report popups to DevTools clients**, so Playwright's `popup` event never fires there. Of Playwright's own page tests, 2,640 of 2,654 pass on Linux and 2,539 of 2,590 on Windows ([details](docs/BENCHMARKS.md)).
+- **Windows does not report popups to DevTools clients**, so Playwright's `popup` event never fires there. Of Playwright's own page tests, 2,640 of 2,654 pass on Linux and 2,547 of 2,590 on Windows ([details](docs/BENCHMARKS.md)).
 - **DevTools and the control API have no password.** They listen on `127.0.0.1` only, but any program on your machine can use them. See [SECURITY.md](SECURITY.md).
 
 ## More

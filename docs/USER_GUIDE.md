@@ -1,6 +1,6 @@
-# Feather Browser `v1.5.1` — CLI & Agent User Guide
+# Feather Browser `v1.5.3` — CLI & Agent User Guide
 
-Feather Browser `v1.5.1` is a native Rust host built primarily for **Linux** servers, Docker containers, headless agent pools, and Linux workstations — with full support for **macOS** and **Windows**. It wraps system Chromium on Linux and macOS (`#![forbid(unsafe_code)]` Rust host) and the OS-provided WebView2 runtime on Windows (`1.1 MiB` Rust + Win32 host) to keep full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, process caps, tracker blocking, and idle-tab suspension (Windows) or closing (Linux/macOS) over standard Chrome DevTools Protocol (CDP), a loopback HTTP control API, and stdio MCP.
+Feather Browser `v1.5.3` is a native Rust host built primarily for **Linux** servers, Docker containers, headless agent pools, and Linux workstations — with full support for **macOS** and **Windows**. It wraps system Chromium on Linux and macOS (`#![forbid(unsafe_code)]` Rust host) and the OS-provided WebView2 runtime on Windows (`1.1 MiB` Rust + Win32 host) to keep full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, process caps, tracker blocking, and idle-tab suspension (Windows) or closing (Linux/macOS) over standard Chrome DevTools Protocol (CDP), a loopback HTTP control API, and stdio MCP.
 
 Platform implementation:
 - **Linux & macOS:** A `#![forbid(unsafe_code)]` Rust host (`src/unix_host.rs`) wrapping system Chromium/Chrome/Brave/Edge with a **4,570-domain** blocklist via an `O(1)` loopback PAC script + HTTP `403` sink, V8 `--optimize-for-size`, disabled BFCache/Prerender2/SpareRenderer, `--renderer-limit` process capping, a `--memory-budget-mb` watchdog (`/proc/<pid>/smaps_rollup` on Linux, `ps` on macOS) that closes unused tabs, `--no-sandbox` container support, `--headless` CDP, and the loopback HTTP control API.
@@ -46,7 +46,7 @@ curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/downlo
 
 ## 2. Connecting AI Agents (Playwright / Puppeteer / Browser-Use)
 
-Launch Feather `v1.5.1` with `--headless --remote-debugging-port`:
+Launch Feather `v1.5.3` with `--headless --remote-debugging-port`:
 
 ```bash
 # Linux & macOS
@@ -80,9 +80,9 @@ Because Feather exposes standard Chromium CDP directly, agents have full access 
 
 ---
 
-## 3. MCP Server (`mcp/` — `v1.5.1`)
+## 3. MCP Server (`mcp/` — `v1.5.3`)
 
-Feather includes a cross-platform stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server in [`mcp/`](../mcp/) (Node.js 22+) that drives headless Feather Browser `v1.5.1` (`feather` / `feather.exe --headless`) on **Linux, macOS, and Windows** over loopback CDP, verified by **75/75** automated end-to-end checks:
+Feather includes a cross-platform stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server in [`mcp/`](../mcp/) (Node.js 22+) that drives headless Feather Browser `v1.5.3` (`feather` / `feather.exe --headless`) on **Linux, macOS, and Windows** over loopback CDP, verified by **75/75** automated end-to-end checks:
 - **46 native `feather_*` tools** (`--compat feather`, default — **49/49** checks via `npm run smoke`): compact `[Label](eN)` text outlines, same-origin iframes, clicking, hovering, dragging, coordinate mouse (`xy`/wheel), typing, batch form fill, file upload, viewport resize, JS dialogs, deterministic assertions and locator generation, untruncated console logs, network inspection + `64 KB` response body previews, cookie CRUD, `localStorage`/`sessionStorage` + Playwright `storageState`, computed CSS styles, live `Fetch.*` mocking, `Emulation.*` overrides (including network profiles and `1–20x` CPU throttling), CDP performance tracing, Core Web Vitals insights, V8 heap snapshots, `set_content`, `@media print` PDF export, PNG screenshots, and multi-tab `tab_id` targeting.
 - **`@playwright/mcp` compatibility schema** (`--compat playwright` or `FEATHER_MCP_COMPAT=playwright` — **57 `browser_*` tools**, **17/17** checks via `npm run smoke:compat`).
 - **`chrome-devtools-mcp` compatibility schema** (`--compat devtools` or `FEATHER_MCP_COMPAT=devtools` — **32 tools**, **9/9** checks via `npm run smoke:devtools`).
@@ -94,22 +94,20 @@ On Linux and macOS, put the unpacked program where the server looks for it (on m
 mkdir -p ~/.local/bin && cp feather-linux-x64/feather ~/.local/bin/
 ```
 
-```bash
-cd mcp
-npm install
-npm run build
+Then register the server, which `npx` downloads from npm (to run it from a checkout instead, see [`docs/MCP.md`](MCP.md#end-to-end-verification-75--75-automated-checks)):
 
+```bash
 # Register with Claude Code (46 native feather_* tools)
-claude mcp add --scope user feather -- node <path-to-feather-browser>/mcp/dist/index.js
+claude mcp add --scope user feather -- npx -y feather-mcp-server
 
 # Or @playwright/mcp compatibility schema (57 browser_* tools)
-claude mcp add --scope user playwright -- node <path-to-feather-browser>/mcp/dist/index.js --compat playwright
+claude mcp add --scope user playwright -- npx -y feather-mcp-server --compat playwright
 
 # Or chrome-devtools-mcp compatibility schema (32 tools)
-claude mcp add --scope user chrome-devtools -- node <path-to-feather-browser>/mcp/dist/index.js --compat devtools
+claude mcp add --scope user chrome-devtools -- npx -y feather-mcp-server --compat devtools
 
 # Register with Antigravity CLI
-agy mcp add feather node <path-to-feather-browser>/mcp/dist/index.js
+agy mcp add feather npx -y feather-mcp-server
 ```
 
 Each MCP server lazily spawns a private headless Feather process with an isolated temporary profile (or a persistent profile via `FEATHER_MCP_PROFILE_DIR`) and shuts it down on disconnect. See [`docs/MCP.md`](MCP.md) for the comparison with `@playwright/mcp` and `chrome-devtools-mcp`, `--compat` configuration examples, architecture diagram, complete 46-tool reference, and example workflows, or [`mcp/README.md`](../mcp/README.md) for package layout and smoke test commands.

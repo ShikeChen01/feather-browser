@@ -1,6 +1,6 @@
-# Contributing to Feather Browser `v1.5.1`
+# Contributing to Feather Browser `v1.5.3`
 
-Thank you for your interest in contributing to **Feather Browser `v1.5.1`** — a lightweight, low-RAM browser runtime and official MCP server built specifically for AI agents and modern web workloads!
+Thank you for your interest in contributing to **Feather Browser `v1.5.3`** — a lightweight, low-RAM browser runtime and official MCP server built specifically for AI agents and modern web workloads!
 
 Our engineering, review, and security practices are inspired by the **Chromium** project (small CLs, atomic commits, strict isolation), adapted for a compact Rust, C++20, and TypeScript codebase.
 
@@ -10,7 +10,7 @@ All contributors and maintainers are expected to uphold our [Code of Conduct](CO
 
 ## Start Here: Make Your First PR in 15 Minutes
 
-Build and test unified **Feather Browser `v1.5.1`** and the official MCP server directly on **Windows, Linux, or macOS**:
+Build and test unified **Feather Browser `v1.5.3`** and the official MCP server directly on **Windows, Linux, or macOS**:
 
 1. **Cross-platform browser host (`src/unix_host.rs`, `src/win_main.rs`, `src/blocklist.rs`, `src/control.rs`):**
    Improve CLI ergonomics, memory governance, 4,570-domain blocking, Docker workflows, CDP discovery, or the loopback fleet control API.
@@ -40,7 +40,7 @@ Build and test unified **Feather Browser `v1.5.1`** and the official MCP server 
 | --- | --- |
 | `src/` | Unified Rust browser host, CLI, 4,570-domain blocklist, loopback fleet control API, and OS hosts (`unix_host.rs` for Linux/macOS, `win_main.rs` + `view.rs` + `native_ui.rs` for Windows) |
 | `native/` | Windows C++20 native helpers (Win32 toolbar host, flat-arena 4,570-domain blocker, process-tree memory accounting) |
-| `mcp/` | Official `v1.5.1` cross-platform Model Context Protocol server (`feather-mcp-server`) — 46 native tools, plus 57 Playwright and 32 DevTools compat tools |
+| `mcp/` | Official `v1.5.3` cross-platform Model Context Protocol server (`feather-mcp-server`) — 46 native tools, plus 57 Playwright and 32 DevTools compat tools |
 | `installer/` | Windows native installer (`FeatherSetup.exe`) and uninstaller |
 | `ui/` | Isolated browser chrome UI assets |
 | `assets/` | Built-in 4,570-domain blocklist (`blocklist.txt`) and icons |
@@ -80,7 +80,7 @@ cargo clippy --manifest-path installer\Cargo.toml --target-dir target\installer 
 cargo test --manifest-path installer\Cargo.toml --target-dir target\installer
 ```
 
-### Official MCP Server (`mcp/` — `v1.5.1`)
+### Official MCP Server (`mcp/` — `v1.5.3`)
 
 ```bash
 cd mcp
@@ -133,7 +133,7 @@ Teams migrating from @playwright/mcp have existing prompts and tool
 allow-lists referencing browser_* tool names.
 
 - Add compat-playwright.ts exposing all 21 browser_* tools backed by
-  Feather Browser v1.5.1.
+  Feather Browser v1.5.3.
 - Support --compat <feather|playwright|both> and FEATHER_MCP_COMPAT.
 - Add 13 end-to-end checks in mcp/scripts/smoke-compat.ts.
 

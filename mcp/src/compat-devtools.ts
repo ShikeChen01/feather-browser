@@ -4,7 +4,7 @@
  *
  * Exposes all 32 core `chrome-devtools-mcp` tools (Input, Navigation, Emulation
  * & Viewport, Debugging & Inspection, Performance & Memory) backed by Feather
- * Browser v1.5.1 (lightweight, low-RAM, Chromium/CDP-compatible).
+ * Browser v1.5.3 (lightweight, low-RAM, Chromium/CDP-compatible).
  */
 import { existsSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";

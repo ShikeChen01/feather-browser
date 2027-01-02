@@ -71,6 +71,12 @@ const BASE_BROWSER_ARGS: &str = concat!(
     "--no-first-run ",
     "--no-default-browser-check"
 );
+/// Passed only while the DevTools port is open. Chromium holds back a new page's
+/// first frame for up to 500 ms, and until then silently drops every key press
+/// and click, even though DevTools reports them as delivered. That protects a
+/// person from clicking what they cannot see yet, but a script loses its input.
+/// Playwright, Puppeteer and ChromeDriver start Chromium with this switch too.
+const ALLOW_EARLY_INPUT: &str = " --allow-pre-commit-input";
 const TICK: Duration = Duration::from_secs(2);
 /// How long to wait before asking a tab to freeze again after a refusal.
 const SUSPEND_RETRY: Duration = Duration::from_secs(30);
@@ -1764,6 +1770,7 @@ fn environment_plan(
             " --remote-debugging-port={}",
             config.remote_debugging_port
         ));
+        tab_args.push_str(ALLOW_EARLY_INPUT);
         if !remote_allow_origins.is_empty() {
             tab_args.push_str(&format!(
                 " --remote-allow-origins={}",
@@ -2197,7 +2204,7 @@ mod tests {
             Some(TabsEnvironmentPlan {
                 data_dir: data_dir.join("profile"),
                 browser_args: format!(
-                    "{BASE_BROWSER_ARGS} --process-per-site --remote-debugging-port=9811"
+                    "{BASE_BROWSER_ARGS} --process-per-site --remote-debugging-port=9811 --allow-pre-commit-input"
                 ),
                 extensions_enabled: true,
             })
@@ -2210,7 +2217,7 @@ mod tests {
             Some(TabsEnvironmentPlan {
                 data_dir: data_dir.join("profile"),
                 browser_args: format!(
-                    "{BASE_BROWSER_ARGS} --process-per-site --remote-debugging-port=9811 --remote-allow-origins=http://127.0.0.1:9811,http://localhost:9811"
+                    "{BASE_BROWSER_ARGS} --process-per-site --remote-debugging-port=9811 --allow-pre-commit-input --remote-allow-origins=http://127.0.0.1:9811,http://localhost:9811"
                 ),
                 extensions_enabled: false,
             })
