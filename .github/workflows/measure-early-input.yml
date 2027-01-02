@@ -1,0 +1,76 @@
+name: Measure early input on Linux and macOS (temporary)
+
+on:
+  push:
+    branches: [measure/unix-early-input]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build v1.5.2 and v1.5.2 plus the switch
+        run: |
+          set -euo pipefail
+          git worktree add ../before d9eafa3
+          (cd ../before && cargo build --release --target-dir "$RUNNER_TEMP/before")
+          cargo build --release --target-dir "$RUNNER_TEMP/after"
+          mkdir -p out
+      - name: Format, clippy and test
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test 2>&1 | tee out/cargo-test.txt
+      - name: cdp-probe and page loads
+        shell: bash
+        run: |
+          set -uo pipefail
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get install -y -q xvfb > /dev/null
+            Xvfb :99 -screen 0 1600x1200x24 &
+            export DISPLAY=:99
+            CHROME=$(command -v google-chrome)
+            EXTRA=--no-sandbox
+          else
+            CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+            EXTRA=
+          fi
+          "$CHROME" --version
+          PORT=19400
+          for build in before after; do
+            for mode in visible headless; do
+              PORT=$((PORT + 1))
+              flag=; [[ $mode == headless ]] && flag=--headless
+              "$RUNNER_TEMP/$build/release/feather" $flag $EXTRA --browser-bin "$CHROME" --remote-debugging-port $PORT &
+              pid=$!
+              for _ in $(seq 450); do curl -sf "http://127.0.0.1:$PORT/json/version" > /dev/null && break; sleep 0.1; done
+              echo "=== $build $mode"
+              node tools/cdp-probe.mjs $PORT cdp "out/probe-$build-$mode.json" 2>&1 | tee "out/probe-$build-$mode.txt"
+              if [[ $mode == visible && "$RUNNER_OS" == macOS ]]; then screencapture -x "out/screen-$build.png" || true; fi
+              if [[ $mode == visible && "$RUNNER_OS" == Linux ]]; then import -window root "out/screen-$build.png" || true; fi
+              kill $pid; wait $pid
+            done
+          done
+          node measure.mjs out/loads.json "$RUNNER_TEMP/before/release/feather" "$RUNNER_TEMP/after/release/feather" "$CHROME"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: early-input-${{ matrix.os }}
+          path: out
