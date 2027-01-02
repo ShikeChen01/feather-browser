@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Packages flagship Feather Browser v1.5.2 release artifacts into `dist\`:
+    Packages flagship Feather Browser v1.5.3 release artifacts into `dist\`:
       - dist\Feather\            (portable Feather Browser folder)
       - dist\Feather-win64.zip   (portable Feather Browser ZIP archive)
       - dist\FeatherSetup.exe    (native Windows LZMS installer/uninstaller)
@@ -129,7 +129,7 @@ $launcher = "@echo off`r`nstart `"`" `"%~dp0feather.exe`" %*`r`n"
 [System.IO.File]::WriteAllText((Join-Path $portableDir "Feather Browser.cmd"), $launcher, $utf8NoBom)
 
 $portableReadme = @"
-Feather Browser v1.5.2 (Windows x64 Portable Bundle)
+Feather Browser v1.5.3 (Windows x64 Portable Bundle)
 ====================================================
 Lightweight, Low-RAM Browser Runtime Built for AI Agents & Modern Web Workloads
 

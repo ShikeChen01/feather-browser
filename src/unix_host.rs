@@ -544,6 +544,10 @@ fn build_chromium_args(
         format!("--user-data-dir={}", user_data_dir.display()),
         format!("--remote-debugging-port={cdp_port}"),
         "--remote-debugging-address=127.0.0.1".to_owned(),
+        // Chromium holds back a new page's first frame for up to 500 ms, and until then
+        // a visible window drops every key press and click while DevTools reports them
+        // as delivered. Playwright, Puppeteer and ChromeDriver pass this switch too.
+        "--allow-pre-commit-input".to_owned(),
         "--js-flags=--optimize-for-size".to_owned(),
         format!("--renderer-process-limit={}", opts.renderer_limit.max(1)),
         "--disable-features=BackForwardCache,SpareRendererForSitePerProcess,Prerender2,OptimizationHints,MediaRouter,Translate,InterestFeedContentSuggestions".to_owned(),
@@ -1482,6 +1486,18 @@ mod tests {
                 .any(|a| a == "--proxy-pac-url=http://127.0.0.1:18080/feather.pac")
         );
         assert!(args.iter().any(|a| a == "about:blank"));
+    }
+
+    #[test]
+    fn chromium_accepts_input_before_the_first_frame() {
+        for cli in [["https://example.com"], ["--headless"]] {
+            let opts = parse_cli(cli).expect("opts");
+            let args = build_chromium_args(&opts, 9222, Path::new("/tmp/feather-test"), None);
+            assert!(
+                args.iter().any(|a| a == "--allow-pre-commit-input"),
+                "{cli:?}"
+            );
+        }
     }
 
     #[test]

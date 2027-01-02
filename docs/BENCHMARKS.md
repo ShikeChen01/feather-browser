@@ -163,3 +163,19 @@ Up to `v1.5.1`, keys and clicks sent over DevTools right after a page loaded cou
 | The same page: Chrome 159, headless | 0 of 10 | 0 of 10 |
 
 Headless Chrome loses nothing because it turns the hold off for itself (`--disable-features=PaintHolding`). The first row overstates how often this happens in ordinary use: 72 fresh browsers were started up to twelve at a time, and a slow first paint is what exposes the problem. That run also used up the test PC's memory for a moment; on the fixed side one tab crashed, one launch timed out and three wrote no result, so only the 1,016 loads that finished are counted. None of the 72 `v1.5.2` launches did. WebView2 `159.0.4402.78`, 2027-01-01. [Every launch, with Chromium's own "Input Suppressed" trace events](results/2027-01-01-windows-early-input.json).
+
+### Lost Key Presses on Linux and macOS (Fixed in `v1.5.3`)
+
+Feather with a visible window lost input on Linux and macOS for the same reason as on Windows. `v1.5.3` starts Chromium with `--allow-pre-commit-input` there too. Headless mode, which the MCP server uses, lost none.
+
+| Page loads that lost keys or clicks | Linux | Linux, with the switch | macOS | macOS, with the switch |
+| --- | ---: | ---: | ---: | ---: |
+| Page that paints nothing in view, held for the full 500 ms: Feather `v1.5.2`, visible | 50 of 50 | 0 of 50 | 50 of 50 | 0 of 50 |
+| The same page: Chrome 159, visible | 50 of 50 | 0 of 50 | 50 of 50 | 0 of 50 |
+| The same page: Feather `v1.5.2`, headless | 0 of 50 | 0 of 50 | 0 of 50 | 0 of 50 |
+| The same page: Chrome 159, headless | 0 of 50 | 0 of 50 | 0 of 50 | 0 of 50 |
+| Small page, tab resized first: Feather `v1.5.2`, visible | 1 of 50 | 0 of 50 | 10 of 50 | 0 of 50 |
+| The same: Chrome 159, visible | 0 of 50 | 0 of 50 | 17 of 50 | 0 of 50 |
+| The same: Feather `v1.5.2` and Chrome 159, headless | 0 of 100 | 0 of 100 | 0 of 100 | 0 of 100 |
+
+On the held page Chromium logged an "Input Suppressed" event for every one of the 500 inputs sent in each visible run without the switch, and none in the other runs of that page. [`tools/cdp-probe.mjs`](../tools/cdp-probe.mjs) passed 15 of its 16 checks with a visible window before the change and 16 after; headless passed 16 both times. The small-page rows are not a rate to expect in ordinary use: input went out the moment the page had loaded, on shared GitHub Actions machines, and how often it is lost depends on how slowly the first frame is drawn. Chrome `159.0.8154.112` on Linux (Xvfb, `--no-sandbox`) and `159.0.8154.59` on macOS, 2027-01-01. The "with the switch" builds are `v1.5.2` source plus the change, made before the version number was raised. [Every page load](results/2027-01-01-unix-early-input.json).

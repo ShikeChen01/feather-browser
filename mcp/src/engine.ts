@@ -1,5 +1,5 @@
 /**
- * Owns the Feather Browser (v1.5.2) process: finds the Feather executable,
+ * Owns the Feather Browser (v1.5.3) process: finds the Feather executable,
  * starts it headless (memory-tuned WebView2 on Windows, memory-tuned Chromium
  * on Linux/macOS), keeps the list of tabs, accounts for full process-tree RAM,
  * and makes sure nothing is left running.
@@ -640,8 +640,8 @@ export class Engine {
         proc.once("exit", code => {
           const runtimeHint =
             process.platform === "win32"
-              ? "Ensure Feather Browser v1.5.2+ and Microsoft Edge WebView2 Runtime are installed."
-              : "Ensure Feather Browser v1.5.2+ and a Chromium-based browser runtime are installed.";
+              ? "Ensure Feather Browser v1.5.3+ and Microsoft Edge WebView2 Runtime are installed."
+              : "Ensure Feather Browser v1.5.3+ and a Chromium-based browser runtime are installed.";
           finish(() =>
             reject(new ToolError(`Feather (${exe}) exited while starting (code ${code ?? "unknown"}).${this.diagnostics()} ${runtimeHint}`))
           );

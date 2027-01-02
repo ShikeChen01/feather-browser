@@ -1,17 +1,17 @@
-# Feather Browser `v1.5.2` — Architecture
+# Feather Browser `v1.5.3` — Architecture
 
-Feather Browser `v1.5.2` is a native Rust host built primarily for **Linux** servers, containers, headless agent pools, and workstations — with support for **macOS** and **Windows**. On Linux and macOS, a `#![forbid(unsafe_code)]` Rust host (`src/unix_host.rs`) wraps system Chromium/Chrome/Brave/Edge; on Windows, a `1.1 MiB` Rust + Win32 host (`src/win_main.rs` + `native/`) wraps the OS-provided WebView2 runtime. Across all three platforms, Feather keeps full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, process caps, tracker blocking, and idle-tab suspension (Windows) or closing (Linux/macOS) over standard Chrome DevTools Protocol (CDP), a loopback HTTP control API, and a stdio Model Context Protocol (MCP) server (`mcp/`).
+Feather Browser `v1.5.3` is a native Rust host built primarily for **Linux** servers, containers, headless agent pools, and workstations — with support for **macOS** and **Windows**. On Linux and macOS, a `#![forbid(unsafe_code)]` Rust host (`src/unix_host.rs`) wraps system Chromium/Chrome/Brave/Edge; on Windows, a `1.1 MiB` Rust + Win32 host (`src/win_main.rs` + `native/`) wraps the OS-provided WebView2 runtime. Across all three platforms, Feather keeps full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, process caps, tracker blocking, and idle-tab suspension (Windows) or closing (Linux/macOS) over standard Chrome DevTools Protocol (CDP), a loopback HTTP control API, and a stdio Model Context Protocol (MCP) server (`mcp/`).
 
 ```mermaid
 flowchart LR
     AGENT["AI Agent / Automation Client\n(Claude Code · Antigravity · Cursor · Playwright · Puppeteer · Browser-Use)"]
-    MCP["Feather MCP Server (mcp/ v1.5.2)\n46 native feather_* · 57 Playwright · 32 DevTools\n[Label](eN) Outlines · Fetch Mocking · Tracing · PDF & PNG"]
+    MCP["Feather MCP Server (mcp/ v1.5.3)\n46 native feather_* · 57 Playwright · 32 DevTools\n[Label](eN) Outlines · Fetch Mocking · Tracing · PDF & PNG"]
 
     AGENT -->|"stdio MCP"| MCP
     MCP -->|"Loopback CDP"| FEATHER
     AGENT -->|"Direct CDP / Loopback HTTP API"| FEATHER
 
-    subgraph FEATHER["Feather Browser v1.5.2 (feather / feather.exe)"]
+    subgraph FEATHER["Feather Browser v1.5.3 (feather / feather.exe)"]
         UNIX["Linux & macOS Host (#![forbid(unsafe_code)] Rust)\nO(1) Loopback PAC 4,570-Domain Blocker + 403 Sink\n/proc smaps_rollup RAM Watchdog · Idle Tab Discarding"]
         WIN["Windows Host (1.1 MiB Rust + Win32 UI)\nFlat-Arena 4,570-Domain C++ Blocker\nLazy WebView2 · TrySuspend · EmptyWorkingSet"]
         TUN["Shared Chromium / V8 Runtime Policy\nV8 --optimize-for-size · No BFCache/Prerender2/SpareRenderer\n--renderer-process-limit=6 · Full --headless CDP"]
@@ -47,9 +47,9 @@ On Windows, Feather compiles to a `1.1 MiB` native Rust + Win32 executable wrapp
 
 ---
 
-## 3. MCP Server (`mcp/` — `v1.5.2`)
+## 3. MCP Server (`mcp/` — `v1.5.3`)
 
-Feather's cross-platform Node.js 22+ stdio MCP server drives headless Feather Browser `v1.5.2` (`--headless --remote-debugging-port 0 --data-dir <session>`) over loopback CDP:
+Feather's cross-platform Node.js 22+ stdio MCP server drives headless Feather Browser `v1.5.3` (`--headless --remote-debugging-port 0 --data-dir <session>`) over loopback CDP:
 
 - **46 Native `feather_*` Tools (`49/49` smoke checks):** Compact reading-order `[Label](eN)` text outlines with pagination/search/CSS scoping, same-origin `<iframe>` traversal, batch form fill, file upload, drag-and-drop, coordinate mouse (`xy`/wheel), viewport resize, JS dialog handling, deterministic assertions and locator generation, untruncated console and network inspection (with up to `64 KB` response body previews), live `Fetch.*` network mocking/aborting, `Emulation.*` overrides (media, UA, timezone, locale, geolocation, network profiles, `1–20x` CPU throttling), CDP performance tracing, Core Web Vitals insights, V8 heap snapshots, `@media print` PDF export, PNG screenshots, cookie CRUD, `localStorage`/`sessionStorage` + Playwright `storageState`, and background `tab_id` targeting across up to `64` tabs.
 - **Compatibility Schemas (`--compat`):** `--compat playwright` exposes **57** `@playwright/mcp` `browser_*` tools (`17/17` checks via `npm run smoke:compat`), `--compat devtools` exposes **32** `chrome-devtools-mcp` tools (`9/9` checks via `npm run smoke:devtools`), `--compat both` exposes **103** tools, and `--compat all` exposes **135** tools — totaling **75/75** automated end-to-end checks.

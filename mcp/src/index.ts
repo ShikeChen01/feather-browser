@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * feather-mcp-server: lets an AI agent browse the web with Feather Browser
- * v1.5.2 (lightweight, low-RAM, Chromium/CDP-compatible).
+ * v1.5.3 (lightweight, low-RAM, Chromium/CDP-compatible).
  *
  * Speaks MCP over stdio. Feather is started on the first browsing call and
  * shut down when the client disconnects.
@@ -15,7 +15,7 @@ import { loadConfig, SERVER_NAME, SERVER_VERSION } from "./config.js";
 import { Engine } from "./engine.js";
 import { registerTools } from "./tools.js";
 
-const INSTRUCTIONS = `Browse and inspect the web with Feather Browser (v1.5.2), a lightweight, low-RAM, Chromium/CDP-compatible browser built for AI agents. Pages are read as structured text outlines, not screenshots.
+const INSTRUCTIONS = `Browse and inspect the web with Feather Browser (v1.5.3), a lightweight, low-RAM, Chromium/CDP-compatible browser built for AI agents. Pages are read as structured text outlines, not screenshots.
 
 Typical flow: feather_navigate opens a page and returns its outline, in which every link, button and field (including inside same-origin iframes) is marked [label](eN). Act on controls with feather_click, feather_hover, feather_drag, feather_type, feather_select_option, feather_fill_form or feather_upload_file using that ref (or visible label). Use feather_snapshot to re-read, page through, or search a page with contains.
 

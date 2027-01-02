@@ -1,6 +1,6 @@
-# Feather Browser `v1.5.2` — CLI & Agent User Guide
+# Feather Browser `v1.5.3` — CLI & Agent User Guide
 
-Feather Browser `v1.5.2` is a native Rust host built primarily for **Linux** servers, Docker containers, headless agent pools, and Linux workstations — with full support for **macOS** and **Windows**. It wraps system Chromium on Linux and macOS (`#![forbid(unsafe_code)]` Rust host) and the OS-provided WebView2 runtime on Windows (`1.1 MiB` Rust + Win32 host) to keep full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, process caps, tracker blocking, and idle-tab suspension (Windows) or closing (Linux/macOS) over standard Chrome DevTools Protocol (CDP), a loopback HTTP control API, and stdio MCP.
+Feather Browser `v1.5.3` is a native Rust host built primarily for **Linux** servers, Docker containers, headless agent pools, and Linux workstations — with full support for **macOS** and **Windows**. It wraps system Chromium on Linux and macOS (`#![forbid(unsafe_code)]` Rust host) and the OS-provided WebView2 runtime on Windows (`1.1 MiB` Rust + Win32 host) to keep full Chromium web, WebGL, and WebAssembly compatibility while enforcing memory limits, process caps, tracker blocking, and idle-tab suspension (Windows) or closing (Linux/macOS) over standard Chrome DevTools Protocol (CDP), a loopback HTTP control API, and stdio MCP.
 
 Platform implementation:
 - **Linux & macOS:** A `#![forbid(unsafe_code)]` Rust host (`src/unix_host.rs`) wrapping system Chromium/Chrome/Brave/Edge with a **4,570-domain** blocklist via an `O(1)` loopback PAC script + HTTP `403` sink, V8 `--optimize-for-size`, disabled BFCache/Prerender2/SpareRenderer, `--renderer-limit` process capping, a `--memory-budget-mb` watchdog (`/proc/<pid>/smaps_rollup` on Linux, `ps` on macOS) that closes unused tabs, `--no-sandbox` container support, `--headless` CDP, and the loopback HTTP control API.
@@ -46,7 +46,7 @@ curl -fsSL https://github.com/ShikeChen01/feather-browser/releases/latest/downlo
 
 ## 2. Connecting AI Agents (Playwright / Puppeteer / Browser-Use)
 
-Launch Feather `v1.5.2` with `--headless --remote-debugging-port`:
+Launch Feather `v1.5.3` with `--headless --remote-debugging-port`:
 
 ```bash
 # Linux & macOS
@@ -80,9 +80,9 @@ Because Feather exposes standard Chromium CDP directly, agents have full access 
 
 ---
 
-## 3. MCP Server (`mcp/` — `v1.5.2`)
+## 3. MCP Server (`mcp/` — `v1.5.3`)
 
-Feather includes a cross-platform stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server in [`mcp/`](../mcp/) (Node.js 22+) that drives headless Feather Browser `v1.5.2` (`feather` / `feather.exe --headless`) on **Linux, macOS, and Windows** over loopback CDP, verified by **75/75** automated end-to-end checks:
+Feather includes a cross-platform stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server in [`mcp/`](../mcp/) (Node.js 22+) that drives headless Feather Browser `v1.5.3` (`feather` / `feather.exe --headless`) on **Linux, macOS, and Windows** over loopback CDP, verified by **75/75** automated end-to-end checks:
 - **46 native `feather_*` tools** (`--compat feather`, default — **49/49** checks via `npm run smoke`): compact `[Label](eN)` text outlines, same-origin iframes, clicking, hovering, dragging, coordinate mouse (`xy`/wheel), typing, batch form fill, file upload, viewport resize, JS dialogs, deterministic assertions and locator generation, untruncated console logs, network inspection + `64 KB` response body previews, cookie CRUD, `localStorage`/`sessionStorage` + Playwright `storageState`, computed CSS styles, live `Fetch.*` mocking, `Emulation.*` overrides (including network profiles and `1–20x` CPU throttling), CDP performance tracing, Core Web Vitals insights, V8 heap snapshots, `set_content`, `@media print` PDF export, PNG screenshots, and multi-tab `tab_id` targeting.
 - **`@playwright/mcp` compatibility schema** (`--compat playwright` or `FEATHER_MCP_COMPAT=playwright` — **57 `browser_*` tools**, **17/17** checks via `npm run smoke:compat`).
 - **`chrome-devtools-mcp` compatibility schema** (`--compat devtools` or `FEATHER_MCP_COMPAT=devtools` — **32 tools**, **9/9** checks via `npm run smoke:devtools`).
